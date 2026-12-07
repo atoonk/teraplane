@@ -5,6 +5,10 @@ queues in userspace, forwards them in batches through a graph of processing node
 and is operated like a router: a Junos-style configuration file, `commit` and
 `rollback`, a CLI (`teractl`) and a REST API.
 
+<a href="https://www.youtube.com/watch?v=e7U1ACGjD9k"><img src="https://img.youtube.com/vi/e7U1ACGjD9k/maxresdefault.jpg" width="640" alt="Video: Teraplane, a programmable data plane written in Go"></a>
+
+Watch the introduction on [YouTube](https://www.youtube.com/watch?v=e7U1ACGjD9k).
+
 It does IPv4 and IPv6 routing with VRFs and ECMP, BGP, stateful NAT and CGNAT,
 ACLs and policers, bridging with IRB, VXLAN and EVPN, GRE, MPLS, WireGuard, and
 flow export. Interfaces attach to NIC queues (AF_XDP, DPDK, AF_PACKET), to other
