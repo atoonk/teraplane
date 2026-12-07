@@ -55,8 +55,8 @@ expect_tcp_refused "telnet:23 now blocked by the live ACL" $T-ha 10.1.0.10 23
 expect_tcp_open    "web:80 still open"                     $T-ha 10.1.0.10 80
 
 section "Live change 2: add a route (staged via set on the loaded candidate)"
-# (enabling NAT is a port-restart op, not a live edit, so it is covered by the NAT
-# scenarios; here we exercise a live route add layered on config load.)
+# (the NAT scenarios cover NAT; here we exercise a live route add layered on
+# config load.)
 cp "$RUNDIR/c1.conf" "$RUNDIR/cand.conf"; rc "$SOCK" config load "$RUNDIR/cand.conf" >/dev/null 2>&1
 rc "$SOCK" set routing table main route 10.9.0.0/24 next-hop 10.1.0.10 >/dev/null 2>&1
 if rc "$SOCK" commit -comment "add-route" >/dev/null 2>&1; then pass "live commit: add-route"; else fail "commit add-route"; fi

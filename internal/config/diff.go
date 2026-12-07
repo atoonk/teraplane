@@ -189,7 +189,7 @@ type Change struct {
 	// every flow, NAT session and load-balancer connection is forgotten.
 	PortRestart bool `json:"portRestart,omitempty"`
 	// RestartWhy names what about this change cannot be applied to a running
-	// dataplane ("first NAT rule"). Set whenever PortRestart is.
+	// dataplane ("new port"). Set whenever PortRestart is.
 	RestartWhy string `json:"restartWhy,omitempty"`
 	// RestartCost is what the restart takes with it on the running router
 	// ("all ports, 1200 flows, 40 NAT sessions"). A diff of two configs cannot
@@ -883,25 +883,6 @@ func aclAttachments(c *Config) map[string][2][]string {
 	return out
 }
 
-// aclDirections reports whether the ingress and egress classify nodes belong in
-// the graph. A forwarding policy is evaluated INSIDE the ingress node, so it
-// counts as ingress: attaching one where no ACL is attached makes the node
-// appear, which is a graph change and so a port restart.
-func aclDirections(c *Config) (ingress, egress bool) {
-	// Flow tracking hooks into the ingress node, so `system flows` puts it
-	// on the arc for every interface (runner aclHasIngress).
-	ingress = c.System.Flows.Tracking()
-	for _, ifc := range c.Interfaces {
-		ingress = ingress || len(ifc.IngressACL) > 0 || ifc.ForwardingPolicy != ""
-		egress = egress || len(ifc.EgressACL) > 0
-		for _, sub := range ifc.VLANs {
-			ingress = ingress || len(sub.IngressACL) > 0 || sub.ForwardingPolicy != ""
-			egress = egress || len(sub.EgressACL) > 0
-		}
-	}
-	return
-}
-
 // forwardingAttachments is the attach map a diff compares: logical interface →
 // policy name.
 func forwardingAttachments(c *Config) map[string]string {
@@ -925,16 +906,12 @@ func diffForwarding(old, new *Config) *Change {
 	if defsEqual && reflect.DeepEqual(oldAtt, newAtt) {
 		return nil
 	}
-	// Two things force a restart: the ingress classify node appearing or
-	// disappearing (a graph change), and the flow table having to come up
-	// (it is built when the runner starts). Everything else — weights,
-	// members, whole groups, policy terms — is a live reconcile, because a
-	// running flow keeps the member it was assigned either way.
-	why := classifyWhy(old, new, true, false)
-	if why == "" && old.FlowTableNeeded() != new.FlowTableNeeded() {
-		why = flowTableWhy(old, new)
-	}
-	restart := why != ""
+	// All of it is live: weights, members, whole groups, policy terms (a
+	// running flow keeps the member it was assigned either way), the classify
+	// node, which is always in the graph and is switched onto its arc with
+	// the program (runner switchACLFeatures), and the flow table the first
+	// attached policy needs, which the same push builds and hands to the
+	// workers and the last one takes away (runner execWithFlows).
 	summary := func(c *Config) string {
 		if c.Forwarding.empty() && len(forwardingAttachments(c)) == 0 {
 			return "off"
@@ -945,12 +922,12 @@ func diffForwarding(old, new *Config) *Change {
 	used := func(c *Config) bool { return !c.Forwarding.empty() || len(forwardingAttachments(c)) > 0 }
 	switch {
 	case !used(old) && used(new):
-		return &Change{Kind: KindForwarding, Verb: Add, Path: "forwarding", New: summary(new), PortRestart: restart, RestartWhy: why}
+		return &Change{Kind: KindForwarding, Verb: Add, Path: "forwarding", New: summary(new)}
 	case used(old) && !used(new):
-		return &Change{Kind: KindForwarding, Verb: Delete, Path: "forwarding", Old: summary(old), PortRestart: restart, RestartWhy: why}
+		return &Change{Kind: KindForwarding, Verb: Delete, Path: "forwarding", Old: summary(old)}
 	default:
 		return &Change{Kind: KindForwarding, Verb: Modify, Path: "forwarding",
-			Old: summary(old), New: summary(new), PortRestart: restart, RestartWhy: why}
+			Old: summary(old), New: summary(new)}
 	}
 }
 
@@ -965,17 +942,13 @@ func diffACL(old, new *Config) *Change {
 		return nil
 	}
 	oldUsed, newUsed := old.aclUsed(), new.aclUsed()
-	// a feature node appears or disappears → the graph changes → port restart.
-	// So does the first term that needs the flow table: the table is built and
-	// handed to the workers when the runner starts, so a `state` term committed
-	// live onto a router with no flow tracking saw every packet as untracked and
-	// a default-deny filter dropped all of it. (The last such term going away
-	// needs nothing: the table stays until the next restart.)
-	why := classifyWhy(old, new, true, true)
-	if why == "" && !old.FlowTableNeeded() && new.FlowTableNeeded() {
-		why = flowTableWhy(old, new)
-	}
-	restart := why != ""
+	// All of it is live. The filter nodes are always in the graph and are
+	// switched onto their arcs with the program (runner switchACLFeatures), so
+	// the first filter of a direction and the last are edits like any other.
+	// So is the first term that matches on flow state or application: the
+	// push that carries it builds the flow table and hands it to the workers
+	// in the same step (runner execWithFlows), so no packet meets the term
+	// without the table behind it.
 	summary := func(c *Config) string {
 		if len(c.Policers) > 0 {
 			return fmt.Sprintf("%d filters, %d policers, %d attachments", len(c.ACL), len(c.Policers), len(aclAttachments(c)))
@@ -984,12 +957,12 @@ func diffACL(old, new *Config) *Change {
 	}
 	switch {
 	case !oldUsed && newUsed:
-		return &Change{Kind: KindACL, Verb: Add, Path: "acl", New: summary(new), PortRestart: restart, RestartWhy: why}
+		return &Change{Kind: KindACL, Verb: Add, Path: "acl", New: summary(new)}
 	case oldUsed && !newUsed:
-		return &Change{Kind: KindACL, Verb: Delete, Path: "acl", Old: summary(old), PortRestart: restart, RestartWhy: why}
+		return &Change{Kind: KindACL, Verb: Delete, Path: "acl", Old: summary(old)}
 	default:
 		return &Change{Kind: KindACL, Verb: Modify, Path: "acl",
-			Old: summary(old), New: summary(new), PortRestart: restart, RestartWhy: why}
+			Old: summary(old), New: summary(new)}
 	}
 }
 
@@ -1006,47 +979,36 @@ func diffNAT(old, new *Config) *Change {
 			len(c.NAT.Static)+len(c.NAT.PortForward)+len(c.NAT.Masquerade)+len(c.NAT.CGNAT),
 			len(c.NAT.Pools), roles)
 	}
+	// Live, all of it. nat44 is in every worker's graph and the runner puts
+	// it on the input arc with the first rule and takes it off with the last,
+	// in the same worker command as the rules (Runner.SetNAT); the session
+	// store is built by the same push.
 	switch {
 	case !oldOn && newOn:
-		return &Change{Kind: KindNAT, Verb: Add, Path: "nat",
-			New: summary(new), PortRestart: true, RestartWhy: "first NAT rule"}
+		return &Change{Kind: KindNAT, Verb: Add, Path: "nat", New: summary(new)}
 	case oldOn && !newOn:
-		return &Change{Kind: KindNAT, Verb: Delete, Path: "nat",
-			Old: summary(old), PortRestart: true, RestartWhy: "last NAT rule removed"}
+		return &Change{Kind: KindNAT, Verb: Delete, Path: "nat", Old: summary(old)}
 	default:
-		// both present (or only roles changed with no rules): live update
+		// both present, or only roles changed with no rules
 		return &Change{Kind: KindNAT, Verb: Modify, Path: "nat",
 			Old: summary(old), New: summary(new)}
 	}
 }
 
-// diffLB emits one change covering the whole load balancer. The VIP program is
-// pushed to running workers (Runner.SetLB builds the Maglev tables once and
-// the workers swap pointers), so a backend, a weight, a mode or a whole VIP
-// is a live change. What is not live is the graph: lb4, lb4-rev and lb6 are
-// feature nodes that exist only while a VIP of their family does, so the
-// first and the last VIP of a family reopen the ports. Same rule as diffACL
-// has for its directions.
+// diffLB emits one change covering the whole load balancer, and all of it is
+// live. The VIP program is pushed to running workers (Runner.SetLB builds the
+// Maglev tables once and the workers swap pointers), so a backend, a weight,
+// a mode or a whole VIP is a live change. So are the first and the last VIP
+// of a family: lb4, lb4-rev and lb6 are in every worker's graph, and SetLB
+// puts them on the input arc or takes them off in the same worker command as
+// the program. Same rule as diffACL has for its directions.
 func diffLB(old, new *Config) *Change {
 	if reflect.DeepEqual(old.LoadBalancer, new.LoadBalancer) {
 		return nil
 	}
 	oldOn, newOn := !old.LoadBalancer.empty(), !new.LoadBalancer.empty()
 	summary := func(c *Config) string { return fmt.Sprintf("%d vips", len(c.LoadBalancer.VIPs)) }
-	o4, o6 := old.LBNodes()
-	n4, n6 := new.LBNodes()
-	why := ""
-	switch {
-	case !o4 && n4:
-		why = "first load-balancer VIP"
-	case o4 && !n4:
-		why = "last load-balancer VIP removed"
-	case !o6 && n6:
-		why = "first IPv6 load-balancer VIP"
-	case o6 && !n6:
-		why = "last IPv6 load-balancer VIP removed"
-	}
-	c := &Change{Kind: KindLB, Path: "loadbalancer", PortRestart: why != "", RestartWhy: why}
+	c := &Change{Kind: KindLB, Path: "loadbalancer"}
 	switch {
 	case !oldOn && newOn:
 		c.Verb, c.New = Add, summary(new)
@@ -1058,9 +1020,10 @@ func diffLB(old, new *Config) *Change {
 	return c
 }
 
-// LBNodes reports which load-balancer feature nodes this config puts in the
-// graph: lb4 with lb4-rev, and lb6. The runner builds the graph from this and
-// the diff plans a port restart when it changes, so the two cannot disagree.
+// LBNodes reports which load-balancer feature nodes this config puts on the
+// input arcs: lb4 with lb4-rev, and lb6. The runner builds the arcs from this
+// at start and switches the nodes by it on a live commit (Runner.SetLB), so a
+// commit and a restart cannot reach different graphs.
 func (c *Config) LBNodes() (v4, v6 bool) {
 	v4 = len(c.LoadBalancer.VIPs) > 0 || c.Workloads
 	for _, v := range c.LoadBalancer.VIPs {
@@ -1071,69 +1034,12 @@ func (c *Config) LBNodes() (v4, v6 bool) {
 	return v4, v6
 }
 
-// classifyWhy names the graph change behind an ACL or forwarding restart: the
-// input or output classify node appearing or disappearing. Three things put
-// the input node in the graph (a filter, a forwarding policy, flow tracking),
-// so the reason names the ones that actually moved.
-func classifyWhy(old, new *Config, in, out bool) string {
-	oIn, oOut := aclDirections(old)
-	nIn, nOut := aclDirections(new)
-	var parts []string
-	if in && oIn != nIn {
-		// The node is new: name what the new config has. It is gone: name
-		// what the old one had.
-		cfg := new
-		if oIn {
-			cfg = old
-		}
-		filt, pol := false, false
-		for _, ifc := range cfg.Interfaces {
-			filt = filt || len(ifc.IngressACL) > 0
-			pol = pol || ifc.ForwardingPolicy != ""
-			for _, sub := range ifc.VLANs {
-				filt = filt || len(sub.IngressACL) > 0
-				pol = pol || sub.ForwardingPolicy != ""
-			}
-		}
-		pick := func(appears, goes string) string {
-			if nIn {
-				return appears
-			}
-			return goes
-		}
-		if filt {
-			parts = append(parts, pick("first input filter", "last input filter removed"))
-		}
-		if pol {
-			parts = append(parts, pick("first forwarding policy", "last forwarding policy removed"))
-		}
-		if cfg.System.Flows.Tracking() {
-			parts = append(parts, pick("flow tracking turned on", "flow tracking turned off"))
-		}
-	}
-	if out && oOut != nOut {
-		if nOut {
-			parts = append(parts, "first output filter")
-		} else {
-			parts = append(parts, "last output filter removed")
-		}
-	}
-	return strings.Join(parts, " and ")
-}
-
-// flowTableWhy is the reason for a restart that exists to build the flow
-// table, or to drop it.
-func flowTableWhy(old, new *Config) string {
-	if !old.FlowTableNeeded() && new.FlowTableNeeded() {
-		return "first term that needs the flow table"
-	}
-	return "last term that needs the flow table removed"
-}
-
-// diffFlows emits one change covering `system flows` and `system dpi`. Both
-// subsystems are constructed by runner.Start, so there is no live-update path
-// for either: any difference is a port restart, and saying so is what makes
-// the commit honest.
+// diffFlows emits one change covering `system flows` and `system dpi`. Flow
+// tracking on and off and the timeouts are live: the runner builds the table
+// for the first config that needs one and takes it away with the last
+// (runner execWithFlows). What is still attached once, by runner.Start, is a
+// port restart, each with its own reason (flowsRestartWhy): the classifiers,
+// the export buffer, and the size of a table that holds flows.
 func diffFlows(old, new *Config) *Change {
 	oldF, newF := old.System.Flows, new.System.Flows
 	oldD, newD := old.System.DPI, new.System.DPI
@@ -1163,75 +1069,71 @@ func diffFlows(old, new *Config) *Change {
 		}
 		return parts
 	}
-	dpiOn := func(c *Config) bool { return c.System.DPI != nil && c.System.DPI.Enable }
-	what := func(c *Config) string {
-		switch t, d := c.System.Flows.Tracking(), dpiOn(c); {
-		case t && d:
-			return "flow tracking and classification"
-		case d:
-			return "classification"
-		default:
-			return "flow tracking"
-		}
-	}
+	why := flowsRestartWhy(old, new)
+	ch := &Change{Kind: KindFlows, Path: "system flows", PortRestart: why != "", RestartWhy: why}
 	switch {
 	case !on(old) && on(new):
-		return &Change{Kind: KindFlows, Verb: Add, Path: "system flows",
-			New: summary(new), PortRestart: true, RestartWhy: what(new) + " turned on"}
+		ch.Verb, ch.New = Add, summary(new)
 	case on(old) && !on(new):
-		return &Change{Kind: KindFlows, Verb: Delete, Path: "system flows",
-			Old: summary(old), PortRestart: true, RestartWhy: what(old) + " turned off"}
+		ch.Verb, ch.Old = Delete, summary(old)
 	default:
-		why := flowsRestartWhy(oldF, newF)
-		if why == "" && !reflect.DeepEqual(oldD, newD) {
-			switch o, n := dpiOn(old), dpiOn(new); {
-			case !o && n:
-				why = "classification turned on"
-			case o && !n:
-				why = "classification turned off"
-			default:
-				why = "classification settings changed"
-			}
-		}
-		return &Change{Kind: KindFlows, Verb: Modify, Path: "system flows",
-			Old: summary(old), New: summary(new), PortRestart: why != "", RestartWhy: why}
+		ch.Verb, ch.Old, ch.New = Modify, summary(old), summary(new)
 	}
+	return ch
 }
 
-// flowsRestartWhy tells a `system flows` edit that the workers can take live
-// (empty) from one that rebuilds them (the reason). The table and the export
-// buffer are sized and attached once, and the packet path reads them
-// lock-free, so capacity, the export block appearing or disappearing, and its
-// queue depth restart the ports. Timeouts and everything inside the export
-// block that the drain goroutine owns — collectors, active timeout, template
-// interval, the interface list — are applied by Runner.SetFlows.
-func flowsRestartWhy(o, n *FlowsConfig) string {
-	if ot, nt := o.Tracking(), n.Tracking(); ot != nt {
-		if nt {
-			return "flow tracking turned on"
+// flowsRestartWhy tells a `system flows` / `system dpi` edit that the workers
+// can take live (empty) from one that rebuilds them (the reason).
+//
+// Live: flow tracking switched on or off (the table is built for the first
+// config that needs one and handed to the running workers, and taken away
+// with the last need: runner execWithFlows), the timeouts, and everything
+// inside the export block that the drain goroutine owns: collectors, active
+// timeout, template interval, the interface list (Runner.SetFlows).
+//
+// A restart: classification, whose per-worker classifiers are built when the
+// runner starts; the export block appearing or disappearing and its queue
+// depth, because the export buffer and its sidecar are sized and attached
+// once and read lock-free by the packet path; and a new capacity for a table
+// that is in use on both sides of the commit, which would have to be rebuilt
+// under the flows it holds.
+func flowsRestartWhy(old, new *Config) string {
+	dpiOn := func(c *Config) bool { return c.System.DPI != nil && c.System.DPI.Enable }
+	if !reflect.DeepEqual(old.System.DPI, new.System.DPI) {
+		switch o, n := dpiOn(old), dpiOn(new); {
+		case !o && n:
+			return "classification turned on"
+		case o && !n:
+			return "classification turned off"
+		case o:
+			return "classification settings changed"
 		}
-		return "flow tracking turned off"
+		// Settings edited while classification stays off: nothing reads them.
+	}
+	o, n := old.System.Flows, new.System.Flows
+	var oe, ne *FlowExportConfig
+	if o != nil {
+		oe = o.Export
+	}
+	if n != nil {
+		ne = n.Export
 	}
 	switch {
-	case o == nil && n == nil:
-		return "" // only `system dpi` differs; diffFlows names that
-	case o == nil:
-		return "flow settings added"
-	case n == nil:
-		return "flow settings removed"
-	}
-	if o.MaxFlows != n.MaxFlows {
-		return "flow table resized"
-	}
-	oe, ne := o.Export, n.Export
-	if (oe == nil) != (ne == nil) {
-		if ne != nil {
-			return "flow export turned on"
-		}
+	case oe == nil && ne != nil:
+		return "flow export turned on"
+	case oe != nil && ne == nil:
 		return "flow export turned off"
-	}
-	if oe != nil && oe.EffectiveQueueDepth() != ne.EffectiveQueueDepth() {
+	case oe != nil && oe.EffectiveQueueDepth() != ne.EffectiveQueueDepth():
 		return "flow export queue resized"
+	}
+	maxFlows := func(f *FlowsConfig) int {
+		if f == nil {
+			return 0
+		}
+		return int(f.MaxFlows)
+	}
+	if old.FlowTableNeeded() && new.FlowTableNeeded() && maxFlows(o) != maxFlows(n) {
+		return "flow table resized"
 	}
 	return ""
 }
@@ -1635,7 +1537,7 @@ func RenderPlan(cs []Change) string {
 }
 
 // restartNote is the marker a restarting change carries in the rendered plan:
-// "(port restart: first NAT rule; all ports, 1200 flows, 40 NAT sessions)".
+// "(port restart: new port; all ports, 1200 flows, 40 NAT sessions)".
 // The reason comes from the diff and the cost from the running router; either
 // may be absent (a diff of two files has no running router).
 func (c Change) restartNote() string {

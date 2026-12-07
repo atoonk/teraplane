@@ -86,22 +86,10 @@ func TestEveryPortRestartSaysWhy(t *testing.T) {
 	for _, want := range []string{
 		"new port", "port removed", "port driver changed",
 		"first VLAN on an afxdp port",
-		"first NAT rule", "last NAT rule removed",
-		"first input filter", "last input filter removed",
-		"first output filter", "last output filter removed",
-		"first forwarding policy", "last forwarding policy removed",
-		"first term that needs the flow table",
-		"flow tracking turned on", "flow tracking turned off",
-		"flow tracking and classification turned on", "flow tracking and classification turned off",
 		"classification turned on", "classification turned off",
-		"flow settings added", "flow settings removed",
 		"flow table resized", "flow export turned on", "flow export turned off", "flow export queue resized",
 		"classification settings changed",
-		"first input filter and flow tracking turned on",
-		"last input filter removed and last output filter removed",
 		"DPDK environment settings",
-		"first load-balancer VIP", "last load-balancer VIP removed",
-		"first IPv6 load-balancer VIP", "last IPv6 load-balancer VIP removed",
 	} {
 		if seen[want] == 0 {
 			t.Errorf("no pair in the matrix produced the reason %q", want)
@@ -117,6 +105,92 @@ func TestEveryPortRestartSaysWhy(t *testing.T) {
 		}
 		sort.Strings(names)
 		t.Logf("%d restarting changes, %d live; reasons seen:\n  %s", restarts, live, strings.Join(names, "\n  "))
+	}
+}
+
+// The first and the last filter of a direction are live, and so are the first
+// term that matches on flow state, the first forwarding policy, flow tracking
+// itself, the first NAT rule and the first load-balancer VIP of a family: the
+// feature nodes are always in the graph and are switched onto their arcs with
+// the program, and the flow table is built for the first config that needs it
+// and handed to the running workers. Pinned by
+// name against the same matrix, in both directions, so a restart creeping
+// back into any of them fails here rather than as eight seconds of dark link
+// on a 10GBASE-T port.
+func TestFirstAndLastFilterAreLive(t *testing.T) {
+	const fwd = `forwarding { group g { member a { next-hop 203.0.113.2; } } policy p { term t { forward g; } } }`
+	shapes := map[string]restartShape{}
+	for _, s := range restartShapes {
+		shapes[s.name] = s
+	}
+	shapes["flows and forwarding policy"] = restartShape{sys: "flows { enable; }", lan: "forwarding-policy p;", extra: fwd}
+	cfg := func(name string) *Config {
+		s, ok := shapes[name]
+		if !ok {
+			t.Fatalf("no shape %q in the matrix", name)
+		}
+		return mustParse(t, s.text())
+	}
+	for _, pair := range [][2]string{
+		{"plain", "ingress filter"},
+		{"plain", "egress filter"},
+		{"plain", "both filters"},
+		{"ingress filter", "both filters"},
+		{"egress filter", "both filters"},
+		{"ingress filter", "egress filter"},
+		{"flows", "flows and ingress filter"},
+		{"flows", "flows and forwarding policy"},
+		// The flow table comes up, or goes, under running ports.
+		{"plain", "stateful filter"},
+		{"ingress filter", "stateful filter"},
+		{"plain", "forwarding policy"},
+		{"ingress filter", "forwarding policy"},
+		{"plain", "flows"},
+		{"plain", "flow timeouts only"},
+		{"ingress filter", "flows and ingress filter"},
+		{"plain", "flows and forwarding policy"},
+		{"stateful filter", "flows and forwarding policy"},
+		// nat44 and the balancer nodes go on the arc and come off it the
+		// same way.
+		{"plain", "nat"},
+		{"ingress filter", "nat"},
+		{"plain", "vip"},
+		{"plain", "vip v6"},
+		{"plain", "vip v4+v6"},
+		{"vip", "vip v4+v6"},
+		{"vip", "vip v6"},
+		{"nat", "vip"},
+		{"flows", "nat"},
+	} {
+		for _, dir := range [][2]string{{pair[0], pair[1]}, {pair[1], pair[0]}} {
+			cs := Diff(cfg(dir[0]), cfg(dir[1]))
+			if len(cs) == 0 {
+				t.Errorf("%s -> %s: no change at all", dir[0], dir[1])
+			}
+			for _, c := range cs {
+				if c.PortRestart {
+					t.Errorf("%s -> %s: %s %s restarts the ports (%s)", dir[0], dir[1], c.Kind, c.Path, c.RestartWhy)
+				}
+			}
+		}
+	}
+	// What a flow table still costs a restart for: a new size while it is in
+	// use. Both ways, since either is a rebuild under the flows it holds.
+	for _, tc := range []struct{ from, to, why string }{
+		{"flows", "flows resized", "flow table resized"},
+		{"flows resized", "flows", "flow table resized"},
+		{"plain", "flows resized", ""}, // no table before: built at its size
+		{"flows resized", "plain", ""}, // no table after
+	} {
+		why := ""
+		for _, c := range Diff(cfg(tc.from), cfg(tc.to)) {
+			if c.PortRestart {
+				why = c.RestartWhy
+			}
+		}
+		if why != tc.why {
+			t.Errorf("%s -> %s: restart reason %q, want %q", tc.from, tc.to, why, tc.why)
+		}
 	}
 }
 
@@ -144,12 +218,12 @@ func TestRenderPlanRestartNote(t *testing.T) {
 	if l := line(c); !strings.HasSuffix(l, "(port restart)") {
 		t.Errorf("no reason, no cost: %q", l)
 	}
-	c.RestartWhy = "first NAT rule"
-	if l := line(c); !strings.HasSuffix(l, "(port restart: first NAT rule)") {
+	c.RestartWhy = "new port"
+	if l := line(c); !strings.HasSuffix(l, "(port restart: new port)") {
 		t.Errorf("reason only: %q", l)
 	}
 	c.RestartCost = "all ports, 1200 flows, 40 NAT sessions"
-	if l := line(c); !strings.HasSuffix(l, "(port restart: first NAT rule; all ports, 1200 flows, 40 NAT sessions)") {
+	if l := line(c); !strings.HasSuffix(l, "(port restart: new port; all ports, 1200 flows, 40 NAT sessions)") {
 		t.Errorf("reason and cost: %q", l)
 	}
 	c.RestartWhy = ""
@@ -158,9 +232,9 @@ func TestRenderPlanRestartNote(t *testing.T) {
 	}
 	// A real diff: the reason reaches the rendered plan without the engine.
 	old := mustParse(t, restartShape{}.text())
-	new := mustParse(t, restartShape{extra: `loadbalancer { vip web { address 198.51.100.10; protocol tcp; port 80; } }`}.text())
-	if plan := RenderPlan(Diff(old, new)); !strings.Contains(plan, "(port restart: first load-balancer VIP)") {
-		t.Errorf("plan of a first VIP:\n%s", plan)
+	new := mustParse(t, restartShape{third: true}.text())
+	if plan := RenderPlan(Diff(old, new)); !strings.Contains(plan, "(port restart: new port)") {
+		t.Errorf("plan of a new port:\n%s", plan)
 	}
 }
 
@@ -174,6 +248,7 @@ var restartShapes = func() []restartShape {
 		fwd     = `forwarding { group g { member a { next-hop 203.0.113.2; } } policy p { term t { forward g; } } }`
 		vip4    = `loadbalancer { vip web { address 198.51.100.10; protocol tcp; port 80; backend 10.0.0.11; } }`
 		vip46   = `loadbalancer { vip web { address 198.51.100.10; protocol tcp; port 80; backend 10.0.0.11; } vip w6 { address 2001:db8:ff::1; protocol tcp; port 80; } }`
+		vip6    = `loadbalancer { vip w6 { address 2001:db8:ff::1; protocol tcp; port 80; } }`
 	)
 	return []restartShape{
 		{name: "plain"},
@@ -201,6 +276,7 @@ var restartShapes = func() []restartShape {
 		{name: "dpdk env 2", sys: "dpdk { hugepages off; memory 512; }"},
 		{name: "vip", extra: vip4},
 		{name: "vip v4+v6", extra: vip46},
+		{name: "vip v6", extra: vip6},
 	}
 }()
 

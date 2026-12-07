@@ -1667,7 +1667,12 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 		}
 		fmt.Fprintln(tw, "NODE\tCALLS\tVECTORS\tVEC/CALL")
 		for _, n := range g {
-			fmt.Fprintf(tw, "%s\t%d\t%d\t%.1f\n", n.Name, n.Calls, n.Vectors, n.VecCall)
+			name := n.Name
+			if n.Off {
+				// Counters from before a commit took the node out of the path.
+				name += " (off)"
+			}
+			fmt.Fprintf(tw, "%s\t%d\t%d\t%.1f\n", name, n.Calls, n.Vectors, n.VecCall)
 		}
 		return nil
 	case "tables", "vrf", "vrfs":

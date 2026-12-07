@@ -6,10 +6,14 @@ package runner
 // for the same reason: RSS is not symmetric, so a flow's two directions land
 // on different workers and per-worker ownership cannot work.
 //
-// The table survives commits. Like buildNATStore, it is rebuilt only when its
-// SHAPE changes (capacity), not when policy does — which is what keeps an
-// unrelated config change from dropping every tracked conversation on the box.
-// Timeouts retune live.
+// The table exists exactly when the config needs one (config.FlowTableNeeded),
+// whichever way the config was reached. Start builds it for a config that
+// needs it; a live commit that is the first to need it builds it and hands it
+// to the running workers, and the commit that removes the last need takes it
+// away again (execWithFlows). Neither touches a port. A commit that leaves the
+// need as it was keeps the table and every flow in it, and timeouts retune
+// live. Only a new CAPACITY rebuilds a table that is in use, and that is a
+// port restart (diffFlows).
 
 import (
 	"sync"
@@ -77,33 +81,82 @@ func flowTimeoutsOf(cfg *config.Config) dataplane.FlowTimeoutSpec {
 	}
 }
 
-// buildFlowTable returns the table to program for this config, reusing the
-// running one whenever the shape is unchanged. This is what keeps a commit
-// from clearing the flow table: editing an ACL term, adding an interface or
-// retuning a timeout all leave tracked flows alone.
+// buildFlowTable builds the table Start programs the workers with, or none
+// when the config does not need one.
 func (r *Runner) buildFlowTable(cfg *config.Config) *dataplane.FlowHandle {
 	shape := flowShapeOf(cfg)
 	if !shape.enabled {
 		r.stopFlowSweep()
-		r.flows, r.flowShape = nil, flowShape{}
+		r.flows.Store(nil)
+		r.flowShape = flowShape{}
 		return nil
 	}
-	if r.flows != nil && r.flowShape == shape {
-		r.flows.SetTimeouts(flowTimeoutsOf(cfg))
-		return r.flows
+	if cur := r.flows.Load(); cur != nil && r.flowShape == shape {
+		cur.SetTimeouts(flowTimeoutsOf(cfg))
+		return cur
 	}
 	r.stopFlowSweep()
 	ft := dataplane.NewFlowTable(shape.capacity, time.Now().Unix())
 	ft.SetTimeouts(flowTimeoutsOf(cfg))
-	r.flows, r.flowShape = ft, shape
+	r.flows.Store(ft)
+	r.flowShape = shape
 	return ft
+}
+
+// execWithFlows runs a live program push on every worker, and in the same
+// worker command gives the workers the flow table cfg needs or takes away
+// the one it no longer needs.
+//
+// The same command, because the program and the table are read together by
+// the packet path: a `state` term or a forwarding policy pushed one vector
+// before its table would match nothing (or steer statelessly) for that
+// vector, and a table handed over one vector early would be tracked by the
+// old program. Between two vectors there is no such moment.
+//
+// The table is built before any worker is asked for anything and its sweeper
+// starts after every worker holds it; a table being retired is detached from
+// every worker first and its sweeper joined after. API readers that loaded
+// the old handle keep a table nobody writes to until they return: it is
+// ordinary Go memory.
+//
+// Callers are the config-carrying live entry points (SetACL, SetForwarding),
+// which the engine serialises under its commit lock.
+func (r *Runner) execWithFlows(cfg *config.Config, program Command) {
+	shape := flowShapeOf(cfg)
+	cur := r.flows.Load()
+	next := cur
+	switch {
+	case shape.enabled && cur == nil:
+		next = dataplane.NewFlowTable(shape.capacity, time.Now().Unix())
+		next.SetTimeouts(flowTimeoutsOf(cfg))
+	case !shape.enabled && cur != nil && r.flowExport == nil:
+		// An exporter holds the table for as long as it runs. Export implies
+		// tracking, so a config with one always needs the table and this
+		// guard never decides anything; it is here so that a mistake in that
+		// reasoning keeps a table rather than pulling it from under a drain.
+		next = nil
+	}
+	if next == cur {
+		r.Exec(program)
+		return
+	}
+	r.Exec(func(dp *dataplane.Dataplane) {
+		dp.InitFlowsFromHandle(next)
+		program(dp)
+	})
+	r.flows.Store(next)
+	r.flowShape = flowShape{}
+	if next != nil {
+		r.flowShape = shape
+	}
+	r.startFlowSweep() // on the new table; with none, this only joins the old one
 }
 
 // startFlowSweep runs the guaranteed-progress expiry tick against the current
 // table, replacing any sweeper already running.
 func (r *Runner) startFlowSweep() {
 	r.stopFlowSweep()
-	ft := r.flows
+	ft := r.flows.Load()
 	if ft == nil {
 		return
 	}
@@ -150,7 +203,9 @@ func (r *Runner) stopFlowSweep() {
 }
 
 // Flows exposes the running table to the control plane (show flows, clear).
-func (r *Runner) Flows() *dataplane.FlowHandle { return r.flows }
+// nil when the config needs none. A live commit can replace or remove it, so
+// a caller loads it once per request and works on that.
+func (r *Runner) Flows() *dataplane.FlowHandle { return r.flows.Load() }
 
 // sweepDPI asks every worker to walk its own classification slab. One mailbox
 // round-trip per second; it returns immediately on workers with nothing to do.

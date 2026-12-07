@@ -5,30 +5,23 @@ import (
 	"testing"
 
 	"github.com/atoonk/teraplane/internal/config"
-	"github.com/atoonk/teraplane/internal/dataplane"
 )
 
-// graphShape is the set of feature nodes Start would build for a config: the
-// four lists handed to the dataplane, by name.
-func graphShape(cfg *config.Config) string {
-	names := func(fs []dataplane.Feature) string {
-		var n []string
-		for _, f := range fs {
-			n = append(n, f.Name)
-		}
-		return strings.Join(n, ",")
-	}
-	return "v4[" + names(ipv4PreFeatures(cfg)) + "] v4out[" + names(aclOutputFeature(cfg)) +
-		"] v6[" + names(ipv6PreFeatures(cfg)) + "] v6out[" + names(aclOutput6Feature(cfg)) + "]"
+// TestLiveLBEditReachesTheBootGraph: every load-balancer edit is planned live,
+// and a runner taken through it by SetLB has the balancer nodes on its arcs
+// that a runner started on the new config has. A live edit used to swap only
+// the VIP program, so the first and last VIP of a family were a restart; were
+// the switch to miss one of them now, a VIP would be programmed behind a node
+// no packet visits (silently unbalanced), or a node would stay on the path of
+// a router with nothing to balance.
+//
+// With and without workload networking, which keeps lb4 and lb4-rev on with
+// no VIP configured: there a live edit must not take them off.
+func TestLiveLBEditReachesTheBootGraph(t *testing.T) {
+	const head = `interfaces {
+    lan0 { driver afpacket; address 10.0.0.1/24; address 2001:db8:1::1/64; }
+    wan0 { driver afpacket; address 203.0.113.1/24; }
 }
-
-// TestLiveLBEditNeedsNoGraphChange: the diff plans a load-balancer edit as
-// live exactly when the graph Start would build for the new config is the
-// graph that is running. A live edit only swaps the VIP program, so if the
-// two ever disagree a VIP is programmed into a graph with no node to run it
-// (silently unbalanced) or a restart is paid for nothing.
-func TestLiveLBEditNeedsNoGraphChange(t *testing.T) {
-	const head = `interfaces { lan { driver afpacket; address 10.0.0.1/24; address 2001:db8:1::1/64; } }
 routing { table main { } }
 `
 	lbs := map[string]string{
@@ -47,6 +40,7 @@ routing { table main { } }
 	type shape struct {
 		name string
 		cfg  *config.Config
+		boot string // the nodes on the arcs of a runner started on cfg
 	}
 	var shapes []shape
 	for _, workloads := range []bool{false, true} {
@@ -67,43 +61,54 @@ routing { table main { } }
 			if workloads {
 				name += " +workloads"
 			}
-			shapes = append(shapes, shape{name, cfg})
+			_, w, stop := liveArcRunner(t, cfg)
+			boot := arcState(t, w)
+			stop()
+			shapes = append(shapes, shape{name, cfg, boot})
 		}
 	}
-	live, restart := 0, 0
+	// What a start builds is what the config says it builds.
+	for _, s := range shapes {
+		v4, v6 := s.cfg.LBNodes()
+		has := func(n string) bool { return strings.Contains(","+s.boot+",", ","+n+",") }
+		if has("lb4") != v4 || has("lb4-rev") != v4 || has("lb6") != v6 {
+			t.Fatalf("%s: started with [%s] on, and LBNodes is v4=%v v6=%v", s.name, s.boot, v4, v6)
+		}
+	}
+	live, moved := 0, 0
 	for _, a := range shapes {
 		for _, b := range shapes {
 			if a.cfg.Workloads != b.cfg.Workloads {
 				continue // not a commit: the daemon decides workloads at start
 			}
-			var lb *config.Change
-			for _, c := range config.Diff(a.cfg, b.cfg) {
-				c := c
-				if c.Kind == config.KindLB {
-					lb = &c
+			changes := config.Diff(a.cfg, b.cfg)
+			if len(changes) == 0 {
+				if a.boot != b.boot {
+					t.Errorf("%s -> %s: no change, but a start builds [%s] and [%s]", a.name, b.name, a.boot, b.boot)
 				}
+				continue
 			}
-			same := graphShape(a.cfg) == graphShape(b.cfg)
-			switch {
-			case lb == nil:
-				if !same {
-					t.Errorf("%s -> %s: no load-balancer change, but the graph differs:\n  %s\n  %s",
-						a.name, b.name, graphShape(a.cfg), graphShape(b.cfg))
-				}
-			case lb.PortRestart == same:
-				t.Errorf("%s -> %s: planned restart=%v (%q), graph unchanged=%v:\n  %s\n  %s",
-					a.name, b.name, lb.PortRestart, lb.RestartWhy, same, graphShape(a.cfg), graphShape(b.cfg))
-			case lb.PortRestart:
-				restart++
-			default:
-				live++
+			if len(changes) != 1 || changes[0].Kind != config.KindLB || changes[0].PortRestart {
+				t.Errorf("%s -> %s: want one live loadbalancer change, got %+v", a.name, b.name, changes)
+				continue
+			}
+			r, w, stop := liveArcRunner(t, a.cfg)
+			r.SetLB(b.cfg)
+			got := arcState(t, w)
+			stop()
+			if got != b.boot {
+				t.Errorf("%s -> %s, live: [%s] on the arcs; started on it: [%s]", a.name, b.name, got, b.boot)
+			}
+			live++
+			if a.boot != b.boot {
+				moved++
 			}
 		}
 	}
-	if live == 0 || restart == 0 {
-		t.Fatalf("one-sided matrix: %d live edits, %d restarts", live, restart)
+	if live == 0 || moved < 20 {
+		t.Fatalf("one-sided matrix: %d live edits, %d of them move a node", live, moved)
 	}
-	t.Logf("%d live edits and %d restarts agree with the graph", live, restart)
+	t.Logf("%d live edits reach the graph a start builds, %d of them by moving a node", live, moved)
 }
 
 // TestLBNodesAreTheLBFeatures: LBNodes is the config's statement of which

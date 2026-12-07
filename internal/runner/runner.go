@@ -439,12 +439,19 @@ type Runner struct {
 	pcp atomic.Pointer[pcpService]
 
 	// flows is the shared generic flow table (flows.go), handed to every
-	// worker like the NAT store. nil when `system flows` is absent or
-	// disabled. flowShape fingerprints the sizing it was built from, so a
-	// commit that does not change the shape keeps the table and its flows.
-	flows     *dataplane.FlowHandle
+	// worker like the NAT store. nil when the config needs none
+	// (config.FlowTableNeeded). flowShape fingerprints the sizing it was
+	// built from.
+	//
+	// Atomic because a live commit builds or retires the table
+	// (execWithFlows) while API goroutines read it.
+	flows     atomic.Pointer[dataplane.FlowHandle]
 	flowShape flowShape
 	flowSweep *flowSweeper
+	// aclTrackFlows is the TrackFlows the workers' ACL program was last
+	// pushed with: SetFlows compares it to decide whether `flows { enable; }`
+	// was just switched, which the ACL program carries.
+	aclTrackFlows bool
 
 	// dpi is the process-wide classification state: one classifier instance
 	// per worker plus the shared application registry (dpi.go). nil = off.
@@ -1176,6 +1183,7 @@ func Start(cfg *config.Config, frameSize int) (*Runner, error) {
 	r.buildNATStore(cfg)
 	// Same for the generic flow table: one table, every worker points at it.
 	r.buildFlowTable(cfg)
+	r.aclTrackFlows = cfg.System.Flows.Tracking()
 	// Classification: one classifier per worker, built before any worker
 	// starts so a failure is a start failure rather than a silent degradation.
 	nw := 1
@@ -1208,7 +1216,7 @@ func Start(cfg *config.Config, frameSize int) (*Runner, error) {
 	}
 	if fexp != nil {
 		r.flowExport = fexp
-		r.flows.SetExporter(fexp.exp)
+		r.flows.Load().SetExporter(fexp.exp)
 		// Started with the sweeper below, once the interfaces exist: the
 		// first template message names them.
 	}
@@ -1232,9 +1240,9 @@ func Start(cfg *config.Config, frameSize int) (*Runner, error) {
 		}
 	}
 	newDP := func(outputs int, pool *dataplane.BufferPool) *dataplane.Dataplane {
-		return dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: outputs, PoolSize: poolSize, BufSize: r.poolBufSize, Pool: pool,
-			IPv4Features: ipv4PreFeatures(cfg), IPv4OutputFeatures: aclOutputFeature(cfg),
-			IPv6Features: ipv6PreFeatures(cfg), IPv6OutputFeatures: aclOutput6Feature(cfg)})
+		c := dataplane.Config{Routes: -1, Outputs: outputs, PoolSize: poolSize, BufSize: r.poolBufSize, Pool: pool}
+		forwarderFeatures(&c, cfg)
+		return dataplane.NewForwarder(c)
 	}
 	var single string
 	if len(ifNames) > 0 {
@@ -2037,9 +2045,8 @@ func (r *Runner) program(dp *dataplane.Dataplane, cfg *config.Config) error {
 	}
 	dp.SetACL(ac)
 	// The generic flow table (flows.go), shared across workers like the NAT
-	// store. buildFlowTable reuses the running table when its shape is
-	// unchanged, so an ordinary commit does not drop tracked flows.
-	dp.InitFlowsFromHandle(r.flows)
+	// store.
+	dp.InitFlowsFromHandle(r.flows.Load())
 	// The geo table is a single shared immutable value; every worker points at
 	// the same one (geo.go).
 	if g := r.geo.Load(); g != nil {

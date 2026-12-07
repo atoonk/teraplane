@@ -2735,7 +2735,7 @@ func (s *Server) statePolicers(w http.ResponseWriter, r *http.Request) {
 func (s *Server) stateGraph(w http.ResponseWriter, r *http.Request) {
 	var out []api.GraphNode
 	for _, n := range s.engine.Runner().Graph() {
-		g := api.GraphNode{Name: n.Name, Calls: n.Calls, Vectors: n.Vectors}
+		g := api.GraphNode{Name: n.Name, Calls: n.Calls, Vectors: n.Vectors, Off: n.Off}
 		if n.Calls > 0 {
 			g.VecCall = float64(n.Vectors) / float64(n.Calls)
 		}

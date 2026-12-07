@@ -293,6 +293,12 @@ func (c *Config) FlowTableNeeded() bool {
 	if d := c.System.DPI; d != nil && d.Enable {
 		return true
 	}
+	return c.aclNeedsFlows() || c.ForwardingNeedsFlows()
+}
+
+// aclNeedsFlows reports whether any filter term matches on what only a flow
+// record holds: connection state, or the application.
+func (c *Config) aclNeedsFlows() bool {
 	for _, f := range c.ACL {
 		for _, t := range f.Terms {
 			if len(t.State) > 0 || len(t.Application) > 0 {
@@ -300,7 +306,7 @@ func (c *Config) FlowTableNeeded() bool {
 			}
 		}
 	}
-	return c.ForwardingNeedsFlows()
+	return false
 }
 
 // ForwardingNeedsFlows reports whether any forwarding policy is attached, which

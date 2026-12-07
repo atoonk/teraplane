@@ -274,20 +274,31 @@ func (e *flowExporter) close() {
 	}
 }
 
-// SetFlows applies a live `system flows` change: the idle timeouts, and the
-// export block's collectors, active timeout, template interval and interface
-// list. What it does NOT do is attach or detach the export buffer and its
-// sidecar, or resize either — the workers read those lock-free, so the
-// changes that need them (export appearing or disappearing, queue-depth,
-// max-flows) restart the ports (diffFlows).
+// SetFlows applies a live `system flows` change: tracking switched on or off,
+// the idle timeouts, and the export block's collectors, active timeout,
+// template interval and interface list. What it does NOT do is attach or
+// detach the export buffer and its sidecar, or resize either, or resize the
+// table: the workers read those lock-free, so the changes that need them
+// (export appearing or disappearing, queue-depth, max-flows on a table in
+// use) restart the ports (diffFlows).
+//
+// `flows { enable; }` is carried by the ACL program (every interface tracks,
+// and the classify node is on its arc for it), and the table it needs comes
+// and goes with that program, so switching it is an ACL push.
 //
 // The drain loop is stopped across the swap, so buffered records are sent
 // to the collectors as they were before the new set takes over. A collector
 // that stays configured keeps its sink: socket, counters and sequence
 // numbers carry on, so an edit elsewhere in the block is invisible to it.
 func (r *Runner) SetFlows(cfg *config.Config) error {
-	if r.flows != nil {
-		r.flows.SetTimeouts(flowTimeoutsOf(cfg))
+	if cfg.System.Flows.Tracking() != r.aclTrackFlows ||
+		flowShapeOf(cfg).enabled != (r.flows.Load() != nil) {
+		if err := r.SetACL(cfg); err != nil {
+			return err
+		}
+	}
+	if h := r.flows.Load(); h != nil {
+		h.SetTimeouts(flowTimeoutsOf(cfg))
 	}
 	e := r.flowExport
 	f := cfg.System.Flows
@@ -391,7 +402,7 @@ func (e *flowExporter) drainOnce(buf []dataplane.FlowRecordEvent) []dataplane.Fl
 // share of the table is banked rather than rounded up, so a small table is
 // not walked whole every tick.
 func (e *flowExporter) interimStep(buf []dataplane.FlowRecordEvent) []dataplane.FlowRecordEvent {
-	h := e.r.flows
+	h := e.r.flows.Load()
 	if h == nil {
 		return buf
 	}

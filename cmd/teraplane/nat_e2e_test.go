@@ -204,7 +204,28 @@ func TestE2ENAT(t *testing.T) {
 		t.Fatalf("SNAT broken after live NAT edit: %v\n%s", err, out)
 	}
 
-	// --- disable NAT entirely = port restart, forwarding still works -------
+	// --- the last rule removed, then the first one added: both live --------
+	// nat44 is in every worker's graph and the commit takes it off the input
+	// arc with the last rule and puts it back with the first, so neither
+	// reopens a port. The runner the engine holds is the proof: a port
+	// restart replaces it.
+	before := eng.Runner()
+	live := func(what, conf string) {
+		t.Helper()
+		if err := cl.SetCandidate(ctx, conf); err != nil {
+			t.Fatal(err)
+		}
+		diff, _ := cl.Diff(ctx)
+		if diff.Plan == "" || strings.Contains(diff.Plan, "port restart") {
+			t.Fatalf("%s should be a live change:\n%s", what, diff.Plan)
+		}
+		if _, err := cl.Commit(ctx, api.CommitRequest{Comment: what}); err != nil {
+			t.Fatal(err)
+		}
+		if eng.Runner() != before {
+			t.Fatalf("%s: the commit restarted the ports", what)
+		}
+	}
 	noNAT := `
 interfaces {
     natlan { driver afpacket; address 10.0.0.1/24; }
@@ -212,18 +233,9 @@ interfaces {
 }
 routing { table main { } }
 `
-	if err := cl.SetCandidate(ctx, noNAT); err != nil {
-		t.Fatal(err)
-	}
-	diff, _ = cl.Diff(ctx)
-	if !strings.Contains(diff.Plan, "port restart") {
-		t.Fatalf("disabling NAT should be a port restart:\n%s", diff.Plan)
-	}
-	if _, err := cl.Commit(ctx, api.CommitRequest{Comment: "disable nat"}); err != nil {
-		t.Fatal(err)
-	}
-	// plain routing still forwards (no NAT now: host-lan → host-wan direct);
-	// the port restart brought up a fresh dataplane, so allow re-ARP time.
+	live("removing the last NAT rule", noNAT)
+	// plain routing forwards (no NAT now: host-lan → host-wan direct), and
+	// the address the static rule translated to is no longer answered for.
 	ip("-n", "natwan", "route", "add", "10.0.0.0/24", "via", "203.0.113.1")
 	if err := pingOK(t, "natlan", "203.0.113.2", 15); err != nil {
 		t.Fatalf("forwarding broken after NAT disabled: %v", err)
@@ -231,7 +243,32 @@ routing { table main { } }
 	if ns, _ := cl.NAT(ctx); ns.Enabled {
 		t.Fatal("NAT still enabled after disable")
 	}
-	t.Log("NAT e2e: SNAT (src translated on wire), DNAT 1:1, port-forward, live edit, disable-restart ok")
+	if out, err := exec.Command("ip", "netns", "exec", "natwan",
+		"ping", "-c", "2", "-W", "1", "198.51.100.10").CombinedOutput(); err == nil {
+		t.Fatalf("the static rule's external address still reaches the inside host with no rule:\n%s", out)
+	}
+
+	live("adding the first NAT rule", natConf)
+	ns, err = cl.NAT(ctx)
+	if err != nil || !ns.Enabled {
+		t.Fatalf("NAT not enabled by the first rule: %+v, %v", ns, err)
+	}
+	// DNAT 1:1 through the rule that was just added to a running router:
+	// host-wan reaches the inside host by its external address.
+	if err := pingOK(t, "natwan", "198.51.100.10", 15); err != nil {
+		t.Fatalf("the first NAT rule, committed live, does not translate: %v", err)
+	}
+	ns, _ = cl.NAT(ctx)
+	hits := uint64(0)
+	for _, r := range ns.Rules {
+		if r.Name == "host10" {
+			hits = r.Hits
+		}
+	}
+	if hits == 0 {
+		t.Fatalf("the first NAT rule, committed live, has no hits: %+v", ns.Rules)
+	}
+	t.Log("NAT e2e: SNAT (src translated on wire), DNAT 1:1, port-forward, live edit, last rule off and first rule on live")
 }
 
 // TestE2ENATMasquerade (NAT-2): many inside hosts behind one external

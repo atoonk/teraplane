@@ -1368,24 +1368,25 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 		// run of one.
 		return e.applyRouteChanges([]config.Change{c}, cfg, old)
 	case config.KindNAT:
-		// PortRestart NAT changes (enable/disable) reprogram via
-		// restartRunner and never reach here; a live change re-pushes the
-		// whole NAT program to the workers.
+		// Live, all of it: re-push the whole NAT program to the workers, with
+		// its session store, and put nat44 on the input arc with the first
+		// rule or take it off with the last.
 		run.SetNAT(cfg)
 	case config.KindACL:
-		// PortRestart ACL changes (a direction's feature node appearing or
-		// disappearing) reprogram via restartRunner; a live change re-pushes
-		// the whole ACL program. SetACL can refuse — an application name the
-		// classifier does not know — and the refusal happens before any
-		// worker is touched, so the revert path has nothing to undo here.
+		// Live, all of it: re-push the whole ACL program, put the filter
+		// nodes on their arcs or take them off (the first and the last filter
+		// of a direction), and build the flow table for the first term that
+		// matches on flow state or take it away with the last. SetACL can
+		// refuse — an application name the classifier does not know — and
+		// the refusal happens before any worker is touched, so the revert
+		// path has nothing to undo here.
 		if err := run.SetACL(cfg); err != nil {
 			return err
 		}
 	case config.KindLB:
-		// A load-balancer change that leaves the lb feature nodes in place is
-		// live: the runner rebuilds the VIP program and the workers swap to
-		// it. The first and last VIP of a family are PortRestart and never
-		// reach here (restartRunner programs them).
+		// Live, all of it: the runner rebuilds the VIP program, the workers
+		// swap to it, and the balancer nodes of a family go on the input arc
+		// with its first VIP and come off with its last.
 		run.SetLB(cfg)
 	case config.KindBGP:
 		// BGP is reconciled centrally in commitLocked (reconcileBGPLocked), which
@@ -1407,11 +1408,11 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 		// Wireguard soft state (peers, wg tunnel routes) is reconciled centrally
 		// in commitLocked, like BGP; nothing to do per-change here.
 	case config.KindFlows:
-		// Building or resizing the table, attaching export, and anything
-		// about classification restart the ports (diffFlows), and the restart
-		// has done the work by the time applyOne runs. The rest — timeouts,
-		// collectors, active timeout, the interface list — the runner takes
-		// live.
+		// Resizing a table that is in use, attaching or detaching export,
+		// and anything about classification restart the ports (diffFlows),
+		// and the restart has done the work by the time applyOne runs. The
+		// rest — flow tracking on and off, timeouts, collectors, active
+		// timeout, the interface list — the runner takes live.
 		if !c.PortRestart {
 			return run.SetFlows(cfg)
 		}
@@ -1433,9 +1434,10 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 	case config.KindForwarding:
 		// Live: rebuild the forwarding groups, members and policies and swap
 		// them in. Member ids are stable across this (runner forwarding.go), so
-		// a weight or membership edit moves no established flow. A restart-
-		// worthy change (the classify node appearing, or the flow table coming
-		// up) has already been handled by restartRunner before we get here.
+		// a weight or membership edit moves no established flow. The first
+		// policy puts the classify node on its arc and brings the flow table
+		// up if nothing else had, and the last takes both away, in the same
+		// push.
 		if err := run.SetForwarding(cfg); err != nil {
 			return err
 		}
@@ -1556,7 +1558,7 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 			// declarative reconcile against the old config
 			remade = append(remade, run.SetGRE(old)...)
 		case config.KindNAT:
-			run.SetNAT(old) // re-push the old NAT program (live changes only)
+			run.SetNAT(old) // re-push the old NAT program, and its node
 		case config.KindACL:
 			// The old program compiled before, so re-resolving it should not
 			// fail short of the classifier itself vanishing mid-commit. If it
@@ -1567,7 +1569,7 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 				e.revertFailed(c, err)
 			}
 		case config.KindLB:
-			run.SetLB(old) // re-push the old LB program (live changes only)
+			run.SetLB(old) // re-push the old LB program, and its nodes
 		case config.KindGeo:
 			if err := run.SetGeo(old); err != nil { // re-push the old geo table
 				e.revertFailed(c, err)

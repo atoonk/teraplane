@@ -380,7 +380,12 @@ def dump(d, case, addrs):
             # candidate text, a boot the file; both are the same config.
             r = {"text": " ".join((r.get("text") or "").split())}
         if ep == "/v1/state/graph" and isinstance(r, list):
-            r = [x.get("name") for x in r]
+            # The nodes packets can reach. A feature node a commit switched
+            # off keeps its line for its counters, marked off; a boot that
+            # never had it on does not list it, and both are the same graph.
+            # One left on by a commit that should have switched it off has no
+            # mark, and shows here.
+            r = [x.get("name") for x in r if not x.get("off")]
         st[ep] = {"status": code, "result": r}
     tables = []
     tr = st.get("/v1/state/tables", {}).get("result")

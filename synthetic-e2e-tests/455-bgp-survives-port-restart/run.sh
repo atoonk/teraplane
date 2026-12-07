@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 455 - native BGP survives a port-restart commit.
 #
-# A commit that restarts the ports (here the first ingress-acl attachment) builds a fresh
+# A commit that restarts the ports (here a port added) builds a fresh
 # runner. The userspace host stack that terminates GoBGP keeps running across
 # that, but its attachment lives in each worker's Dataplane, and restartRunner
 # replayed tailscale, wireguard and linux-cp onto the new runner and never the
@@ -9,7 +9,9 @@
 # local-delivery: the session ran into its hold timer, and no new session could
 # ever connect (the SYNs were dropped too) until the daemon was restarted. The
 # docs walk of how-to/wireguard-site-to-site found it: the page's own ACL
-# commit took the BGP-over-tunnel session down for good.
+# commit took the BGP-over-tunnel session down for good. (A first filter was a
+# port restart then. It is a live change now, lab 491, so this lab restarts
+# the ports by adding one.)
 #
 # Same topology as 268 (BIRD peer, teraplane + GoBGP, a client behind teraplane).
 source "$(dirname "$0")/../lib/common.sh"
@@ -96,8 +98,11 @@ wait_est 60 && pass "neighbor 10.0.0.10 is ESTABLISHED" || { fail "session never
 for i in $(seq 1 40); do rc "$SOCK" show routes 2>/dev/null | grep -qE "^192\.0\.2\.0/24" && break; sleep 0.25; done
 expect_ping "client -> 192.0.2.1 before the restart" $T-c 192.0.2.1
 
-section "a port-restart commit (the first ingress ACL attachment adds a feature node)"
-rc "$SOCK" set interfaces ${T}j ingress-acl allow-all >/dev/null 2>&1
+section "a port-restart commit (a port is added)"
+ip link add ${T}x type veth peer name ${T}xb; ip link set ${T}x up; ip link set ${T}xb up
+_LINK+=("${T}x")
+rc "$SOCK" set interfaces ${T}x driver afpacket >/dev/null 2>&1
+rc "$SOCK" set interfaces ${T}x address 10.0.9.1/24 >/dev/null 2>&1
 PLAN=$(rc "$SOCK" show diff 2>&1)
 echo "$PLAN" | grep -qi "port restart" && pass "the plan labels it a port restart" \
 	|| { fail "expected a port-restart plan"; echo "$PLAN" | sed 's/^/    plan: /'; }

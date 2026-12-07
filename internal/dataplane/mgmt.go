@@ -440,14 +440,26 @@ type NodeStats struct {
 	Name    string
 	Calls   uint64
 	Vectors uint64
+	// Off marks a feature node that is off its arc now and is listed only
+	// for the counters it gathered while it was on. No packet reaches it.
+	Off bool
 }
 
-// GraphStats snapshots per-node counters.
+// GraphStats snapshots per-node counters. A feature node that is off its arc
+// and has never run is left out: it is registered so that switching it on
+// needs no rebuild, but no packet can reach it, and listing it would show an
+// operator a path that does not exist. One that ran and was then switched
+// off by a commit keeps its line, marked Off, so its counters are not lost
+// and are not read as a node still in the path.
 func (dp *Dataplane) GraphStats() []NodeStats {
 	out := make([]NodeStats, 0, len(dp.Nodes))
 	for i := range dp.Nodes {
 		n := &dp.Nodes[i]
-		out = append(out, NodeStats{Name: n.Name, Calls: n.Calls, Vectors: n.Vectors})
+		off := dp.featureOff(NodeID(i))
+		if n.Calls == 0 && off {
+			continue
+		}
+		out = append(out, NodeStats{Name: n.Name, Calls: n.Calls, Vectors: n.Vectors, Off: off})
 	}
 	return out
 }

@@ -6,8 +6,9 @@ package main
 //   host-lan (10.0.0.10) ─[aclan 10.0.0.1] ROUTER [acwan 203.0.113.1/30]─ host-wan (203.0.113.2)
 //
 // No NAT here (TestE2EACLNATOrder covers the ACL/NAT ordering). Exercises
-// ingress + egress filtering, per-term counters, a live rule edit (no
-// restart), and enable/disable (port restart), all via config commits.
+// ingress + egress filtering, per-term counters, a live rule edit, and the
+// first filter attached and the last removed, all by config commit and none
+// of it a port restart.
 
 import (
 	"context"
@@ -123,13 +124,14 @@ acl {
 		t.Fatal(err)
 	}
 	diff, _ := cl.Diff(ctx)
-	if !strings.Contains(diff.Plan, "port restart") {
-		t.Fatalf("enabling first ingress ACL should be a port restart:\n%s", diff.Plan)
+	// The first filter is switched onto the path of the running workers.
+	if strings.Contains(diff.Plan, "port restart") {
+		t.Fatalf("the first ingress ACL is planned as a port restart:\n%s", diff.Plan)
 	}
 	if _, err := cl.Commit(ctx, api.CommitRequest{Comment: "add ingress acl"}); err != nil {
 		t.Fatal(err)
 	}
-	// ICMP now blocked at ingress (retry a few times: fresh dataplane re-ARPs)
+	// ICMP now blocked at ingress
 	if err := pingBlocked(t, "aclan", "203.0.113.2"); err != nil {
 		t.Fatalf("ingress ACL should block ICMP: %v", err)
 	}
@@ -187,13 +189,13 @@ acl {
 		t.Fatalf("egress ACL should block ICMP leaving acwan: %v", err)
 	}
 
-	// --- disable ACL entirely = port restart, forwarding restored ---------
+	// --- the last ACL removed, live as well: forwarding restored ----------
 	if err := cl.SetCandidate(ctx, baseConf); err != nil {
 		t.Fatal(err)
 	}
 	diff, _ = cl.Diff(ctx)
-	if !strings.Contains(diff.Plan, "port restart") {
-		t.Fatalf("removing the last ACL should be a port restart:\n%s", diff.Plan)
+	if strings.Contains(diff.Plan, "port restart") {
+		t.Fatalf("removing the last ACL is planned as a port restart:\n%s", diff.Plan)
 	}
 	if _, err := cl.Commit(ctx, api.CommitRequest{Comment: "remove acl"}); err != nil {
 		t.Fatal(err)
@@ -204,7 +206,7 @@ acl {
 	if as, _ := cl.ACL(ctx); as.Enabled {
 		t.Fatal("ACL still enabled after removal")
 	}
-	t.Log("ACL e2e: ingress deny, TCP still forwards, live edit, egress deny, disable-restart ok")
+	t.Log("ACL e2e: ingress deny, TCP still forwards, live edit, egress deny, removal ok, none of it a port restart")
 }
 
 // pingBlocked returns nil if a ping FAILS (100% loss), an error if it

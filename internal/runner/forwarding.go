@@ -176,12 +176,25 @@ func (r *Runner) fwdPruneIDs(cfg *config.Config) {
 	}
 }
 
-// SetForwarding caches the config and pushes the program.
+// SetForwarding caches the config and pushes the program. A forwarding
+// policy is evaluated in the ingress ACL node, so the first policy attached
+// where no filter is puts that node on its arc, and the last one removed
+// takes it off (switchACLFeatures), in the same worker command as the
+// program. A policy remembers each flow's path on the flow record, so the
+// first one also brings the flow table (execWithFlows).
 func (r *Runner) SetForwarding(cfg *config.Config) error {
 	r.mapMu.Lock()
 	r.fwdCfg = cfg
 	r.mapMu.Unlock()
-	return r.pushForwarding()
+	fc, err := r.forwardingConfigFor()
+	if err != nil {
+		return err
+	}
+	r.execWithFlows(cfg, func(dp *dataplane.Dataplane) {
+		dp.SetForwarding(fc)
+		switchACLFeatures(dp, cfg)
+	})
+	return nil
 }
 
 // SetForwardingRuntime replaces the whole runtime member-state map (the engine

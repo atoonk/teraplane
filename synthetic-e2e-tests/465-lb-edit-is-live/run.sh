@@ -4,19 +4,24 @@
 # Every load-balancer difference used to be planned as a port restart, and a
 # port restart rebuilds the whole runner: all ports close, flows and NAT
 # sessions are gone. A backend drained with `weight 0` cost an X550 router
-# 8.9 s of forwarding on every interface. An edit that keeps the lb nodes in
-# the graph is now pushed to the running workers.
+# 8.9 s of forwarding on every interface. Every load-balancer edit is now
+# pushed to the running workers, the last VIP removed and the first one added
+# included: the lb nodes are always in the graph, and a commit turns them on
+# and off.
 #
-# The lab drains a backend, restores it and changes the mode by commit while a
-# 200 pps ping runs between two ports that have nothing to do with the load
-# balancer. Per commit it requires: the plan names no port restart, the ping
-# loses nothing, the unrelated port's receive counter did not start over, and
-# the backends see the traffic split the new config asks for.
+# The lab drains a backend, restores it, adds and removes a second VIP, then
+# removes the last VIP and adds it back, each by commit while a 200 pps ping
+# runs between two ports that have nothing to do with the load balancer. Per
+# commit it requires: the plan names no port restart, the ping loses nothing,
+# the unrelated port's receive counter did not start over, and the backends
+# see the traffic split the new config asks for.
 #
-# Control, last: removing the last VIP takes the lb nodes out of the graph and
-# IS a port restart, and the same probe must see it (lost pings or a counter
-# that started over).
-# Without that the first four sections could pass on a probe that sees nothing.
+# Control: a port added IS a port restart, and the same probe must see it
+# (lost pings or a counter that started over). Without that the other
+# sections could pass on a probe that sees nothing. It runs while no VIP is
+# configured, so the first VIP that follows is added to a router that started
+# with the lb nodes off; added to the one that started with a VIP it would
+# balance even if the commit turned nothing on.
 #
 #   cli       10.0.9.10 --- c   teraplane   b --- bridge --- b1 .11, b2 .12 (VIP on lo)
 #   px       10.0.7.10 --- x           y --- py 10.0.6.10
@@ -170,11 +175,24 @@ live_commit second-vip-gone
 split
 [ $((N1+N2)) -eq 60 ] && pass "the first VIP still serves all 60 flows ($N1 / $N2)" || fail "the first VIP lost flows ($N1 / $N2)"
 
-section "control: removing the last VIP is a port restart, and the same probe sees it"
+section "remove the last VIP by commit: the lb nodes go off, the ports stay open"
 expect_ok "delete the last vip" rc "$SOCK" delete loadbalancer vip svc
+live_commit last-vip-gone
+split
+[ "$N1" -eq 0 ] && [ "$N2" -eq 0 ] && pass "nothing is balanced with no VIP (0 / 0)" \
+	|| fail "flows still reach the backends with no VIP configured ($N1 / $N2)"
+
+# The router has no VIP now, so the restart also leaves it as one that
+# started without a load balancer: the lb nodes are off from the start, and
+# the section after this one has to turn them on.
+section "control: a real port added is a port restart, and the same probe sees it"
+ip link add ${T}z type veth peer name ${T}zb; ip link set ${T}z up; ip link set ${T}zb up
+_LINK+=("${T}z")
+expect_ok "set the new port's driver" rc "$SOCK" set interfaces ${T}z driver afpacket
+expect_ok "set the new port's address" rc "$SOCK" set interfaces ${T}z address 10.0.5.1/24
 plan=$(rc "$SOCK" show diff 2>&1)
-if echo "$plan" | grep -q "port restart: last load-balancer VIP removed; all ports"; then pass "the plan says why and what it costs"
-else fail "the plan does not carry the reason and the cost: $plan"; fi
+if echo "$plan" | grep -q "port restart: new port; all ports"; then pass "the plan says why and what it costs"
+else fail "a new port is not planned as a port restart with its reason; the control needs another change: $plan"; fi
 under_ping control "$TERACTL" -socket "$SOCK" commit -comment control-465
 [ "$CMD_RC" -eq 0 ] && pass "control: commit accepted" || fail "control: commit failed: $(cat "$RUNDIR/cmd-control.txt")"
 if [ "$RCVD" -lt "$SENT" ] || [ "$RX_AFTER" -lt "$RX_BEFORE" ]; then
@@ -184,6 +202,22 @@ else
 fi
 expect_eventually "the unrelated pair forwards again after the restart" 10 \
 	ip netns exec $T-px ping -c1 -W1 10.0.6.10
+
+section "add the first VIP by commit, on a router that started without one"
+expect_ok "set the vip" rc "$SOCK" set loadbalancer vip svc address $VIP
+expect_ok "its protocol" rc "$SOCK" set loadbalancer vip svc protocol udp
+expect_ok "its port" rc "$SOCK" set loadbalancer vip svc port $VPORT
+expect_ok "its mode" rc "$SOCK" set loadbalancer vip svc mode dsr-l2
+expect_ok "its first backend" rc "$SOCK" set loadbalancer vip svc backend 10.0.8.11
+expect_ok "its second backend" rc "$SOCK" set loadbalancer vip svc backend 10.0.8.12
+# The restart emptied the neighbour table; the backends make themselves known
+# again, as they did at the start, so a flow is not lost to an ARP in flight.
+for b in b1 b2; do innns $T-$b ping -c1 -W1 10.0.8.1 >/dev/null 2>&1; done
+live_commit first-vip
+split
+[ "$N1" -ge 1 ] && [ "$N2" -ge 1 ] && [ $((N1+N2)) -eq 60 ] && pass "the first VIP balances over both backends ($N1 + $N2 = 60)" \
+	|| fail "the first VIP added by commit splits $N1 + $N2, want 60 over both"
+
 if rc "$SOCK" show counters 2>/dev/null | grep -qiE "panic.*[1-9]"; then fail "panics nonzero"; else pass "panics counter is zero"; fi
 
 finish

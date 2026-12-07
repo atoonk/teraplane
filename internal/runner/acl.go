@@ -13,7 +13,10 @@ import (
 	"github.com/atoonk/teraplane/internal/geoip"
 )
 
-// aclHasIngress reports whether the ingress classify node belongs in the graph.
+// aclHasIngress reports whether the ingress classify node is on its arc. The
+// node is always registered (forwarderFeatures); this decides whether packets
+// visit it, at Start and on every live ACL or forwarding push
+// (switchACLFeatures).
 // A forwarding policy is evaluated inside that node (docs/DESIGN-IBF.md), so an
 // interface with a policy and no ACL still needs it.
 func aclHasIngress(cfg *config.Config) bool {
@@ -117,6 +120,53 @@ func ipv4PreFeatures(cfg *config.Config) []dataplane.Feature {
 // hit is DSR-L2'd straight to ip6-rewrite, after ACLs). No v6 NAT yet.
 func ipv6PreFeatures(cfg *config.Config) []dataplane.Feature {
 	return append(aclInput6Feature(cfg), lbFeature6(cfg)...)
+}
+
+// The feature nodes a forwarder registers, in arc order. All of them are in
+// every worker's graph from the start; the ones the configuration does not
+// use are registered Off, so no packet visits them, and a later commit
+// switches them on without the graph (and so the ports) being rebuilt
+// (dataplane/feature_arc.go). The order here is the order on the arc and
+// must agree with ipv4PreFeatures / ipv6PreFeatures above, which a test pins.
+var (
+	allIPv4PreFeatures = []dataplane.Feature{
+		{Name: "acl-input", Fn: dataplane.AclInputFn},
+		{Name: "nat44", Fn: dataplane.Nat44Fn},
+		dataplane.LBFeature(),
+		dataplane.PolicyFeature(),
+		dataplane.LBRevFeature(),
+	}
+	allIPv4OutFeatures = []dataplane.Feature{{Name: "acl-output", Fn: dataplane.AclOutputFn}}
+	allIPv6PreFeatures = []dataplane.Feature{
+		{Name: "acl6-input", Fn: dataplane.AclInput6Fn},
+		dataplane.LBFeature6(),
+	}
+	allIPv6OutFeatures = []dataplane.Feature{{Name: "acl6-output", Fn: dataplane.AclOutput6Fn}}
+)
+
+// registered returns every feature of an arc, with the ones not in `on`
+// marked Off.
+func registered(all, on []dataplane.Feature) []dataplane.Feature {
+	out := make([]dataplane.Feature, len(all))
+	for i, f := range all {
+		f.Off = true
+		for _, o := range on {
+			if o.Name == f.Name {
+				f.Off = false
+				break
+			}
+		}
+		out[i] = f
+	}
+	return out
+}
+
+// forwarderFeatures fills a forwarder config's four feature arcs for cfg.
+func forwarderFeatures(c *dataplane.Config, cfg *config.Config) {
+	c.IPv4Features = registered(allIPv4PreFeatures, ipv4PreFeatures(cfg))
+	c.IPv4OutputFeatures = registered(allIPv4OutFeatures, aclOutputFeature(cfg))
+	c.IPv6Features = registered(allIPv6PreFeatures, ipv6PreFeatures(cfg))
+	c.IPv6OutputFeatures = registered(allIPv6OutFeatures, aclOutput6Feature(cfg))
 }
 
 // aclConfigFor resolves the config's ACL world into the dataplane's wire spec:
@@ -370,8 +420,29 @@ func (r *Runner) resolveApps(where string, names []string) ([]dataplane.AppID, e
 	return out, nil
 }
 
-// SetACL re-pushes the ACL program to every worker live (mailbox) — used by
-// the engine when filters or attachments change while the feature is present.
+// switchACLFeatures puts the ACL nodes on their arcs when cfg uses them and
+// takes them off when it does not, so the first filter (or forwarding
+// policy) of a direction and the last one are live changes like any other.
+// It runs in the same worker command as the program it goes with: no vector
+// sees a node switched on with the previous program, or the new program
+// with its node still off.
+//
+// The rule is aclHasIngress / aclHasEgress, the same one Start builds the
+// arcs from, so a live commit and a restart reach the same graph
+// (TestLiveACLCommitReachesTheBootGraph).
+func switchACLFeatures(dp *dataplane.Dataplane, cfg *config.Config) {
+	in, out := aclHasIngress(cfg), aclHasEgress(cfg)
+	dp.SetFeature("acl-input", in)
+	dp.SetFeature("acl6-input", in)
+	dp.SetFeature("acl-output", out)
+	dp.SetFeature("acl6-output", out)
+}
+
+// SetACL re-pushes the ACL program to every worker live (mailbox) and
+// switches the ACL nodes to match — used by the engine when filters or
+// attachments change, the first and the last of a direction included. The
+// first term that matches on flow state brings the flow table with it, in
+// the same worker command (execWithFlows).
 // Resolution failure (an unknown application name) aborts BEFORE any worker is
 // touched, so the running program is unchanged and the engine reverts cleanly.
 func (r *Runner) SetACL(cfg *config.Config) error {
@@ -379,7 +450,11 @@ func (r *Runner) SetACL(cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	r.Exec(func(dp *dataplane.Dataplane) { dp.SetACL(ac) })
+	r.execWithFlows(cfg, func(dp *dataplane.Dataplane) {
+		dp.SetACL(ac)
+		switchACLFeatures(dp, cfg)
+	})
+	r.aclTrackFlows = ac.TrackFlows
 	if svc := r.pcp.Load(); svc != nil { // the PCP policy filter may have been edited
 		svc.refresh(cfg)
 	}

@@ -347,8 +347,7 @@ func TestForwardingSetPaths(t *testing.T) {
 
 // Which forwarding edits are live and which need a port restart: the whole
 // point of the design is that changing weights or members never disturbs
-// traffic, and only a graph change (the classify node appearing, or the flow
-// table coming up) can restart a port.
+// traffic, and only the flow table coming up can restart a port.
 func TestForwardingDiffRestartVsLive(t *testing.T) {
 	base := func(t *testing.T, text string) *Config {
 		t.Helper()
@@ -415,28 +414,54 @@ routing { table main { } }`
 		}
 	})
 
-	t.Run("first attach with no ingress acl restarts", func(t *testing.T) {
-		// Without `system flows` nothing put the ingress classify node on
-		// the arc, so the first attachment makes it appear: a restart.
+	t.Run("first attach on a router with no flow table is live", func(t *testing.T) {
+		// A policy's decisions are stored on flow records. The push that
+		// carries the first policy builds the flow table and hands it to the
+		// workers; the one that removes the last takes it away.
 		noACL := strings.Replace(withPolicy, "ingress-acl [ f ]; ", "", 1)
 		noACL = strings.Replace(noACL, "system { flows { enable; } }", "", 1)
 		old := base(t, strings.Replace(noACL, " forwarding-policy p;", "", 1))
 		new := base(t, noACL)
+		if old.FlowTableNeeded() || !new.FlowTableNeeded() {
+			t.Fatal("the fixture no longer brings the flow table up with the policy")
+		}
 		c := find(Diff(old, new), KindForwarding)
-		if c == nil || !c.PortRestart {
-			t.Fatalf("the ingress classify node appearing must restart the port, got %+v", c)
+		if c == nil || c.PortRestart || c.RestartWhy != "" {
+			t.Fatalf("the first policy must be live, got %+v", c)
+		}
+		c = find(Diff(new, old), KindForwarding)
+		if c == nil || c.PortRestart || c.RestartWhy != "" {
+			t.Fatalf("removing the last policy must be live, got %+v", c)
+		}
+	})
+
+	t.Run("first attach where an unattached stateful filter built the table is live", func(t *testing.T) {
+		// The flow table exists (a filter term asks for connection state) and
+		// nothing is attached anywhere, so the classify node is off its arc.
+		// The first policy switches it on with the program: no restart.
+		noACL := strings.Replace(withPolicy, "ingress-acl [ f ]; ", "", 1)
+		noACL = strings.Replace(noACL, "system { flows { enable; } }", "", 1)
+		noACL = strings.Replace(noACL, "term any { action permit; }", "term any { state established; action permit; }", 1)
+		old := base(t, strings.Replace(noACL, " forwarding-policy p;", "", 1))
+		new := base(t, noACL)
+		if !old.FlowTableNeeded() {
+			t.Fatal("the fixture no longer builds a flow table without the policy")
+		}
+		c := find(Diff(old, new), KindForwarding)
+		if c == nil || c.PortRestart {
+			t.Fatalf("with the flow table present the first attach must be live, got %+v", c)
 		}
 	})
 
 	t.Run("first attach under system flows is live", func(t *testing.T) {
-		// `system flows` tracks every interface through the same node, so it
-		// is already on the arc and an attachment only changes its program.
+		// `system flows` built the flow table already, so nothing has to
+		// restart for a policy to store its decisions.
 		noACL := strings.Replace(withPolicy, "ingress-acl [ f ]; ", "", 1)
 		old := base(t, strings.Replace(noACL, " forwarding-policy p;", "", 1))
 		new := base(t, noACL)
 		c := find(Diff(old, new), KindForwarding)
 		if c == nil || c.PortRestart {
-			t.Fatalf("with the node already present the attach must be live, got %+v", c)
+			t.Fatalf("with the flow table present the attach must be live, got %+v", c)
 		}
 	})
 
@@ -449,13 +474,16 @@ routing { table main { } }`
 		}
 	})
 
-	t.Run("attach that turns the flow table on restarts", func(t *testing.T) {
+	t.Run("attach that turns the flow table on is live", func(t *testing.T) {
 		noFlows := strings.Replace(withPolicy, "system { flows { enable; } }\n", "", 1)
 		old := base(t, strings.Replace(noFlows, " forwarding-policy p;", "", 1))
 		new := base(t, noFlows)
+		if old.FlowTableNeeded() || !new.FlowTableNeeded() {
+			t.Fatal("the fixture no longer brings the flow table up with the policy")
+		}
 		c := find(Diff(old, new), KindForwarding)
-		if c == nil || !c.PortRestart {
-			t.Fatalf("the flow table coming up must restart the port, got %+v", c)
+		if c == nil || c.PortRestart {
+			t.Fatalf("the flow table coming up must not restart the port, got %+v", c)
 		}
 	})
 

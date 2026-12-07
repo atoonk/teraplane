@@ -467,6 +467,11 @@ type Feature struct {
 	// third arc (lbNextRewrite -> ip4-rewrite). Indexes must stay dense: the two
 	// standard arcs occupy 0 and 1, so extras begin at 2.
 	ExtraArcs []ArcDef
+	// Off registers the node without putting it on the arc: packets pass it
+	// by until SetFeature switches it on (feature_arc.go). A forwarder whose
+	// features can be configured later lists all of them, the unconfigured
+	// ones Off, so that configuring one never changes the graph's shape.
+	Off bool
 }
 
 // Config sizes a forwarder.
@@ -744,5 +749,11 @@ func NewForwarder(cfg Config) *Dataplane {
 	dp.txNode = dp.AddNode("tx", txFn)
 	dp.dropNode = dp.AddNode("drop", dropFn)
 	dp.Build()
+	// Build linked every registered feature into its arc by name; this takes
+	// the ones that start Off back out (feature_arc.go).
+	dp.initFeatureArc(arcIP4Input, dp.ip4InputNode, NextForward, "ip4-lookup", cfg.IPv4Features)
+	dp.initFeatureArc(arcIP4Output, dp.ip4RewriteNode, RewriteNextTx, "tx", cfg.IPv4OutputFeatures)
+	dp.initFeatureArc(arcIP6Input, dp.ip6InputNode, Ip6NextLookup, "ip6-lookup", cfg.IPv6Features)
+	dp.initFeatureArc(arcIP6Output, dp.ip6RewriteNode, RewriteNextTx, "tx", cfg.IPv6OutputFeatures)
 	return dp
 }

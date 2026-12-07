@@ -42,11 +42,19 @@ func (r *Runner) natOutsideIfFor(cfg *config.Config, ext netip.Addr) (uint16, bo
 	return 0, false
 }
 
+// natOn reports whether the config puts nat44 on the input arc: any NAT rule,
+// or workload networking (service traffic is translated there). One rule for
+// the graph Start builds and for the live switch in SetNAT, so a commit and a
+// restart cannot reach different graphs.
+func natOn(cfg *config.Config) bool {
+	return len(cfg.NAT.Static) != 0 || len(cfg.NAT.PortForward) != 0 || len(cfg.NAT.Masquerade) != 0 ||
+		len(cfg.NAT.CGNAT) != 0 || cfg.Workloads
+}
+
 // natFeature returns the nat44 feature when the config has NAT rules, so
-// the node is present only when needed (the non-NAT graph pays nothing).
+// the node is on the arc only when needed (the non-NAT path pays nothing).
 func natFeature(cfg *config.Config) []dataplane.Feature {
-	if len(cfg.NAT.Static) == 0 && len(cfg.NAT.PortForward) == 0 && len(cfg.NAT.Masquerade) == 0 &&
-		len(cfg.NAT.CGNAT) == 0 && !cfg.Workloads {
+	if !natOn(cfg) {
 		return nil
 	}
 	return []dataplane.Feature{{Name: "nat44", Fn: dataplane.Nat44Fn}}
@@ -353,14 +361,21 @@ func natTimeoutSec(cfg *config.Config) dataplane.NATTimeoutSet {
 	}
 }
 
-// SetNAT re-pushes the NAT program to every worker live (mailbox) — used
-// by the engine when NAT rules/roles change while the feature is present.
+// SetNAT re-pushes the NAT program to every worker live (mailbox) and puts
+// nat44 on the input arc or takes it off. The engine calls it when NAT rules
+// or roles change, the first rule and the last included. The node is switched
+// in the same worker command as the program: no vector runs nat44 on the
+// previous rules, or skips it with the new ones in place.
 // The shared store is preserved across the push unless its shape changed
 // (see buildNATStore), so ordinary edits do not disturb live sessions.
 func (r *Runner) SetNAT(cfg *config.Config) {
 	r.buildNATStore(cfg)
 	nc := r.natConfigFor(cfg)
-	r.Exec(func(dp *dataplane.Dataplane) { dp.SetNAT(nc) })
+	on := natOn(cfg)
+	r.Exec(func(dp *dataplane.Dataplane) {
+		dp.SetNAT(nc)
+		dp.SetFeature("nat44", on)
+	})
 	r.trimNATReservations()
 }
 

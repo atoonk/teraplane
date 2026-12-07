@@ -98,21 +98,26 @@ func TestNATValidationCatchesProblems(t *testing.T) {
 	}
 }
 
-func TestNATDiffRestartVsLive(t *testing.T) {
+func TestNATDiffIsLive(t *testing.T) {
 	empty, _ := Parse("t", "interfaces { a { driver afpacket; address 10.0.0.1/24; } }\nrouting { table main { } }\n")
 	withNAT, _ := Parse("t", natSample)
 
-	// enabling NAT = port restart
-	cs := Diff(empty.Effective(), withNAT.Effective())
-	var natChange *Change
-	for i := range cs {
-		if cs[i].Kind == KindNAT {
-			natChange = &cs[i]
+	// The first rule is live, and so is the last: nat44 is switched onto
+	// the input arc with the rules (Runner.SetNAT), not built by a restart.
+	for _, dir := range [][2]*Config{{empty, withNAT}, {withNAT, empty}} {
+		var first *Change
+		cs := Diff(dir[0].Effective(), dir[1].Effective())
+		for i := range cs {
+			if cs[i].Kind == KindNAT {
+				first = &cs[i]
+			}
+		}
+		if first == nil || first.PortRestart || first.RestartWhy != "" {
+			t.Fatalf("the first and the last NAT rule should be live: %+v", first)
 		}
 	}
-	if natChange == nil || !natChange.PortRestart {
-		t.Fatalf("enabling NAT should be a port restart: %+v", natChange)
-	}
+	var natChange *Change
+	var cs []Change
 
 	// adding a rule while NAT already on = live
 	more := withNAT.Clone()
@@ -325,7 +330,7 @@ func TestNATMasqueradeSetPathAndDiff(t *testing.T) {
 		t.Fatalf("masquerade edit while NAT on should be live: %+v", nc)
 	}
 
-	// enabling masquerade from no NAT = port restart
+	// enabling masquerade from no NAT is live too: the push builds the store
 	empty, _ := Parse("t", "interfaces { a { driver afpacket; address 10.0.0.1/24; } }\nrouting { table main { } }\n")
 	cs = Diff(empty.Effective(), base.Effective())
 	nc = nil
@@ -334,8 +339,8 @@ func TestNATMasqueradeSetPathAndDiff(t *testing.T) {
 			nc = &cs[i]
 		}
 	}
-	if nc == nil || !nc.PortRestart {
-		t.Fatalf("enabling masquerade should restart: %+v", nc)
+	if nc == nil || nc.PortRestart || nc.RestartWhy != "" {
+		t.Fatalf("enabling masquerade should be live: %+v", nc)
 	}
 }
 

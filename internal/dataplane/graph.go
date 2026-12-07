@@ -221,7 +221,9 @@ type Dataplane struct {
 	byName      map[string]NodeID
 	pending     []pendingFrame
 	frameFree   []*Frame
-	hasFeatures bool       // IPv4 feature nodes present: graph-only, no scalar
+	hasFeatures bool // IPv4 feature nodes present: graph-only, no scalar
+	// featureArcs: which registered feature nodes are on each arc (feature_arc.go).
+	featureArcs [numFeatureArcs]featureArc
 	ifs         interfaces // logical interface table (interface.go)
 	txNode      NodeID     // for locally generated packets (ARP)
 	gsoPorts    []uint8    // per physical port: GSOCap* mask of super-frame types TX carries intact

@@ -294,6 +294,17 @@ case("acl-egress", "acl egress attach/detach", base_edge, setp([I, "e9zb", "out_
 case("acl-edit", "acl edit (terms)", base_edge, setp(["acl", "lan-in"], ACL_WEB_EDITED))
 case("acl-detach-only", "acl detach (filter kept)", base_edge, setp([I, "e9za", "in_acl"], []))
 
+
+# The first filter attached and the last one detached are live: the filter
+# nodes go on the arc and come off it with the commit.
+def _acl_first(m):
+    m["acl"] = {"lan-in": ACL_WEB}
+    m["ifaces"]["e9za"]["in_acl"] = ["lan-in"]
+    m["ifaces"]["e9zb"]["out_acl"] = ["lan-in"]
+
+
+case("acl-first", "acl first filter attach / last detach (both directions, with the filter)", base_routed, _acl_first)
+
 # --- NAT ------------------------------------------------------------------
 case("nat-portfwd", "nat rule add/remove (port-forward)", base_edge,
      appendp(["nat"], "port-forward web { protocol tcp; external 10.0.2.1 port 8080; internal 10.0.1.80 port 80; }"))
@@ -308,6 +319,22 @@ def base_edge2():
 
 case("nat-role", "nat inside role on a second interface off", base_edge2, setp([I, "e9zc", "nat"], None),
      probes=["10.0.3.10"])
+
+
+# The first NAT rule and the last are live: nat44 goes on the input arc and
+# comes off it with the rules, and the session store with the masquerade rule.
+def _nat_first(rule):
+    def f(m):
+        m["ifaces"]["e9za"]["nat"] = "inside"
+        m["ifaces"]["e9zb"]["nat"] = "outside"
+        m["nat"] = [rule]
+    return f
+
+
+case("nat-first-static", "nat first rule add / last rule remove (static-nat, with the roles)", base_routed,
+     _nat_first("static-nat host5 { internal 10.0.1.5; external 10.0.2.5; }"), probes=["10.0.2.5"])
+case("nat-first-masq", "nat first rule add / last rule remove (masquerade, with the roles)", base_routed,
+     _nat_first("masquerade lan-out { from 10.0.1.0/24; to 10.0.2.1; }"))
 
 # --- MPLS -----------------------------------------------------------------
 case("mpls-iface", "mpls interface add/remove", base_mpls,
@@ -694,14 +721,14 @@ case("lb-addr", "lb vip address", base_lb,
 case("lb-vip-second", "lb second vip add/remove", base_lb,
      setp([L, "api"], _vip("api", "203.0.113.11", ["10.0.2.10"], port=443)),
      probes=["203.0.113.11"])
-case("lb-vip-first", "lb first vip add / last vip remove (port restart)", base_routed,
+case("lb-vip-first", "lb first vip add / last vip remove (live: the lb nodes go on and off the arc)", base_routed,
      setp([L], {"web": _vip("web", "203.0.113.10", ["10.0.2.10", "10.0.2.11"])}),
      probes=["203.0.113.10"])
 case("lb6-weight", "lb ipv6 backend weight", base_lb6,
      setp([L, "web6"], _vip("web6", "2001:db8:ff::10", ["2001:db8:2::10 weight 4"])))
 case("lb6-vip-second", "lb second ipv6 vip add/remove", base_lb6,
      setp([L, "api6"], _vip("api6", "2001:db8:ff::11", ["2001:db8:2::10"], port=443)))
-case("lb6-vip-first", "lb first ipv6 vip beside ipv4 (port restart)", base_lb,
+case("lb6-vip-first", "lb first ipv6 vip beside ipv4 (live: lb6 goes on and off the arc)", base_lb,
      lambda m: (m["ifaces"]["e9zb"]["addresses"].append("2001:db8:2::1/64"),
                 m[L].__setitem__("web6", _vip("web6", "2001:db8:ff::10", ["2001:db8:2::10"]))))
 

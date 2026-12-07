@@ -454,9 +454,15 @@ func exportInterim[A flowAddr[A]](ft *flowTableG[A], cur *uint32, step int, acti
 func (h *FlowHandle) Table() *flowTable   { return h.ft }
 func (h *FlowHandle) Table6() *flowTable6 { return h.ft6 }
 
-// InitFlowsFromHandle programs a worker with the shared table. Called through
-// the mailbox, like every other dataplane programming call.
+// InitFlowsFromHandle programs a worker with the shared table, or with none
+// (nil). Called through the mailbox, like every other dataplane programming
+// call: at start, and again by a live commit that is the first to need a
+// table or the last (the runner's execWithFlows). The packet path reads the
+// pointers afresh for every packet and keeps nothing of a table between
+// vectors, so the switch is these two writes.
 func (dp *Dataplane) InitFlowsFromHandle(h *FlowHandle) {
+	// The cached clock belongs to the table it was stamped for.
+	dp.flowSec = 0
 	if h == nil {
 		dp.flows, dp.flows6 = nil, nil
 		return

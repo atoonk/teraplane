@@ -106,7 +106,7 @@ type Change struct {
 	Old         string `json:"old,omitempty"`
 	New         string `json:"new,omitempty"`
 	PortRestart bool   `json:"portRestart,omitempty"` // applied by rebuilding the dataplane: every port reopens
-	// RestartWhy is what about the change needs that ("first NAT rule") and
+	// RestartWhy is what about the change needs that ("new port") and
 	// RestartCost what it takes with it on this router ("all ports, 1200
 	// flows, 40 NAT sessions"). Both are set only with PortRestart.
 	RestartWhy  string `json:"restartWhy,omitempty"`
@@ -396,6 +396,10 @@ type GraphNode struct {
 	Calls   uint64  `json:"calls"`
 	Vectors uint64  `json:"vectors"`
 	VecCall float64 `json:"vectorsPerCall"`
+	// Off is set on a feature node that a commit took out of the packet
+	// path: it is listed for the counters it gathered before, and no packet
+	// reaches it now.
+	Off bool `json:"off,omitempty"`
 }
 
 // BridgeDomain is one L2 bridge domain in GET /v1/state/bridge-domains.

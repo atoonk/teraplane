@@ -80,6 +80,10 @@ func (r *Runner) buildLBConfig() dataplane.LBConfig {
 		nCfgVIPs = len(cfg.LoadBalancer.VIPs)
 	}
 	if nCfgVIPs == 0 && len(svcs) == 0 {
+		// The last VIP can go by a live commit now, and the shared DNAT
+		// store goes with it: kept here, a dnat VIP configured later would
+		// have started on the sessions of one that was removed.
+		r.lbStore()
 		return dataplane.LBConfig{}
 	}
 	var lc dataplane.LBConfig
@@ -310,7 +314,7 @@ func (r *Runner) lbBackendIf(cfg *config.Config, backend netip.Addr) (uint16, bo
 // configured is left out rather than reported as zero.
 func (r *Runner) RestartCost() string {
 	flows, sessions := int64(-1), int64(-1)
-	if f := r.flows; f != nil {
+	if f := r.flows.Load(); f != nil {
 		flows = int64(f.Stats().Active)
 	}
 	if st := r.natCGStore; st != nil {
@@ -342,11 +346,28 @@ func countOf(n int64, noun string) string {
 
 // SetLB caches the config and re-pushes the merged LB program (live path: config
 // commit, revert). The boot path calls dp.SetLB(buildLBConfig()) directly.
+//
+// It also switches the balancer nodes to match the config: the first VIP of a
+// family puts lb4 with lb4-rev, or lb6, on the input arc and the last one
+// takes them off, in the same worker command as the program. Only this entry
+// point does: the backend and service overlays (SetLBBackends, SetLBServices)
+// re-push from the cached config and leave the nodes where the last commit
+// put them.
 func (r *Runner) SetLB(cfg *config.Config) {
 	r.mapMu.Lock()
 	r.lbCfg = cfg
 	r.mapMu.Unlock()
-	r.pushLB()
+	v4, v6 := cfg.LBNodes()
+	r.pushLB(func(dp *dataplane.Dataplane) { switchLBFeatures(dp, v4, v6) })
+}
+
+// switchLBFeatures puts the balancer nodes on their arcs or takes them off.
+// The rule is config.LBNodes, the one Start builds the arcs from (lbFeature,
+// lbRevFeature, lbFeature6).
+func switchLBFeatures(dp *dataplane.Dataplane, v4, v6 bool) {
+	dp.SetFeature("lb4", v4)
+	dp.SetFeature("lb4-rev", v4)
+	dp.SetFeature("lb6", v6)
 }
 
 // pushLB rebuilds both the v4 and v6 LB programs from the cached config + API
@@ -361,12 +382,16 @@ func (r *Runner) SetLB(cfg *config.Config) {
 // (a health agent sync against a k8s service update) could otherwise push in
 // the opposite order to the one they built in and leave the cache describing a
 // program the workers are not running.
-func (r *Runner) pushLB() {
+//
+// with, when not nil, runs on each worker in the same command as the program
+// (SetLB's node switch). A push that carries one is a config commit and always
+// goes out; the short cut is for the overlays, which pass nil.
+func (r *Runner) pushLB(with Command) {
 	r.lbPushMu.Lock()
 	defer r.lbPushMu.Unlock()
 	lc := r.buildLBConfig()
 	lc6 := r.buildLBConfig6()
-	if r.lbPushed != nil && lbConfigEqual(*r.lbPushed, lc) &&
+	if with == nil && r.lbPushed != nil && lbConfigEqual(*r.lbPushed, lc) &&
 		r.lbPushed6 != nil && lbConfig6Equal(*r.lbPushed6, lc6) {
 		return // identical program: the workers already run it
 	}
@@ -377,6 +402,9 @@ func (r *Runner) pushLB() {
 	r.Exec(func(dp *dataplane.Dataplane) {
 		dp.SetLB(lc)
 		dp.SetLB6(lc6)
+		if with != nil {
+			with(dp)
+		}
 	})
 	r.lbTables.Sweep()
 	r.lbPushed, r.lbPushed6 = &lc, &lc6
@@ -432,7 +460,7 @@ func (r *Runner) SetLBBackends(api map[string][]LBBackendEntry) {
 	r.mapMu.Lock()
 	r.lbAPI = api
 	r.mapMu.Unlock()
-	r.pushLB()
+	r.pushLB(nil)
 }
 
 // SetLBServices replaces the Kubernetes service overlay and re-pushes. Called
@@ -443,7 +471,7 @@ func (r *Runner) SetLBServices(svcs []ServiceVIP) {
 	r.mapMu.Lock()
 	r.lbSvcs = svcs
 	r.mapMu.Unlock()
-	r.pushLB()
+	r.pushLB(nil)
 }
 
 // LBVIPSnap / LBBackendSnap are one VIP's observability snapshot (per-backend

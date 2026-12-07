@@ -517,13 +517,10 @@ phase_acl() {
     sec "acl: the first lab's no-ping filter, set-form, on B's AF_XDP port (hA-x -> hB-x enters there)"
     hping A x $(xnet B).10; has " 0% packet loss" && ok "before: hA-x pings hB-x" || bad "before: $(printf '%s' "$OUT" | tail -1)"
     cmd B "teractl set acl filter no-ping term block-icmp action deny && teractl set acl filter no-ping term block-icmp protocol icmp && teractl set acl filter no-ping default-action permit && teractl set interfaces $XDEV ingress-acl no-ping && teractl show diff"
-    # the first lab calls it a port restart; on ENA the same message adds that the port cannot reopen
-    { has "port restart" || has "restarts the ports"; } && ok "B: the first ACL attachment is explained as a port restart, as the first lab says" || note "B: no port-restart explanation on the ACL attach: $OUT"
+    # the first filter on a port is a live change, so the plan names no port restart and ENA takes the commit
+    { has "port restart" || has "restarts the ports"; } && bad "B: the first ACL attachment is planned as a port restart: $OUT" || ok "B: the first ACL attachment is a live change, the plan names no port restart"
     cmd B "teractl commit; echo rc=\$?"
-    if has "rc=0"; then ok "B: committed live"
-    elif has "cannot be reopened"; then note "B: the first lab's 'set ... ingress-acl' + commit is refused on ENA; falling back to the file form (icmp-type 8) + restart"
-        cmd B "teractl discard"; apply B routed acl
-    else bad "B: commit: $OUT"; fi
+    has "rc=0" && ok "B: committed live" || bad "B: commit: $OUT"
     hping A x $(xnet B).10 -w 4; has "100% packet loss" && ok "ping hA-x -> hB-x fails" || bad "ping still works: $(printf '%s' "$OUT" | tail -1)"
     cmd A "ip netns exec hA traceroute -n -w 1 -q 1 -m 4 -s $(xnet A).10 $(xnet B).10"
     has "$(xnet B).10" && ok "traceroute still reaches hB-x (UDP probes, replies from the far side)" || bad "traceroute: $(printf '%s' "$OUT" | paste -sd'|')"
@@ -532,9 +529,7 @@ phase_acl() {
     has "no-ping" && has "deny" && ok "B: show acl lists the attachment and hits: $(printf '%s' "$OUT" | grep -E 'block-' | head -1)" || bad "B: show acl: $OUT"
     sec "acl: remove it from the CLI (first lab)"
     cmd B "teractl delete interfaces $XDEV ingress-acl no-ping && teractl delete acl filter no-ping && teractl commit; echo rc=\$?"
-    if has "rc=0"; then ok "B: detached and deleted live"
-    elif has "cannot be reopened"; then note "B: detaching the last ACL is a port restart too; file + restart"; cmd B "teractl discard"; apply B routed
-    else bad "B: acl delete: $OUT"; fi
+    has "rc=0" && ok "B: detached and deleted live" || bad "B: acl delete: $OUT"
     hping A x $(xnet B).10; has " 0% packet loss" && ok "ping works again" || bad "after removal: $(printf '%s' "$OUT" | tail -1)"
 }
 

@@ -264,11 +264,19 @@ func TestACLDiffRestartVsLive(t *testing.T) {
 	base, _ := Parse("t", "interfaces { a { driver afpacket; address 10.0.0.1/24; } }\nrouting { table main { } }\n")
 	withACL, _ := Parse("t", aclSample)
 
-	// enabling ACL from nothing → port restart (acl-input node appears)
+	// The first filter of a direction and the last are live: the filter nodes
+	// are always in the graph, and the runner switches them onto their arcs
+	// with the program. (It used to reopen every port, which on a 10GBASE-T
+	// NIC is 8 s of dark link and an OSPF adjacency lost.)
 	cs := Diff(base.Effective(), withACL.Effective())
 	nc := findKind(cs, KindACL)
-	if nc == nil || !nc.PortRestart {
-		t.Fatalf("enabling ACL should be a port restart: %+v", nc)
+	if nc == nil || nc.PortRestart {
+		t.Fatalf("the first filter should be live: %+v", nc)
+	}
+	cs = Diff(withACL.Effective(), base.Effective())
+	nc = findKind(cs, KindACL)
+	if nc == nil || nc.PortRestart {
+		t.Fatalf("removing the last filter should be live: %+v", nc)
 	}
 
 	// editing a term while ACL is already on (same directions active) → live
