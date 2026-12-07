@@ -1,0 +1,38 @@
+=== show runtime ===
+Time 28.1, 10 sec internal node vector rate 215.00 loops/sec 1352.96
+  vector rates in 4.3786e5, out 4.3786e5, drop 0.0000e0, punt 0.0000e0
+             Name                 State         Calls          Vectors        Suspends      Packet-Clocks   Vectors/Call  
+af-packet-input                  polling            442800        12325667               0          4.77e1           27.84
+api-rx-from-ring               "any wait"                0               0               1          1.88e4            0.00
+ethernet-input                   active              57331        12325667               0          2.10e1          214.99
+fib-walk                       "any wait"                0               0              14          7.95e3            0.00
+host-sveth0-output               active              57331        12325667               0          4.33e0          214.99
+host-sveth0-tx                   active              57331        12325667               0          8.53e3          214.99
+ip4-full-reassembly-expire-wal "any wait"                0               0             557          3.73e3            0.00
+ip4-input                        active              57331        12325667               0          1.44e1          214.99
+ip4-lookup                       active              57331        12325667               0          1.36e1          214.99
+ip4-rewrite                      active              57331        12325667               0          1.55e1          214.99
+ip4-sv-reassembly-expire-walk  "any wait"                0               0               2          5.87e3            0.00
+ip6-full-reassembly-expire-wal "any wait"                0               0             557          3.67e3            0.00
+ip6-mld-process                "any wait"                0               0              28          2.69e3            0.00
+ip6-ra-process                 "any wait"                0               0              28          2.65e3            0.00
+ip6-sv-reassembly-expire-walk  "any wait"                0               0               2          5.03e3            0.00
+sasc-session-expiry            "suspended"               0               0              28          1.13e4            0.00
+    events pending, 
+sflow-process-samples          "any wait"                0               0              28          3.88e3            0.00
+startup-config-process        "not started               1               0               0          3.53e3            0.00
+statseg-collector-process      "suspended"               0               0               2          4.50e6            0.00
+unix-cli-new-session           "any wait"                0               0              23          9.69e2            0.00
+unix-cli-process-0              "running"                3               0               6          1.22e5            0.00
+=== show errors ===
+   Count                  Node                              Reason               Severity 
+         6          af-packet-input                    timed out block             error  
+     28666          af-packet-input                  total received block          error  
+=== show interface ===
+              Name               Idx    State  MTU (L3/IP4/IP6/MPLS)     Counter          Count     
+host-cveth0                       1      up          9000/0/0/0     rx packets              12325667
+                                                                    rx bytes               788842688
+                                                                    ip4                     12325667
+host-sveth0                       2      up          9000/0/0/0     tx packets              12325667
+                                                                    tx bytes               788842688
+local0                            0     down          0/0/0/0       

@@ -1,0 +1,3 @@
+ts,commit,mode,sessions,pktsize,offered_mpps,fwd_mpps,fwd_gbps,rx_mpps,nic_missed_mpps,sess_active,sess_created,ports_used,out_of_ports,cpu_pct,rss_mb
+20260813T080823Z,cec4833,plain,12288,64,95.64,95.59,67.3,95.59,0.00,0,0,0,0,43.7,863
+20260813T080823Z,cec4833,cgnat,12288,64,96.09,22.86,16.09,22.86,73.32,12288,12288,12288,0,98.1,928

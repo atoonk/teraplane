@@ -1,0 +1,649 @@
+package dataplane
+
+import "unsafe"
+
+// BufferID is a 32-bit index into a BufferPool: frames carry these
+// instead of pointers. Index->memory translation is a multiply+add.
+type BufferID uint32
+
+// Headroom is where I/O backends deposit received packets within a buffer: the
+// space below lets ip4-rewrite prepend a *longer* L2 header than the one that
+// arrived — e.g. untagged ingress, 802.1Q-tagged egress — by writing backwards
+// instead of shifting the packet.
+//
+// It is exactly one cache line so packet data stays line-aligned (buffers
+// are 2048-stride): a smaller value makes every minimum-size packet
+// straddle two lines and measurably slows every node (~10% on the
+// in-memory pipeline).
+const Headroom = 64
+
+// PacketBuffer is the per-buffer metadata record. It travels implicitly with
+// the BufferID: nodes look it up in the pool's parallel metadata array.
+//
+// NextHop is the "opaque" field: ip4-lookup writes its conclusion here and
+// ip4-rewrite reads it, so no node ever re-does upstream work.
+type PacketBuffer struct {
+	DataOff  uint16 // start of live packet data within the buffer
+	Length   uint16 // live packet bytes IN THIS buffer (the first buffer of a chain)
+	InputIf  uint16
+	OutputIf uint16 // set by ip4-rewrite
+	L3Off    uint16 // offset of the L3 header from DataOff; set by ethernet-input
+	Error    uint8  // ErrorCode; set by whichever node routed the packet to drop
+	// GSOType is the ONLY GSO/chain field kept in the hot metadata (it reuses the
+	// former pad byte, so PacketBuffer does not grow and the MTU-sized fast path is
+	// unchanged). It is the discriminator every fast-path node branches on:
+	// 0 == ordinary single-buffer packet; nonzero == a GSO super-frame chain whose
+	// remaining state lives in the pool's sparse `chain` sidecar (see chainRec).
+	GSOType uint8 // VIRTIO_NET_HDR_GSO_* (TCPV4/TCPV6); 0 = not a super-frame
+	NextHop uint32
+}
+
+// Reset prepares metadata for a freshly received (single-buffer) packet. It
+// clears GSOType so a recycled buffer is never mistaken for a super-frame; the
+// sidecar chain record is cleared by FreeChain, not here.
+func (m *PacketBuffer) Reset(dataOff, length, inputIf uint16) {
+	m.DataOff = dataOff
+	m.Length = length
+	m.InputIf = inputIf
+	m.OutputIf = 0
+	m.L3Off = 0
+	m.Error = 0
+	m.NextHop = 0
+	m.GSOType = 0
+}
+
+// chainRec is the SPARSE per-buffer super-frame state, kept OUT of PacketBuffer so
+// the ordinary datapath never pays for it. Populated only for chain buffers; a
+// freed buffer's record has next==0 (FreeChain clears it). Next is +1-biased so 0
+// means "none" without aliasing BufferID 0.
+type chainRec struct {
+	next  BufferID // (next buffer id + 1), 0 = end-of-chain
+	total uint32   // total live bytes across the whole chain (head only)
+	// virtio GSO descriptor (head only; validated at ingress by planTSO):
+	flags     uint8  // virtio-net header flags (NEEDS_CSUM, ...)
+	gsoSize   uint16 // MSS
+	hdrLen    uint16 // L2+L3+L4 header length
+	csumStart uint16 // L4 header offset within the frame
+	csumOff   uint16 // checksum field offset within the L4 header
+}
+
+// BufferPool is a preallocated arena of fixed-size packet buffers plus a
+// parallel metadata array and a LIFO free stack. Everything is allocated
+// once at startup; steady-state alloc/free is a stack push/pop and the Go GC
+// never sees per-packet objects.
+type BufferPool struct {
+	meta    []PacketBuffer
+	data    []byte // one arena: buffer i occupies data[i*bufSize : (i+1)*bufSize]
+	free    []BufferID
+	bufSize int
+	chain   []chainRec // sparse super-frame sidecar (touched only for GSO chains)
+	// steered is a second sparse sidecar: for a packet whose FIB lookup NAT has
+	// sent through another interface's table, the (+1-biased) interface it
+	// really arrived on; 0 for every other packet. Written by steerLookup,
+	// read by rxIf, cleared when the buffer is freed. steeredLive counts the
+	// nonzero entries so that the free paths skip the clearing with one
+	// compare while no packet is steered — the common case — and PacketBuffer
+	// keeps its 16-byte stride (growing it cost 5-7% on the forwarding
+	// benchmarks; clearing unconditionally in FreeN cost 2.5%).
+	steered     []uint16
+	steeredLive int
+	dbg         *poolDebug // nil unless EnableDebug: ownership checks + poison-on-free
+	// external: the arena is caller-owned I/O memory (UMEM); frames circulate
+	// through kernel rings the pool cannot see. Set by NewExternalPool.
+	external bool
+}
+
+// poolDebug is the opt-in ownership checker (TERAPLANE_POOL_DEBUG=1, or
+// EnableDebug in tests). The free list is a bare LIFO: a double-free puts the
+// same id on the stack twice and two packets silently share memory later, at
+// an arbitrary distance from the bug. With debug on, every Alloc sets the
+// buffer's in-flight bit and every free path checks-and-clears it, so a
+// double-free, a free of a never-allocated id, or (for a future external
+// arena) handing a dataplane-owned frame back to the NIC panics AT THE BUG.
+// Freed buffers are also poisoned, so any use-after-free reads 0xDD instead
+// of stale packet bytes that happen to still parse.
+type poolDebug struct {
+	inFlight []uint64 // bit per buffer id: set = allocated (dataplane-owned)
+}
+
+// EnableDebug turns on ownership checking and poison-on-free for this pool.
+// Call it right after NewBufferPool, before any traffic; it is not safe to
+// enable on a pool with buffers in flight. Cost when off: one nil check per
+// alloc/free. Cost when on: a bitmap update per alloc/free plus a full
+// buffer poison per free — debug and test builds only.
+func (p *BufferPool) EnableDebug() {
+	p.dbg = &poolDebug{inFlight: make([]uint64, (len(p.meta)+63)/64)}
+}
+
+func (d *poolDebug) set(id BufferID)   { d.inFlight[id>>6] |= 1 << (id & 63) }
+func (d *poolDebug) clear(id BufferID) { d.inFlight[id>>6] &^= 1 << (id & 63) }
+func (d *poolDebug) held(id BufferID) bool {
+	return d.inFlight[id>>6]&(1<<(id&63)) != 0
+}
+
+// Owned reports whether id is currently allocated (dataplane-owned). Only
+// meaningful with debug enabled; false otherwise. External-arena backends use
+// this to assert a frame is not dataplane-owned before refilling the NIC.
+func (p *BufferPool) Owned(id BufferID) bool {
+	return p.dbg != nil && p.dbg.held(id)
+}
+
+const poisonByte = 0xDD
+
+func (p *BufferPool) debugAlloc(id BufferID) {
+	if p.dbg.held(id) {
+		panic("BufferPool: allocated an id that is already in flight (free-list corruption)")
+	}
+	p.dbg.set(id)
+}
+
+func (p *BufferPool) debugFree(id BufferID) {
+	if !p.dbg.held(id) {
+		panic("BufferPool: free of a buffer that is not in flight (double-free or foreign id)")
+	}
+	p.dbg.clear(id)
+	b := p.Data(id)
+	for i := range b {
+		b[i] = poisonByte
+	}
+}
+
+func NewBufferPool(nBuffers, bufSize int) *BufferPool {
+	p := &BufferPool{
+		meta:    make([]PacketBuffer, nBuffers),
+		data:    make([]byte, nBuffers*bufSize),
+		free:    make([]BufferID, nBuffers),
+		bufSize: bufSize,
+		chain:   make([]chainRec, nBuffers),
+		steered: make([]uint16, nBuffers),
+	}
+	for i := range p.free {
+		// LIFO: hand out low IDs first so recently-freed (cache-warm) buffers
+		// are reused immediately.
+		p.free[i] = BufferID(nBuffers - 1 - i)
+	}
+	return p
+}
+
+// NewExternalPool wraps caller-owned memory (e.g. an AF_XDP UMEM) as a
+// buffer pool: BufferID = frame index into mem, no copy between the wire
+// and the graph. Ownership differs from a normal pool: the free stack
+// starts EMPTY because every frame initially belongs to the I/O backend
+// (kernel fill ring). Buffers enter the dataplane when the backend wraps a
+// received frame in a BufferID, and Free/FreeN park them on the free stack
+// until the backend drains it (PopFree) to hand frames back to the kernel.
+// Alloc still works for anything the backend has parked, but a source that
+// generates packets should use a normal pool.
+//
+// History: built and reverted in July (docs/RESULTS-UMEM-POOL.md: at 64B on
+// 10G the copy acts as a prefetch, so removing it lost). Restored for the
+// DESIGN-INUMEM premise gate: 100G profiling showed the copies are 23% of
+// the box at 80B, and the July A/B never measured above 64B.
+func NewExternalPool(mem []byte, frameSize int) *BufferPool {
+	n := len(mem) / frameSize
+	return &BufferPool{
+		meta:     make([]PacketBuffer, n),
+		data:     mem[: n*frameSize : n*frameSize],
+		free:     make([]BufferID, 0, n),
+		bufSize:  frameSize,
+		chain:    make([]chainRec, n), // keep chain ops safe (GSO postdates e30645b)
+		steered:  make([]uint16, n),
+		external: true,
+	}
+}
+
+// External reports whether this pool wraps caller-owned memory (an I/O
+// backend's UMEM) rather than its own arena. Ownership rules differ: frames
+// circulate through the kernel's rings, so the pool can never assume it
+// knows where every frame is (see ResetToFull).
+func (p *BufferPool) External() bool { return p.external }
+
+// PopFree removes and returns one parked buffer (the drain side of an
+// external pool's free stack). Unlike Alloc it does NOT mark the frame
+// dataplane-owned: the caller is handing it to the I/O backend (fill ring),
+// so ownership passes kernel-ward, and the debug checker expects the frame's
+// in-flight bit to stay clear until it re-enters the graph via LoanIn.
+func (p *BufferPool) PopFree() (id BufferID, ok bool) {
+	n := len(p.free)
+	if n == 0 {
+		return 0, false
+	}
+	id = p.free[n-1]
+	p.free = p.free[:n-1]
+	if p.dbg != nil && p.dbg.held(id) {
+		panic("BufferPool: PopFree of a dataplane-owned frame (free-list corruption)")
+	}
+	return id, true
+}
+
+// LoanIn marks a frame as entering the dataplane from the I/O backend (an
+// external pool's Receive path): the frame was kernel-owned, now the graph
+// owns it. With debug on, a frame that is ALREADY dataplane-owned panics —
+// that is the kernel delivering a frame the graph still holds, i.e. the
+// double-owner corruption an in-place datapath must never allow. No-op
+// without debug.
+func (p *BufferPool) LoanIn(id BufferID) {
+	if p.dbg == nil {
+		return
+	}
+	if p.dbg.held(id) {
+		panic("BufferPool: Receive delivered a frame the dataplane still owns (double owner)")
+	}
+	p.dbg.set(id)
+}
+
+// LoanOut marks a dataplane-owned frame as handed to the I/O backend's
+// transmit ring: the kernel owns it until completion. With debug on, loaning
+// out a frame the dataplane does not own panics (transmitting a freed or
+// foreign frame). No-op without debug.
+func (p *BufferPool) LoanOut(id BufferID) {
+	if p.dbg == nil {
+		return
+	}
+	if !p.dbg.held(id) {
+		panic("BufferPool: transmit of a frame the dataplane does not own")
+	}
+	p.dbg.clear(id)
+}
+
+// Park pushes a kernel-side frame onto the free stack WITHOUT it ever having
+// been dataplane-owned — the external pool's reserve-replenishment path
+// (frames pulled from the backend's own pools for future Alloc). Free would
+// panic here under debug because the frame was never loaned in.
+func (p *BufferPool) Park(id BufferID) {
+	if p.dbg != nil && p.dbg.held(id) {
+		panic("BufferPool: Park of a dataplane-owned frame (use Free)")
+	}
+	p.free = append(p.free, id)
+}
+
+func (p *BufferPool) Cap() int     { return len(p.meta) }
+func (p *BufferPool) NumFree() int { return len(p.free) }
+func (p *BufferPool) BufSize() int { return p.bufSize }
+
+// Meta returns the metadata record for a buffer.
+func (p *BufferPool) Meta(id BufferID) *PacketBuffer { return &p.meta[id] }
+
+// Data returns the whole backing buffer for a buffer ID.
+func (p *BufferPool) Data(id BufferID) []byte {
+	off := int(id) * p.bufSize
+	return p.data[off : off+p.bufSize]
+}
+
+// Bytes returns the live packet bytes for a buffer.
+func (p *BufferPool) Bytes(id BufferID, m *PacketBuffer) []byte {
+	off := int(id)*p.bufSize + int(m.DataOff)
+	return p.data[off : off+int(m.Length)]
+}
+
+// Alloc pops one free buffer. ok is false when the pool is exhausted.
+func (p *BufferPool) Alloc() (id BufferID, ok bool) {
+	n := len(p.free)
+	if n == 0 {
+		return 0, false
+	}
+	id = p.free[n-1]
+	p.free = p.free[:n-1]
+	if p.dbg != nil {
+		p.debugAlloc(id)
+	}
+	return id, true
+}
+
+// Free returns one buffer to the pool.
+func (p *BufferPool) Free(id BufferID) {
+	if p.dbg != nil {
+		p.debugFree(id)
+	}
+	if p.steeredLive != 0 {
+		p.unsteer(id)
+	}
+	p.free = append(p.free, id)
+}
+
+// FreeN returns a batch of buffers to the pool. It is the FAST, chain-UNAWARE
+// path: it assumes every id is a single buffer (Next==0), which holds for the
+// ordinary MTU-sized datapath and the in-memory benchmark. Anything that may
+// hold a super-frame chain must use FreeChainN instead.
+func (p *BufferPool) FreeN(ids []BufferID) {
+	if p.dbg != nil {
+		for _, id := range ids {
+			p.debugFree(id)
+		}
+	}
+	if p.steeredLive != 0 {
+		for _, id := range ids {
+			p.unsteer(id)
+		}
+	}
+	p.free = append(p.free, ids...)
+}
+
+// FreeChain returns a whole buffer chain to the pool, clearing each Next as it
+// goes so freed buffers always satisfy the "Next==0 on the free list" invariant.
+// For a single buffer (Next==0) it costs one append, same as Free.
+func (p *BufferPool) FreeChain(id BufferID) {
+	for {
+		c := &p.chain[id]
+		next := c.next
+		c.next = 0 // freed buffers have next==0 (invariant)
+		if p.dbg != nil {
+			p.debugFree(id)
+		}
+		if p.steeredLive != 0 {
+			p.unsteer(id)
+		}
+		p.free = append(p.free, id)
+		if next == 0 {
+			return
+		}
+		id = next - 1
+	}
+}
+
+// hasChain / Total / GSO expose the sparse super-frame sidecar. Callers reach
+// them only after checking Meta(id).GSOType != 0 (the hot discriminator).
+func (p *BufferPool) hasChain(id BufferID) bool { return p.chain[id].next != 0 }
+func (p *BufferPool) Total(id BufferID) int     { return int(p.chain[id].total) }
+
+// LiveLenOf is LiveLen for the deep per-feature code -- NAT, DPI, ACL
+// policers, forwarding groups -- which holds only the metadata pointer.
+// Every PacketBuffer the graph hands out is an element of p.meta, so the id
+// is the pointer's index in that slice, recovered arithmetically rather than
+// threaded through a dozen signatures for the sake of byte counters. The
+// arithmetic runs only for super-frames; an ordinary packet answers from the
+// meta alone.
+//
+// m MUST point into this pool's meta slice -- what Meta(id) returns, which is
+// what the graph passes everywhere. A COPY of a PacketBuffer does not: the
+// subtraction then yields a meaningless index, and the result is a wrong byte
+// count or, out of range, a panic in the worker. Both operands are live
+// pointers into the same allocation and the difference is never turned back
+// into a pointer, which is what keeps this legal under Go's unsafe rules and
+// its non-moving collector. TERAPLANE_POOL_DEBUG catches a violation at the
+// call rather than at the symptom.
+func (p *BufferPool) LiveLenOf(m *PacketBuffer) uint64 {
+	if m.GSOType == 0 {
+		return uint64(m.Length)
+	}
+	return uint64(p.chain[p.idOf(m)].total)
+}
+
+// idOf recovers a buffer's id from its metadata pointer (see LiveLenOf for
+// why this is legal and what m must be).
+func (p *BufferPool) idOf(m *PacketBuffer) BufferID {
+	id := BufferID((uintptr(unsafe.Pointer(m)) -
+		uintptr(unsafe.Pointer(&p.meta[0]))) / unsafe.Sizeof(PacketBuffer{}))
+	if p.dbg != nil && (int(id) >= len(p.meta) || &p.meta[id] != m) {
+		panic("dataplane: idOf on a PacketBuffer that is not this pool's")
+	}
+	return id
+}
+
+// steerLookup sends the packet's FIB lookup through to's table — the
+// overlapping-VPC NAT case, where the translated address lives in a table
+// other than the arrival interface's — while remembering where the packet
+// really arrived, so that a router-generated ICMP error for it still goes
+// back the way it came (rxIf). m.InputIf names the table's interface after
+// this; every reader that wants the arrival interface must use rxIf.
+func (p *BufferPool) steerLookup(m *PacketBuffer, to uint16) {
+	id := p.idOf(m)
+	if p.steered[id] == 0 {
+		p.steered[id] = m.InputIf + 1
+		p.steeredLive++
+	}
+	m.InputIf = to
+}
+
+// inheritSteer gives a buffer derived from another (a GSO segment) the same
+// arrival record.
+func (p *BufferPool) inheritSteer(to, from BufferID) {
+	if s := p.steered[from]; s != 0 && p.steered[to] == 0 {
+		p.steered[to] = s
+		p.steeredLive++
+	}
+}
+
+// unsteer drops a buffer's arrival record; every free path calls it while
+// any record is live.
+func (p *BufferPool) unsteer(id BufferID) {
+	if p.steered[id] != 0 {
+		p.steered[id] = 0
+		p.steeredLive--
+	}
+}
+
+func (p *BufferPool) unsteerAll() {
+	clear(p.steered)
+	p.steeredLive = 0
+}
+
+// rxIf is the interface the packet arrived on: InputIf, unless steerLookup
+// has moved that to the interface whose table it is being looked up in.
+func (p *BufferPool) rxIf(id BufferID, m *PacketBuffer) uint16 {
+	if s := p.steered[id]; s != 0 {
+		return s - 1
+	}
+	return m.InputIf
+}
+
+// LiveLen is the packet's live byte count for COUNTERS: the chain's total for
+// a super-frame, the buffer's own length for everything else. Byte counters
+// must use this rather than m.Length -- a chain head's Length is only the
+// first buffer's share of what may be a 64 KiB packet, and a counter built on
+// it undercounts offloaded traffic by up to ~30x. The retag paths keep the
+// chain total honest (adjustChainTotal), so this is safe at egress too.
+func (p *BufferPool) LiveLen(id BufferID, m *PacketBuffer) uint64 {
+	if m.GSOType != 0 {
+		return uint64(p.chain[id].total)
+	}
+	return uint64(m.Length)
+}
+func (p *BufferPool) chainNext(id BufferID) BufferID { return p.chain[id].next - 1 }
+
+// adjustChainTotal adds delta to a chain head's total live-byte count — used
+// when an in-place L2 retag grows or shrinks the head buffer (the tails are
+// untouched, so the whole-chain total moves by exactly the head's delta).
+func (p *BufferPool) adjustChainTotal(id BufferID, delta int) {
+	p.chain[id].total = uint32(int(p.chain[id].total) + delta)
+}
+
+// GSO returns the head buffer's virtio GSO descriptor (egress rebuilds the
+// virtio-net header from it).
+func (p *BufferPool) GSO(id BufferID) (flags uint8, gsoSize, hdrLen, csumStart, csumOff int) {
+	c := &p.chain[id]
+	return c.flags, int(c.gsoSize), int(c.hdrLen), int(c.csumStart), int(c.csumOff)
+}
+
+// SetGSO stores the head's virtio GSO descriptor (ingress, after AllocChainFrom).
+func (p *BufferPool) SetGSO(id BufferID, flags uint8, gsoSize, hdrLen, csumStart, csumOff int) {
+	c := &p.chain[id]
+	c.flags, c.gsoSize, c.hdrLen = flags, uint16(gsoSize), uint16(hdrLen)
+	c.csumStart, c.csumOff = uint16(csumStart), uint16(csumOff)
+}
+
+// FreeChainN frees a batch of chain HEADS (each with its tail). Used by every
+// free/drop site a super-frame can reach (drop node, vhost-user sink, flood
+// fallback); the ordinary datapath keeps using FreeN.
+func (p *BufferPool) FreeChainN(ids []BufferID) {
+	for _, id := range ids {
+		p.FreeChain(id)
+	}
+}
+
+// ChainCapacity returns how many buffers a frame of frameLen live bytes needs:
+// the head holds bufSize-Headroom bytes (it reserves headroom like an RX
+// buffer), each tail holds bufSize. Derived from real geometry — no magic length.
+func (p *BufferPool) ChainCapacity(frameLen int) int {
+	headCap := p.bufSize - Headroom
+	if frameLen <= headCap {
+		return 1
+	}
+	return 1 + (frameLen-headCap+p.bufSize-1)/p.bufSize
+}
+
+// AllocChainFrom builds a buffer chain holding src, head data starting at
+// Headroom, and returns the head BufferID. It is ALL-OR-NOTHING: if the pool
+// cannot satisfy the whole chain it frees any partial allocation and returns
+// ok=false (the caller drops or segments). Every buffer's Next is set explicitly
+// (last == 0), so it never depends on a recycled buffer's prior link. The head's
+// chain/GSO metadata (Total, GSOType, ...) is the caller's to fill after.
+func (p *BufferPool) AllocChainFrom(src []byte) (BufferID, bool) {
+	headCap := p.bufSize - Headroom
+	head, ok := p.Alloc()
+	if !ok {
+		return 0, false
+	}
+	// head chunk at Headroom.
+	n := len(src)
+	c := n
+	if c > headCap {
+		c = headCap
+	}
+	hm := &p.meta[head]
+	copy(p.Data(head)[Headroom:], src[:c])
+	*hm = PacketBuffer{DataOff: Headroom, Length: uint16(c)} // routing/GSO scratch cleared
+	p.chain[head] = chainRec{total: uint32(n)}               // next=0; caller fills GSO desc
+	off := c
+	prev := head
+	for off < n {
+		tail, ok := p.Alloc()
+		if !ok {
+			p.FreeChain(head) // walks the links set so far
+			return 0, false
+		}
+		c := n - off
+		if c > p.bufSize {
+			c = p.bufSize
+		}
+		copy(p.Data(tail), src[off:off+c])
+		tm := &p.meta[tail]
+		tm.DataOff, tm.Length, tm.GSOType = 0, uint16(c), 0
+		p.chain[tail].next = 0
+		p.chain[prev].next = tail + 1 // +1-biased link
+		prev = tail
+		off += c
+	}
+	return head, true
+}
+
+// AllocChainFromSegs builds a buffer chain from a SEQUENCE of source segments —
+// the validated guest-descriptor views of a super-frame — skipping the first
+// `skip` bytes (the virtio-net header) and copying exactly `total` payload bytes.
+// This is the single-copy ingress path: guest memory -> chain, no intermediate
+// scratch. ALL-OR-NOTHING like AllocChainFrom: any failure (pool pressure, or a
+// segment stream that doesn't provide `total` bytes) frees the partial chain and
+// returns ok=false, so the caller drops and nothing leaks.
+func (p *BufferPool) AllocChainFromSegs(segs [][]byte, skip, total int) (BufferID, bool) {
+	if total <= 0 {
+		return 0, false
+	}
+	head, ok := p.Alloc()
+	if !ok {
+		return 0, false
+	}
+	p.meta[head] = PacketBuffer{DataOff: Headroom}
+	p.chain[head] = chainRec{total: uint32(total)}
+	cur := head
+	curCap := p.bufSize - Headroom
+	curLen := 0
+	dst := p.Data(head)[Headroom:]
+	remaining := total
+	for _, seg := range segs {
+		if skip > 0 { // skip the virtio-net header bytes wherever they fall
+			if skip >= len(seg) {
+				skip -= len(seg)
+				continue
+			}
+			seg = seg[skip:]
+			skip = 0
+		}
+		for len(seg) > 0 && remaining > 0 {
+			if curLen == curCap { // seal this buffer, chain a fresh tail
+				p.meta[cur].Length = uint16(curLen)
+				tail, ok := p.Alloc()
+				if !ok {
+					p.FreeChain(head) // walks the links set so far
+					return 0, false
+				}
+				p.meta[tail] = PacketBuffer{}
+				p.chain[tail] = chainRec{}
+				p.chain[cur].next = tail + 1 // +1-biased link
+				cur, curCap, curLen = tail, p.bufSize, 0
+				dst = p.Data(tail)
+			}
+			room := curCap - curLen
+			if room > remaining {
+				room = remaining
+			}
+			n := copy(dst[curLen:curLen+room], seg)
+			curLen += n
+			remaining -= n
+			seg = seg[n:]
+		}
+	}
+	p.meta[cur].Length = uint16(curLen)
+	if remaining != 0 { // segments didn't provide the promised bytes: hostile/bug
+		p.FreeChain(head)
+		return 0, false
+	}
+	return head, true
+}
+
+// NextInChain returns the buffer following id in its chain (ok=false at the end).
+// Used by egress to stream a chain's buffers without materializing them.
+func (p *BufferPool) NextInChain(id BufferID) (BufferID, bool) {
+	n := p.chain[id].next
+	if n == 0 {
+		return 0, false
+	}
+	return n - 1, true
+}
+
+// ChainInto copies a chain's live bytes contiguously into dst (which must be at
+// least Total long) and returns the number copied. Used by egress to gather a
+// super-frame for a peer or to segment it.
+func (p *BufferPool) ChainInto(head BufferID, dst []byte) int {
+	off := 0
+	for id := head; ; {
+		off += copy(dst[off:], p.Bytes(id, &p.meta[id]))
+		next := p.chain[id].next
+		if next == 0 {
+			return off
+		}
+		id = next - 1
+	}
+}
+
+// ResetToFull returns every buffer to the free list. It is only safe when no
+// buffer is legitimately in flight — used by the panic-recovery reclaim, which
+// runs between batches (the aborted batch's buffers are the only ones out).
+func (p *BufferPool) ResetToFull() {
+	if p.external {
+		// The kernel owns an unknowable subset of an external pool's frames
+		// (fill ring, RX ring, TX in flight). Rebuilding the free list would
+		// hand kernel-owned frames back for reuse: silent corruption. Instead
+		// only clear chain metadata; the aborted batch's frames (at most one
+		// vector) leak until restart, which a panic already implies.
+		for i := range p.chain {
+			p.chain[i] = chainRec{}
+		}
+		p.unsteerAll()
+		return
+	}
+	p.free = p.free[:0]
+	p.unsteerAll()
+	for i := range p.meta {
+		// Clear the chain link too: a freed buffer must satisfy the
+		// "next == 0" invariant, or a later FreeChain of a recycled buffer
+		// would walk a stale link and free someone else's buffer.
+		p.chain[i] = chainRec{}
+		p.free = append(p.free, BufferID(i))
+	}
+	if p.dbg != nil {
+		// Everything is free again by definition; drop all in-flight bits.
+		for i := range p.dbg.inFlight {
+			p.dbg.inFlight[i] = 0
+		}
+	}
+}

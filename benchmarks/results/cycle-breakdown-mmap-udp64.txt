@@ -1,0 +1,15 @@
+ 51.59%  tx: veth xmit + peer-ns rx (kernel, in-context)
+ 28.78%  tx: skb alloc/free (kernel)
+ 16.23%  tx: sendmmsg other (kernel)
+  0.53%  ipv4 parse+validate incl csum verify (user)
+  0.44%  tx bookkeeping: iovec setup, per-port runs (user)
+  0.43%  interrupts/timers
+  0.42%  rx bookkeeping: alloc, iovec setup, meta (user)
+  0.34%  ?: syscall plumbing (kernel)
+  0.31%  rewrite: ttl/csum/macs (user)
+  0.30%  go runtime
+  0.21%  route lookup (user)
+  0.18%  tx: syscall plumbing (kernel)
+  0.12%  graph scheduler + frames (user)
+  0.07%  ethernet parsing (user)
+  0.04%  ?: skb alloc/free (kernel)

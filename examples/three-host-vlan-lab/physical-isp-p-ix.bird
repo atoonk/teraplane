@@ -1,0 +1,13 @@
+router id 172.31.213.2;
+protocol device { }
+protocol kernel { ipv4 { import none; export all; }; }
+protocol bgp edge {
+  local as 65010;
+  neighbor 172.31.213.1 as 64500;
+  ipv4 { import all; export all; };
+}
+protocol bgp origin {
+  local as 65010;
+  neighbor 172.31.215.1 as 64550;
+  ipv4 { import all; export all; };
+}

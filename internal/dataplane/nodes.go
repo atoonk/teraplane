@@ -1,0 +1,748 @@
+package dataplane
+
+import (
+	"encoding/binary"
+
+	"github.com/atoonk/teraplane/internal/envknob"
+)
+
+// Arc constants. Each multi-output node names its own arcs; the same
+// constants appear in the classifier (nexts[i] = EthNextIP4) and in the
+// graph wiring (Arc(EthNextIP4, "ip4-input")), so the compiler ties them
+// together and AddNode verifies the set is dense.
+//
+// ethernet-input arcs. Future protocol outputs (IPv6, MPLS, ...) are
+// added by appending a constant here, an Arc(...) in NewForwarder, and a
+// case in the classifier — no positional bookkeeping.
+const (
+	EthNextIP4 uint8 = iota
+	EthNextDrop
+	EthNextArp
+	EthNextIP6
+	EthNextL2
+	EthNextMpls // 0x8847 on an MPLS-enabled interface -> mpls-input (mpls.go)
+)
+
+// ip4-rewrite arcs: the third arc diverts packets whose adjacency has no
+// resolved next-hop MAC to the ip4-arp resolution node; the fourth takes
+// packets addressed to the router itself to the local node (ICMP echo).
+const (
+	RewriteNextTx uint8 = iota
+	RewriteNextDrop
+	RewriteNextArp
+	RewriteNextLocal
+	RewriteNextBvi           // egress interface is a BVI: bridge into its domain
+	RewriteNextEncap         // MIDCHAIN (B2): encapsulated in an outer IPv4; re-lookup in ip4-lookup
+	RewriteNextLoop          // egress interface is a loopback: re-inject on its peer (DESIGN-LOOPBACK)
+	RewriteNextEncap6        // MIDCHAIN with an outer IPv6 (GRE over IPv6): re-lookup in ip6-lookup
+	RewriteNextEncap6Stacked // MIDCHAIN v6 outer, adjacency stacked: skip the underlay lookup -> ip6-rewrite
+)
+
+// localNextBvi is the third arc on the ARP and ICMP-local responder nodes:
+// when the responding interface is a BVI, its reply is bridged into the
+// domain (bvi-output) instead of sent straight out a port. NextForward(0) ->
+// tx / NextDrop(1) are the ordinary arcs.
+const localNextBvi uint8 = 2
+
+// localNextVXLAN is the fourth arc on ip4-local: a UDP:4789 arrival for a
+// registered tunnel is a VXLAN packet, decapsulated by vxlan-input (B3).
+const localNextVXLAN uint8 = 3
+
+// localNextGRE is the fifth arc on ip4-local: a proto-47 arrival for a registered
+// tunnel is a GRE packet, decapsulated by gre-input (docs/DESIGN-GRE.md).
+const localNextGRE uint8 = 4
+
+// localNext6GRE is the third arc on ip6-local: a next-header-47 arrival for a
+// registered GRE-over-IPv6 tunnel, decapsulated by gre6-input (gre6.go).
+const localNext6GRE uint8 = 2
+
+// localNext6Bvi is ip6-local's fourth arc: an ICMPv6 echo reply addressed to a
+// BVI's own address must be bridged back into its domain (bvi-output), not sent
+// out the port-less BVI. The IPv4 twin uses localNextBvi on ip4-local.
+const localNext6Bvi uint8 = 3
+
+// Rewrite6NextEncap is ip6-rewrite's midchain arc: an IPv6 inner packet
+// encapsulated in an outer IPv4 header (GRE) re-enters ip4-lookup (outer is v4).
+const Rewrite6NextEncap uint8 = 4
+
+// Rewrite6NextEncap6 is ip6-rewrite's midchain arc for a v6 inner encapsulated in
+// an outer IPv6 (GRE over IPv6): re-enter ip6-lookup (outer is v6).
+const Rewrite6NextEncap6 uint8 = 6
+
+// Rewrite6NextEncap6Stacked: v6 inner, v6 outer, adjacency stacked — skip the
+// underlay lookup and re-enter ip6-rewrite with the pre-resolved underlay adj.
+const Rewrite6NextEncap6Stacked uint8 = 7
+
+// Rewrite6NextLoop is ip6-rewrite's loopback arc (arc 5).
+const Rewrite6NextLoop uint8 = 5
+
+// Rewrite6NextBvi is ip6-rewrite's BVI arc (arc 8): a routed IPv6 packet whose
+// egress interface is a BVI must bridge into its domain (bvi-output), not egress a
+// raw port. The IPv4 twin is RewriteNextBvi; without this, routed IPv6 into a
+// bridge domain leaked out a port (broke inter-VLAN/BVI routing for the general
+// multi-domain case).
+const Rewrite6NextBvi uint8 = 8
+
+// Arcs shared by every node in the linear IPv4 chain (ip4-input, feature
+// nodes, ip4-lookup, ip4-rewrite): these nodes genuinely have exactly two
+// outcomes — continue to the next pipeline stage, or drop. A node that
+// outgrows that shape should define its own constants like ethernet-input.
+const (
+	NextForward uint8 = iota // the node's next pipeline stage
+	NextDrop
+)
+
+// lbNextRewrite is the load balancer's third arc (a feature node with more than
+// the usual two arcs, declared via Feature.ExtraArcs). The `lb4` node uses it to
+// send a load-balanced packet straight to ip4-rewrite with m.NextHop already set
+// to the chosen backend adjacency, bypassing ip4-lookup (which would overwrite
+// NextHop with a FIB result for the VIP address). See lb.go.
+const lbNextRewrite uint8 = 2
+
+// ethInputFn: L2 parse + logical-interface classification (VLAN demux).
+// IPv4 on a known interface -> ip4-input; anything else -> drop.
+func ethInputFn(dp *Dataplane, n *Node, in *Frame) {
+	var nexts [MaxFrame]uint8
+	p := dp.Pool
+	rx := dp.RxPerIf
+	rxb := dp.RxBytesPerIf
+	hasBond := dp.hasBond
+	rxp := dp.RxPerPort
+	rxpb := dp.RxBytesPerPort
+	for i := 0; i < in.N; i++ {
+		id := in.Buffers[i]
+		m := &p.meta[id]
+		d := p.Bytes(id, m)
+		if dp.capturing { // m.InputIf is still the physical ingress port here
+			dp.captureRx(m.InputIf, d)
+		}
+		var port uint16
+		if hasBond { // capture the ingress port before classify rewrites it (bonds only)
+			port = m.InputIf
+		}
+		if dp.classifyEthFast(m, d) {
+			nexts[i] = EthNextIP4
+		} else {
+			nexts[i] = dp.classifyEthSlow(m, d)
+		}
+		if int(m.InputIf) < len(rx) { // post-classification logical if
+			ln := p.LiveLen(id, m)
+			rx[m.InputIf]++
+			rxb[m.InputIf] += ln
+			dp.RxBytes += ln // RX byte accounting (per drain)
+		}
+		if hasBond && int(port) < len(rxp) { // per-member bond RX; no cost without bonds
+			rxp[port]++
+			rxpb[port] += p.LiveLen(id, m)
+		}
+	}
+	dp.EnqueueByNext(n, in, &nexts)
+}
+
+// ip4InputFn: header validation. Valid -> ip4-lookup; invalid -> drop.
+func ip4InputFn(dp *Dataplane, n *Node, in *Frame) {
+	var nexts [MaxFrame]uint8
+	p := dp.Pool
+	for i := 0; i < in.N; i++ {
+		id := in.Buffers[i]
+		m := &p.meta[id]
+		data := p.Bytes(id, m)
+		// Linux Control Plane: punt link-local control multicast (224.0.0.0/24 -
+		// OSPF/RIP/etc.) to the interface's TAP so the routing daemon hears it. The
+		// daemon's own multicast egress is injected back raw (TxRaw).
+		if dp.ifs.entries[m.InputIf].lcp {
+			l3 := int(m.L3Off)
+			if l3+20 <= len(data) {
+				if dst := binary.BigEndian.Uint32(data[l3+16 : l3+20]); dst >= 0xe0000000 && dst <= 0xe00000ff {
+					if dp.puntToTap(m.InputIf, data) {
+						m.Error = ErrLocal
+						nexts[i] = NextDrop
+						continue
+					}
+				}
+			}
+		}
+		if validateIPv4(m, data) {
+			nexts[i] = NextForward
+		} else {
+			nexts[i] = NextDrop
+		}
+	}
+	dp.EnqueueByNext(n, in, &nexts)
+}
+
+// ip4LookupFn: FIB lookup. Hit -> ip4-rewrite (adjacency recorded in
+// metadata); miss -> drop. The lookup is written out in the loop body
+// (rather than calling the shared lookupIPv4 helper) so the FIB's root
+// level inlines: binding array -> trie root is two loads for every
+// route <= /16. Behavior must match lookupIPv4 exactly — the
+// scalar/vector equivalence test enforces it.
+func ip4LookupFn(dp *Dataplane, n *Node, in *Frame) {
+	// Adaptive: a large table (DRAM-resident trie) forwards measurably faster
+	// through the staged whole-frame walk — one predictable branch per frame
+	// selects it (fib_staged.go; docs/RESULTS-SIMD-BATCH.md for the data).
+	if dp.lookupUseStaged() {
+		ip4LookupStagedFn(dp, n, in)
+		return
+	}
+	var nexts [MaxFrame]uint8
+	p := dp.Pool
+	fibs, binding := dp.v4Fibs, dp.ifV4Fib
+	for i := 0; i < in.N; i++ {
+		id := in.Buffers[i]
+		m := &p.meta[id]
+		data := p.Bytes(id, m)
+		l3 := int(m.L3Off)
+		dst := binary.BigEndian.Uint32(data[l3+16 : l3+20])
+		adj := fibs[binding[m.InputIf]].Lookup(dst)
+		// next-table leak: re-resolve the destination in the target VRF (bounded
+		// against cycles). One extra FIB lookup per hop, no recirculation.
+		for d := 0; fwdKind(adj) == fwdNextTable && d < nextTableMaxDepth; d++ {
+			adj = fibs[fwdNextTableTarget(adj)].Lookup(dst)
+		}
+		// Intent-Based Forwarding: a member chosen by the ingress policy
+		// (forwarding.go) replaces a non-local lookup result. One predictable
+		// compare when the feature is not configured.
+		if m.NextHop >= fwdMemberSelMin {
+			adj = dp.fwdOverride(m, adj, false)
+		}
+		if fwdKind(adj) == fwdDrop { // discard (blackhole) route: intentional drop
+			m.Error = ErrDiscardRoute
+			nexts[i] = NextDrop
+			continue
+		}
+		if fwdIsObj(adj) { // rare: ECMP/other object — flat single-path skips this
+			adj = dp.resolveFwd(adj, flowHash4(data, l3))
+			if fwdKind(adj) == fwdMplsLabel { // labelled route: impose the stack
+				m.NextHop = adj
+				nexts[i] = lookupNextMpls
+				continue
+			}
+		}
+		if adj != 0 {
+			m.NextHop = adj
+			nexts[i] = NextForward
+		} else {
+			m.Error = ErrNoRoute
+			nexts[i] = NextDrop
+		}
+	}
+	dp.EnqueueByNext(n, in, &nexts)
+}
+
+// ip4RewriteFn: TTL/checksum update + MAC rewrite. Success -> tx; TTL
+// expiry -> drop.
+//
+// The common (routed, non-midchain) path is written out inline rather than
+// calling egressMTUConsumed4 + rewriteIPv4, so per packet it derives the buffer
+// ONCE, reads the TTL ONCE, uses the adjacency's precomputed egress arc (rwArc)
+// instead of a per-packet isBVI/isLoopback interface-table lookup, and reads
+// the MTU straight from the interface entry. The inlined
+// TTL/checksum/L2-rewrite MUST stay byte-for-byte equivalent to rewriteIPv4
+// (still used by the scalar path); equivalence_test.go enforces it.
+func ip4RewriteFn(dp *Dataplane, n *Node, in *Frame) {
+	var nexts [MaxFrame]uint8
+	p := dp.Pool
+	adjs := dp.Adj
+	for i := 0; i < in.N; i++ {
+		id := in.Buffers[i]
+		m := &p.meta[id]
+		adj := &adjs[m.NextHop]
+		if adj.L2Len == 0 {
+			if adj.Kind == AdjLocal { // addressed to us: ICMP echo / punt seat
+				nexts[i] = RewriteNextLocal
+			} else if b := p.Data(id); b[int(m.DataOff)+int(m.L3Off)+8] <= 1 {
+				// TTL expiry precedes resolution (RFC 1812): an expiring packet
+				// draws Time Exceeded even when the next hop is unresolved —
+				// traceroute must see this hop whether or not ARP has settled.
+				m.Error = ErrTTLExpired
+				dp.icmpTimeExceeded4(id, m)
+				nexts[i] = RewriteNextDrop
+			} else { // incomplete: resolve via ARP
+				nexts[i] = RewriteNextArp
+			}
+			continue
+		}
+		if adj.Midchain { // MIDCHAIN (B2/GRE): encapsulate, then re-lookup the outer dst
+			// Tunnel MTU: an inner packet larger than the tunnel's effective MTU
+			// (underlay - encap overhead) can't be encapsulated -> drop + ICMP Frag
+			// Needed to the INNER sender. Guarded on IfID != 0 so a bare B2 ipip
+			// adjacency (no tunnel interface) keeps its outer-only MTU behavior —
+			// except for a super-frame, which must take the gate either way: encap
+			// would otherwise rewrite the head in place and leave the chain's GSO
+			// descriptor pointing at the wrong bytes.
+			if (adj.IfID != 0 || m.GSOType != 0) && dp.egressMTUConsumed4(id, m, adj.IfID, p.Bytes(id, m)) {
+				nexts[i] = RewriteNextDrop
+				continue
+			}
+			if adj.OuterV6 { // GRE over IPv6: encap in an outer IPv6, re-lookup in ip6
+				if dp.encapMidchainOuter6(m, p.Data(id), false) {
+					if adj.stackedAdj != 0 { // stacked: skip the underlay lookup
+						m.NextHop = adj.stackedAdj
+						nexts[i] = RewriteNextEncap6Stacked
+					} else {
+						nexts[i] = RewriteNextEncap6
+					}
+				} else {
+					// The tunnel is a routing hop for the inner packet; an expired
+					// inner TTL must return Time Exceeded like any other hop (RFC 1812),
+					// not drop silently. The encap checks TTL before touching the buffer,
+					// so the inner packet is still intact to quote.
+					if m.Error == ErrTTLExpired {
+						dp.icmpTimeExceeded4(id, m)
+					}
+					nexts[i] = RewriteNextDrop
+				}
+				continue
+			}
+			if dp.encapMidchain4(m, p.Data(id)) {
+				nexts[i] = RewriteNextEncap
+			} else {
+				if m.Error == ErrTTLExpired {
+					dp.icmpTimeExceeded4(id, m)
+				}
+				nexts[i] = RewriteNextDrop
+			}
+			continue
+		}
+		// Full backing buffer (not the trimmed view): the L2 rewrite is written
+		// backwards from the IP header into headroom, and it is the only buffer
+		// slice this packet needs — the MTU check reads its total-length field
+		// from the same slice.
+		buf := p.Data(id)
+		l3 := int(m.DataOff) + int(m.L3Off)
+		ttl := buf[l3+8]
+		if ttl <= 1 { // TTL expiry takes precedence over MTU (RFC 1812): Time Exceeded
+			m.Error = ErrTTLExpired
+			dp.icmpTimeExceeded4(id, m)
+			nexts[i] = RewriteNextDrop
+			continue
+		}
+		// A GSO super-frame headed for a GSO-capable port passes intact: that
+		// egress segments (or offloads) it to gso_size, so each emitted segment
+		// fits the MTU even though the aggregate does not. Any other egress gets
+		// SOFTWARE segmentation here, regardless of size: a GSO frame's L4
+		// checksum is still the pseudo-header partial, so passing even a small
+		// one through unsegmented would emit a bad-checksum packet. The segments
+		// re-enter this node (NextHop preserved: no re-lookup) and take the full
+		// egress tail (TTL decrement, L2 rewrite, BVI/bond/loopback arcs, output
+		// features) per segment; the consumed head goes to drop under the
+		// non-loss gso-segmented counter. ICMP Frag Needed is deliberately NOT
+		// sent: the sender's MSS already fits, so PMTUD cannot stop its TSO from
+		// producing super-frames (see gso.go). A capable egress whose MTU is
+		// smaller than the head's segments (a jumbo-ingress GRO train into a
+		// 1500-byte port) is segmented here too: it would cut to gso_size, not
+		// to its MTU.
+		if m.GSOType != 0 && !dp.gsoPassFits(id, m, adj.IfID) {
+			if dp.gsoSegmentTo(id, m, dp.ifMTU(adj.IfID), dp.ip4RewriteNode) {
+				m.Error = ErrGSOSegmented
+			}
+			nexts[i] = RewriteNextDrop
+			continue
+		}
+		// egress MTU (read live: MTU changes at runtime). Too big -> drop + ICMP
+		// Frag Needed (DF set) or silent ErrFragNotImpl (DF clear), before the
+		// rewrite so the ICMP return path still sees the arrival L2 source.
+		if mtu := dp.ifMTU(adj.IfID); m.GSOType == 0 && int(binary.BigEndian.Uint16(buf[l3+2:l3+4])) > int(mtu) {
+			if buf[l3+6]&ipv4FlagDF != 0 {
+				m.Error = ErrMTUExceeded
+				dp.icmpFragNeeded4(id, m, mtu)
+			} else if !dp.vxlanTooBig(id, m, mtu) {
+				m.Error = ErrFragNotImpl
+			}
+			nexts[i] = RewriteNextDrop
+			continue
+		}
+		// TTL-- with the RFC 1624 incremental checksum update (the TTL word
+		// dropped by 0x0100, so the one's-complement sum rises by 0x0100).
+		buf[l3+8] = ttl - 1
+		c := uint32(binary.BigEndian.Uint16(buf[l3+10:l3+12])) + 0x0100
+		if c >= 0xffff {
+			c++ // end-around carry; uint16 truncation completes the fold
+		}
+		binary.BigEndian.PutUint16(buf[l3+10:l3+12], uint16(c))
+		// prepend the pre-formed egress L2 header (into headroom).
+		rw := adj.rw()
+		l2len := len(rw)
+		newOff := l3 - l2len
+		copy(buf[newOff:l3], rw)
+		dp.shiftGSOForL2(id, m, int(m.L3Off), l2len)
+		m.Length = m.Length - m.L3Off + uint16(l2len)
+		m.DataOff = uint16(newOff)
+		m.L3Off = uint16(l2len)
+		m.OutputIf = adj.Port
+		if nexts[i] = adj.rwArc; adj.rwArc == RewriteNextBvi {
+			m.OutputIf = adj.IfID // egress into a bridge domain, not a port
+		} else if dp.hasBond {
+			if bs := dp.ifs.entries[adj.IfID].bond; bs != nil {
+				if len(bs.buckets) == 0 { // all members down: the bond is down
+					m.Error = ErrNoInterface
+					nexts[i] = RewriteNextDrop
+				} else {
+					m.OutputIf = adj.IfID // egress a bond: the tx node hashes to a member port
+				}
+			}
+		}
+		if int(adj.IfID) < len(dp.TxPerIfLog) { // per-subif egress attribution
+			dp.TxPerIfLog[adj.IfID]++
+			dp.TxBytesPerIfLog[adj.IfID] += p.LiveLen(id, m)
+		}
+	}
+	dp.EnqueueByNext(n, in, &nexts)
+}
+
+// txFn: terminal node. Counts, then either hands the frame (and buffer
+// ownership) to the custom Sink or frees in place.
+func txFn(dp *Dataplane, n *Node, in *Frame) {
+	p := dp.Pool
+	bytes := uint64(0)
+	for i := 0; i < in.N; i++ {
+		id := in.Buffers[i]
+		m := &p.meta[id]
+		// bond egress: OutputIf still names the bond (set by ip4/ip6-rewrite for
+		// routed traffic, or by a reply-same-interface path). Hash the 5-tuple to
+		// one member port so TxPerIf attributes to the real member. hasBond-gated,
+		// so a topology with no bonds pays nothing.
+		if dp.hasBond && int(m.OutputIf) < len(dp.ifs.entries) {
+			if bs := dp.ifs.entries[m.OutputIf].bond; bs != nil && len(bs.buckets) != 0 {
+				data := p.Data(id)
+				l3 := int(m.DataOff) + int(m.L3Off)
+				h := uint32(0)
+				if l3 < len(data) && data[l3]>>4 == 6 {
+					h = flowHash6(data, l3)
+				} else {
+					h = flowHash4(data, l3)
+				}
+				m.OutputIf = bs.buckets[h%uint32(len(bs.buckets))]
+			}
+		}
+		ln := p.LiveLen(id, m)
+		bytes += ln
+		dp.TxPerIf[m.OutputIf]++
+		dp.TxBytesPerIf[m.OutputIf] += ln
+		if dp.capturing { // m.OutputIf is the final egress port (post bond-select)
+			dp.captureTx(m.OutputIf, p.Bytes(id, m))
+		}
+		if dp.TxHook != nil {
+			dp.TxHook(id, m, p.Bytes(id, m))
+		}
+	}
+	dp.TxPackets += uint64(in.N)
+	dp.TxBytes += bytes
+	if dp.tracing {
+		dp.traceForget(in)
+	}
+	if dp.Sink != nil {
+		dp.Sink.Write(dp, in)
+		return
+	}
+	p.FreeChainN(in.Buffers[:in.N]) // Sink-less (tests/benchmarks): chains free their tails
+}
+
+// dropFn: terminal node. Count per reason, free. Chain-aware: a dropped packet
+// may be a GSO super-frame chain (hairpin/MTU/rewrite failure of a passed-through
+// frame), so it frees the whole chain. This is the error path, not the measured
+// forwarding fast path, so the extra per-buffer link read costs nothing there.
+func dropFn(dp *Dataplane, n *Node, in *Frame) {
+	p := dp.Pool
+	for i := 0; i < in.N; i++ {
+		dp.Drops[p.meta[in.Buffers[i]].Error]++
+	}
+	if dp.tracing {
+		dp.traceForget(in)
+	}
+	p.FreeChainN(in.Buffers[:in.N])
+}
+
+// Feature is a node spliced into the IPv4 input feature arc, where features
+// (ACLs, NAT, policers) insert themselves between ip4-input and ip4-lookup
+// without the core knowing about them. A feature's Fn classifies each packet to
+// NextForward (continue along the arc) or NextDrop.
+type Feature struct {
+	Name string
+	Fn   NodeFn
+	// ExtraArcs are additional outgoing arcs beyond the standard
+	// NextForward(0)/NextDrop(1) that every feature node has. Almost all
+	// features leave this nil; the load balancer's `lb4` node uses it to add a
+	// third arc (lbNextRewrite -> ip4-rewrite). Indexes must stay dense: the two
+	// standard arcs occupy 0 and 1, so extras begin at 2.
+	ExtraArcs []ArcDef
+}
+
+// Config sizes a forwarder.
+type Config struct {
+	PoolSize int // packet buffers; default 8192
+	BufSize  int // bytes per buffer; default 2048
+	Routes   int // /16 routes to install; default 64
+	Outputs  int // output interfaces / adjacencies; default 4
+
+	// Pool, when non-nil, is used instead of allocating a new pool —
+	// e.g. an I/O backend's UMEM-backed external pool (zero-copy RX).
+	// PoolSize/BufSize are ignored in that case.
+	Pool *BufferPool
+
+	// IPv4Features are spliced, in order, between ip4-input and ip4-lookup:
+	// ip4-input -> feat[0] -> ... -> feat[n-1] -> ip4-lookup.
+	IPv4Features []Feature
+
+	// IPv4OutputFeatures are spliced, in order, on the ip4-rewrite -> tx arc
+	// (post-routing, post-rewrite): ip4-rewrite -> out[0] -> ... -> tx. This
+	// is where egress-direction features (egress ACLs) live, since the egress
+	// interface is only known after the FIB lookup. ARP/glean/local paths out
+	// of ip4-rewrite bypass these.
+	IPv4OutputFeatures []Feature
+
+	// IPv6Features / IPv6OutputFeatures are the v6 twins, spliced between
+	// ip6-input and ip6-lookup, and on the ip6-rewrite -> tx arc.
+	IPv6Features       []Feature
+	IPv6OutputFeatures []Feature
+}
+
+// Routes: 0 means the synthetic default (64); pass -1 for an empty FIB when
+// the caller installs real routes and adjacencies itself (examples/router).
+
+func (c *Config) defaults() {
+	if c.PoolSize == 0 {
+		c.PoolSize = 8192
+	}
+	if c.BufSize == 0 {
+		c.BufSize = 2048
+	}
+	if c.Routes == 0 {
+		c.Routes = 64
+	}
+	if c.Routes < 0 {
+		c.Routes = 0
+	}
+	if c.Outputs == 0 {
+		c.Outputs = 4
+	}
+	if c.Routes > maxSyntheticRoutes {
+		c.Routes = maxSyntheticRoutes
+	}
+}
+
+// routePrefixBase places the synthetic route prefixes at 1.0.0.0/16 upward.
+// They step over 127.0.0.0/8 and stop short of 223.0.0.0/8, so every one is an
+// address ip4-input forwards and 223.0.0.0/16 is left unrouted for tests that
+// want a guaranteed FIB miss.
+const (
+	routePrefixBase    = 0x0100
+	maxSyntheticRoutes = 56000
+	noRoutePrefix      = 0xdf00 // 223.0.0.0/16
+)
+
+// routePrefix16 is the /16 of synthetic route r.
+func routePrefix16(r int) uint32 {
+	p := uint32(routePrefixBase + r)
+	if p >= 0x7f00 { // 127.0.0.0/8 is never forwarded
+		p += 0x0100
+	}
+	return p
+}
+
+// RouteDst builds a destination address that hits route r (host selects the
+// low bits). Shared with traffic generators so they stay in sync with
+// NewForwarder's FIB layout.
+func RouteDst(r int, host uint16) uint32 {
+	return routePrefix16(r)<<16 | uint32(host)
+}
+
+// NoRouteDst builds a destination guaranteed to miss the FIB.
+func NoRouteDst(host uint16) uint32 { return noRoutePrefix<<16 | uint32(host) }
+
+// NewForwarder builds the complete IPv4 forwarding graph:
+//
+//	ethernet-input ─┬─ ip4-input ─┬─ ip4-lookup ─┬─ ip4-rewrite ─┬─ tx
+//	                └─ drop       └─ drop        └─ drop         └─ drop
+//
+// with Routes /16 prefixes striped round-robin over Outputs adjacencies.
+func NewForwarder(cfg Config) *Dataplane {
+	cfg.defaults()
+	pool := cfg.Pool
+	if pool == nil {
+		pool = NewBufferPool(cfg.PoolSize, cfg.BufSize)
+	}
+	dp := &Dataplane{
+		Pool:           pool,
+		TxPerIf:        make([]uint64, cfg.Outputs),
+		TxBytesPerIf:   make([]uint64, cfg.Outputs),
+		RxPerPort:      make([]uint64, cfg.Outputs),
+		RxBytesPerPort: make([]uint64, cfg.Outputs),
+	}
+	if cfg.Pool == nil && envknob.Get("POOL_DEBUG") == "1" {
+		// Ownership checks + poison-on-free (see poolDebug). Debug/test rigs
+		// only: it makes a double-free panic at the bug instead of corrupting
+		// an unrelated packet later. Never auto-enabled on a caller-supplied
+		// (external/UMEM) pool: there, frames legitimately enter the graph
+		// without Alloc, which the checker would misread as foreign ids.
+		dp.Pool.EnableDebug()
+	}
+	dp.V4FibIndex(0) // default IPv4 table
+
+	// Default logical interfaces: one untagged main interface per physical
+	// port, id == port (callers add VLAN subinterfaces via AddInterface).
+	for i := 0; i < cfg.Outputs; i++ {
+		dp.AddInterface(uint16(i), 0)
+	}
+
+	// Adjacency 0 is reserved: FIB lookup result 0 means "no route".
+	dp.Adj = make([]Adjacency, 1+cfg.Outputs)
+	for i := 0; i < cfg.Outputs; i++ {
+		dp.Adj[1+i] = NewAdjacency(
+			[6]byte{0x02, 0x0d, 0x57, 0x00, byte(i >> 8), byte(i)},
+			[6]byte{0x02, 0x05, 0xec, 0x00, byte(i >> 8), byte(i)},
+			0, uint16(i))
+	}
+	fib := dp.v4Fibs[0]
+	for r := 0; r < cfg.Routes; r++ {
+		fib.Insert(routePrefix16(r)<<16, 16, uint32(1+r%cfg.Outputs))
+	}
+
+	// The ip4 input feature arc: ip4-input feeds the first feature (if any),
+	// each feature feeds the next, the last feeds ip4-lookup.
+	arc := make([]string, 0, len(cfg.IPv4Features)+1)
+	for _, f := range cfg.IPv4Features {
+		arc = append(arc, f.Name)
+	}
+	arc = append(arc, "ip4-lookup")
+
+	dp.V6FibIndex(0) // default IPv6 table
+
+	// The ip4 output feature arc: ip4-rewrite's tx path feeds the first output
+	// feature (if any), each feeds the next, the last feeds tx.
+	outArc := make([]string, 0, len(cfg.IPv4OutputFeatures)+1)
+	for _, f := range cfg.IPv4OutputFeatures {
+		outArc = append(outArc, f.Name)
+	}
+	outArc = append(outArc, "tx")
+
+	// the v6 pre-lookup arc: ip6-input -> feat6[0] -> ... -> ip6-lookup
+	arc6 := make([]string, 0, len(cfg.IPv6Features)+1)
+	for _, f := range cfg.IPv6Features {
+		arc6 = append(arc6, f.Name)
+	}
+	arc6 = append(arc6, "ip6-lookup")
+	// the v6 output arc: ip6-rewrite -> out6[0] -> ... -> tx
+	outArc6 := make([]string, 0, len(cfg.IPv6OutputFeatures)+1)
+	for _, f := range cfg.IPv6OutputFeatures {
+		outArc6 = append(outArc6, f.Name)
+	}
+	outArc6 = append(outArc6, "tx")
+
+	dp.hasFeatures = len(cfg.IPv4Features) > 0 || len(cfg.IPv4OutputFeatures) > 0 ||
+		len(cfg.IPv6Features) > 0 || len(cfg.IPv6OutputFeatures) > 0
+	dp.l2fib = newL2Fib()
+	dp.EthernetInput = dp.AddNode("ethernet-input", ethInputFn,
+		Arc(EthNextIP4, "ip4-input"), Arc(EthNextDrop, "drop"),
+		Arc(EthNextArp, "arp-input"), Arc(EthNextIP6, "ip6-input"),
+		Arc(EthNextL2, "l2-input"), Arc(EthNextMpls, "mpls-input"))
+	dp.ip4InputNode = dp.AddNode("ip4-input", ip4InputFn,
+		Arc(NextForward, arc[0]), Arc(NextDrop, "drop"))
+	for i, f := range cfg.IPv4Features {
+		dp.AddNode(f.Name, f.Fn,
+			append([]ArcDef{Arc(NextForward, arc[i+1]), Arc(NextDrop, "drop")}, f.ExtraArcs...)...)
+	}
+	dp.ip4LookupNode = dp.AddNode("ip4-lookup", ip4LookupFn,
+		Arc(NextForward, "ip4-rewrite"), Arc(NextDrop, "drop"),
+		Arc(lookupNextMpls, "mpls-imposition")) // labelled route: push the stack
+	dp.ip4RewriteNode = dp.AddNode("ip4-rewrite", ip4RewriteFn,
+		Arc(RewriteNextTx, outArc[0]), Arc(RewriteNextDrop, "drop"),
+		Arc(RewriteNextArp, "ip4-arp"), Arc(RewriteNextLocal, "ip4-local"),
+		Arc(RewriteNextBvi, "bvi-output"),
+		Arc(RewriteNextEncap, "ip4-lookup"),          // MIDCHAIN (B2): re-lookup the outer dst
+		Arc(RewriteNextLoop, "loopback-output"),      // re-inject on the peer (DESIGN-LOOPBACK)
+		Arc(RewriteNextEncap6, "ip6-lookup"),         // MIDCHAIN: GRE-over-IPv6 outer re-lookup
+		Arc(RewriteNextEncap6Stacked, "ip6-rewrite")) // MIDCHAIN v6, stacked: skip the underlay lookup
+	for i, f := range cfg.IPv4OutputFeatures {
+		dp.AddNode(f.Name, f.Fn,
+			append([]ArcDef{Arc(NextForward, outArc[i+1]), Arc(NextDrop, "drop")}, f.ExtraArcs...)...)
+	}
+	dp.arpInputNode = dp.AddNode("arp-input", arpInputFn,
+		Arc(NextForward, "tx"), Arc(NextDrop, "drop"),
+		Arc(localNextBvi, "bvi-output"))
+	dp.AddNode("ip4-arp", ip4ArpFn)
+	dp.AddNode("ip4-local", ip4LocalFn,
+		Arc(NextForward, "tx"), Arc(NextDrop, "drop"),
+		Arc(localNextBvi, "bvi-output"),
+		Arc(localNextVXLAN, "vxlan-input"), // UDP:4789 arrivals decapsulate (B3)
+		Arc(localNextGRE, "gre-input"))     // proto-47 arrivals decapsulate (GRE)
+	dp.AddNode("ip6-local", ip6LocalFn,
+		Arc(NextForward, "tx"), Arc(NextDrop, "drop"),
+		Arc(localNext6GRE, "gre6-input"), // proto-47 (GRE over IPv6) arrivals decapsulate
+		Arc(localNext6Bvi, "bvi-output")) // ICMPv6 echo reply from a BVI bridges into its domain
+
+	// IPv6 chain, same shape as IPv4.
+	dp.ip6InputNode = dp.AddNode("ip6-input", ip6InputFn,
+		Arc(Ip6NextLookup, arc6[0]), Arc(Ip6NextDrop, "drop"),
+		Arc(Ip6NextNd, "nd-input"))
+	for i, f := range cfg.IPv6Features {
+		dp.AddNode(f.Name, f.Fn,
+			append([]ArcDef{Arc(NextForward, arc6[i+1]), Arc(NextDrop, "drop")}, f.ExtraArcs...)...)
+	}
+	dp.ip6LookupNode = dp.AddNode("ip6-lookup", ip6LookupFn,
+		Arc(NextForward, "ip6-rewrite"), Arc(NextDrop, "drop"),
+		Arc(lookupNextMpls, "mpls-imposition")) // labelled route: push the stack
+	dp.ip6RewriteNode = dp.AddNode("ip6-rewrite", ip6RewriteFn,
+		Arc(RewriteNextTx, outArc6[0]), Arc(RewriteNextDrop, "drop"),
+		Arc(RewriteNextArp, "ip6-nd"), Arc(RewriteNextLocal, "ip6-local"),
+		Arc(Rewrite6NextEncap, "ip4-lookup"),          // MIDCHAIN: v6-in-v4 GRE re-lookup
+		Arc(Rewrite6NextLoop, "loopback-output"),      // loopback egress (DESIGN-LOOPBACK)
+		Arc(Rewrite6NextEncap6, "ip6-lookup"),         // MIDCHAIN: v6-in-v6 GRE re-lookup
+		Arc(Rewrite6NextEncap6Stacked, "ip6-rewrite"), // MIDCHAIN v6 stacked: skip the underlay lookup
+		Arc(Rewrite6NextBvi, "bvi-output"))            // egress is a BVI: bridge into its domain
+	for i, f := range cfg.IPv6OutputFeatures {
+		dp.AddNode(f.Name, f.Fn,
+			append([]ArcDef{Arc(NextForward, outArc6[i+1]), Arc(NextDrop, "drop")}, f.ExtraArcs...)...)
+	}
+	dp.AddNode("nd-input", ndInputFn,
+		Arc(NextForward, "tx"), Arc(NextDrop, "drop"),
+		Arc(localNextBvi, "bvi-output"))
+	dp.AddNode("ip6-nd", ip6NdFn)
+
+	// L2 bridging chain (l2.go). The IP4/IP6/Arp arcs are the BVI diversion
+	// (bvi.go): l2-input reclassifies a frame addressed to the domain's BVI
+	// onto the L3 side.
+	dp.AddNode("l2-input", l2InputFn,
+		Arc(L2NextOutput, "l2-output"), Arc(L2NextFlood, "l2-flood"),
+		Arc(L2NextDrop, "drop"), Arc(L2NextIP4, "ip4-input"),
+		Arc(L2NextIP6, "ip6-input"), Arc(L2NextArp, "arp-input"))
+	dp.AddNode("l2-flood", l2FloodFn,
+		Arc(NextForward, "l2-output"), Arc(NextDrop, "drop"))
+	dp.l2OutputNode = dp.AddNode("l2-output", l2OutputFn,
+		Arc(NextForward, "tx"), Arc(NextDrop, "drop"),
+		Arc(L2OutNextEncap, "ip4-lookup")) // VXLAN egress: re-lookup the remote VTEP
+	dp.AddNode("vxlan-input", vxlanInputFn, Arc(NextForward, "l2-input"), Arc(NextDrop, "drop"))
+	dp.AddNode("gre-input", greInputFn,
+		Arc(greInNextIP4, "ip4-input"), Arc(greInNextDrop, "drop"), Arc(greInNextIP6, "ip6-input"))
+	dp.AddNode("gre6-input", gre6InputFn, // GRE over IPv6 decap (gre6.go)
+		Arc(greInNextIP4, "ip4-input"), Arc(greInNextDrop, "drop"), Arc(greInNextIP6, "ip6-input"))
+	dp.AddNode("loopback-output", loopbackOutputFn) // terminal: re-injects at ethernet-input
+
+	// MPLS chain (mpls.go). Always registered (the per-interface classifier
+	// gate keeps traffic out until configured), so live-enabling MPLS never
+	// needs a graph rebuild. mpls-input's self-arc is the non-BoS
+	// explicit-null pop (look up the next label of the same packet).
+	dp.mplsInputNode = dp.AddNode("mpls-input", mplsInputFn,
+		Arc(MplsNextDrop, "drop"), Arc(MplsNextRewrite, "mpls-rewrite"),
+		Arc(MplsNextIP4, "ip4-rewrite"), Arc(MplsNextIP6, "ip6-rewrite"),
+		Arc(MplsNextLookup, "mpls-input"),
+		Arc(MplsNextImpose, "mpls-imposition"))
+	dp.mplsRewriteNode = dp.AddNode("mpls-rewrite", mplsRewriteFn,
+		Arc(MplsRwNextOutput, "mpls-output"), Arc(MplsRwNextDrop, "drop"),
+		Arc(MplsRwNextIP4, "ip4-rewrite"), Arc(MplsRwNextIP6, "ip6-rewrite"),
+		Arc(MplsRwNextTx, "tx"))
+	dp.mplsImposeNode = dp.AddNode("mpls-imposition", mplsImposeFn,
+		Arc(NextForward, "mpls-output"), Arc(NextDrop, "drop"),
+		Arc(mplsImposeNextTx, "tx"))
+	dp.mplsOutputNode = dp.AddNode("mpls-output", mplsOutputFn)
+	// bvi-output (bvi.go): bridge a BVI-sourced frame into its domain.
+	dp.bviOutputNode = dp.AddNode("bvi-output", bviOutputFn,
+		Arc(L2NextOutput, "l2-output"), Arc(L2NextFlood, "l2-flood"),
+		Arc(L2NextDrop, "drop"))
+
+	dp.txNode = dp.AddNode("tx", txFn)
+	dp.dropNode = dp.AddNode("drop", dropFn)
+	dp.Build()
+	return dp
+}

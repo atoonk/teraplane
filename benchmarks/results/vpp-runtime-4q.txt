@@ -1,0 +1,12 @@
+             Name                 State         Calls          Vectors        Suspends      Packet-Clocks   Vectors/Call  
+             Name                 State         Calls          Vectors        Suspends      Packet-Clocks   Vectors/Call  
+af_xdp-input                     polling         246069372        32396192               0          2.51e2             .13
+ethernet-input                   active             894768        32396192               0          6.60e1           36.21
+ip4-input                        active             894768        32396192               0          2.10e1           36.21
+ip4-lookup                       active             894768        32396192               0          2.05e1           36.21
+ip4-rewrite                      active             894768        32396192               0          2.09e1           36.21
+xdp0-output                      active             894768        32396192               0          1.14e1           36.21
+xdp0-tx                          active             894768        32396192               0          8.12e1           36.21
+             Name                 State         Calls          Vectors        Suspends      Packet-Clocks   Vectors/Call  
+af_xdp-input                     polling         244431125        32399008               0          2.51e2             .13
+ethernet-input                   active             897258        32399008               0          6.83e1           36.11

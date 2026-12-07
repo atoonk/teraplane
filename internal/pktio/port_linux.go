@@ -1,0 +1,612 @@
+// Package pktio is the backend-neutral packet-I/O adapter: it turns a
+// github.com/atoonk/packetio Device into the dataplane's Source/Sink (and the
+// runner's pollSource), so one implementation carries every backend packetio
+// supports.
+//
+// Where internal/afxdp drives packetio's AF_XDP backend through a port type of
+// its own -- it has a zero-copy UMEM pool and NIC tuning that nothing else
+// shares -- this package is the copy-mode path the other backends want:
+// AF_PACKET today, mlx5 and DPDK when they are wired up. The rule that keeps
+// it neutral is that it branches on CAPABILITIES, never on a backend name.
+//
+// One goroutine drives a Port, which is packetio's contract as well as the
+// runner's: a worker owns its ports and nothing else touches their queues.
+package pktio
+
+import (
+	"github.com/atoonk/teraplane/internal/txretry"
+	"log/slog"
+	"sync/atomic"
+	"time"
+
+	"github.com/atoonk/packetio"
+
+	"github.com/atoonk/teraplane/internal/dataplane"
+)
+
+// Device is what a Port needs from a backend: packetio's Device, which every
+// backend implements. Kept as an interface so this package never imports a
+// specific backend -- the callers (runner) choose one and hand it over.
+type Device interface {
+	Capabilities() packetio.Capabilities
+	NumTxQueues() int
+	NumRxQueues() int
+	TxQueue(i int) packetio.TxQueue
+	RxQueue(i int) packetio.RxQueue
+	Close() error
+}
+
+// pollFDer is the optional escape hatch for a combined idle wait: a receive
+// queue that can name its file descriptor lets one worker park on every port
+// it owns at once, plus the runner's wake eventfds. packetio's neutral Poll
+// covers one queue only, which is not the shape a multi-port worker needs.
+//
+// A backend without it (mlx5, DPDK -- their Poll spins because there is no fd
+// to sleep on) falls back to the sweep-and-yield wait in Wait below.
+type pollFDer interface{ Fd() int }
+
+// Port is one interface's traffic: a packetio Device driven as one queue pair.
+// A device with several queues gets one Port per queue (NewPortOnQueue), which
+// is how the multi-queue drivers give each worker a queue of its own.
+//
+// AF_PACKET receives on one queue only: its receive multi-queue would be a
+// PACKET_FANOUT group, a different steering model from the one-socket-per-
+// interface shape every config in this tree uses, and the config layer refuses
+// queues > 1 on afpacket. It does open several TRANSMIT queues (one socket
+// each), so that in a multi-interface topology every worker has its own; the
+// Ports above the receive count are transmit-only, and Receives says which.
+type Port struct {
+	dev  Device
+	txq  packetio.TxQueue
+	rxq  packetio.RxQueue
+	reg  packetio.Region
+	fd   int // -1 when the backend cannot name one
+	caps packetio.Capabilities
+	// maxFrame is what the backend says it can actually deliver into one
+	// frame, which is NOT the frame size: a backend that reserves headroom
+	// reports the remainder. Read it rather than deriving it -- the two
+	// happen to agree for the geometry used today, and a silent truncation
+	// of large packets is what disagreeing would look like.
+	maxFrame int
+	// offRx/offTx are set when the backend carries segmentation offload, and
+	// gso follows them: a super-frame may then cross this port whole instead
+	// of being cut up in software first. See offload_linux.go.
+	offRx packetio.OffloadReceiver
+	offTx packetio.OffloadTransmitter
+	// ownsDev is false for a Port that shares a device with its siblings (the
+	// multi-queue shape): closing the device from one worker would pull the
+	// rings out from under the others, so the opener closes it instead.
+	ownsDev bool
+	// MismatchSaid is set once the runner has logged this port's
+	// copy_mismatch count, so the warning is said once a port and not once a
+	// second (Runner.RxRingMismatch).
+	MismatchSaid atomic.Bool
+	// gatherTx is set when the backend can transmit straight from caller
+	// memory: a chain then goes out as segments aimed at pool bytes, no copy.
+	// txSegs/txCnts are its per-batch scratch. See writeGather.
+	gatherTx packetio.GatherTransmitter
+	txSegs   [][]byte
+	txCnts   []int
+	// txBuild is the frame-filling callback writeIDs hands to SendFunc, bound
+	// once per port; txPool and txRem are the batch it reads. A closure
+	// written at the call site escapes (the queue is an interface), which was
+	// one heap allocation per transmit call: 360 MB/s at 15 Mpps, and packets
+	// dropped at every collection it caused. A port's transmit side has one
+	// writer at a time (its worker, or the shared queue's lock), so plain
+	// fields are enough.
+	txBuild func(k int, frame []byte) int
+	txPool  *dataplane.BufferPool
+	txRem   []dataplane.BufferID
+	// multiBuf is set when the receiving device lays a large packet across
+	// several frames; rxSegs accumulates one packet's pieces.
+	multiBuf bool
+	rxSegs   [][]byte
+	gso      bool
+	offs     []packetio.Offload
+
+	ifName string
+	queue  int
+	// Port is the logical dataplane port id; the opener assigns it, and the
+	// graph's OutputIf is matched against it.
+	Port uint16
+
+	// Counters. Named to match internal/afpacket's so the runner's plumbing
+	// and the CLI read the same things regardless of which backend is under
+	// the interface.
+	RxPackets  uint64
+	RxBytes    uint64
+	RxNoBuffer uint64
+	Sweeps     uint64
+	TxPackets  uint64
+	TxBytes    uint64
+	TxErrors   uint64
+	TxDropped  uint64
+	// TxRingFull counts frames a transmit ring refused on an attempt. The
+	// port retries the remainder of a burst (internal/txretry), so most of
+	// these went out on a later attempt; the ones that did not are also in
+	// TxDropped. Nonzero is normal under bursts: ixgbe frees descriptors 32
+	// at a time, so a ring that is full on one call has room on the next.
+	TxRingFull uint64
+	// TxBadDescriptor counts packets refused before submission because their
+	// offload descriptor would have been rejected by the backend. Nonzero
+	// means the receive side built a descriptor the transmit side cannot use,
+	// which is a bug here, not congestion.
+	TxBadDescriptor uint64
+	// TxOversize counts packets longer than a backend frame, dropped whole
+	// rather than sent short; included in TxDropped. Never congestion: a
+	// jumbo reached a port whose frames cannot hold it, which the egress MTU
+	// check should have refused first.
+	TxOversize uint64
+	// RxOversize counts packets dropped whole because they cannot be carried:
+	// larger than the backend will accept, or spanning several frames with no
+	// GSO type to mark them as a chain. Nothing is ever delivered short: a
+	// packet that does not fit is lost here and counted here, because a
+	// clipped packet forwarded is worse than one dropped.
+	RxOversize uint64
+	// RxMalformed counts packets the backend described in a way this adapter
+	// cannot build a buffer from (an empty segment run).
+	RxMalformed uint64
+	// RxSegmented/RxSegBytes count the super-frames and their bytes, apart
+	// from ordinary frames. The scatter is paid per super-frame BYTE, so the
+	// split says whether it is a cost on a few packets or on most of the
+	// traffic -- and packets and bytes disagree sharply here.
+	RxSegmented uint64
+	RxSegBytes  uint64
+	// RxHolds counts the sweeps that left this port's packets in its ring to
+	// gather a batch (rxhold_linux.go). Zero on a port that is never held.
+	RxHolds uint64
+
+	hold rxHold
+
+	extraFDs []int32
+}
+
+var (
+	_ dataplane.Source = (*Port)(nil)
+	_ dataplane.Sink   = (*Port)(nil)
+)
+
+// NewPort adapts an open Device. The Device belongs to the Port from here on:
+// Close closes it.
+func NewPort(ifName string, dev Device) *Port {
+	return newPort(ifName, dev, 0, true)
+}
+
+// NewPortOnQueue adapts ONE queue pair of a device that has several, for the
+// multi-queue shape where each worker owns a queue and never touches another
+// worker's. The device is shared, so no Port closes it: the caller closes it
+// once, after every worker that drives one of its queues has stopped.
+func NewPortOnQueue(ifName string, dev Device, q int) *Port {
+	return newPort(ifName, dev, q, false)
+}
+
+func newPort(ifName string, dev Device, q int, owns bool) *Port {
+	p := &Port{dev: dev, ifName: ifName, queue: q, caps: dev.Capabilities(), fd: -1, ownsDev: owns}
+	p.maxFrame = p.caps.MaxFrameSize
+	p.txq = dev.TxQueue(q)
+	p.rxq = dev.RxQueue(q)
+	if p.rxq != nil {
+		p.reg = p.rxq.Region()
+		if f, ok := p.rxq.(pollFDer); ok {
+			p.fd = f.Fd()
+		}
+	}
+	// After the queues exist, not before: these are type assertions ON them.
+	if p.caps.Offload && p.txq != nil {
+		rx, rxOK := p.rxq.(packetio.OffloadReceiver)
+		tx, txOK := p.txq.(packetio.OffloadTransmitter)
+		// Both directions or neither: a port that could receive a super-frame
+		// but not send one would hand the graph chains it must then segment
+		// at egress anyway, which is the cost of both paths and the benefit
+		// of neither. A port with NO receive queue is the exception -- a
+		// worker that only transmits on this interface (its receive queues
+		// belong to other workers) still has to carry a super-frame out
+		// whole, because the interface as a whole is offload-capable and the
+		// graph decides segmentation per interface, not per worker.
+		if txOK && (rxOK || p.rxq == nil) {
+			p.offRx, p.offTx, p.gso = rx, tx, true
+			p.offs = make([]packetio.Offload, 0, dataplane.MaxFrame)
+			p.multiBuf = p.caps.MultiBuffer
+			p.rxSegs = make([][]byte, 0, dataplane.MaxFrame*2)
+			// Gather transmit only where the backend SAYS it can, not merely
+			// where the method exists: a backend whose device reads the memory
+			// after the call returns has to register it first, and may carry
+			// the method while declaring the capability false.
+			if g, ok := p.txq.(packetio.GatherTransmitter); ok && p.caps.GatherTx {
+				p.gatherTx = g
+				p.txSegs = make([][]byte, 0, dataplane.MaxFrame*2)
+				p.txCnts = make([]int, 0, dataplane.MaxFrame)
+			}
+		} else if p.caps.MultiBuffer {
+			// A device that chains on receive without offload in both
+			// directions would have its chains shredded into per-frame
+			// "packets" by the plain receive path. Nothing here opens one;
+			// say so rather than corrupt traffic quietly if something does.
+			slog.Warn("pktio: backend chains packets across frames but does not "+
+				"offer offload in both directions; multi-buffer receive is off",
+				"interface", ifName, "backend", p.caps.Backend)
+		}
+	}
+	return p
+}
+
+// DisableGatherTx forces the copying transmit path even when the backend can
+// transmit from caller memory -- the A/B measurement hook, nothing else.
+func (p *Port) DisableGatherTx() { p.gatherTx = nil }
+
+// GatherTxActive reports whether transmit goes straight from caller memory.
+func (p *Port) GatherTxActive() bool { return p.gatherTx != nil }
+
+// MultiBufReceive reports whether the device lays a large packet across
+// several small frames on receive.
+func (p *Port) MultiBufReceive() bool { return p.multiBuf }
+
+// Name is the interface this port is bound to.
+func (p *Port) Name() string { return p.ifName }
+
+// Queue is the device queue index this port drives.
+func (p *Port) Queue() int { return p.queue }
+
+// Receives reports whether the port has a receive queue at all. A transmit-
+// only port (the queues an interface opened above its receive count, for
+// the workers that own no receive queue on it) answers false: nothing is
+// swept from it and it raises no descriptor.
+func (p *Port) Receives() bool { return p.rxq != nil }
+
+// Backend names the packetio backend underneath, for logs and diagnostics.
+func (p *Port) Backend() string { return p.caps.Backend }
+
+// Mix reports the receive split: ordinary packets and bytes, then segmented
+// ones. The scatter cost follows the segmented BYTES, not the packet count.
+func (p *Port) Mix() (pkts, bytes, segPkts, segBytes uint64) {
+	return p.RxPackets, p.RxBytes, p.RxSegmented, p.RxSegBytes
+}
+
+// MaxFrame is the largest frame this port can carry, as the BACKEND reports
+// it -- frame size less whatever headroom it reserves, not the frame size.
+func (p *Port) MaxFrame() int { return p.maxFrame }
+
+// Frames is how many frames the port's region maps: what its resident memory
+// follows. Zero for a port with no region.
+func (p *Port) Frames() int {
+	if p.reg == nil {
+		return 0
+	}
+	return p.reg.NumFrames()
+}
+
+// FD is the receive descriptor for a combined wait, or -1 when the backend
+// cannot name one.
+func (p *Port) FD() int { return p.fd }
+
+// Blocking reports whether packet arrival raises a descriptor a worker can
+// sleep on. False for a backend that has none (mlx5, DPDK), whose queue has
+// to be polled through Pending.
+func (p *Port) Blocking() bool { return p.caps.BlockingPoll && p.fd >= 0 }
+
+// WaitFDs appends the descriptor a parked worker polls for this port's
+// receive queue. It appends nothing when the backend has none (mlx5, DPDK):
+// the caller then has to spin on Pending instead of sleeping.
+func (p *Port) WaitFDs(dst []int32) []int32 {
+	if p.fd < 0 {
+		return dst
+	}
+	return append(dst, int32(p.fd))
+}
+
+// Pending reports whether the receive queue has work, without taking any.
+// It is what a worker spins on for a backend with no descriptor to sleep on.
+func (p *Port) Pending() bool {
+	if p.rxq == nil {
+		return false
+	}
+	n, _ := p.rxq.Poll(0)
+	return n > 0
+}
+
+// GSOEnabled reports whether this port can carry buffer chains out intact.
+//
+// The graph asks before it decides whether to segment in software, so a false
+// answer here is not a missing optimisation -- it is every super-frame cut up
+// on the CPU, which this tree measures at about three times the cost.
+func (p *Port) GSOEnabled() bool { return p.gso }
+
+// KernelDrops is what the kernel discarded before the ring, cumulative. The
+// afpacket backend reads PACKET_STATISTICS, whose kernel counter is
+// destructive on read, and accumulates it; other backends report their own.
+func (p *Port) KernelDrops() uint64 {
+	if p.rxq == nil {
+		return 0
+	}
+	st, err := p.rxq.Stats()
+	if err != nil {
+		return 0
+	}
+	return st.Dropped
+}
+
+// BackendCounter reads one of the counters only this port's backend keeps
+// (packetio's RxStats.Backend), and whether the backend keeps it at all.
+func (p *Port) BackendCounter(name string) (uint64, bool) {
+	if p.rxq == nil {
+		return 0, false
+	}
+	st, err := p.rxq.Stats()
+	if err != nil {
+		return 0, false
+	}
+	v, ok := st.Backend[name]
+	return v, ok
+}
+
+// readBatch copies up to max ready frames into pool buffers. No blocking.
+func (p *Port) readBatch(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
+	if p.gso {
+		return p.readBatchOffload(dp, f, max)
+	}
+	p.Sweeps++
+	if p.rxq == nil {
+		return 0
+	}
+	if room := dataplane.MaxFrame - f.N; max > room {
+		max = room
+	}
+	if max <= 0 {
+		return 0
+	}
+	descs := p.rxq.Receive(max)
+	if len(descs) == 0 {
+		// Top the queue up before giving up. A backend whose NIC writes
+		// straight into caller memory receives nothing until it has been
+		// given somewhere to put it, so a receiver that only fills after a
+		// successful Receive never gets a first one: empty, return, empty
+		// again, forever. AF_PACKET hides this -- the kernel owns that ring
+		// and fills it itself -- which is why it took a NIC to find it.
+		p.fillRx()
+		return 0
+	}
+	pool := dp.Pool
+	n := 0
+	for i := range descs {
+		id, ok := pool.Alloc()
+		if !ok {
+			// The frames are already out of the ring; there is nowhere to put
+			// them, so they are lost. Counted apart from truncation because
+			// the fix is a bigger pool, not a bigger MTU.
+			p.RxNoBuffer += uint64(len(descs) - i)
+			break
+		}
+		src := p.reg.Frame(descs[i])
+		// Deposit at Headroom: ip4-rewrite may prepend a longer L2 header.
+		// Frames arrive as they came off the wire -- VLAN tags are the
+		// graph's business (ethernet-input demuxes subinterfaces).
+		buf := pool.Data(id)[dataplane.Headroom:]
+		ln := len(src)
+		if ln > len(buf) {
+			// Dropped whole, never delivered short: a clipped packet is one
+			// whose IP length promises bytes that are not there, and every
+			// node past this one would forward it as if they were.
+			p.RxOversize++
+			pool.Free(id)
+			continue
+		}
+		copy(buf[:ln], src)
+		pool.Meta(id).Reset(dataplane.Headroom, uint16(ln), p.Port)
+		f.Buffers[f.N] = id
+		f.N++
+		n++
+		p.RxBytes += uint64(ln)
+	}
+	// Every descriptor goes home, including any the pool could not take:
+	// they belong to the receive pool, and holding one back leaks a frame.
+	p.rxq.Recycle(descs)
+	p.fillRx()
+	p.RxPackets += uint64(n)
+	return n
+}
+
+// fillRx hands the receive queue every free buffer it will take. Cheap and
+// idempotent: a backend that fills its own ring reports no free slots.
+//
+// Fill is called even when the queue says it has room for nothing, which looks
+// like a wasted call and is not. On DPDK the frames the driver hands back go
+// into a ring of their own, and Fill is what moves them from there into the
+// pool; skipping it when the pool reads as empty is therefore self-sustaining
+// starvation -- no frames, so no Fill, so the frames never come back. It cost
+// a rig afternoon: an mlx5 port under DPDK took its 2,048 frames at open,
+// returned them, received not one packet, and counted every offered frame as
+// imissed while every queue counter sat at zero. The other backends make
+// Fill(0) a no-op (AF_XDP additionally pokes a parked driver, which is what
+// its own fill ring wants anyway).
+func (p *Port) fillRx() {
+	if p.rxq == nil {
+		return
+	}
+	p.rxq.Fill(p.rxq.NumFreeFillSlots())
+}
+
+// Read implements dataplane.Source: sweep, and park briefly only when idle.
+func (p *Port) Read(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
+	if n := p.readBatch(dp, f, max); n > 0 {
+		return n
+	}
+	if !p.Wait(p.WaitTimeout()) {
+		return 0
+	}
+	return p.readBatch(dp, f, max)
+}
+
+// writeIDs copies a run of pool buffers into the backend's frames and sends
+// them as one batch. The buffers return to the pool either way.
+func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
+	if len(ids) == 0 {
+		return
+	}
+	if p.gso {
+		p.writeIDsOffload(dp, ids)
+		return
+	}
+	pool := dp.Pool
+	// A GSO super-frame chain cannot go out of a port that has no offload
+	// path: drop it whole rather than put half a packet on the wire. The
+	// graph software-segments at any chain-incapable egress, so this is a
+	// backstop, not the normal route.
+	w := 0
+	// A packet longer than a backend frame goes the same way: SendFunc's copy
+	// would send the head, and the wire would carry a packet whose IP length
+	// promises bytes that were cut off. The pool is sized from the biggest
+	// MTU in the config and this frame from this port's, so the two can
+	// differ; the graph's MTU check keeps this unreachable, and TxOversize
+	// says when it was not.
+	maxLen := uint16(p.maxFrame)
+	for _, id := range ids {
+		m := pool.Meta(id)
+		if m.GSOType != 0 {
+			p.TxDropped++
+			pool.FreeChain(id)
+			continue
+		}
+		if maxLen > 0 && m.Length > maxLen {
+			p.TxOversize++
+			p.TxDropped++
+			pool.Free(id)
+			continue
+		}
+		ids[w] = id
+		w++
+	}
+	ids = ids[:w]
+	if len(ids) == 0 {
+		return
+	}
+	// SendFunc is the whole transmit cycle: it completes finished frames,
+	// allocates, lets us fill in place, transmits, and returns anything the
+	// ring would not take to its own pool. A short send is retried for the
+	// remainder (internal/txretry): the ring being full on one call is not the
+	// packet's fault. What is still unsent after the last attempt is dropped
+	// and counted.
+	if p.txBuild == nil {
+		p.txBuild = p.buildFrame
+	}
+	p.txPool = pool
+	sent := 0
+	for try := 0; sent < len(ids) && try < txretry.Attempts; try++ {
+		if try > 0 && !txretry.Again(p.txq) {
+			break // nothing in flight: the ring will not free anything, so stop
+		}
+		rem := ids[sent:]
+		p.txRem = rem
+		n, err := p.txq.SendFunc(len(rem), p.txBuild)
+		if err != nil {
+			// The reachable error is a closed queue: the build callback
+			// returns copy(), which is never a bad length. Counted so a dead
+			// port is distinguishable from ordinary congestion; the packets
+			// themselves are in TxDropped below.
+			p.TxErrors++
+		}
+		if n < len(rem) {
+			p.TxRingFull += uint64(len(rem) - n)
+		}
+		sent += n
+	}
+	// Bytes are counted for what went out, not for what was built: a retried
+	// frame is copied again, and a dropped one was never on the wire.
+	for _, id := range ids[:sent] {
+		p.TxBytes += uint64(pool.Meta(id).Length)
+	}
+	p.TxPackets += uint64(sent)
+	p.TxDropped += uint64(len(ids) - sent)
+	p.txRem = nil // the ids belong to the caller's frame, not to the port
+	pool.FreeN(ids)
+}
+
+// buildFrame copies packet k of the batch in hand into a backend frame. It is
+// SendFunc's callback (see Port.txBuild).
+func (p *Port) buildFrame(k int, frame []byte) int {
+	id := p.txRem[k]
+	return copy(frame, p.txPool.Bytes(id, p.txPool.Meta(id)))
+}
+
+// Write implements dataplane.Sink for the single-port case.
+func (p *Port) Write(dp *dataplane.Dataplane, f *dataplane.Frame) {
+	p.writeIDs(dp, f.Buffers[:f.N])
+}
+
+// Close releases the device, unless the device is shared with sibling ports on
+// its other queues -- then the opener closes it once, after every worker has
+// stopped.
+func (p *Port) Close() error {
+	var first error
+	if !p.ownsDev {
+		p.dev = nil
+		return nil
+	}
+	if p.dev != nil {
+		if err := p.dev.Close(); err != nil && first == nil {
+			first = err
+		}
+		p.dev = nil
+	}
+	return first
+}
+
+// --- pollSource on a single Port -------------------------------------------
+
+// Sweep is one non-blocking read.
+func (p *Port) Sweep(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
+	return p.readBatch(dp, f, max)
+}
+
+// WaitTimeout is the idle wait cap.
+func (p *Port) WaitTimeout() time.Duration { return DefaultPollTimeout }
+
+// AddWaitFD includes a descriptor in the idle wait set. Idempotent; called on
+// the worker goroutine, never concurrently with Wait.
+func (p *Port) AddWaitFD(fd int) {
+	for _, f := range p.extraFDs {
+		if f == int32(fd) {
+			return
+		}
+	}
+	p.extraFDs = append(p.extraFDs, int32(fd))
+}
+
+// Wait parks until the port or a wake FD is readable, or the timeout passes.
+func (p *Port) Wait(d time.Duration) bool {
+	if !p.caps.BlockingPoll {
+		// No descriptor packet arrival can raise. The wake FDs are still worth
+		// parking on -- a posted command must not wait out the timeout -- but
+		// parking on them ALONE means an idle worker sleeps the whole timeout
+		// while packets pile up in the queue, which is a millisecond of
+		// latency on every idle-to-busy edge. Sweep first, briefly, then park.
+		// MultiPort.Wait does the same thing for the same reason; this is the
+		// single-port shape the multi-queue openers hand to a worker.
+		return p.spinThenPark(d)
+	}
+	return waitFDs(p.pollSet(), p.rxq, d)
+}
+
+// spinThenPark looks for work for spinBudget, then parks on the wake
+// descriptors for whatever is left.
+func (p *Port) spinThenPark(d time.Duration) bool {
+	if p.rxq != nil {
+		deadline := time.Now().Add(min(d, spinBudget))
+		for time.Now().Before(deadline) {
+			if n, _ := p.rxq.Poll(0); n > 0 {
+				return true
+			}
+		}
+	}
+	rest := d - spinBudget
+	if rest <= 0 || len(p.extraFDs) == 0 {
+		return false
+	}
+	return waitFDs(p.extraFDs, nil, rest)
+}
+
+func (p *Port) pollSet() []int32 {
+	if p.fd < 0 {
+		return p.extraFDs
+	}
+	return append([]int32{int32(p.fd)}, p.extraFDs...)
+}

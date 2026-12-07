@@ -1,0 +1,49 @@
+// teraplane node config for M2 cross-node routing where THE DATAPLANE OWNS THE WIRE:
+// teraplane attaches to the shared dataplane VLAN (eno2 / vlan.2131) as a second
+// afpacket port and runs embedded eBGP to the peer node's teraplane, so each node
+// announces its podCIDR and teraplane itself forwards cross-node pod traffic (no
+// kernel routes, no encap). This is the "your cluster joins the real network as
+// a first-class router" path (docs/DESIGN-K8S-CNI.md M2.4).
+//
+// This is node ash-1 (podCIDR 10.42.0.0/24). For a peer, mirror it: swap the
+// VLAN address (192.168.100.2), local-as/router-id, the pod-only filter prefix,
+// the neighbor address, and the announced static route to that node's podCIDR.
+//
+// Two operational notes that are NOT in this file:
+//   1. afpacket is a copy-tap that uses the interface's real MAC, so the peer
+//      node's kernel also receives every cross-node frame. Disable kernel
+//      forwarding on the VLAN so it does not double-deliver:
+//        echo 0 > /proc/sys/net/ipv4/conf/vlan.2131/forwarding
+//      (The clean long-term fix is AF_XDP with a dedicated RX queue, which keeps
+//      the frames from the kernel entirely; afpacket cannot.)
+//   2. Remove any static kernel podCIDR route over the VLAN (the M2.3 fallback):
+//        ip route del 10.42.1.0/24 via 192.168.0.2 dev vlan.2131
+//      teraplane's BGP-learned route now carries it.
+
+system { hostname k8s-node; }
+interfaces {
+    // pod + host-gateway side (kernel <-> dataplane veth)
+    tera-hostp { driver afpacket; address 10.255.0.2/30; }
+    // inter-node dataplane port on the shared L2 VLAN
+    vlan.2131 { driver afpacket; address 192.168.100.1/24; }
+}
+routing {
+    table main {
+        // this node's podCIDR, announced into BGP (next-hop 10.255.0.1 = kernel
+        // host-gateway; only hit for a non-existent local pod, which the kernel
+        // drops - real pods are more-specific /32s installed by the CNI)
+        route 10.42.0.0/24 { next-hop 10.255.0.1; }
+        // pod egress to the internet leaves via the kernel host-gateway
+        route 0.0.0.0/0 { next-hop 10.255.0.1; }
+    }
+    bgp {
+        local-as 65001;
+        router-id 192.168.100.1;
+        redistribute static;
+        // advertise ONLY this node's podCIDR (never the default route)
+        filter pod-only { permit 10.42.0.0/24; }
+        // accept any podCIDR from the peer (default import policy is deny)
+        filter accept-pods { permit 10.42.0.0/16 orlonger; }
+        neighbor 192.168.100.2 { peer-as 65002; import accept-pods; export pod-only; }
+    }
+}

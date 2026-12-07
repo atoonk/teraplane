@@ -1,0 +1,9 @@
+Discrepancy found:2 wrong, 9 ignored, 70 correct
+Discrepancy found:1 wrong, 9 ignored, 71 correct
+Discrepancy found:1 wrong, 9 ignored, 71 correct
+Discrepancy found:8 wrong, 9 ignored, 64 correct
+Discrepancy found:8 wrong, 9 ignored, 64 correct
+Discrepancy found:9 wrong, 9 ignored, 63 correct
+Discrepancy found:9 wrong, 9 ignored, 63 correct
+Discrepancy found:8 wrong, 9 ignored, 64 correct
+Discrepancy found:8 wrong, 9 ignored, 64 correct

@@ -1,0 +1,16 @@
+[Unit]
+Description=Teraplane dataplane, Kubernetes node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# -node-name must match the Kubernetes node name; -kubeconfig points at the
+# apiserver (on an agent node, a copy of the server kubeconfig with the server:
+# URL rewritten from 127.0.0.1 to the real control-plane IP).
+ExecStart=/usr/local/bin/teraplane -config /etc/teraplane/k8s.conf -socket /run/teraplane/api.sock -kubeconfig /etc/teraplane/kubeconfig.yaml -node-name %H -log-level info
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=teraplane
+
+[Install]
+WantedBy=multi-user.target

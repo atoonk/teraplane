@@ -1,0 +1,104 @@
+# AF_PACKET native vs packetio, veth rig, fixed 200 kpps offer, zero loss.
+# Forwarder CPU per forwarded packet; cyc/pkt at 4.3 GHz nominal.
+# BEFORE the fd fix: the adapter fell back to a spin wait because the
+# build lacked packetio's RxQueue.Fd(), adding ~95 ns/pkt of fixed cost.
+s64-native-p1    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.39s cyc/pkt=9437 ns/pkt=2195
+s64-pktio-p1     sent=0.198 Mpps fwd=0.198 Mpps loss=-0.00% cpu=4.60s cyc/pkt=9891 ns/pkt=2300
+s512-native-p1   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.50s cyc/pkt=9674 ns/pkt=2250
+s512-pktio-p1    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.80s cyc/pkt=10319 ns/pkt=2400
+s1500-native-p1  sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.76s cyc/pkt=10235 ns/pkt=2380
+s1500-pktio-p1   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.41s cyc/pkt=11632 ns/pkt=2705
+s64-native-p2    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.38s cyc/pkt=9416 ns/pkt=2190
+s64-pktio-p2     sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.60s cyc/pkt=9891 ns/pkt=2300
+s512-native-p2   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.50s cyc/pkt=9674 ns/pkt=2250
+s512-pktio-p2    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.72s cyc/pkt=10147 ns/pkt=2360
+s1500-native-p2  sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.77s cyc/pkt=10255 ns/pkt=2385
+s1500-pktio-p2   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.34s cyc/pkt=11480 ns/pkt=2670
+
+# AFTER the fix: delta is 0.2018 ns/byte + ~0 fixed => one memcpy at ~5.0 GB/s
+f64-native-p1    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.42s cyc/pkt=9502 ns/pkt=2210
+f64-pktio-p1     sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.44s cyc/pkt=9547 ns/pkt=2220
+f512-native-p1   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.55s cyc/pkt=9781 ns/pkt=2275
+f512-pktio-p1    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.83s cyc/pkt=10384 ns/pkt=2415
+f1500-native-p1  sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.75s cyc/pkt=10214 ns/pkt=2375
+f1500-pktio-p1   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.37s cyc/pkt=11548 ns/pkt=2686
+f64-native-p2    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.42s cyc/pkt=9502 ns/pkt=2210
+f64-pktio-p2     sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.45s cyc/pkt=9566 ns/pkt=2225
+f512-native-p2   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.53s cyc/pkt=9740 ns/pkt=2265
+f512-pktio-p2    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.83s cyc/pkt=10386 ns/pkt=2415
+f1500-native-p2  sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.78s cyc/pkt=10278 ns/pkt=2390
+f1500-pktio-p2   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.37s cyc/pkt=11545 ns/pkt=2685
+
+# --- shared-region prototype (packetio WithRegion + one arena = the pool) ---
+# in-place: no copy at the region boundary in EITHER direction.
+# native vs in-place, 200 kpps, zero loss, two passes:
+z64-native-p1    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.40s cyc/pkt=9461 ns/pkt=2200
+z64-inplace-p1   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.45s cyc/pkt=9567 ns/pkt=2225
+z512-native-p1   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.56s cyc/pkt=9802 ns/pkt=2280
+z512-inplace-p1  sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.90s cyc/pkt=10536 ns/pkt=2450
+z1500-native-p1  sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.79s cyc/pkt=10299 ns/pkt=2395
+z1500-inplace-p1 sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.26s cyc/pkt=11308 ns/pkt=2630
+z64-native-p2    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.41s cyc/pkt=9482 ns/pkt=2205
+z64-inplace-p2   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.45s cyc/pkt=9567 ns/pkt=2225
+z512-native-p2   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.56s cyc/pkt=9805 ns/pkt=2280
+z512-inplace-p2  sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.83s cyc/pkt=10383 ns/pkt=2415
+z1500-native-p2  sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.82s cyc/pkt=10364 ns/pkt=2410
+z1500-inplace-p2 sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.29s cyc/pkt=11373 ns/pkt=2645
+# smaller arena (1024 frames/port, rxTarget 256): working set is NOT the cause
+# Go-heap arena instead of mmap+hugepage: backing is NOT the cause either
+heap-p1          ns/pkt=2615
+heap-p2          ns/pkt=2634
+# profile at 1500B: the KERNEL's own copy out of our iovec differs
+#   native   _copy_from_iter 2.29%
+#   in-place _copy_from_iter 8.28%  (6.88% under skb_copy_datagram_from_iter)
+# identical byte counts on the wire (1500.0 B/pkt both arms, sink-verified)
+
+# --- root-cause rounds (see docs/RESULTS-PKTIO-AFPACKET.md) ---
+# honest matrix (TERAPLANE_AFPACKET_GSO spelled correctly):
+m64-gso-p1       sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.41s cyc/pkt=9481 ns/pkt=2205
+m64-nogso-p1     sent=0.198 Mpps fwd=0.198 Mpps loss=-0.00% cpu=4.32s cyc/pkt=9286 ns/pkt=2160
+m64-copy-p1      sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.47s cyc/pkt=9610 ns/pkt=2235
+m64-inplace-p1   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.40s cyc/pkt=9458 ns/pkt=2200
+m512-gso-p1      sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.51s cyc/pkt=9696 ns/pkt=2255
+m512-nogso-p1    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.66s cyc/pkt=10020 ns/pkt=2330
+m512-copy-p1     sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.73s cyc/pkt=10168 ns/pkt=2365
+m512-inplace-p1  sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.77s cyc/pkt=10255 ns/pkt=2385
+m1500-gso-p1     sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.82s cyc/pkt=10364 ns/pkt=2410
+m1500-nogso-p1   sent=0.199 Mpps fwd=0.199 Mpps loss=0.07% cpu=4.99s cyc/pkt=10734 ns/pkt=2496
+m1500-copy-p1    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.36s cyc/pkt=11523 ns/pkt=2680
+m1500-inplace-p1 sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.26s cyc/pkt=11310 ns/pkt=2630
+m64-gso-p2       sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.42s cyc/pkt=9504 ns/pkt=2210
+m64-nogso-p2     sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.32s cyc/pkt=9287 ns/pkt=2160
+m64-copy-p2      sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.46s cyc/pkt=9590 ns/pkt=2230
+m64-inplace-p2   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.44s cyc/pkt=9545 ns/pkt=2220
+m512-gso-p2      sent=0.198 Mpps fwd=0.198 Mpps loss=-0.00% cpu=4.56s cyc/pkt=9803 ns/pkt=2280
+m512-nogso-p2    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.65s cyc/pkt=9997 ns/pkt=2325
+m512-copy-p2     sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.87s cyc/pkt=10471 ns/pkt=2435
+m512-inplace-p2  sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.87s cyc/pkt=10470 ns/pkt=2435
+m1500-gso-p2     sent=0.198 Mpps fwd=0.198 Mpps loss=-0.00% cpu=4.76s cyc/pkt=10235 ns/pkt=2380
+m1500-nogso-p2   sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.92s cyc/pkt=10579 ns/pkt=2460
+m1500-copy-p2    sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.39s cyc/pkt=11586 ns/pkt=2694
+m1500-inplace-p2 sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.29s cyc/pkt=11371 ns/pkt=2644
+# fix ladder F1 shifts / F2 cheap passes / F3 multi-block drain:
+L64-b-p1         sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.30s cyc/pkt=9246 ns/pkt=2150
+L64-F1-p1        sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.43s cyc/pkt=9525 ns/pkt=2215
+L64-F2-p1        sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.42s cyc/pkt=9504 ns/pkt=2210
+L64-F3-p1        sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.37s cyc/pkt=9396 ns/pkt=2185
+L1500-b-p1       sent=0.198 Mpps fwd=0.198 Mpps loss=-0.00% cpu=4.97s cyc/pkt=10688 ns/pkt=2485
+L1500-F1-p1      sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.30s cyc/pkt=11394 ns/pkt=2650
+L1500-F2-p1      sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.29s cyc/pkt=11371 ns/pkt=2644
+L1500-F3-p1      sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.22s cyc/pkt=11221 ns/pkt=2609
+L64-b-p2         sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.34s cyc/pkt=9329 ns/pkt=2170
+L64-F1-p2        sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.41s cyc/pkt=9482 ns/pkt=2205
+L64-F2-p2        sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.44s cyc/pkt=9544 ns/pkt=2220
+L64-F3-p2        sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.36s cyc/pkt=9372 ns/pkt=2180
+L1500-b-p2       sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=4.94s cyc/pkt=10622 ns/pkt=2470
+L1500-F1-p2      sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.23s cyc/pkt=11245 ns/pkt=2615
+L1500-F2-p2      sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.27s cyc/pkt=11331 ns/pkt=2635
+L1500-F3-p2      sent=0.199 Mpps fwd=0.199 Mpps loss=-0.00% cpu=5.23s cyc/pkt=11245 ns/pkt=2615
+# killed hypotheses: rxTarget=64 (R), heap arena (H), touch-before-send (T), raw sendmmsg (X2):
+R-F4: 2640 2635 | H-F3: 2605 2600 | T-F5: 2625 2619 | X2-F6: 2600 2570  (native b same-day: 2500)
+# THE FIX: rxHeadroom=64 in packetio afpacket receive (F7):
+Z-1500: b 2465 2460 | F7 2495 2440
+V-64:   b 2165 2155 | F7 2195 2190
+V-512:  b 2330 2335 | F7 2370 2370

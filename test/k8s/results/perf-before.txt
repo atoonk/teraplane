@@ -1,0 +1,3 @@
+BenchmarkPolCheckUnpolicied-12     	484068956	         4.900 ns/op
+BenchmarkPolCheckEstablished-12    	56887273	        42.17 ns/op
+BenchmarkPolCheck16Rules-12        	28058584	        72.81 ns/op

@@ -1,0 +1,14 @@
+ 26.65%  idle wait (ppoll)
+ 19.48%  rx bookkeeping: alloc, iovec setup, meta (user)
+ 13.02%  go runtime
+ 10.26%  tx bookkeeping: iovec setup, per-port runs (user)
+  7.65%  ipv4 parse+validate incl csum verify (user)
+  4.38%  rewrite: ttl/csum/macs (user)
+  4.24%  rx: syscall plumbing (kernel)
+  3.84%  tx: syscall plumbing (kernel)
+  3.18%  xsk ring/umem (kernel)
+  2.85%  graph scheduler + frames (user)
+  1.76%  route lookup (user)
+  1.28%  ethernet parsing (user)
+  0.96%  ?: syscall plumbing (kernel)
+  0.43%  interrupts/timers

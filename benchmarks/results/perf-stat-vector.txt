@@ -1,0 +1,17 @@
+
+ Performance counter stats for './fwd -mode vector -packets 50000000':
+
+     7,877,585,115      cycles                                                                  (71.49%)
+    31,820,633,981      instructions                     #    4.04  insn per cycle              (71.46%)
+     8,100,642,675      L1-dcache-loads                                                         (71.45%)
+       373,656,848      L1-dcache-load-misses            #    4.61% of all L1-dcache accesses   (71.50%)
+        34,547,068      L1-icache-loads                                                         (71.53%)
+            70,832      L1-icache-load-misses            #    0.21% of all L1-icache accesses   (71.31%)
+         2,058,553      branch-misses                                                           (71.26%)
+
+       1.541945133 seconds time elapsed
+
+       1.541714000 seconds user
+       0.003007000 seconds sys
+
+

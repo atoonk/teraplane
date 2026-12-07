@@ -1,0 +1,33 @@
+From 859520ee83c280833145fd2305cb94081350cbf1 Mon Sep 17 00:00:00 2001
+From: Andree Toonk <andree@toonk.io>
+Date: Tue, 11 Aug 2026 00:37:34 +0000
+Subject: [PATCH 02/11] net/batching: honor a conn that already implements
+ batching.Conn
+
+TryUpgradeToConn only upgraded *net.UDPConn, so a custom transport that
+batches natively was silently driven one datagram at a time.
+---
+ net/batching/conn_linux.go | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/net/batching/conn_linux.go b/net/batching/conn_linux.go
+index f094f4b65..c4b79f838 100644
+--- a/net/batching/conn_linux.go
++++ b/net/batching/conn_linux.go
+@@ -626,6 +626,13 @@ func TryUpgradeToConn(pconn nettype.PacketConn, network string, batchSize int, r
+ 		// upgrades are available.
+ 		return pconn
+ 	}
++	if bc, ok := pconn.(Conn); ok {
++		// Teraplane patch: the conn is already batch-capable (Teraplane's
++		// userspace-dataplane transport implements Conn natively). Without
++		// this, only *net.UDPConn upgrades and a custom transport is forced
++		// through single-datagram reads and writes. See FORK.md.
++		return bc
++	}
+ 	uc, ok := pconn.(*net.UDPConn)
+ 	if !ok {
+ 		return pconn
+-- 
+2.43.0
+

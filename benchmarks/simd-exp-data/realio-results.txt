@@ -1,0 +1,17 @@
+rep1 hot(1dst) scalar        delivered=20.65 Mpps (rx=311751424 dur=15.096s loss=6935040 ttlbad=0)
+  rep1 hot(1dst) scalar DUT: loadms=0.0 rsskB=3096
+rep1 hot(1dst) staged        delivered=19.82 Mpps (rx=299165952 dur=15.094s loss=6611200 ttlbad=0)
+  rep1 hot(1dst) staged DUT: loadms=0.0 rsskB=3100
+rep1 12Mroutes scalar        delivered=16.16 Mpps (rx=243739904 dur=15.087s loss=4410112 ttlbad=0)
+  rep1 12Mroutes scalar DUT: loadms=2694.6 rsskB=509764
+rep1 12Mroutes staged        delivered=17.16 Mpps (rx=258992896 dur=15.090s loss=5198336 ttlbad=0)
+  rep1 12Mroutes staged DUT: loadms=2687.6 rsskB=509764
+rep2 hot(1dst) scalar        delivered=20.60 Mpps (rx=310964736 dur=15.092s loss=7043840 ttlbad=0)
+  rep2 hot(1dst) scalar DUT: loadms=0.0 rsskB=3100
+rep2 hot(1dst) staged        delivered=19.83 Mpps (rx=299320064 dur=15.093s loss=6542336 ttlbad=0)
+  rep2 hot(1dst) staged DUT: loadms=0.0 rsskB=3100
+rep2 12Mroutes scalar        delivered=16.68 Mpps (rx=251448064 dur=15.076s loss=4728832 ttlbad=0)
+  rep2 12Mroutes scalar DUT: loadms=2627.6 rsskB=509764
+rep2 12Mroutes staged        delivered=17.46 Mpps (rx=263095808 dur=15.070s loss=5251840 ttlbad=0)
+  rep2 12Mroutes staged DUT: loadms=2630.2 rsskB=509764
+DONE

@@ -1,0 +1,16 @@
+corpus: 43 files, 672 flows, 15343 packets (48 non-IP/frag skipped)
+
+== mode both       dpi-app 625 (93.0%)  dpi-master-only 0  guessed 41  unknown 6
+   pkts-to-first-verdict p50/p95/p99/max: 4/4/10/22   pkts-to-final: 4/11/17/22
+   classify cost/flow p50/p95 µs: 4.4/16.6   mean ns/fed-pkt: 1333   total fed: 3202
+
+== mode initiator  dpi-app 613 (91.2%)  dpi-master-only 0  guessed 52  unknown 7
+   pkts-to-first-verdict p50/p95/p99/max: 3/4/11/32   pkts-to-final: 4/15/15/32
+   classify cost/flow p50/p95 µs: 4.2/12.3   mean ns/fed-pkt: 799   total fed: 4138
+   vs both: identical 666 (99.1%)  master-kept 0  lost-to-unknown 1  different 5
+
+== mode owner      dpi-app 620 (92.3%)  dpi-master-only 0  guessed 45  unknown 7
+   pkts-to-first-verdict p50/p95/p99/max: 3/4/14/32   pkts-to-final: 4/15/17/32
+   classify cost/flow p50/p95 µs: 3.9/14.0   mean ns/fed-pkt: 959   total fed: 3667
+   vs both: identical 668 (99.4%)  master-kept 0  lost-to-unknown 1  different 3
+

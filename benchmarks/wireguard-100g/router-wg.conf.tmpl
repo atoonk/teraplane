@@ -1,0 +1,27 @@
+system { hostname wgb-rtr0; }
+# Arms A/B: the WireGuard gateway under test. Same port/VLAN shape as arm D
+# (router-plain) plus wg0. The peers marker below is spliced by dut-up.sh from
+# the peer blocks fleet-up.sh renders; the private key is inline because
+# config text is the one sanctioned home for keys (work/ is gitignored).
+interfaces {
+    @NIC@ {
+        driver afxdp; queues @QUEUES@; zerocopy;
+        cores [ @CORES@ ];
+        vlan @VLAN_ENC@   { address @DUT_ENC_IP@/24; }
+        vlan @VLAN_PLAIN@ { address @DUT_PLAIN_IP@/24; }
+    }
+    wg0 {
+        driver wireguard;
+        wireguard {
+            private-key @WG_DUT_PRIV@;
+            listen-port @WG_PORT@;
+            listen-address @DUT_ENC_IP@;
+@PEERS@
+        }
+        address 10.9.0.1/24;
+    }
+}
+routing { table main {
+    route @INNER_PEER_NET@ { tunnel wg0; }
+    route @INNER_SINK_NET@ { next-hop @PLAIN_BOX_IP@; }
+} }

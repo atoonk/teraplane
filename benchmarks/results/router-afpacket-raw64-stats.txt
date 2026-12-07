@@ -1,0 +1,14 @@
+port 0: cveth0  10.1.0.0/16 -> 4e:ce:23:40:bb:e2
+port 1: sveth0  10.2.0.0/16 -> 8a:ac:e4:b4:b8:90
+route: 1.0.0.0/16 -> port 1
+
+io afpacket, mode vector, frame 256, 33.581s elapsed
+backend afpacket: 6 idle polls
+rx 14684160 pkts (939786308 bytes), forwarded 14684160 pkts (939786308 bytes), 0.437 Mpps avg
+
+Node                    Calls        Vectors Vec/Call
+ethernet-input          57365       14684160    256.0
+ip4-input               57365       14684160    256.0
+ip4-lookup              57365       14684160    256.0
+ip4-rewrite             57365       14684160    256.0
+tx                      57365       14684160    256.0

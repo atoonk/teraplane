@@ -1,0 +1,177 @@
+package server
+
+import (
+	"maps"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/atoonk/teraplane/api"
+	"github.com/atoonk/teraplane/internal/bgp"
+)
+
+// gatherBGP returns the embedded speaker's state, or Enabled=false if BGP is off.
+// Shared by GET /v1/state/bgp and the Prometheus exporter.
+func (s *Server) gatherBGP() api.BGPState {
+	out := api.BGPState{}
+	if !s.engine.BGPEnabled() {
+		return out
+	}
+	out.Enabled = true
+	if cfg := s.engine.ActiveConfig().Effective.Routing.BGP; cfg != nil {
+		out.LocalAS = cfg.LocalAS
+		out.RouterID = cfg.RouterID.String()
+		sources := s.engine.BGPListens() // effective source addresses (explicit local-address + auto-derived)
+		ss := make([]string, len(sources))
+		for i, l := range sources {
+			ss[i] = l.String()
+		}
+		out.Sources = strings.Join(ss, ", ")
+	}
+	health := s.engine.BGPPolicyHealth()
+	for _, t := range slices.Sorted(maps.Keys(health)) {
+		h := health[t]
+		fh := api.BGPFilterHealth{Table: t, State: api.BGPFilterState(h.State), Error: h.Err}
+		if !h.When.IsZero() {
+			fh.Since = h.When.Format(time.RFC3339)
+		}
+		out.Filters = append(out.Filters, fh)
+	}
+	for _, n := range s.engine.BGPNeighbors() {
+		out.Neighbors = append(out.Neighbors, api.BGPNeighborInfo{
+			Address:        n.Address,
+			PeerAS:         n.PeerAS,
+			Table:          n.Table,
+			Import:         n.Import,
+			Export:         n.Export,
+			PrefixLimit:    prefixLimit(n.PrefixLimit),
+			ShutdownReason: n.ShutdownReason,
+			SessionState:   n.SessionState,
+			Received:       n.Received,
+			Accepted:       n.Accepted,
+			UptimeSecs:     n.UptimeSecs,
+			MsgRcvd:        n.MsgRcvd,
+			MsgSent:        n.MsgSent,
+			HoldTime:       n.HoldTime,
+			Keepalive:      n.Keepalive,
+			NegotiatedHold: n.NegotiatedHold,
+		})
+	}
+	return out
+}
+
+// gatherBGPSessions is gatherBGP reduced to what the once-a-second sampler
+// reads: each neighbor's address and session state. gatherBGP counts every
+// peer's accepted routes by walking the RIB, which with a full table is far
+// too slow to run every second, and runs under the engine lock.
+func (s *Server) gatherBGPSessions() api.BGPState {
+	out := api.BGPState{}
+	if !s.engine.BGPEnabled() {
+		return out
+	}
+	out.Enabled = true
+	for _, n := range s.engine.BGPSessions() {
+		out.Neighbors = append(out.Neighbors, api.BGPNeighborInfo{Address: n.Address, SessionState: n.State})
+	}
+	return out
+}
+
+// prefixLimit converts a speaker's limit state for the API.
+func prefixLimit(l *bgp.PrefixLimitState) *api.BGPPrefixLimit {
+	if l == nil {
+		return nil
+	}
+	return &api.BGPPrefixLimit{Max: l.Max, Threshold: l.Threshold,
+		WarnOnly: l.WarnOnly, Over: l.Over, Tripped: l.Tripped}
+}
+
+// GET /v1/state/bgp — the embedded BGP speaker's config and per-peer session state.
+func (s *Server) stateBGP(w http.ResponseWriter, r *http.Request) {
+	respond(w, 200, s.gatherBGP())
+}
+
+// GET /v1/state/bgp/neighbors/{ip}/routes?direction=received|advertised — a peer's
+// adj-rib-in (received from it) or adj-rib-out (advertised to it).
+func (s *Server) stateBGPNeighborRoutes(w http.ResponseWriter, r *http.Request) {
+	ip := r.PathValue("ip")
+	dir := r.URL.Query().Get("direction")
+	advertised := dir == "advertised" || dir == "out"
+	routes, err := s.engine.BGPPeerRoutes(ip, advertised)
+	if err != nil {
+		fail(w, 404, api.KindValidation, err.Error(), nil)
+		return
+	}
+	out := api.BGPPeerRoutes{Neighbor: ip, Direction: "received"}
+	if advertised {
+		out.Direction = "advertised"
+	}
+	for _, rt := range routes {
+		br := api.BGPRoute{Prefix: rt.Prefix.String(), ASPath: rt.ASPath, LocalPref: rt.LocalPref}
+		if rt.NextHop.IsValid() {
+			br.NextHop = rt.NextHop.String()
+		}
+		out.Routes = append(out.Routes, br)
+	}
+	respond(w, 200, out)
+}
+
+// GET /v1/state/bgp/neighbors/{ip}/filters — the filter chain the speaker is
+// RUNNING for this peer, read back out of the speaker, alongside the filter
+// names the configuration attaches. `show config` answers what was asked for;
+// this answers what is enforcing, and the two can disagree.
+func (s *Server) stateBGPNeighborFilters(w http.ResponseWriter, r *http.Request) {
+	ip := r.PathValue("ip")
+	installed, err := s.engine.BGPPeerFilters(ip)
+	if err != nil {
+		fail(w, 404, api.KindValidation, err.Error(), nil)
+		return
+	}
+	out := api.BGPNeighborFilters{Neighbor: ip}
+	if addr, perr := netip.ParseAddr(ip); perr == nil {
+		if cfg := s.engine.ActiveConfig().Effective.Routing.BGP; cfg != nil {
+			if n := cfg.Neighbors[addr]; n != nil {
+				out.Configured = api.BGPConfiguredFilters{Import: n.Import, Export: n.Export}
+			}
+		}
+	}
+	for _, p := range installed {
+		pol := api.BGPInstalledPolicy{Direction: p.Direction, Assigned: p.Assigned,
+			DefaultAction: p.DefaultAction}
+		for _, rl := range p.Rules {
+			pol.Rules = append(pol.Rules, api.BGPInstalledRule{
+				Statement: rl.Statement, Action: rl.Action,
+				Match: rl.Match, SetAction: rl.SetAction})
+		}
+		out.Installed = append(out.Installed, pol)
+	}
+	respond(w, 200, out)
+}
+
+// POST /v1/bgp/clear {"neighbor": "10.0.0.2", "soft": false} — lift an
+// administrative shutdown on a peer, or (soft) re-run policy on what has already
+// been exchanged with it.
+//
+// The shutdown this lifts is almost always a tripped prefix limit: the speaker
+// latches such a peer down, so it does not return on its own however long you
+// wait, and however little it is now sending.
+func (s *Server) bgpClear(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Neighbor string `json:"neighbor"`
+		Soft     bool   `json:"soft"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		fail(w, 400, api.KindValidation, err.Error(), nil)
+		return
+	}
+	if req.Neighbor == "" {
+		fail(w, 400, api.KindValidation, "neighbor is required", nil)
+		return
+	}
+	if err := s.engine.ClearBGPPeer(req.Neighbor, req.Soft); err != nil {
+		fail(w, 404, api.KindValidation, err.Error(), nil)
+		return
+	}
+	respond(w, 200, map[string]string{"status": "cleared"})
+}

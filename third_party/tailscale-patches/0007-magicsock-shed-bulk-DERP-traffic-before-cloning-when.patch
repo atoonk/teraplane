@@ -1,0 +1,151 @@
+From 23eceebc9819771e4b486676560704d42b92e4aa Mon Sep 17 00:00:00 2001
+From: Andree Toonk <andree@toonk.io>
+Date: Tue, 11 Aug 2026 00:37:34 +0000
+Subject: [PATCH 07/11] magicsock: shed bulk DERP traffic before cloning when
+ the relay channel is full
+
+The packet would be dropped by the full channel anyway, but only after
+bytes.Clone allocates for it, and at dataplane rates those doomed clones
+are a GC storm that stalls the very send loops disco needs to recover the
+direct path. Shed only WireGuard transport messages, keyed on message type,
+so handshakes and cookie replies always get through.
+TS_DEBUG_DERP_KEEP_BULK=1 restores upstream behavior.
+---
+ wgengine/magicsock/magicsock.go               | 48 +++++++++++++++
+ wgengine/magicsock/teraplane_derpshed_test.go | 58 +++++++++++++++++++
+ 2 files changed, 106 insertions(+)
+ create mode 100644 wgengine/magicsock/teraplane_derpshed_test.go
+
+diff --git a/wgengine/magicsock/magicsock.go b/wgengine/magicsock/magicsock.go
+index 38753e10e..6fa85954d 100644
+--- a/wgengine/magicsock/magicsock.go
++++ b/wgengine/magicsock/magicsock.go
+@@ -1669,6 +1669,22 @@ func (c *Conn) sendUDPStd(addr netip.AddrPort, b []byte) (sent bool, err error)
+ // An example of when they might be different: sending to an
+ // IPv6 address when the local machine doesn't have IPv6 support
+ // returns (false, nil); it's not an error, but nothing was sent.
++// derpKeepBulk (TS_DEBUG_DERP_KEEP_BULK=1) restores upstream behaviour of
++// cloning bulk packets even for a full relay channel; kill switch for the
++// shed below. TERAPLANE FORK ADDITION.
++var derpKeepBulk = sync.OnceValue(func() bool { return envknob.Bool("TS_DEBUG_DERP_KEEP_BULK") })
++
++// isWireGuardTransport reports whether b is a WireGuard TRANSPORT (data)
++// message, as opposed to a handshake initiation/response or cookie reply. b is
++// the datagram the bind hands sendAddr, which begins at the message type
++// (the encapsulating free space has already been stripped, endpoint.go). Only
++// transport messages are eligible for the DERP bulk shed; handshakes must
++// always get through so a DERP-only peer can rekey. See sendAddr and
++// TestDerpShedNeverDropsWireGuardHandshakes. TERAPLANE FORK ADDITION.
++func isWireGuardTransport(b []byte) bool {
++	return len(b) >= 4 && binary.LittleEndian.Uint32(b[:4]) == device.MessageTransportType
++}
++
+ func (c *Conn) sendAddr(addr netip.AddrPort, pubKey key.NodePublic, b []byte, isDisco bool, isGeneveEncap bool) (sent bool, err error) {
+ 	if addr.Addr() != tailcfg.DerpMagicIPAddr {
+ 		return c.sendUDP(addr, b, isDisco, isGeneveEncap)
+@@ -1681,6 +1697,38 @@ func (c *Conn) sendAddr(addr netip.AddrPort, pubKey key.NodePublic, b []byte, is
+ 		return false, nil
+ 	}
+ 
++	// TERAPLANE FORK ADDITION (FORK.md Patch 5).
++	//
++	// Bulk data bound for a relay whose write channel is already full is
++	// going to be dropped by the select below anyway -- but only after
++	// bytes.Clone has allocated for it. Under overload (a dataplane pushing
++	// hundreds of thousands of pps at a lapsed-trust peer) those clones are
++	// a >100MB/s garbage storm whose GC assists wedge the very send loops
++	// that must stay live for disco to recover the direct path: measured as
++	// a total forwarding collapse (15k pps out of 11.6M offered) with every
++	// worker parked in mallocgc under sendAddr. Shed bulk BEFORE the clone;
++	// disco keeps the clone and the drop-oldest retry semantics below, which
++	// is exactly the priority the recovery loop needs. DERP is a lossy
++	// transport; dropping bulk here is indistinguishable from dropping it
++	// two lines later, minus the allocation.
++	//
++	// The type guard is load-bearing: everything arriving via the wireguard-go
++	// bind has isDisco==false, INCLUDING WireGuard HANDSHAKE traffic (initiation,
++	// response, cookie reply). Those are exactly what a lapsed-trust peer needs
++	// to rekey and recover the direct path, and a saturated region channel is
++	// precisely when it is trying to; shedding them would push a DERP-only peer
++	// toward RejectAfterTime under sustained flood, a liveness regression an
++	// attacker could drive. So shed only TRANSPORT (data) messages, never a
++	// handshake -- keyed on the message TYPE, not size, because bulk data at
++	// this rate is often SMALL (a 20B inner packet is an ~88B datagram) and it
++	// is precisely that small-but-high-rate data whose per-packet bytes.Clone is
++	// the GC storm this shed exists to stop. Pinned by
++	// TestDerpShedNeverDropsWireGuardHandshakes.
++	if !isDisco && isWireGuardTransport(b) && len(ch) == cap(ch) && !derpKeepBulk() {
++		metricSendDERPDropped.Add(1)
++		return false, nil
++	}
++
+ 	// TODO(bradfitz): this makes garbage for now; we could use a
+ 	// buffer pool later.  Previously we passed ownership of this
+ 	// to derpWriteRequest and waited for derphttp.Client.Send to
+diff --git a/wgengine/magicsock/teraplane_derpshed_test.go b/wgengine/magicsock/teraplane_derpshed_test.go
+new file mode 100644
+index 000000000..ae518f6f0
+--- /dev/null
++++ b/wgengine/magicsock/teraplane_derpshed_test.go
+@@ -0,0 +1,58 @@
++// Copyright (c) Tailscale Inc & AUTHORS
++// SPDX-License-Identifier: BSD-3-Clause
++
++package magicsock
++
++import (
++	"encoding/binary"
++	"testing"
++
++	"github.com/tailscale/wireguard-go/device"
++)
++
++// The DERP bulk shed in sendAddr drops TRANSPORT (data) messages before
++// bytes.Clone when a region's write channel is full, to stop a GC storm from
++// wedging the send loops. Everything arriving via the wireguard-go bind has
++// isDisco==false, INCLUDING WireGuard handshake traffic, so the shed must not
++// drop it: a handshake/cookie shed under overload is exactly the recovery
++// traffic a lapsed-trust peer needs, and dropping it risks pushing a DERP-only
++// peer to RejectAfterTime. The type check is what protects it. This must key on
++// TYPE, not size: bulk data is often small (a 20B inner packet is an ~88B
++// datagram), so a size threshold would exempt exactly the small-but-high-rate
++// data the shed exists to drop -- a measured -20% regression when it did.
++func TestDerpShedNeverDropsWireGuardHandshakes(t *testing.T) {
++	msg := func(typ uint32, n int) []byte {
++		b := make([]byte, n)
++		binary.LittleEndian.PutUint32(b[:4], typ)
++		return b
++	}
++	// Handshake/cookie messages must NOT be classified as transport (never shed).
++	for _, c := range []struct {
++		name string
++		typ  uint32
++		size int
++	}{
++		{"handshake-initiation", device.MessageInitiationType, device.MessageInitiationSize},
++		{"handshake-response", device.MessageResponseType, device.MessageResponseSize},
++		{"cookie-reply", device.MessageCookieReplyType, device.MessageCookieReplySize},
++	} {
++		if isWireGuardTransport(msg(c.typ, c.size)) {
++			t.Errorf("%s (type %d) classified as transport: the shed would drop it under overload", c.name, c.typ)
++		}
++	}
++	// A small transport (data) datagram MUST be sheddable -- this is the frame
++	// the size-based guard wrongly exempted.
++	small := msg(device.MessageTransportType, device.MessageEncapsulatingTransportSize+device.MessageTransportHeaderSize+20)
++	if !isWireGuardTransport(small) {
++		t.Errorf("an %d-byte data datagram is not classified as transport: bulk would not be shed", len(small))
++	}
++	// A full-size transport datagram is also sheddable.
++	big := msg(device.MessageTransportType, device.MessageEncapsulatingTransportSize+device.MessageTransportHeaderSize+1280)
++	if !isWireGuardTransport(big) {
++		t.Errorf("a %d-byte data datagram is not classified as transport", len(big))
++	}
++	// Degenerate short buffer: not transport (fail safe, never shed).
++	if isWireGuardTransport([]byte{4, 0}) {
++		t.Error("a truncated datagram must not be classified as transport")
++	}
++}
+-- 
+2.43.0
+

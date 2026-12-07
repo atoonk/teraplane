@@ -1,0 +1,6 @@
+mode,frame,steady_mpps(median of last 5x5s)
+vector,16,6.178
+vector,64,6.146
+vector,256,6.143
+scalar,64,6.162
+scalar,256,6.138

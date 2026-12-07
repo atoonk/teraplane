@@ -1,0 +1,6 @@
+  eno2: 2 queues, zero-copy=true
+
+io afxdp multi-queue: 2 workers, 50.023s elapsed
+  q0: rx 210219008, fwd 210219008, drop 0; kicks 3283992 (64.0 pkts/kick), polls 3273286, tx-dropped 0
+  q1: rx 264417280, fwd 264417280, drop 0; kicks 4190056 (63.1 pkts/kick), polls 4120217, tx-dropped 0
+TOTAL rx 474636288 pkts (30376722432 bytes), forwarded 474636288 pkts (32275267584 bytes), drops 0, 9.488 Mpps avg

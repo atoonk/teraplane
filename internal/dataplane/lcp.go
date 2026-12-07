@@ -1,0 +1,143 @@
+package dataplane
+
+// Linux Control Plane seam. For an interface flagged `lcp`, control-plane traffic
+// (ARP/ND, and packets addressed to the router) is handed to a Punt sink instead
+// of being processed in the dataplane, so the paired Linux TAP -- and an unmodified
+// routing daemon (FRR/BIRD) on it -- owns it. Frames the daemon transmits on the
+// TAP are injected back onto the wire via TxRaw. The dataplane depends only on the
+// tiny Punt interface, so the lcp/tap/netlink machinery stays out of this package.
+//
+//	wire -> arp-input / ip4-local / ip6-local -> Punt.PuntFrame(ifID, L2 frame)   (RX)
+//	TAP  -> TxRaw(port, L2 frame) -> tx                                            (TX)
+
+// Punt receives full Ethernet frames punted from an lcp interface (the Linux
+// Control Plane writes them to that interface's TAP). Must be safe to call from
+// any worker goroutine; it copies the bytes it keeps.
+type Punt interface {
+	PuntFrame(ifID uint16, frame []byte)
+}
+
+// SetPuntSink attaches (nil detaches) the Linux Control Plane punt sink. Called on
+// the worker goroutine via the runner mailbox, so it races nothing on the hot path.
+func (dp *Dataplane) SetPuntSink(p Punt) { dp.puntSink = p }
+
+// SetInterfaceLCP flags (or clears) a logical interface as Linux-Control-Plane
+// mirrored. Called per worker via the runner mailbox.
+func (dp *Dataplane) SetInterfaceLCP(ifID uint16, lcp bool) {
+	if int(ifID) < len(dp.ifs.entries) {
+		dp.ifs.entries[ifID].lcp = lcp
+	}
+}
+
+// ifLCP reports whether a logical interface is mirrored to a Linux TAP.
+func (dp *Dataplane) ifLCP(ifID uint16) bool {
+	return int(ifID) < len(dp.ifs.entries) && dp.ifs.entries[ifID].lcp
+}
+
+// puntToTap hands a punted frame (the full L2 frame in the buffer) to the sink.
+// Returns true when the frame was punted (caller drops it). No-op / false when
+// no sink is attached.
+func (dp *Dataplane) puntToTap(ifID uint16, frame []byte) bool {
+	if dp.puntSink == nil {
+		return false
+	}
+	dp.puntSink.PuntFrame(ifID, frame)
+	return true
+}
+
+// RawFrame is one complete Ethernet frame the Linux Control Plane read from a
+// TAP, and the physical port it leaves on.
+type RawFrame struct {
+	Port uint16
+	Data []byte
+}
+
+// TxRaw transmits a complete Ethernet frame the Linux Control Plane read from a
+// TAP straight out its paired physical port, as the router originated it (the
+// daemon/kernel already set the destination MAC from its own neighbor table). It
+// bypasses the FIB and egress features -- this is the router's own control-plane
+// traffic. Runs on a worker goroutine via the runner mailbox. The single-frame
+// form of TxRawBatch, kept for the tests.
+func (dp *Dataplane) TxRaw(port uint16, frame []byte) {
+	dp.TxRawBatch([]RawFrame{{Port: port, Data: frame}})
+}
+
+// TxRawBatch is TxRaw for a batch: every frame goes into one frame vector and
+// the sink is written once. The inject pump drains what the TAP readers
+// queued while the previous batch was in flight, so one mailbox round trip
+// (and one port TX call) carries as many frames as have piled up; frame by
+// frame, the round trip alone capped control-plane egress near 12 kpps.
+func (dp *Dataplane) TxRawBatch(frames []RawFrame) {
+	f := dp.GetFrame()
+	for _, rf := range frames {
+		id, ok := dp.txRawAlloc(rf.Port, rf.Data)
+		if !ok {
+			continue
+		}
+		f.Buffers[f.N] = id
+		f.N++
+		if f.N == MaxFrame {
+			dp.txRawFlush(f)
+		}
+	}
+	dp.txRawFlush(f)
+	dp.PutFrame(f)
+}
+
+func (dp *Dataplane) txRawFlush(f *Frame) {
+	if f.N == 0 {
+		return
+	}
+	if dp.Sink == nil {
+		dp.Pool.FreeN(f.Buffers[:f.N])
+		f.N = 0
+		return
+	}
+	// Write straight to the egress port (the Sink dispatches by OutputIf and frees
+	// the buffers). Bypasses the forwarding graph -- this is the router's own
+	// control-plane traffic, already routed by Linux, so it needs no FIB/feature pass.
+	dp.Sink.Write(dp, f)
+	f.N = 0
+}
+
+// txRawAlloc copies one control-plane frame into a pool buffer addressed to
+// port and accounts it on that port. False means it was dropped and counted.
+func (dp *Dataplane) txRawAlloc(port uint16, frame []byte) (BufferID, bool) {
+	if len(frame) < 14 {
+		dp.Drops[ErrBadLength]++
+		return 0, false
+	}
+	id, ok := dp.Pool.Alloc()
+	if !ok {
+		dp.Drops[ErrNoBuffer]++ // pool exhausted; visible, not silent
+		return 0, false
+	}
+	buf := dp.Pool.Data(id)
+	off := Headroom
+	if off+len(frame) > len(buf) {
+		// The TAP's MTU follows the config, so this is a frame the kernel
+		// built past the pool's own ceiling; drop it whole and say so.
+		dp.Pool.Free(id)
+		dp.Drops[ErrBadLength]++
+		return 0, false
+	}
+	n := copy(buf[off:], frame)
+	// L3 sits past the Ethernet header (18 with an 802.1Q tag, else 14).
+	l3off := 14
+	if n >= 14 && buf[off+12] == 0x81 && buf[off+13] == 0x00 {
+		l3off = 18
+	}
+	m := dp.Pool.Meta(id)
+	m.Reset(uint16(off), uint16(n), port)
+	m.L3Off = uint16(l3off)
+	m.OutputIf = port
+	// The graph's tx node is bypassed, so account here: the router's own
+	// control-plane frames are part of what the port transmits.
+	dp.TxPackets++
+	dp.TxBytes += uint64(n)
+	if int(port) < len(dp.TxPerIf) {
+		dp.TxPerIf[port]++
+		dp.TxBytesPerIf[port] += uint64(n)
+	}
+	return id, true
+}

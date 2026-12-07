@@ -1,0 +1,92 @@
+From c76efcd735c766f53fa645a2c53184f5306f57d8 Mon Sep 17 00:00:00 2001
+From: Andree Toonk <andree@toonk.io>
+Date: Tue, 11 Aug 2026 00:37:34 +0000
+Subject: [PATCH 01/11] tsnet, wgengine: add a PacketListener option for a
+ caller-supplied UDP transport
+
+tsnet.Server.Tun already lets an embedder carry the decrypted side; this is
+the equivalent for the encrypted side, plumbed down to magicsock's existing
+listener seam. Nil means the ordinary kernel socket, exactly as before.
+---
+ tsnet/tsnet.go        | 13 +++++++++++--
+ wgengine/userspace.go | 12 ++++++++++++
+ 2 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/tsnet/tsnet.go b/tsnet/tsnet.go
+index 14a35cbf3..1f04b4059 100644
+--- a/tsnet/tsnet.go
++++ b/tsnet/tsnet.go
+@@ -308,6 +308,13 @@ type Server struct {
+ 	// This field must be set before calling Start.
+ 	Tun tun.Device
+ 
++	// PacketListener, if non-nil, supplies the UDP transport for the encrypted
++	// traffic to and from peers, instead of a kernel socket. Set it together
++	// with Tun to keep the whole datapath out of the kernel; it must be set
++	// before calling Start. nil = the ordinary kernel socket.
++	// (Teraplane patch.)
++	PacketListener nettype.PacketListener
++
+ 	initOnce            sync.Once
+ 	initErr             error
+ 	lb                  *ipnlocal.LocalBackend
+@@ -846,7 +853,7 @@ func (s *Server) start() (reterr error) {
+ 
+ 	s.dialer = &tsdial.Dialer{Logf: tsLogf} // mutated below (before used)
+ 	s.dialer.SetBus(sys.Bus.Get())
+-	eng, err := wgengine.NewUserspaceEngine(tsLogf, wgengine.Config{
++	engineConf := wgengine.Config{
+ 		Tun:           s.Tun,
+ 		EventBus:      sys.Bus.Get(),
+ 		ListenPort:    s.Port,
+@@ -857,7 +864,9 @@ func (s *Server) start() (reterr error) {
+ 		HealthTracker: sys.HealthTracker.Get(),
+ 		ExtraRootCAs:  sys.ExtraRootCAs,
+ 		Metrics:       sys.UserMetricsRegistry(),
+-	})
++	}
++	engineConf.PacketListener = s.PacketListener // Teraplane patch: outer transport
++	eng, err := wgengine.NewUserspaceEngine(tsLogf, engineConf)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/wgengine/userspace.go b/wgengine/userspace.go
+index c9bae72ee..8dc6a991f 100644
+--- a/wgengine/userspace.go
++++ b/wgengine/userspace.go
+@@ -46,6 +46,7 @@
+ 	"tailscale.com/types/ipproto"
+ 	"tailscale.com/types/key"
+ 	"tailscale.com/types/logger"
++	"tailscale.com/types/nettype"
+ 	"tailscale.com/types/views"
+ 	"tailscale.com/util/checkchange"
+ 	"tailscale.com/util/clientmetric"
+@@ -248,6 +249,13 @@ type Config struct {
+ 	// become required non-nil.
+ 	EventBus *eventbus.Bus
+ 
++	// PacketListener optionally supplies the UDP transport magicsock uses for
++	// the encrypted traffic to and from peers; it must be set before the
++	// engine is created. nil = the ordinary kernel socket. A userspace
++	// dataplane sets this so the ciphertext never enters the kernel network
++	// stack. (Teraplane patch.)
++	PacketListener nettype.PacketListener
++
+ 	// ForceDiscoKey, if non-zero, forces the use of a specific disco
+ 	// private key. This should only be used for special cases and
+ 	// experiments, not for production. The recommended normal path is to
+@@ -437,6 +445,10 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error)
+ 		ForceDiscoKey:  conf.ForceDiscoKey,
+ 		OnDERPRecv:     conf.OnDERPRecv,
+ 	}
++	// Teraplane patch: carry the outer transport on the caller's listener when
++	// one is supplied. Riding the upstream TEST hook is deliberate fork
++	// minimalism; an upstream PR would propose a supported field instead.
++	magicsockOpts.TestOnlyPacketListener = conf.PacketListener
+ 	var err error
+ 	e.magicConn, err = magicsock.NewConn(magicsockOpts)
+ 	if err != nil {
+-- 
+2.43.0
+

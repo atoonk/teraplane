@@ -1,0 +1,49 @@
+# Teraplane router configuration: a small complete example.
+# Statements end with ';', keyword+key opens a keyed block, '#' starts a
+# comment, a bare statement is a boolean true.
+# Reference: https://teraplane.mintlify.app/configuration/overview
+
+interfaces {
+    eno2 {
+        driver afxdp;            # afpacket | afpacketmmap | afxdp
+        queues 4;                # afxdp only; one worker per queue
+        zerocopy;                # require native XDP zero-copy
+        cores [ 1 2 3 4 ];       # pin workers, one core per queue
+
+        vlan 2131 {
+            address 10.2.0.1/24;
+            address 2001:db8:2::1/64;
+        }
+    }
+}
+
+routing {
+    table main {
+        route 0.0.0.0/0       { next-hop 10.2.0.254; }
+        # comments on interface/vlan/route blocks survive commits
+        route 10.9.0.0/16     { next-hop 10.2.0.7; }
+        route 2000::/3        { next-hop 2001:db8:2::254; }
+        # ECMP: multiple next-hops load-balance per flow (5-tuple hash, pinned)
+        route 10.20.0.0/16 {
+            next-hop 10.2.0.7;
+            next-hop 10.2.0.8;
+        }
+        # weighted (unequal-cost) ECMP: share = weight / sum(weights) -> 75/25
+        route 10.30.0.0/16 {
+            next-hop 10.2.0.7 weight 3;
+            next-hop 10.2.0.8 weight 1;
+        }
+        # inactive: keeps a block in the config but out of the dataplane
+        inactive: route 10.66.0.0/16 { next-hop 10.2.0.66; }
+    }
+
+    # static ARP/ND entries (family by address form)
+    neighbor 10.2.0.254        02:00:00:aa:00:01;
+    neighbor 2001:db8:2::254   02:00:00:aa:00:01;
+}
+
+# L2: interfaces join a bridge domain with `bridge-domain <name>;`
+# (mutually exclusive with addresses; MACs are learned)
+bridge-domains {
+    lan { }
+}

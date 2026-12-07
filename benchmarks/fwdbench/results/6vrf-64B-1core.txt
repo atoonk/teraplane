@@ -1,0 +1,11 @@
+Forwarding-capacity benchmark — 6 VRFs, IPv4, 64B, 1024 flows, 1 forwarding core.
+AMD EPYC 4244P. gen core4 / sink core5 / DUT core2 (VPP main core3). Same memif
+harness (cmd/fwdbench) drives both. ttlbad==0 proves exactly 6 real hops per pkt.
+
+WIRE   e2e= 48.22 Mpps  work= 289 Mpph/s   (harness ceiling; 0 hops -> ttlbad=all expected)
+TERAPLANE   e2e=  4.66 Mpps  work=  28.0 Mpph/s  cyc/hop=180.5  loss=0 dup=0 reorder=0 corrupt=0 ttlbad=0
+VPP    e2e=  8.35 Mpps  work=  50.1 Mpph/s  cyc/hop=100.8  loss=0 dup=0 reorder=0 corrupt=0 ttlbad=0
+
+Ceiling 48 Mpps is ~6-10x above both DUTs -> neither is harness-bound.
+VPP ~1.8x teraplane (throughput and cycles/hop). VPP show runtime: full 256-vectors
+across the loop hops (teraplane batches recirculation to match).

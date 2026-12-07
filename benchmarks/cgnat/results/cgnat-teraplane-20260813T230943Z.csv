@@ -1,0 +1,2 @@
+ts,commit,mode,sessions,pktsize,offered_mpps,fwd_mpps,fwd_gbps,rx_mpps,nic_missed_mpps,sess_active,sess_created,ports_used,out_of_ports,cpu_pct,rss_mb
+20260813T230943Z,b44ebbc,plain,12288,64,95.92,96.25,67.76,96.26,0.01,0,0,0,0,42.5,861

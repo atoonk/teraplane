@@ -1,0 +1,16 @@
+port 0: cveth0  10.1.0.0/16 -> 32:fa:dd:d2:2f:ea
+port 1: sveth0  10.2.0.0/16 -> 12:bf:71:5e:10:72
+route: 1.0.0.0/16 -> port 1
+
+io afpacketmmap, mode vector, frame 256, 33.583s elapsed
+backend afpacketmmap: 8 idle polls
+  port 0 (cveth0): rx 16199679 pkts / 37676 blocks (430.0 pkts/block, 0 truncated); tx 1 pkts / 1 kicks (1.0 pkts/kick, ring-full 0, wrong-fmt 0); socket: 39624705 seen, 23414030 ring drops, 37071 freezes
+  port 1 (sveth0): rx 1 pkts / 1 blocks (1.0 pkts/block, 0 truncated); tx 16199679 pkts / 63283 kicks (256.0 pkts/kick, ring-full 0, wrong-fmt 0); socket: 1 seen, 0 ring drops, 0 freezes
+rx 16199680 pkts (1036779588 bytes), forwarded 16199680 pkts (1036779588 bytes), 0.482 Mpps avg
+
+Node                    Calls        Vectors Vec/Call
+ethernet-input          63284       16199680    256.0
+ip4-input               63284       16199680    256.0
+ip4-lookup              63284       16199680    256.0
+ip4-rewrite             63284       16199680    256.0
+tx                      63284       16199680    256.0

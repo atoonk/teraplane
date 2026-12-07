@@ -1,0 +1,15 @@
+port 0: eno2  10.2.0.0/16 -> 3c:ec:ef:b4:c2:dc
+route: 10.3.0.0/16 -> port 0 (adj 2)
+route: 1.0.0.0/16 -> port 0 (adj 3)
+  eno2: zero-copy=true
+
+io afxdp, mode vector, frame 256, 1m0.001s elapsed
+  port 0 (eno2): rx 211320832 pkts (0 truncated); tx 211320832 pkts / 3298927 kicks (64.1 pkts/kick, 0 tx-dropped); 3249751 polls
+rx 211320832 pkts (13524533248 bytes), forwarded 211320832 pkts (14369816576 bytes), 3.522 Mpps avg
+
+Node                    Calls        Vectors Vec/Call
+ethernet-input        3298927      211320832     64.1
+ip4-input             3298927      211320832     64.1
+ip4-lookup            3298927      211320832     64.1
+ip4-rewrite           3298927      211320832     64.1
+tx                    3298927      211320832     64.1

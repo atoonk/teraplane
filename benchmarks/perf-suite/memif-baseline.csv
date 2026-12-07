@@ -1,0 +1,9 @@
+ts,commit,system,feature,queues,pktsize,rep,offered_mpps,router_missed_mpps,forwarded_mpps,delivered_mpps,sink_missed_mpps,loss_pct,busy_cores,mpps_per_busy_core,hot_cores
+20260714T134928Z,367b57b,memif,baseline,1,64,1,14.50,0,14.50,14.50,0,0,1,14.50,0
+20260714T134928Z,367b57b,memif,baseline,1,64,2,13.93,0,13.93,13.93,0,0,1,13.93,0
+20260714T134928Z,367b57b,memif,baseline,1,64,3,14.17,0,14.17,14.17,0,0,1,14.17,0
+20260714T134928Z,367b57b,memif,baseline,1,64,4,13.81,0,13.81,13.81,0,0,1,13.81,0
+20260714T134928Z,367b57b,memif,baseline,1,64,5,14.36,0,14.36,14.36,0,0,1,14.36,0
+20260714T134928Z,367b57b,memif,baseline,1,64,6,14.15,0,14.15,14.15,0,0,1,14.15,0
+20260714T134928Z,367b57b,memif,baseline,1,64,7,13.47,0,13.47,13.47,0,0,1,13.47,0
+20260714T134928Z,367b57b,memif,baseline,1,64,8,14.13,0,14.13,14.13,0,0,1,14.13,0

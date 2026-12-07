@@ -1,0 +1,65 @@
+diff --git a/internal/dataplane/worker.go b/internal/dataplane/worker.go
+index a34650f..ada9099 100644
+--- a/internal/dataplane/worker.go
++++ b/internal/dataplane/worker.go
+@@ -3,6 +3,7 @@ package dataplane
+ import (
+ 	"context"
+ 	"errors"
++	"runtime"
+ 	"time"
+ 
+ 	afxdp "github.com/atoonk/go-afxdp"
+@@ -29,6 +30,15 @@ var errNothingBuilt = errors.New("generator produced no packets")
+ // shorter gaps are accumulated and paid off together.
+ const pacingFloor = 250 * time.Microsecond
+ 
++// txStallAfter is how long a queue may make no transmit progress before a
++// full TX ring is treated as a sustained stall rather than normal backpressure.
++const txStallAfter = time.Millisecond
++
++// txStallBackoff bounds CPU use while a queue is genuinely stalled (for
++// example, while its link is down). Short-lived ring pressure uses Gosched so
++// the hot path does not pay Linux timer overshoot.
++const txStallBackoff = 250 * time.Microsecond
++
+ // txLoop is one queue's transmit loop. It owns this socket's transmit side
+ // exclusively, which is what makes the lock-free go-afxdp contract hold.
+ //
+@@ -44,6 +54,7 @@ func (r *Runner) txLoop(ctx context.Context, queue int, xsk *afxdp.Socket, gen g
+ 	pacer, paced := gen.(generator.Pacer)
+ 	finite, isFinite := gen.(generator.Finite)
+ 	avgWire := gen.AvgWireBytes()
++	var txStallSince time.Time
+ 
+ 	// Per-batch accumulators, declared once so the closures below capture
+ 	// stack slots rather than allocating each time round.
+@@ -144,12 +155,25 @@ func (r *Runner) txLoop(ctx context.Context, queue int, xsk *afxdp.Socket, gen g
+ 		r.limiter.Settle(grant, sent, bytes+uint64(sent)*wireOverhead)
+ 
+ 		if sent == 0 {
+-			// The ring was momentarily full. SendFunc already kicked the
+-			// kernel; yield briefly rather than spinning on it.
+-			if !sleeper.sleep(ctx, 50*time.Microsecond) {
++			// A full ring is normally transient. Yielding avoids a tight retry
++			// loop without paying coarse timer latency on the hot path. If the
++			// queue has made no progress for long enough, treat it as a sustained
++			// stall and use a cancellable timer backoff.
++			if txStallSince.IsZero() {
++				txStallSince = time.Now()
++				runtime.Gosched()
++				continue
++			}
++			if time.Since(txStallSince) < txStallAfter {
++				runtime.Gosched()
++				continue
++			}
++			if !sleeper.sleep(ctx, txStallBackoff) {
+ 				return
+ 			}
++			continue
+ 		}
++		txStallSince = time.Time{}
+ 	}
+ }
+ 

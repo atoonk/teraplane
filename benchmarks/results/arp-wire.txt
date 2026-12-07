@@ -1,0 +1,25 @@
+port 0: eno2 vlan 2131 addrs [10.1.0.1 10.2.0.1 10.3.0.1] (if 1)
+route: 10.2.0.0/16 via 10.2.0.2 (if 1)
+route: 10.3.0.0/16 via 10.3.0.2 (if 1)
+route: 1.0.0.0/16 via 10.2.0.2 (if 1)
+  eno2: zero-copy=true
+
+io afxdp, mode vector, frame 256, 35.045s elapsed
+  port 0 (eno2): rx 11 pkts (0 truncated); tx 12 pkts / 12 kicks (1.0 pkts/kick, 0 tx-dropped); 710 polls
+rx 11 pkts (1046 bytes), forwarded 12 pkts (944 bytes), 0.000 Mpps avg
+drop arp-pending    2
+drop arp-consumed   2
+arp: 2 req sent, 0 replies sent, learned 2 replies / 0 reqs, 0 gratuitous, 0 not-for-us, 0 malformed
+neighbors:
+  if1 10.2.0.2        3c:ec:ef:b4:c2:dc reachable
+  if1 10.3.0.2        3c:ec:ef:b4:c5:5e reachable
+
+Node                    Calls        Vectors Vec/Call
+ethernet-input             11             11      1.0
+ip4-input                   9              9      1.0
+ip4-lookup                  9              9      1.0
+ip4-rewrite                 9              9      1.0
+arp-input                   2              2      1.0
+ip4-arp                     2              2      1.0
+tx                         12             12      1.0
+drop                        2              2      1.0

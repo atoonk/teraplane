@@ -1,0 +1,8 @@
+mode,frame,fwd_mpps
+vector,256,4.170
+vector,128,4.402
+vector,64,4.440
+vector,16,4.616
+vector,4,2.925
+scalar,256,4.454
+scalar,64,4.458

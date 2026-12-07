@@ -1,0 +1,145 @@
+package runner
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/atoonk/teraplane/internal/config"
+)
+
+// The device string handed to dpdk.Open is derived from the interface, and
+// two derivations matter: a bare name is the device (a kernel netdev the
+// backend resolves), and a net_af_packet vdev gets qpairs=<queues> appended
+// unless the operator wrote one, because without it the PMD opens one pair
+// whatever `queues` says.
+func TestDpdkDeviceString(t *testing.T) {
+	cases := []struct {
+		name         string
+		ifc          *config.Interface
+		rx, tx       int
+		wantDev, arg string
+	}{
+		{"eno2", &config.Interface{Driver: "dpdk"}, 4, 4, "eno2", ""},
+		{"dp0", &config.Interface{Driver: "dpdk", DPDK: &config.DPDKConfig{Device: "0000:c1:00.1", DevArgs: "rx_vec_en=0"}}, 4, 4, "0000:c1:00.1", "rx_vec_en=0"},
+		{"dv0", &config.Interface{Driver: "dpdk", DPDK: &config.DPDKConfig{Device: "net_af_packet0,iface=veth1"}}, 2, 2, "net_af_packet0,iface=veth1,qpairs=2", ""},
+		// Beside a wider interface: one receive queue, a transmit queue per
+		// worker. A pair is one of each, so the wider count decides.
+		{"dv1", &config.Interface{Driver: "dpdk", DPDK: &config.DPDKConfig{Device: "net_af_packet0,iface=veth1"}}, 1, 4, "net_af_packet0,iface=veth1,qpairs=4", ""},
+		{"dv2", &config.Interface{Driver: "dpdk", DPDK: &config.DPDKConfig{Device: "net_af_packet0,iface=veth1,qpairs=8"}}, 4, 4, "net_af_packet0,iface=veth1,qpairs=8", ""},
+		{"dv3", &config.Interface{Driver: "dpdk", DPDK: &config.DPDKConfig{Device: "net_af_packet0,iface=veth1", DevArgs: "qpairs=8"}}, 4, 4, "net_af_packet0,iface=veth1", "qpairs=8"},
+		{"dt0", &config.Interface{Driver: "dpdk", DPDK: &config.DPDKConfig{Device: "net_tap0,iface=tap9"}}, 4, 4, "net_tap0,iface=tap9", ""},
+	}
+	for _, c := range cases {
+		dev, arg := dpdkDeviceString(c.name, c.ifc, c.rx, c.tx)
+		if dev != c.wantDev || arg != c.arg {
+			t.Errorf("%s: got (%q, %q), want (%q, %q)", c.name, dev, arg, c.wantDev, c.arg)
+		}
+	}
+}
+
+// DPDK's environment is fixed by the first Open, and a process whose first
+// device is a virtual one can never open a PCI device afterwards. The open
+// order therefore puts dpdk PCI devices first and leaves everything else in
+// its place; port numbering (the index) is untouched.
+func TestDpdkOpenOrder(t *testing.T) {
+	cfg := &config.Config{Interfaces: map[string]*config.Interface{
+		"a0":   {Driver: "afpacket"},
+		"dv0":  {Driver: "dpdk", DPDK: &config.DPDKConfig{Device: "net_af_packet0,iface=veth1"}},
+		"eno2": {Driver: "dpdk"},
+		"dp0":  {Driver: "dpdk", DPDK: &config.DPDKConfig{Device: "0000:c1:00.1"}},
+		"m0":   {Driver: "memif"},
+	}}
+	names := []string{"a0", "dv0", "eno2", "dp0", "m0"}
+	got := dpdkOpenOrder(cfg, names)
+	want := []int{2, 3, 0, 1, 4}
+	if len(got) != len(want) {
+		t.Fatalf("order %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("order %v, want %v", got, want)
+		}
+	}
+	// No dpdk at all: identity, so the mixed-driver topology is unchanged
+	// by this code existing.
+	plain := []string{"a0", "m0"}
+	if o := dpdkOpenOrder(cfg, plain); o[0] != 0 || o[1] != 1 {
+		t.Fatalf("plain order %v", o)
+	}
+}
+
+// A Mellanox card taken from the kernel is refused before the EAL is
+// touched, because DPDK's own error for it ("-12 Cannot allocate memory",
+// observed on sao-1) sends the reader after hugepages instead of after the
+// binding. Everything else -- another vendor's card on vfio-pci, a ConnectX
+// still on mlx5_core, a vdev, an address this box does not have -- passes
+// through untouched.
+func TestDpdkBifurcatedRefusal(t *testing.T) {
+	root := t.TempDir()
+	old := sysfsPCIRoot
+	sysfsPCIRoot = root
+	t.Cleanup(func() { sysfsPCIRoot = old })
+
+	dev := func(bdf, vendor, driver string) {
+		dir := filepath.Join(root, bdf)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "vendor"), []byte(vendor+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if driver != "" {
+			if err := os.Symlink(filepath.Join(root, "drivers", driver), filepath.Join(dir, "driver")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	dev("0000:c1:00.1", "0x15b3", "vfio-pci")  // the rig's eno2, devbound
+	dev("0000:c1:00.0", "0x15b3", "mlx5_core") // bifurcated: fine
+	dev("0000:01:00.0", "0x8086", "vfio-pci")  // Intel on vfio: fine
+	dev("0000:02:00.0", "0x15b3", "")          // bound to nothing: let the EAL speak
+
+	for _, c := range []struct {
+		device string
+		refuse bool
+	}{
+		{"0000:c1:00.1", true},
+		{"0000:c1:00.1,rx_vec_en=0", true}, // packetio appends devargs to Mellanox
+		{"0000:c1:00.0", false},
+		{"0000:01:00.0", false},
+		{"0000:02:00.0", false},
+		{"net_af_packet0,iface=veth1", false},
+		{"0000:99:00.0", false}, // not on this box
+	} {
+		err := dpdkBifurcatedRefusal(c.device)
+		if c.refuse && err == nil {
+			t.Errorf("%s: expected a refusal", c.device)
+		}
+		if !c.refuse && err != nil {
+			t.Errorf("%s: unexpected refusal: %v", c.device, err)
+		}
+		if c.refuse && err != nil && !strings.Contains(err.Error(), "--bind=mlx5_core") {
+			t.Errorf("%s: the refusal must say how to undo it: %v", c.device, err)
+		}
+	}
+}
+
+// A port restart re-probes every dpdk device. The ENA PMD cannot be probed
+// twice in one process, so a device on it blocks the restart with a reason
+// that names the port, the PMD and the device; every other PMD does not.
+func TestDpdkReopenBlocker(t *testing.T) {
+	ena := DpdkPortInfo{Device: "0000:00:06.0", Driver: "net_ena"}
+	got := dpdkReopenBlocker("ens6", ena)
+	for _, want := range []string{"ens6", "net_ena", "0000:00:06.0", "cannot be reopened"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("blocker %q lacks %q", got, want)
+		}
+	}
+	for _, drv := range []string{"mlx5_pci", "net_ixgbe", "net_af_packet", ""} {
+		if got := dpdkReopenBlocker("dp0", DpdkPortInfo{Device: "x", Driver: drv}); got != "" {
+			t.Errorf("%s: blocked a restart: %q", drv, got)
+		}
+	}
+}

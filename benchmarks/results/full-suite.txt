@@ -1,0 +1,72 @@
+goos: linux
+goarch: amd64
+pkg: github.com/atoonk/teraplane/benchmarks
+cpu: AMD EPYC 4244P 6-Core Processor                
+BenchmarkScalar/uniform-12   	57336794	        20.47 ns/op	3126.67 MB/s	        48.85 Mpps	       0 B/op	       0 allocs/op
+BenchmarkScalar/multiroute-12         	57260647	        20.44 ns/op	3131.29 MB/s	        48.93 Mpps	       0 B/op	       0 allocs/op
+BenchmarkScalar/mixedproto-12         	59844448	        19.12 ns/op	3347.67 MB/s	        52.31 Mpps	       0 B/op	       0 allocs/op
+BenchmarkScalar/drops-12              	58425553	        20.38 ns/op	3140.05 MB/s	        49.06 Mpps	       0 B/op	       0 allocs/op
+BenchmarkScalar/manyflows-12          	54932815	        20.74 ns/op	3086.35 MB/s	        48.22 Mpps	       0 B/op	       0 allocs/op
+BenchmarkScalar/mix-sorted-12         	66218020	        17.94 ns/op	3567.89 MB/s	        55.75 Mpps	       0 B/op	       0 allocs/op
+BenchmarkScalar/mix-shuffled-12       	61657862	        18.70 ns/op	3422.35 MB/s	        53.47 Mpps	       0 B/op	       0 allocs/op
+BenchmarkVector/uniform-12            	48249660	        24.77 ns/op	2583.42 MB/s	        40.37 Mpps	       0 B/op	       0 allocs/op
+BenchmarkVector/multiroute-12         	49240075	        24.74 ns/op	2587.18 MB/s	        40.42 Mpps	       0 B/op	       0 allocs/op
+BenchmarkVector/mixedproto-12         	51262597	        23.87 ns/op	2681.62 MB/s	        41.90 Mpps	       0 B/op	       0 allocs/op
+BenchmarkVector/drops-12              	45675378	        26.87 ns/op	2382.24 MB/s	        37.22 Mpps	       0 B/op	       0 allocs/op
+BenchmarkVector/manyflows-12          	46346907	        25.11 ns/op	2548.95 MB/s	        39.83 Mpps	       0 B/op	       0 allocs/op
+BenchmarkVector/mix-sorted-12         	51618216	        22.34 ns/op	2864.25 MB/s	        44.75 Mpps	       0 B/op	       0 allocs/op
+BenchmarkVector/mix-shuffled-12       	47570613	        26.19 ns/op	2444.01 MB/s	        38.19 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/uniform/frame=1-12         	54218844	        21.98 ns/op	2911.51 MB/s	        45.49 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/uniform/frame=4-12         	58534911	        20.00 ns/op	3199.51 MB/s	        49.99 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/uniform/frame=8-12         	59242680	        19.96 ns/op	3206.69 MB/s	        50.10 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/uniform/frame=16-12        	57310482	        20.32 ns/op	3149.85 MB/s	        49.22 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/uniform/frame=32-12        	57718530	        20.77 ns/op	3081.59 MB/s	        48.15 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/uniform/frame=64-12        	56863100	        20.35 ns/op	3144.28 MB/s	        49.13 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/uniform/frame=128-12       	57353570	        20.32 ns/op	3149.26 MB/s	        49.21 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/uniform/frame=256-12       	55126862	        20.27 ns/op	3156.73 MB/s	        49.32 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/mix-shuffled/frame=1-12    	56825198	        21.05 ns/op	3039.84 MB/s	        47.50 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/mix-shuffled/frame=4-12    	62781646	        19.21 ns/op	3331.08 MB/s	        52.05 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/mix-shuffled/frame=8-12    	64949301	        18.96 ns/op	3375.02 MB/s	        52.73 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/mix-shuffled/frame=16-12   	64950711	        19.16 ns/op	3339.64 MB/s	        52.18 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/mix-shuffled/frame=32-12   	64405630	        19.22 ns/op	3330.04 MB/s	        52.03 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/mix-shuffled/frame=64-12   	62674652	        19.09 ns/op	3353.31 MB/s	        52.40 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/mix-shuffled/frame=128-12  	61918689	        18.99 ns/op	3370.82 MB/s	        52.67 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/scalar/mix-shuffled/frame=256-12  	64286745	        19.14 ns/op	3344.39 MB/s	        52.26 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/uniform/frame=1-12         	16429930	        74.25 ns/op	 861.90 MB/s	        13.47 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/uniform/frame=4-12         	33373938	        34.61 ns/op	1849.41 MB/s	        28.90 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/uniform/frame=8-12         	38144865	        31.57 ns/op	2027.18 MB/s	        31.67 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/uniform/frame=16-12        	40759412	        28.24 ns/op	2266.62 MB/s	        35.42 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/uniform/frame=32-12        	43681125	        26.69 ns/op	2397.88 MB/s	        37.47 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/uniform/frame=64-12        	47762263	        25.07 ns/op	2553.35 MB/s	        39.90 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/uniform/frame=128-12       	49131691	        24.63 ns/op	2598.13 MB/s	        40.60 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/uniform/frame=256-12       	49124134	        24.77 ns/op	2583.93 MB/s	        40.37 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/mix-shuffled/frame=1-12    	17947749	        69.84 ns/op	 916.41 MB/s	        14.32 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/mix-shuffled/frame=4-12    	31304457	        37.26 ns/op	1717.77 MB/s	        26.84 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/mix-shuffled/frame=8-12    	36068820	        33.02 ns/op	1937.96 MB/s	        30.28 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/mix-shuffled/frame=16-12   	41248542	        27.75 ns/op	2306.04 MB/s	        36.03 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/mix-shuffled/frame=32-12   	43247112	        26.61 ns/op	2404.79 MB/s	        37.57 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/mix-shuffled/frame=64-12   	46559750	        24.77 ns/op	2583.63 MB/s	        40.37 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/mix-shuffled/frame=128-12  	48484328	        24.23 ns/op	2641.81 MB/s	        41.28 Mpps	       0 B/op	       0 allocs/op
+BenchmarkFrameSize/vector/mix-shuffled/frame=256-12  	46603971	        26.08 ns/op	2454.00 MB/s	        38.34 Mpps	       0 B/op	       0 allocs/op
+BenchmarkSinkInterface/builtin-direct-12             	47551861	        24.88 ns/op	2572.66 MB/s	        40.20 Mpps	       0 B/op	       0 allocs/op
+BenchmarkSinkInterface/interface-sink-12             	48185739	        23.95 ns/op	2672.42 MB/s	        41.76 Mpps	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/atoonk/teraplane/benchmarks	58.567s
+goos: linux
+goarch: amd64
+pkg: github.com/atoonk/teraplane/internal/dataplane
+cpu: AMD EPYC 4244P 6-Core Processor                
+BenchmarkFrameOfBufferIDs-12      	561899288	         1.939 ns/op	       0 B/op	       0 allocs/op
+BenchmarkFrameOfPointers-12       	719471139	         1.608 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDispatchDirect-12        	800301574	         1.500 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDispatchInterface-12     	798659720	         1.504 ns/op	       0 B/op	       0 allocs/op
+BenchmarkDispatchFuncValue-12     	793888497	         1.504 ns/op	       0 B/op	       0 allocs/op
+BenchmarkChanPerPacket-12         	52514703	        21.97 ns/op	       0 B/op	       0 allocs/op
+BenchmarkChanPerFrame-12          	1000000000	         0.8420 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStageEthernetParse-12    	636550563	         1.591 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStageIPv4Validate-12     	134216011	         8.883 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStageLookup-12           	460713777	         2.751 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStageRewrite-12          	160680331	         7.462 ns/op	       0 B/op	       0 allocs/op
+BenchmarkStageFIBRandom-12        	1000000000	         0.3911 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/atoonk/teraplane/internal/dataplane	16.140s

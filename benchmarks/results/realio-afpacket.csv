@@ -1,0 +1,11 @@
+mode,frame,mpps
+scalar,1,0.38
+scalar,4,0.53
+scalar,16,0.60
+scalar,64,0.62
+scalar,256,0.65
+vector,1,0.37
+vector,4,0.52
+vector,16,0.61
+vector,64,0.63
+vector,256,0.65

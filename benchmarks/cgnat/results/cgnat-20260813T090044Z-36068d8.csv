@@ -1,0 +1,3 @@
+ts,commit,mode,sessions,pktsize,offered_mpps,fwd_mpps,fwd_gbps,rx_mpps,nic_missed_mpps,sess_active,sess_created,ports_used,out_of_ports,cpu_pct,rss_mb
+20260813T090044Z,36068d8,cgnat,5046272,64,95.98,1.01,0.71,4.78,91.12,1048576,1048576,1048593,314829814,42.4,1021
+20260813T090044Z,36068d8,cgnat,10027008,64,96.06,0.44,0.31,4.20,91.99,1048576,1048576,1048595,316641409,42.2,1020

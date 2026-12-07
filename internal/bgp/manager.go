@@ -1,0 +1,624 @@
+package bgp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"sort"
+	"sync"
+	"sync/atomic"
+
+	api "github.com/osrg/gobgp/v3/api"
+	gobgpsrv "github.com/osrg/gobgp/v3/pkg/server"
+
+	"github.com/atoonk/teraplane/internal/config"
+	"github.com/atoonk/teraplane/internal/hoststack"
+)
+
+// Manager runs an embedded GoBGP speaker whose sessions ride the host stack, and
+// pushes its full best-path table to onBest (level-triggered) on every change —
+// the caller syncs that into the RIB.
+type Manager struct {
+	s       *gobgpsrv.BgpServer
+	log     *slog.Logger
+	onBest  func([]Route)
+	ctx     context.Context
+	cancel  context.CancelFunc
+	listens []netip.Prefix // listen addresses WITH their interface subnet, so a
+	// session can be sourced from the router's address on the peer's own link
+
+	mu            sync.RWMutex          // guards neighborTable + neighborIBGP
+	neighborTable map[netip.Addr]string // peer IP -> its configured routing table ("" = main)
+	neighborIBGP  map[netip.Addr]bool   // peer IP -> is iBGP (peer-as == local-as)
+	// peer IP -> the filter names attached, for `show bgp neighbor <ip>`.
+	neighborImport map[netip.Addr][]string
+	neighborExport map[netip.Addr][]string
+	// prefixLimits is each peer's configured limit, and prefixLimitWarned how far
+	// it has been reported -- latched so a peer over its limit is one log line
+	// per crossing rather than one per push.
+	prefixLimits      map[netip.Addr]prefixLimit
+	prefixLimitWarned map[netip.Addr]limitLevel
+	// multipath installs every equal-best path for a prefix rather than one
+	// (`routing { bgp { multipath; } }`). Read-only after Start.
+	multipath bool
+
+	// Filter generations. `assigned` is the one the speaker is enforcing;
+	// `retired` holds generations whose cleanup did not fully succeed, retried
+	// on every later sync. polGen numbers the next one to build. Touched only
+	// from Start/Reconcile (serialized by the engine commit lock), never from
+	// the watch goroutine.
+	polGen   uint64
+	assigned *generation
+	retired  []*generation
+	// originated maps a redistributed prefix to the path this speaker injected for
+	// it, so SetOriginated can withdraw the ones that leave the set -- and rebuild
+	// the exact path to withdraw when the uuid is no longer good enough. Same
+	// serialization as above.
+	originated map[netip.Prefix]originatedPath
+
+	// pushes coalesces best-path pushes (coalesce.go). The watch goroutine
+	// signals it; it owns the calls to pushBest, one at a time.
+	pushes *coalescer
+
+	// policyHealth is what the installed filters are actually doing (guarded by
+	// mu, like the neighbor maps). Written on every policy sync, read by the
+	// engine for `show bgp` and the metrics.
+	policyHealth PolicyHealth
+	// policyUnfiltered latches the one unsafe state: the deny-all fallback
+	// itself failed, so routes are flowing unfiltered. Latched rather than
+	// recomputed because it must not be forgotten by a later partial success.
+	policyUnfiltered bool
+
+	// eligBits maps a forwarding-eligibility target address to its bit. Replaced
+	// whole by SetEligTargets on a config change and read on the push path, so
+	// an atomic pointer rather than a lock: the map is never edited in place.
+	eligBits atomic.Pointer[map[netip.Addr]uint32]
+}
+
+// SetEligTargets installs the target-to-bit map used to compute Route.EligMask.
+// The forwarding config owns which addresses are targets and which bit each
+// gets; the speaker owns the paths. A nil or empty map turns the computation off,
+// and every Route then carries EligMask 0.
+func (m *Manager) SetEligTargets(bits map[netip.Addr]uint32) {
+	if len(bits) == 0 {
+		m.eligBits.Store(nil)
+		return
+	}
+	cp := make(map[netip.Addr]uint32, len(bits))
+	for k, v := range bits {
+		cp[k] = v
+	}
+	m.eligBits.Store(&cp)
+}
+
+// Resync asks for a fresh push. Used when something OTHER than a route change
+// invalidates what was pushed last — a new eligibility target map, whose bits
+// the previous table knows nothing about.
+func (m *Manager) Resync() {
+	if m.pushes != nil {
+		m.pushes.signal()
+	}
+}
+
+// eligBitsFor returns the targets one accepted path satisfies: its NEXT_HOP (the
+// inferred binding, which covers directly-connected eBGP and route servers
+// alike) and the peer that sent it (the explicit bgp-neighbor binding, for when
+// the two genuinely differ).
+func (m *Manager) eligBitsFor(nh netip.Addr, from netip.Addr) uint32 {
+	bits := m.eligBits.Load()
+	if bits == nil {
+		return 0
+	}
+	return (*bits)[nh] | (*bits)[from]
+}
+
+const (
+	// PolicyEnforced: the running policy is the one the last commit asked for.
+	PolicyEnforced PolicyState = "enforced"
+	// PolicyDenyAll: the filters could not be installed and the direction is
+	// denying everything rather than running open. Safe, and very much broken.
+	PolicyDenyAll PolicyState = "deny-all"
+	// PolicyStale: the new filters could not be built or assigned, so the
+	// speaker is still enforcing the previously committed ones. Safe -- a
+	// complete filter is running -- but it is not the one the config asks for.
+	PolicyStale PolicyState = "stale-previous-generation"
+	// PolicyUnfiltered: the deny-all fallback ALSO failed. Routes are flowing
+	// unfiltered. This is the one state that is not safe, and it exists so the
+	// router can say so instead of pretending.
+	PolicyUnfiltered PolicyState = "UNFILTERED"
+	// PolicyWasUnfiltered: filters are enforcing again, but this speaker ran
+	// UNFILTERED at some point in its life. Reported until the speaker is
+	// rebuilt, because "we leaked for a while and then recovered" is not the
+	// same fact as "everything is fine", and only one of them is worth an
+	// operator's attention after the fact.
+	PolicyWasUnfiltered PolicyState = "recovered-from-unfiltered"
+)
+
+// prefixLimit is a neighbor's configured ceiling on prefixes received.
+type prefixLimit struct {
+	max       uint32
+	threshold uint8
+	warnOnly  bool
+}
+
+// limitLevel is how far a peer's prefix count has been reported.
+type limitLevel int
+
+const (
+	limitNormal limitLevel = iota // under everything
+	limitNear                     // past the warning threshold
+	limitOver                     // past the limit itself
+)
+
+// prefixLimitsOf builds the peer-IP -> limit map.
+func prefixLimitsOf(neighbors map[netip.Addr]*config.BGPNeighbor) map[netip.Addr]prefixLimit {
+	out := make(map[netip.Addr]prefixLimit, len(neighbors))
+	for ip, n := range neighbors {
+		if n.MaxPrefix > 0 {
+			out[ip] = prefixLimit{max: n.MaxPrefix, threshold: n.MaxPrefixThreshold,
+				warnOnly: n.MaxPrefixWarnOnly}
+		}
+	}
+	return out
+}
+
+// Global policy names. Per-neighbor filtering rides ONE global import/export
+// policy each (gobgp per-peer policy needs route-server mode); each rule becomes
+// a statement conditioned on a neighbor-set so it only affects that peer.
+//
+// Every object carries a GENERATION number. Filters are rebuilt by building the
+// next generation alongside the one that is running and then swapping the
+// assignment to it, so two complete generations exist at once and their names
+// must not collide -- gobgp's statement namespace is global and AddPolicy
+// refuses a duplicate. The generation is also what makes a failed cleanup
+// harmless: a leaked object's name is never used again, so it cannot merge with
+// anything live (gobgp's AddDefinedSet APPENDS to a same-named set).
+const (
+	bgpImportPolicy = "teraplane-import"
+	bgpExportPolicy = "teraplane-export"
+)
+
+// Start brings up GoBGP from cfg, peering over the host stack; onBest receives
+// the full best-path set on every change. listenNets are the effective source
+// addresses (auto-derived connected sources plus any per-neighbor local-address)
+// paired with their interface subnet, so the speaker can source each session --
+// and thus advertise next-hop-self -- from the router's address on the peer's link.
+func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.Stack, log *slog.Logger, onBest func([]Route)) (*Manager, error) {
+	UseHostStack(stack)
+	s := gobgpsrv.NewBgpServer()
+	go s.Serve()
+	ctx, cancel := context.WithCancel(context.Background())
+	listenStrs := make([]string, len(listenNets))
+	for i, l := range listenNets {
+		listenStrs[i] = l.Addr().String()
+	}
+	if err := s.StartBgp(ctx, &api.StartBgpRequest{Global: &api.Global{
+		Asn:             cfg.LocalAS,
+		RouterId:        cfg.RouterID.String(),
+		ListenPort:      179,
+		ListenAddresses: listenStrs,
+		// gobgp needs this to keep equal-best paths in its own table at all;
+		// which of them we install is decided in pushBest.
+		UseMultiplePaths: cfg.Multipath,
+	}}); err != nil {
+		cancel()
+		s.Stop()
+		return nil, fmt.Errorf("bgp: start: %w", err)
+	}
+	impF, expF := neighborFiltersOf(cfg.Neighbors)
+	m := &Manager{
+		s: s, log: log, onBest: onBest, ctx: ctx, cancel: cancel,
+		listens:           listenNets,
+		neighborTable:     neighborTableOf(cfg.Neighbors),
+		neighborIBGP:      neighborIBGPOf(cfg),
+		neighborImport:    impF,
+		neighborExport:    expF,
+		prefixLimits:      prefixLimitsOf(cfg.Neighbors),
+		prefixLimitWarned: map[netip.Addr]limitLevel{},
+		multipath:         cfg.Multipath,
+	}
+	m.pushes = newCoalescer(bgpQuietWindow, bgpMaxPushDelay, m.pushBest)
+	// POLICIES FIRST, then peers. gobgp boots with no policy and a default of
+	// accept-all, so a peer added before its filters exist is unfiltered in both
+	// directions for as long as it takes to install them -- and a session that
+	// establishes fast enough leaks in that window. Statements for a peer that
+	// does not exist yet are inert, so this ordering costs nothing.
+	if err := m.syncPolicies(nil, cfg); err != nil {
+		// Not fatal to Start: the speaker is up and, in every case but one,
+		// denying rather than leaking. The operator hears it through
+		// PolicyHealth (set inside syncPolicies) in `show bgp` and the commit
+		// result.
+		m.log.Error("bgp: speaker started with filters that could not be installed",
+			"err", err)
+	}
+	// The one case that is not safe: the filters did not install AND the
+	// fallback deny failed too, so this speaker would accept and advertise
+	// everything. Bringing sessions up into that is worse than having no
+	// sessions -- the same judgement Reconcile makes when it refuses to add a
+	// peer the running filters do not cover. The next commit retries.
+	if m.PolicyHealth().State == PolicyUnfiltered {
+		m.log.Error("bgp: not adding any neighbors: this speaker is UNFILTERED and a " +
+			"session on it would accept and advertise everything")
+	} else {
+		for _, ip := range sortedNeighborIPs(cfg.Neighbors) {
+			if err := m.addPeer(ip, cfg.Neighbors[ip]); err != nil {
+				log.Warn("bgp: add peer", "peer", ip, "err", err)
+			}
+		}
+	}
+	go m.pushes.run(ctx)
+	// SYNCHRONOUS, and with an initial dump. WatchEvent registers the watcher
+	// and returns, leaving its own goroutine to deliver — so starting it with
+	// `go` left a window between Start returning and the watcher existing, and
+	// a best-path change inside that window was delivered to nobody and never
+	// re-sent. Nothing would push it until some later, unrelated update
+	// happened to fire. Init asks for the table as it stands once registered,
+	// which closes the same window from the other side and costs one coalesced
+	// push.
+	if err := m.watch(); err != nil {
+		// A speaker without its watch never pushes anything: sessions
+		// establish, routes are accepted, and the RIB never hears about any of
+		// it. That is not a degraded speaker, it is a dead one wearing an
+		// ESTABLISHED session -- so it does not get to start.
+		cancel()
+		s.Stop()
+		return nil, fmt.Errorf("bgp: register best-path watch: %w", err)
+	}
+	return m, nil
+}
+
+// addPeer adds one neighbor to the running speaker. The session is sourced from the
+// neighbor's explicit local-address, or -- for a directly-connected peer -- the
+// router's address on its own link. The negotiated address family follows the
+// neighbor address (IPv4 or IPv6 unicast).
+func (m *Manager) addPeer(ip netip.Addr, n *config.BGPNeighbor) error {
+	src := m.listenFor(ip) // the connected source (auto)
+	if n.LocalAddress.IsValid() {
+		src = n.LocalAddress.String() // explicit local-address wins
+	}
+	return m.s.AddPeer(m.ctx, &api.AddPeerRequest{Peer: &api.Peer{
+		Conf: &api.PeerConf{
+			NeighborAddress: ip.String(),
+			PeerAsn:         n.PeerAS,
+			RemovePrivate:   removePrivate(n.RemovePrivateAS), // eBGP export only (gobgp guards it)
+		},
+		Transport: &api.Transport{LocalAddress: src},
+		AfiSafis:  []*api.AfiSafi{afiSafiFor(ip, n)},
+	}})
+}
+
+// afiSafiFor builds the peer's single address family, carrying its prefix limit.
+//
+// The LIMIT is handed to gobgp, which counts the peer's adj-rib-in and, when it
+// is exceeded, sends a Cease NOTIFICATION with "maximum number of prefixes
+// reached" and drops the session -- the behaviour every other implementation
+// has, and the reason the count is pre-policy: what a leak costs this router is
+// receiving and holding the routes, whether or not a filter would drop them.
+//
+// WARN-ONLY is deliberately not handed over, because gobgp has no such mode:
+// giving it the limit would tear the session down. The speaker checks that one
+// itself, on the push it already runs (see checkPrefixLimits).
+func afiSafiFor(ip netip.Addr, n *config.BGPNeighbor) *api.AfiSafi {
+	as := &api.AfiSafi{Config: &api.AfiSafiConfig{Family: familyOf(ip), Enabled: true}}
+	if n.MaxPrefix > 0 && !n.MaxPrefixWarnOnly {
+		as.PrefixLimits = &api.PrefixLimit{
+			Family:               familyOf(ip),
+			MaxPrefixes:          n.MaxPrefix,
+			ShutdownThresholdPct: uint32(n.MaxPrefixThreshold),
+		}
+	}
+	return as
+}
+
+// removePrivate maps our config's remove-private-as mode to gobgp's enum. gobgp
+// applies it only when advertising to an eBGP peer (internal/pkg/table/path.go),
+// so setting it on an iBGP neighbor is a harmless no-op.
+func removePrivate(mode string) api.RemovePrivate {
+	switch mode {
+	case "all":
+		return api.RemovePrivate_REMOVE_ALL
+	case "replace":
+		return api.RemovePrivate_REPLACE
+	default:
+		return api.RemovePrivate_REMOVE_NONE
+	}
+}
+
+// listenFor returns the local/source address for a peer's session: the router's
+// listen address on the peer's OWN link -- the same-family listen whose subnet
+// contains the peer. This is also the address gobgp advertises as next-hop-self
+// for eBGP, so it MUST be reachable by the peer; sourcing from a listen on some
+// other subnet makes the peer reject every re-advertised route (unresolvable
+// next-hop). For a peer on none of our subnets (e.g. multihop) we fall back to
+// the same-family listen sharing the longest prefix with it.
+func (m *Manager) listenFor(ip netip.Addr) string {
+	for _, l := range m.listens {
+		if l.Addr().Is4() == ip.Is4() && l.Contains(ip) {
+			return l.Addr().String()
+		}
+	}
+	best := ""
+	bestLen := -1
+	for _, l := range m.listens {
+		a := l.Addr()
+		if a.Is4() != ip.Is4() {
+			continue
+		}
+		if n := commonPrefixLen(a, ip); n > bestLen {
+			bestLen, best = n, a.String()
+		}
+	}
+	return best
+}
+
+// commonPrefixLen returns the number of leading bits two same-family addresses
+// share (the multihop fallback for picking a local address).
+func commonPrefixLen(a, b netip.Addr) int {
+	if a.Is4() != b.Is4() {
+		return -1
+	}
+	ab, bb := a.AsSlice(), b.AsSlice()
+	bits := 0
+	for i := range ab {
+		x := ab[i] ^ bb[i]
+		if x == 0 {
+			bits += 8
+			continue
+		}
+		for mask := byte(0x80); mask != 0 && x&mask == 0; mask >>= 1 {
+			bits++
+		}
+		break
+	}
+	return bits
+}
+
+// familyOf returns the AFI/SAFI (IPv4 or IPv6 unicast) for an address.
+func familyOf(ip netip.Addr) *api.Family {
+	afi := api.Family_AFI_IP
+	if ip.Is6() {
+		afi = api.Family_AFI_IP6
+	}
+	return &api.Family{Afi: afi, Safi: api.Family_SAFI_UNICAST}
+}
+
+// bgpFamilies is the set of address families the speaker reads best paths for.
+var bgpFamilies = []*api.Family{
+	{Afi: api.Family_AFI_IP, Safi: api.Family_SAFI_UNICAST},
+	{Afi: api.Family_AFI_IP6, Safi: api.Family_SAFI_UNICAST},
+}
+
+// neighborTableOf builds the peer-IP -> table map from a neighbor set.
+func neighborTableOf(neighbors map[netip.Addr]*config.BGPNeighbor) map[netip.Addr]string {
+	t := make(map[netip.Addr]string, len(neighbors))
+	for ip, n := range neighbors {
+		t[ip] = n.Table
+	}
+	return t
+}
+
+// neighborFiltersOf builds the peer-IP -> filter-name maps.
+func neighborFiltersOf(neighbors map[netip.Addr]*config.BGPNeighbor) (imp, exp map[netip.Addr][]string) {
+	imp = make(map[netip.Addr][]string, len(neighbors))
+	exp = make(map[netip.Addr][]string, len(neighbors))
+	for ip, n := range neighbors {
+		imp[ip], exp[ip] = n.Import, n.Export
+	}
+	return imp, exp
+}
+
+// neighborIBGPOf builds the peer-IP -> iBGP map: a peer is iBGP when its AS equals
+// our own (an internal peer), so its routes take the higher iBGP distance.
+func neighborIBGPOf(cfg *config.BGPConfig) map[netip.Addr]bool {
+	m := make(map[netip.Addr]bool, len(cfg.Neighbors))
+	for ip, n := range cfg.Neighbors {
+		m[ip] = n.PeerAS == cfg.LocalAS
+	}
+	return m
+}
+
+// NeedsRestart reports whether a config change requires tearing down and
+// restarting the speaker (as opposed to a live neighbor-set reconcile). Only the
+// global parameters local-as and router-id cannot change on a running server; the
+// set of source addresses is derived per-neighbor and reconciles live (see
+// SetListens), so adding/removing a neighbor never restarts the speaker.
+func NeedsRestart(old, new *config.BGPConfig) bool {
+	// Multipath is a gobgp GLOBAL setting (UseMultiplePaths): it decides
+	// whether the speaker keeps equal-best paths in its own table at all, so
+	// turning it on without a restart leaves a speaker that looks configured
+	// for multipath and installs one path.
+	//
+	// The test lives in the config package so the commit plan can state the
+	// cost with the same condition this function acts on.
+	return config.BGPSpeakerRestart(old, new)
+}
+
+// SetListens refreshes the speaker's set of local source addresses (each entry is
+// a router-owned address with its interface subnet) and the addresses it accepts
+// connections on. The engine calls this before a live Reconcile so a neighbor
+// added on a newly-connected subnet is auto-sourced correctly. Serialized with
+// addPeer by the engine's commit lock.
+//
+// The listeners used to be bound once, at Start: a neighbor added live was
+// never accepted (its session came up only because this side dialled out, so a
+// passive peer, or one that won a collision, never established), and a removed
+// source address went on accepting. `show bgp` listed the config, not the
+// sockets, so it looked right either way.
+func (m *Manager) SetListens(nets []netip.Prefix) error {
+	m.listens = nets
+	addrs := make([]string, len(nets))
+	for i, l := range nets {
+		addrs[i] = l.Addr().String()
+	}
+	return m.s.SetListenAddresses(m.ctx, addrs)
+}
+
+// Reconcile brings the running speaker in line with the new BGP config without a
+// restart: adds/removes/AS-changes neighbors, then rebuilds import/export filters
+// (named filters + references). Non-fatal: returns joined warnings. Also refreshes
+// the neighbor->table map used to tag learned routes. Global params (local-as etc.)
+// are handled by the caller via NeedsRestart.
+func (m *Manager) Reconcile(old, new *config.BGPConfig) error {
+	var errs []error
+	// Adds are diffed against the speaker's ACTUAL peer set, not against the old
+	// config. The two disagree exactly when a previous reconcile half-failed --
+	// a re-add whose delete succeeded and add did not -- and the config diff
+	// then says "unchanged" forever, so the session stays lost until an operator
+	// happens to touch that neighbor. What the speaker really has is the only
+	// honest baseline.
+	actual := m.configuredPeers()
+
+	// ORDER MATTERS, and it is: remove peers, install filters, add peers.
+	//
+	// A peer must never exist while the assigned filters have no statements for
+	// it -- every statement is scoped to a neighbor-set, so a peer the running
+	// generation does not cover matches nothing and falls through to the global
+	// accept-all default. Removals go first (a departing peer must not outlive
+	// its statements), the new generation lands second, and only then do new
+	// peers appear, into filters that already cover them.
+	var toAdd []netip.Addr
+	for ip, n := range new.Neighbors {
+		o, existed := old.Neighbors[ip]
+		switch {
+		case !existed || !actual[ip]:
+			toAdd = append(toAdd, ip)
+		case config.BGPNeighborResets(o, n):
+			// PeerConf/Transport/AfiSafi changes (AS, remove-private-as, source
+			// address, prefix limit) can't be done in place; drop and re-add.
+			//
+			// The prefix limit belongs in this list for a reason worth stating:
+			// the peer whose limit an operator is editing is very often the one
+			// that just tripped it and is sitting IDLE, so a limit change that
+			// did not re-add the peer would leave the session down AND the new
+			// limit uninstalled -- an operator raising a limit to recover from
+			// an incident would watch nothing happen.
+			if err := m.deletePeer(ip); err != nil {
+				errs = append(errs, fmt.Errorf("readd(del) %s: %w", ip, err))
+			}
+			toAdd = append(toAdd, ip)
+		}
+	}
+	for ip := range old.Neighbors {
+		if _, still := new.Neighbors[ip]; !still {
+			if err := m.deletePeer(ip); err != nil {
+				errs = append(errs, fmt.Errorf("del %s: %w", ip, err))
+			}
+		}
+	}
+	m.mu.Lock()
+	m.neighborTable = neighborTableOf(new.Neighbors)
+	m.neighborIBGP = neighborIBGPOf(new)
+	m.neighborImport, m.neighborExport = neighborFiltersOf(new.Neighbors)
+	m.prefixLimits = prefixLimitsOf(new.Neighbors)
+	// The latch follows the limits. A neighbor that is removed and re-added is a
+	// new peer as far as reporting goes, and one that inherited a stale
+	// limitOver would have its first genuine crossing swallowed -- the failure
+	// direction here is "the router said nothing", which is the wrong one.
+	for ip := range m.prefixLimitWarned {
+		if _, still := m.prefixLimits[ip]; !still {
+			delete(m.prefixLimitWarned, ip)
+		}
+	}
+	m.mu.Unlock()
+
+	policyErr := m.syncPolicies(old, new) // the new generation, swapped in atomically
+	if policyErr != nil {
+		errs = append(errs, policyErr)
+	}
+	sort.Slice(toAdd, func(i, j int) bool { return toAdd[i].Less(toAdd[j]) })
+	for _, ip := range toAdd {
+		// Only into filters that cover this peer. If the generation carrying its
+		// statements could not be installed, the running one predates the peer
+		// and would let it through unfiltered -- so the session waits for the
+		// next commit instead, which PeersInSync guarantees will come.
+		if m.assigned == nil || m.assigned.covered[ip] == "" {
+			errs = append(errs, fmt.Errorf("add %s: not added -- the running filters do "+
+				"not cover this neighbor, and an unfiltered session is worse than none", ip))
+			continue
+		}
+		if err := m.addPeer(ip, new.Neighbors[ip]); err != nil {
+			errs = append(errs, fmt.Errorf("add %s: %w", ip, err))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("reconcile: %w", errors.Join(errs...))
+	}
+	return nil
+}
+
+// sortedNeighborIPs gives a deterministic neighbor order (stable policy output).
+func sortedNeighborIPs(m map[netip.Addr]*config.BGPNeighbor) []netip.Addr {
+	out := make([]netip.Addr, 0, len(m))
+	for ip := range m {
+		out = append(out, ip)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
+	return out
+}
+
+func (m *Manager) deletePeer(ip netip.Addr) error {
+	return m.s.DeletePeer(m.ctx, &api.DeletePeerRequest{Address: ip.String()})
+}
+
+// configuredPeers is the set of peers the speaker actually holds (configured,
+// whatever their session state) -- the baseline Reconcile diffs adds against.
+func (m *Manager) configuredPeers() map[netip.Addr]bool {
+	out := map[netip.Addr]bool{}
+	_ = m.s.ListPeer(m.ctx, &api.ListPeerRequest{}, func(p *api.Peer) {
+		if p.Conf == nil {
+			return
+		}
+		if ip, err := netip.ParseAddr(p.Conf.NeighborAddress); err == nil {
+			out[ip] = true
+		}
+	})
+	return out
+}
+
+// PeersInSync reports whether the speaker holds exactly the configured neighbor
+// set. The engine checks it each commit so a peer lost to a half-failed
+// reconcile is re-added on the next commit rather than staying lost until that
+// neighbor's config happens to change.
+func (m *Manager) PeersInSync(cfg *config.BGPConfig) bool {
+	actual := m.configuredPeers()
+	if len(actual) != len(cfg.Neighbors) {
+		return false
+	}
+	for ip := range cfg.Neighbors {
+		if !actual[ip] {
+			return false
+		}
+	}
+	return true
+}
+
+// tableForNeighbor returns the routing table a peer's routes belong in ("" =
+// main). Unknown/self-originated paths (empty peer) map to main.
+func (m *Manager) tableForNeighbor(ip netip.Addr) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.neighborTable[ip]
+}
+
+// filtersFor returns the filter names configured on a neighbor, for `show bgp
+// neighbor <ip>`. Empty means default-deny with nothing permitted.
+func (m *Manager) filtersFor(ip netip.Addr) (imp, exp []string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.neighborImport[ip], m.neighborExport[ip]
+}
+
+// isIBGP reports whether a peer is an internal (iBGP) neighbor.
+func (m *Manager) isIBGP(ip netip.Addr) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.neighborIBGP[ip]
+}
+
+// Stop tears down the speaker.
+func (m *Manager) Stop() {
+	m.cancel()
+	m.s.Stop()
+}

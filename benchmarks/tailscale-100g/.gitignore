@@ -1,0 +1,5 @@
+rig.env
+work/
+results/*
+!results/baseline.csv
+work/

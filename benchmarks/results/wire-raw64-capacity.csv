@@ -1,0 +1,4 @@
+phase,router_fwd_mpps,ash2_nic_rx_mpps,busy_cores
+afpacket,0.407,0.414,1.92
+afpacketmmap,0.353,0.359,1.63
+afxdp,4.468,1.370,1.24

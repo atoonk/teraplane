@@ -1,0 +1,3 @@
+variant,steady_mpps,worker_core4_pct
+copy,0.875,5%
+umem,0.875,5%

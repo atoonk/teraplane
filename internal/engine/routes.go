@@ -1,0 +1,204 @@
+package engine
+
+// The engine↔RIB seam (docs/DESIGN-RIB.md). Static routes and
+// connected/local mirrors derive from the effective config; the RIB
+// selects; only FIB deltas reach the workers, batched.
+
+import (
+	"net/netip"
+
+	"github.com/atoonk/teraplane/internal/config"
+	"github.com/atoonk/teraplane/internal/rib"
+)
+
+// mirrorsOf derives the connected+local mirror entries from an effective
+// config — one connected entry per interface address prefix, one local
+// host route per address.
+func mirrorsOf(c *config.Config) []rib.Entry {
+	var out []rib.Entry
+	addLogical := func(lif config.LogicalIf, table string, addrs []netip.Prefix) {
+		if table == "" {
+			table = "main"
+		}
+		for _, a := range addrs {
+			if a.Addr().IsLinkLocalUnicast() {
+				// Link-local belongs to a link, not to a routing table. A
+				// connected fe80::/64 here is a prefix every interface would
+				// claim: it made a static route with a link-local next hop
+				// resolve through an arbitrary one of them (and move when
+				// another was configured), and `redistribute connected`
+				// advertised it to peers. The address itself is programmed by
+				// the interface lifecycle as a local /128, which is where a
+				// link-scoped address belongs.
+				continue
+			}
+			out = append(out,
+				rib.Entry{Table: table, Prefix: a.Masked(), Source: rib.SourceConnected, If: lif},
+				rib.Entry{Table: table, Prefix: netip.PrefixFrom(a.Addr(), a.Addr().BitLen()),
+					Source: rib.SourceLocal, If: lif})
+		}
+	}
+	for name, ifc := range c.Interfaces {
+		if ifc.Bridge == "" {
+			addLogical(config.LogicalIf{Device: name}, ifc.Table, ifc.Addrs)
+		}
+		for vid, sub := range ifc.VLANs {
+			if sub.Bridge == "" {
+				addLogical(config.LogicalIf{Device: name, VLAN: vid}, sub.Table, sub.Addrs)
+			}
+		}
+	}
+	return out
+}
+
+// mirrorsLocked is the whole mirror set for an effective config: what the
+// config's interface addresses give (mirrorsOf) and a local entry for each
+// address a tailnet assigned to a tailscale interface.
+//
+// Those addresses are learned at run time and programmed by the runner
+// (SetTailscaleAddrs), as a configured address is programmed by the interface
+// lifecycle. Without an entry here the RIB did not know the slot was taken: a
+// host route for the router's own tailnet address from any other source was
+// installed over the local route, and its withdrawal left the address with no
+// route at all until the node reported its addresses again. With the entry the
+// address outranks every route, as a configured address does, and a route the
+// RIB had already installed there is withdrawn with a yield.
+//
+// Local only, no connected entry: a tailnet address is a host address, and
+// its peers are reached by the routes of the `tailscale` source. Caller holds
+// e.mu.
+func (e *Engine) mirrorsLocked(eff *config.Config) []rib.Entry {
+	out := mirrorsOf(eff)
+	for name, addrs := range e.tsAddrs {
+		ifc := eff.Interfaces[name]
+		if ifc == nil || ifc.Tailscale == nil || ifc.Inactive {
+			continue
+		}
+		table := ifc.Table
+		if table == "" {
+			table = "main"
+		}
+		for _, a := range addrs {
+			out = append(out, rib.Entry{Table: table,
+				Prefix: netip.PrefixFrom(a.Addr(), a.Addr().BitLen()),
+				Source: rib.SourceLocal, If: config.LogicalIf{Device: name}})
+		}
+	}
+	return out
+}
+
+// staticsOf derives the static-source candidate set from an effective
+// config.
+func staticsOf(c *config.Config) []rib.Entry {
+	var out []rib.Entry
+	for tname, t := range c.Routing.Tables {
+		for pfx, rt := range t.Routes {
+			out = append(out, staticEntry(tname, pfx, rt))
+		}
+	}
+	return out
+}
+
+// staticEntry is a configured route as the RIB holds it. Every configured
+// route is held: a next-hop route, and a discard, a next-table leak and a
+// route into a tunnel interface each as its own kind. Boot and live commit
+// both build their statics here. They used to have a copy each, and the copies
+// disagreed: the live one put a tunnel route into the RIB as a next-hop static
+// with no next hop, and the boot one left it out.
+func staticEntry(table string, pfx netip.Prefix, rt config.Route) rib.Entry {
+	switch {
+	case rt.Tunnel != "":
+		return rib.Entry{Table: table, Prefix: pfx, Kind: rib.KindTunnel,
+			Tunnel: rt.Tunnel, Source: rib.SourceStatic}
+	case rt.NextTable != "":
+		return rib.Entry{Table: table, Prefix: pfx, Kind: rib.KindNextTable,
+			NextTable: rt.NextTable, Source: rib.SourceStatic}
+	case rt.Discard:
+		return rib.Entry{Table: table, Prefix: pfx, Kind: rib.KindDiscard,
+			Source: rib.SourceStatic}
+	}
+	return rib.Entry{Table: table, Prefix: pfx,
+		NextHop: rt.NextHop, NextHops: rt.NextHops, Weights: rt.HopWeights(),
+		Labels: rt.HopLabels(), Source: rib.SourceStatic}
+}
+
+// routeIn is the route configured for (table, prefix) in c.
+func routeIn(c *config.Config, table string, pfx netip.Prefix) (config.Route, bool) {
+	t := c.Routing.Tables[table]
+	if t == nil {
+		return config.Route{}, false
+	}
+	rt, ok := t.Routes[pfx]
+	return rt, ok
+}
+
+// syncRoutesFromConfig declaratively aligns every source that follows from
+// the configuration (mirrors, statics, and the routes into tailscale
+// interfaces) with an effective config and returns the combined FIB delta.
+// Used at boot, by revert (resync to old) and when a fresh runner is filled
+// after a port restart.
+func (e *Engine) syncRoutesFromConfig(eff *config.Config) []rib.Op {
+	ops := e.rib.SyncConnected(e.mirrorsLocked(eff))
+	sOps, _ := e.rib.SyncSource(rib.SourceStatic, staticsOf(eff)) // sources pre-registered
+	ops = append(ops, sOps...)
+	return append(ops, e.syncTailscaleRoutesLocked(eff)...)
+}
+
+// RIB exposes the engine's RIB for read-only observability handlers
+// (show rib / route lookup). Handlers must treat results as snapshots.
+func (e *Engine) RIB() *ribView { return &ribView{e} }
+
+// ribView serializes reads through the engine lock (the RIB itself is
+// not concurrency-safe).
+type ribView struct{ e *Engine }
+
+func (v *ribView) Candidates(table string) []rib.Entry {
+	v.e.mu.Lock()
+	defer v.e.mu.Unlock()
+	return v.e.rib.Candidates(table)
+}
+
+func (v *ribView) Lookup(table string, ip netip.Addr) (rib.Match, bool) {
+	v.e.mu.Lock()
+	defer v.e.mu.Unlock()
+	return v.e.rib.Lookup(table, ip)
+}
+
+// ActiveSources reports, per prefix, the source whose candidate won selection
+// and is therefore the one installed in the FIB. Keyed by masked prefix string,
+// to match how the state handlers render a FIB entry's prefix.
+//
+// The dataplane cannot answer this. It infers an origin from the ADJACENCY
+// KIND, which only separates connected and local; everything else falls
+// through to "static" -- so a BGP-learned route reads as `static` on the row
+// an operator stares at while a failover is or is not happening. The RIB is
+// where the answer already lives: it keys candidates by source and computes
+// which one won.
+func (v *ribView) ActiveSources(table string) map[string]string {
+	v.e.mu.Lock()
+	src := v.e.rib.ActiveSources(table)
+	v.e.mu.Unlock()
+	// The strings are built outside the lock: at a full table this is the
+	// larger half of the work, and nothing else waits for it.
+	out := make(map[string]string, len(src))
+	for pfx, s := range src {
+		out[pfx.String()] = s
+	}
+	return out
+}
+
+// ActiveSource is ActiveSources for one prefix, for the handler that explains
+// a single lookup and has no use for the other million.
+func (v *ribView) ActiveSource(table string, pfx netip.Prefix) (string, bool) {
+	v.e.mu.Lock()
+	defer v.e.mu.Unlock()
+	return v.e.rib.ActiveSource(table, pfx)
+}
+
+// Stats reports how the RIB's settles went: how many were answered for the
+// changed prefixes alone and how many recomputed every table, and why.
+func (v *ribView) Stats() rib.Stats {
+	v.e.mu.Lock()
+	defer v.e.mu.Unlock()
+	return v.e.rib.Stats()
+}

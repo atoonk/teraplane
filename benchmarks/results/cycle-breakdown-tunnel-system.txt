@@ -1,0 +1,34 @@
+ 32.21%  napi/softirq dispatch (kernel, PER-BATCH)
+ 16.52%  ixgbe driver tx (kernel, per-packet)
+ 14.04%  ixgbe driver rx (kernel, per-packet)
+ 10.41%  go runtime
+  7.27%  everything else
+  4.40%  idle wait (ppoll)
+  3.81%  xsk ring/umem (kernel, per-packet)
+  2.11%  xsk flush/kick (kernel, PER-BATCH)
+  1.77%  rx: syscall plumbing (kernel)
+  1.57%  graph scheduler + frames (user)
+  1.11%  nat44 (user)
+  1.00%  interrupts/timers
+  0.94%  ?: syscall plumbing (kernel)
+  0.69%  rx bookkeeping: alloc, iovec setup, meta (user)
+  0.45%  dma sync/map (kernel, per-packet)
+  0.35%  ethernet parsing (user)
+  0.33%  tx: syscall plumbing (kernel)
+  0.24%  idle wait (poll)
+  0.20%  ipv4 parse+validate incl csum verify (user)
+  0.18%  rewrite: ttl/csum/macs (user)
+  0.18%  tx bookkeeping: iovec setup, per-port runs (user)
+  0.17%  route lookup (user)
+  0.02%  ?: skb alloc/free (kernel)
+  0.01%  netfilter conntrack/nat (kernel)
+  0.01%  rx: packet copy (kernel)
+  0.01%  ?: packet copy (kernel)
+  0.00%  rx: recvmmsg other (kernel)
+  0.00%  tx: veth xmit + peer-ns rx (kernel, in-context)
+  0.00%  rx: skb alloc/free (kernel)
+
+  # of kernel datapath cycles (per-batch vs per-packet):
+   49.6%  PER-BATCH  (napi dispatch, xsk flush/kick) -- amortizable
+   50.4%  PER-PACKET (driver loop, xsk rcv, dma sync) -- irreducible here
+  (excluded from this ratio: 30.9% user graph, syscalls, copies, idle, app)

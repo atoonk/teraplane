@@ -1,0 +1,2 @@
+go test fuzz v1
+string("system {hostname 0;}acl{filter 00000{term 0{action rate-limit 0;}}}interfaces{0{driver afpacket;} }")

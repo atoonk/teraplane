@@ -1,0 +1,17 @@
+
+ Performance counter stats for './fwd -mode scalar -packets 50000000':
+
+     5,527,813,930      cycles                                                                  (71.36%)
+    26,715,885,098      instructions                     #    4.83  insn per cycle              (71.46%)
+     6,657,192,666      L1-dcache-loads                                                         (71.51%)
+       201,848,358      L1-dcache-load-misses            #    3.03% of all L1-dcache accesses   (71.52%)
+        13,538,312      L1-icache-loads                                                         (71.59%)
+            42,954      L1-icache-load-misses            #    0.32% of all L1-icache accesses   (71.37%)
+           737,974      branch-misses                                                           (71.19%)
+
+       1.079450916 seconds time elapsed
+
+       1.081151000 seconds user
+       0.001001000 seconds sys
+
+

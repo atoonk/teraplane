@@ -1,0 +1,640 @@
+# Synthetic end-to-end QA tests
+
+Black-box hardening tests for the Teraplane forwarding plane. Each scenario
+builds a topology out of **Linux network namespaces + veth pairs**, starts the
+**real `teraplane` daemon** binding those veths via `afpacket`, and drives/validates
+traffic with standard tools (`ping`, `curl`, `nc`, `traceroute`, `tcpdump`) and
+`scapy` for hand-crafted packets. Both positive ("can reach what it should",
+"follows the right route") and negative ("this must be dropped/rejected") cases,
+plus validation of `teractl show` output and counters.
+
+These complement the in-tree Go tests (`cmd/teraplane/*_e2e_test.go`,
+`internal/dataplane/*_test.go`): the same scenarios, but exercised the way a real
+operator drives the shipped binary.
+
+## Requirements
+
+- **root** (namespaces + afpacket + tcpdump).
+- A Go toolchain (the harness builds `bin/teraplane` and `bin/teractl`).
+- `ip tcpdump curl nc traceroute python3 ethtool` on PATH, and **python3-scapy**
+  (`apt install python3-scapy`). `telnet` is not required (TCP-connect tests use
+  `nc`). `nc` must be **nc-traditional**, not netcat-openbsd: the openbsd build
+  accepts `-q` and then never returns the datagram, which fails UDP scenarios in
+  a way that looks like a dataplane bug. Preflight checks this.
+- Missing tools cause a scenario to `SKIP`, which is **exit 77** (the automake
+  convention), never exit 0. A skip that exits 0 is counted as a pass, and a
+  green run that asserted nothing is worse than a red one because nobody looks
+  twice at it.
+
+## Running
+
+```bash
+cd synthetic-e2e-tests
+sudo make                 # run every scenario, print a pass/fail matrix
+sudo make list            # list scenarios
+sudo make 03-nat-flavours # run one scenario
+sudo make clean           # tear down any leftover test namespaces/links
+sudo make provenance      # what binaries + scenario tree a run would exercise
+sudo make repeat N=5 ONLY="203-icmp-error-suppression"   # stability, not one result
+```
+
+`make` prints the provenance block first: binary checksums, the linked go-afxdp
+version read out of the binary itself, and a digest of every `run.sh` and lib
+file. Check it before trusting a result. A full sweep once ran a **stale copy**
+of the scenario tree on a remote box and reported green; the digest makes that
+visible in the first ten lines instead of being found by accident later.
+
+`make repeat` runs each scenario N times and classifies it STABLE / FLAKY /
+BROKEN. One red run is not evidence of a defect and one green run is not
+evidence of health -- scenarios that churn routes or policy under traffic are
+timing sensitive, so stability is the question worth asking.
+
+Every `run.sh` is also directly executable (`sudo ./03-nat-flavours/run.sh`) and
+self-cleaning (a trap deletes its namespaces/links and kills its daemon on exit).
+A file lock serializes daemon-owning tests so concurrent runs don't collide.
+
+## Scenarios
+
+| # | Folder | Covers |
+|---|--------|--------|
+| 01 | routing-reachability | dual-stack routing, ARP + IPv6 ND on the wire, traceroute, no-route negatives |
+| 02 | route-specificity-vrf | LPM /24-over-/16, ECMP multipath, VRF isolation, one-way next-table leak |
+| 03 | nat-flavours | static-nat 1:1, port-forward DNAT, masquerade PAT, local-destination exclusion |
+| 04 | acl-filtering | fragment, packet-length, tcp-flags syn/!ack, dest-port, icmp-type, family inet6, reject (scapy) |
+| 05 | irb-bridging-l2 | VLAN bridge + BVI gateway, MAC learning, routing in/out of the domain, v4 + v6 |
+| 06 | tunnels-gre | two daemons over a GRE tunnel, dual-stack inner, proto-47 + key on the wire, PMTUD |
+| 07 | loadbalancer | Maglev DNAT VIP, flow distribution, drained backend, live backend-sync API |
+| 08 | config-validation | a battery of bad configs rejected with the right error; a valid config boots |
+| 09 | fragments-mtu | oversize DF -> ICMP Frag Needed / Packet Too Big; a port ACL cannot be bypassed by fragmenting |
+| 10 | counters-show | drive known traffic, assert interfaces/counters/neighbors/nat/acl in text and JSON |
+| 11 | vxlan-l2-stretch | VXLAN L2 stretch (two daemons), MAC learning over VXLAN, UDP/4789 on the wire, v4+v6 tenant |
+| 12 | gre-over-ipv6 | GRE over an IPv6 underlay (two daemons), dual-stack inner, PMTUD |
+| 13 | vxlan-multi-vni | two VNIs over one underlay, VNI tenant isolation |
+| 14 | tunnel-negatives | GRE key mismatch, VXLAN VNI mismatch, spoofed-source GRE — all fail safely, no panic |
+| 15 | tunnel-plus-features | branch-VPN edge: GRE decap -> ingress ACL -> masquerade composed on one path |
+| 16 | inter-vlan-irb | inter-VLAN routing between two BVIs (v4+v6), ACL on a BVI |
+| 17 | l2-depth | MAC learning, broadcast + unknown-unicast flooding, split-horizon, gratuitous ARP, QinQ robustness |
+| 18 | nat-sessions | PAT TCP/UDP sessions + reuse, UDP port-forward, static-nat ICMP by address |
+| 19 | shared-nat-vpcs | two overlapping VPCs masqueraded out one external (in-table + next-table), reverse steering |
+| 20 | acl-actions | count, egress ACL, implicit deny, an IPv6 ACL term |
+| 21 | policer | a policer capping a flood (conform/exceed accounting) |
+| 22 | lb-dsr-weighted-v6 | LB DSR-L2 round-trip, weighted 3:1 distribution, IPv6 VIP |
+| 23 | lb-dnat-stickiness | DNAT flow-cache graceful-drain stickiness, dsr-encap IPIP on the wire |
+| 24 | ecmp-weighted-recursive | weighted ECMP 3:1, static neighbor, default route |
+| 25 | loopback-vrf | loopback peer-pair VRF stitch, traceroute shows the extra hop |
+| 26 | config-lifecycle | candidate/commit/diff/rollback, invalid candidate rejected |
+| 27 | commit-confirmed | unconfirmed commit auto-rolls-back; confirm makes it permanent |
+| 28 | live-reconfig | config changes under a continuous ping — forwarding never drops out |
+| 29 | memif-forwarding | memif master + trafficgen slave, shared-memory RX, phase constraints |
+| 30 | robustness-rib | hostile-packet battery (no panic) + dynamic RIB agent (distance, recursive, TTL lease) |
+| 31 | vxlan-irb | route INTO a VXLAN-stretched segment via a BVI (L3 gateway for a VXLAN tenant) |
+| 32 | vxlan-multi-vtep | 3-VTEP full mesh, BUM head-end replication, full split-horizon (no broadcast storm) |
+| 33 | gre-kernel-interop | a teraplane GRE tunnel to a Linux kernel GRE peer, v4 inner both ways |
+| 34 | gre-hub-spoke | one hub, two spokes over GRE; spoke-to-spoke via the hub |
+| 35 | bridge-mixed-members | a bridge domain with a local port AND a VXLAN member AND a BVI |
+| 36 | nat-fragments | fragmented traffic through masquerade + static-nat, reassembly at the host |
+| 37 | nat-acl-ordering | acl-input runs pre-NAT (private src), acl-output post-NAT (external src) — proven by hits |
+| 38 | acl-match-depth | protocol-number, icmp-type+code, port ranges, first-match ordering (shadowed term) |
+| 39 | acl-v6-exthdr | ACL parses past IPv6 ext headers (anti-evasion); ext-header traffic to an allowed port forwards |
+| 40 | ecmp-consistency | 4-way ECMP distribution, fixed-flow stickiness, live path removal |
+| 41 | acl-reject-depth | reject = ICMP admin-prohibited (not RST), ingress-only, 1/s rate-limit, v4+v6 |
+| 42 | route-churn | 40 rapid RIB add/withdraw cycles under a continuous ping; consistent, no wedge/panic |
+| 43 | vrf-mesh | 3 VRFs with chained next-table leaks (red->blue->green), specific isolation |
+| 44 | ipv6-nd-depth | teraplane answers NS with an NA and GLEANs an unresolved next-hop (its own NS on the wire) |
+| 45 | vlan-trunk | 802.1Q trunk: two VLAN subinterfaces on one port, router-on-a-stick, tag separation |
+| 46 | mac-move | a station's MAC re-learns on a new port (old entry superseded); broadcast still floods |
+| 47 | lb-udp-plus-acl | a UDP VIP composed with an ingress ACL that runs BEFORE the balancer |
+| 48 | lb-maglev-consistency | fixed-flow stickiness; removing a backend moves only its flows (survivors stay) |
+| 49 | activate-deactivate | deactivate keeps a route in config but stops forwarding; activate restores it |
+| 50 | events-stream | the SSE event stream delivers commit + route events; -filter restricts types |
+| 51 | workers-graph | show workers RX/TX and show graph node counters advance with a known burst |
+| 52 | validate-batch | the live config-validate API rejects bad candidates (HTTP 400); active config untouched |
+| 53 | trace-types | packet tracing shows the exact node path per kind (routed/local/no-route/acl-deny/arp/nd) |
+| 54 | trafficgen-sink | the built-in generator + sink account for every frame (0 loss/dup/reorder); byte/rate self-consistent |
+| 55 | iface-lifecycle | live address add/remove and an MTU change (PMTUD reshapes); shared-subnet secondary removal |
+| 56 | afpacketmmap | dual-stack forwarding + an ACL over the PACKET_MMAP driver |
+| 57 | drop-accuracy | each drop reason attributed to its own counter (no-route/acl-deny/ttl/mtu/arp-pending/gre-key) |
+| 58 | nat-portforward-edge | multiple port-forwards (TCP x2 to different backends + UDP), masquerade coexistence |
+| 59 | gre-options | keyless vs keyed (K flag + key) vs sequenced (S flag + monotonic seq) GRE, on the wire |
+| 60 | lb-agent-drain | health-agent sync merges over config seeds (add + drain); TTL expiry reverts to static |
+| 61 | acl-classifier-scale | a >48-term filter compiles to the TSS classifier; deep/needle terms still fire, default holds |
+| 62 | ddos-scrub | DNS-amp drop + SYN-flood/frag/DNS rate-limit; each attack class hits its term + exceed |
+| 63 | acl-multifilter-chain | ingress-acl [ a b ]: a tried first, a permit short-circuits b, fall-through to b's default |
+| 64 | lb-dsr-encap-roundtrip | full IP-in-IP DSR round trip through a kernel IPIP decapsulator, cross-subnet |
+| 65 | lb-config-backend-add | config-plane backend add/remove (set/commit); ~1/N add-consistency |
+| 66 | lb-multi-vip | one VIP address, three services keyed by (proto,port) -> distinct backends |
+| 67 | acl-family-any | family any / address-less term matches both stacks; inet/inet6 stay stack-pinned |
+| 68 | acl-tcp-flags-depth | bare-SYN / FIN-scan / NULL-scan blocked; SYN-ACK, ACK, FIN-ACK, PSH-ACK pass |
+| 69 | status-command | teractl status: hostname/versions/workers/uptime, generation increments, confirm deadline |
+| 70 | rest-api-surface | REST endpoints direct via curl: read 200+JSON, route POST/DELETE, If-Match 412, validate 400 |
+| 71 | rollback-depth | rollback undoes/redoes commits with real forwarding effect; commit history |
+| 72 | default-route | 0.0.0.0/0 and ::/0 catch-all vs a specific LPM winner, dual-stack |
+| 73 | lpm-depth | overlapping /8../32 (v4) and /32../128 (v6) each select the most specific |
+| 74 | bridge-scale | a 6-member bridge: full-mesh L2, complete MAC table, flood-to-all, non-member isolated |
+| 75 | irb-multi-subnet | one BVI routing a bridged segment to two L3 subnets, dual-stack |
+| 76 | static-nat-bidir | 1:1 static-nat inbound + outbound, ICMP, multiple independent mappings |
+| 77 | iface-admin-down | deactivate/activate an interface toggles service; config keeps it (inactive) |
+| 78 | config-load-file | config load <file>: diff preview, commit, feature takes effect, bad file rejected |
+| 79 | vrf-scale | 8 VRFs with overlapping 10.0.0.0/24: independent forwarding + FIB isolation |
+| 80 | route-scale | ~2048 v4 routes: boot, forward, LPM among thousands, responsive |
+| 81 | json-output | -json valid across all show commands; content matches the text view; REST parity |
+| 82 | ecmp-path-add | an ECMP path added live enters the split (~1/N); deterministic hashing |
+| 83 | nat-pat-scale | 50 concurrent masquerade flows: unique external ports, no collision, session per flow |
+| 84 | tunnel-ttl | inner TTL decrement into GRE; outer TTL 64; TTL=1 -> Time Exceeded from the ingress |
+| 85 | traceroute-multihop | two chained daemons: traceroute shows both routers as hops, per-hop TTL expiry |
+| 86 | acl-icmp6-depth | blocking v6 echo (type 128) does NOT break Neighbor Discovery; TCP still flows |
+| 87 | gre-pmtu | oversize DF through a tunnel -> Frag Needed advertising the exact tunnel MTU (1476) |
+| 88 | ecmp-v6 | equal-cost multipath over the IPv6 FIB: distribution + flow stickiness |
+| 89 | tcp-integrity | a 4 MB TCP transfer forwarded intact (md5 matches), no corruption |
+| 90 | policer-bitrate | Mbps (byte-rate) policing sheds a large-packet flood; uncapped traffic untouched |
+| 91 | arp-behaviors | ARP reply for own addr, learn the requester, gratuitous-ARP MAC update, no reply for unowned |
+| 92 | route-batch-atomic | POST /v1/routes:batch all-or-nothing (incl. ECMP); a bad batch is rejected whole; replace mode |
+| 93 | subif-features | an ACL bound to a VLAN subinterface filters only that VLAN, not its sibling |
+| 94 | mixed-soak | v4/v6 ICMP + TCP + a UDP flood concurrently for 5s; all keep working, no wedge/panic |
+| 95 | events-during-churn | 25 commit+route events under a burst all delivered, ordered, unique ids, none lost |
+| 96 | ipv6-route-scale | ~2048 v6 routes: boot, forward, LPM, responsive |
+| 97 | acl-combo-match | one term ANDs source+dest+proto+sport-range+dport; changing any field misses |
+| 98 | config-concurrency | If-Match optimistic concurrency: stale writer gets 412, no lost update, retry succeeds |
+| 99 | route-failover | RIB best-path failover: lower-distance path used, withdraw -> backup takes over -> restore |
+| 100 | full-stack-edge | routing + ACL + NAT + LB + IRB + GRE all on one daemon, traffic through each |
+| 101 | afxdp-forwarding | the AF_XDP driver (generic XDP on veth) forwards dual-stack, same result as afpacket |
+| 102 | multi-queue | one afxdp port with `queues 4`: four workers, flows spread across RX queues, no reorder within a flow |
+| 103 | df-clear-drop | a DF-clear oversize packet is silently dropped (frag-not-implemented), DF-set draws Frag Needed |
+| 104 | mtu-bounds | per-interface MTU floor/ceiling (68..9216, v6 1280, subif <= parent) enforced at config; 9216 forwards a 9000-byte frame whole |
+| 105 | fragment-forward | teraplane forwards pre-fragmented packets (routing applies to each fragment), never reassembles |
+| 106 | rib-sync-declarative | `:sync` full-set reconcile (level-triggered): drops routes absent from the set, refreshes the lease |
+| 107 | unsupported-rejected | uRPF / spanning-tree / QinQ / VRRP are rejected at config as unknown statements (deferred features) |
+| 108 | config-comments | comments and blank lines in a config are parsed and ignored; the effective config is unchanged |
+| 109 | icmp-error-quoting | ICMP errors quote the original packet (RFC 792): the inner IP/UDP/TCP header is intact |
+| 110 | router-local | the router answers on every configured address and rejects traffic to addresses it does not own |
+| 111 | nat-over-ecmp | masquerade composed with an ECMP default route: sessions steer replies back correctly |
+| 112 | classifier-soak | a >48-term filter auto-compiles to the TSS classifier; blocked ports stay blocked under a flood |
+| 113 | config-churn-soak | commits + RIB add/withdraw + an ACL toggle concurrently with live traffic; no wedge, monotonic generation |
+| 114 | events-multi-subscriber | the event stream fans out to multiple subscribers, each filter applied independently (broadcast) |
+| 115 | directed-broadcast | subnet-directed and all-ones broadcasts are not forwarded (anti-smurf); unicast unaffected |
+| 116 | secondary-address | one port carrying two subnets: both gateways answer, both connected routes install, hairpin routing |
+| 117 | irb-nat | NAT-inside on a BVI: a bridged LAN is masqueraded to the WAN through its IRB gateway |
+| 118 | irb-acl | ACLs on a BVI, both directions: egress-acl (router->bridge) and ingress-acl (bridge->router), per-term hits |
+| 119 | nat-hairpin | NAT hairpin/reflection is not implemented (boundary): fails safely, supported paths keep working |
+| 120 | arp-resolution | dynamic next-hop resolution: teraplane ARPs for an unresolved next-hop, learns it; unanswered next-hop drops safely |
+| 121 | edge-capstone | branch edge: LAN masquerade + DMZ port-forward + WAN ingress ACL; ACL wins over a shadowed forward |
+| 122 | nat-session-persist | a live masquerade session survives an unrelated config commit (no flush, no re-allocation) |
+| 123 | dualstack-edge | v4 masqueraded + v6 routed end-to-end on the same ports; one ACL filters each family independently |
+| 124 | martian-source | no implicit source validation (martians forwarded by default); an anti-spoof ingress ACL drops them |
+| 125 | grand-capstone | IRB + dual-stack + NAT-on-BVI + ACL-on-BVI + static route + ARP resolution composed on one packet path |
+| 126 | malformed-packets | bad IP checksum / bogus version / truncated header dropped + counted; well-formed traffic unaffected |
+| 127 | ip-options | IPv4 header options (record-route/timestamp/LSRR, IHL>5) dropped + counted; no-option packet passes |
+| 128 | ttl-boundary | arriving TTL=2 forwarded, TTL=1 -> Time Exceeded, TTL=0 dropped silently; IPv6 hop-limit twin |
+| 129 | icmp-ratelimit | Time-Exceeded + Frag-Needed generation rate-limited (~20/s) under a flood while EVERY packet still drops |
+| 130 | router-silent | no ICMP unreachable / no TCP RST / no ICMP redirect for non-echo, closed-port, no-route, or same-iface hops |
+| 131 | nat-icmp-error | ICMP errors are not un-NAT'd through masquerade (no ALG): traceroute breaks, data forwards fine |
+| 132 | gre-unsupported-flags | GRE with the checksum/routing/version flag dropped (gre-unsupported); plain/keyed GRE decaps fine |
+| 133 | dscp-preservation | DSCP/ToS + IPv6 Traffic Class preserved across a routed hop; GRE outer ToS is 0 (inner DSCP preserved) |
+| 134 | ipv6-exthdr-depth | AH-wrapped port classified (no evasion); ESP routed but port-invisible; >8-header chain evades a port ACL but an L3 term catches it |
+| 135 | ipv6-scopes | multicast + link-local (unicast & all-nodes) destinations not forwarded across a routed hop; ND intact |
+| 136 | vlan-pcp | 802.1p PCP reset to 0 across a routed VLAN hop (not preserved); the L3 DSCP inside IS preserved |
+| 137 | no-interface-vlan | a frame tagged for an unconfigured VLAN dropped as no-interface; the configured VLANs route normally |
+| 138 | bridged-mtu-drop | a bridged over-MTU frame dropped silently (no ICMP); the same size on a routed path draws Frag Needed |
+| 139 | state-dir-recovery | kill -9 the daemon + relaunch from the state dir: committed config + rollback ring survive, forwarding resumes |
+| 140 | router-on-a-stick | 3 VLAN subinterfaces on one physical port: full inter-VLAN mesh + a per-subif ACL isolating one pair |
+| 141 | policer-dual-cap | a policer with both a bps and a pps cap: tiny-packet flood shed by pps, large-packet flood shed by bps |
+| 142 | hostname-commit | a live `system hostname` change takes effect + persists + advances the generation without disturbing forwarding |
+| 143 | asymmetric-stateless | a flow whose forward and return take different interfaces still completes (stateless forwarding, no NAT to break) |
+| 144 | malformed-soak | a multi-second mixed malformed+valid flood: valid flow never stalls, API stays responsive, no leak, panics=0 |
+| 145 | counter-conservation | forward exactly N packets one way; egress tx == far-host received == N (no dup, no loss); clean traffic no drop spike |
+| 146 | ipv6-frag-acl | `fragment yes` matches non-initial v6 fragments; the L4-carrying initial fragment is classifiable (differs from v4) |
+| 147 | nat-portless | GRE (portless) masqueraded by an address-only session; the return GRE is un-NAT'd back to the inside host |
+| 148 | bulk-through-features | a 4 MB TCP transfer through masquerade + two ACLs arrives with a matching md5 (feature path doesn't corrupt) |
+| 149 | router-ping | router-sourced `teractl ping`: reaches a connected + a routed dest, reports loss for a no-route dest, honors -table |
+| 150 | carrier-edge-capstone | SP edge: per-customer VLANs (router-on-a-stick) + per-VLAN ACL + masquerade + DSCP transparency + inter-customer isolation |
+| 151 | arp-corners | ARP probe (spa 0.0.0.0) is defended but not learned; NO proxy-ARP for a routed off-subnet target; broadcast-target ARP ignored |
+| 152 | ipv6-dad-defense | a DAD NS (src ::) for the router's own address draws a defending NA to ff02::1; the :: source is not learned; unowned draws nothing |
+| 153 | ipv6-ra-rs-absent | teraplane sends no Router Advertisements and ignores Router Solicitations (boundary); statically configured hosts route v6 fine |
+| 154 | udp-zero-checksum | v4 UDP checksum-0 forwarded; v6 UDP checksum-0 (illegal) also forwarded — the forwarding plane does not validate the L4 checksum |
+| 155 | header-transparency | across a routed hop only TTL/hop-limit + header checksum change; ECN, DF, IP-ID, IPv6 Traffic Class, and Flow Label are preserved |
+| 156 | nat-icmp-id-demux | two inside hosts pinging with the SAME ICMP id get distinct external ids from PAT; each reply demuxes back to the right host |
+| 157 | nat-port-collision | two inside hosts on the SAME source port to the same external get distinct external ports; both connections work concurrently |
+| 158 | nat-flavours-coexist | static-nat + port-forward + masquerade on one box, each selecting the right host; static-nat wins over masquerade for its host's egress |
+| 159 | p2p-31-link | a /31 point-to-point link (RFC 3021) is accepted and forwards, using the ".0" address as a live host (no reserved network/broadcast) |
+| 160 | route-to-self-nexthop | a route whose next-hop is the router's own IP is accepted, drops arp-pending at forward time (no loop/crash), other routes unaffected |
+| 161 | ip-forwarding-loop | two routers with mutual defaults: a packet loops, dies at TTL 0 with Time Exceeded (rate-limited), both daemons stay healthy |
+| 162 | l2-hairpin-no-stp | a flooded frame reaches other members but never returns out its ingress port (hairpin drop); there is no spanning tree (rejected) |
+| 163 | bvi-down-l2-up | removing the BVI's address takes the L3 gateway down while the L2 domain keeps switching; re-adding restores the gateway |
+| 164 | bridge-member-flap | deactivating one bridge member removes that station while the rest of the domain keeps switching; re-activating rejoins it |
+| 165 | encap-loop-bounded | a self-referential tunnel (underlay routes back into it) is bounded by headroom (encap-no-headroom) + inner-TTL — no infinite encap |
+| 166 | tunnel-dest-unreachable | a GRE tunnel whose far endpoint never resolves drops traffic arp-pending on the underlay; no crash; the rest of the router forwards |
+| 167 | minimal-config-boot | the smallest one-interface config boots and answers on its address; a live commit adds a second interface and inter-subnet routing begins |
+| 168 | remove-iface-under-traffic | deleting an interface under a live flow stops that flow cleanly while a flow on other interfaces is uninterrupted; no crash |
+| 169 | statement-order-independence | two configs with the same content in different order render byte-identical and forward identically (declarative, not positional) |
+| 170 | ecmp-dead-member | static ECMP with an unresolvable member blackholes ~1/N of flows (no health-check); withdrawing the dead next-hop restores full delivery |
+| 171 | arp-flood-resilience | a 2000-request ARP flood keeps the API responsive and forwarding intact; the ARP counters account for it; no wedge |
+| 172 | config-reject-battery | /33 prefix, off-link next-hop, sub-1280 MTU on a v6 interface, VLAN id 0, and a dangling tunnel reference are each rejected; a valid config boots |
+| 173 | connected-route-priority | a same-prefix static cannot override a connected route (distance), but a more-specific /32 static does (longest-prefix wins) |
+| 174 | broadcast-to-router | the router answers a unicast ping to itself but NOT a subnet-broadcast or all-ones-broadcast ping (anti-smurf) |
+| 175 | corner-siege-capstone | an edge (masquerade + static-nat server + WAN ACL) under a concurrent ARP-flood + malformed + broadcast + port-scan siege: every defense holds |
+| 176 | tiny-fragment-evasion | RFC 1858: a TCP first fragment too short to hold the flags byte used to slip past a `tcp-flags` deny (fail-open); now **failed closed** (counter `tiny-fragment`) |
+| 177 | arp-static-poisoning | a spoofed gratuitous ARP used to overwrite a statically-configured neighbor's MAC; static entries are now **immune** to dynamic override |
+| 178 | ipv6-tiny-fragment | the RFC 1858 evasion on IPv6 (fragment-header first fragment with the flags in a later fragment); also failed closed (counter `tiny-fragment`) |
+| 179 | teardrop-no-reassembly | overlapping/gapped fragments (the teardrop attack) are just forwarded, never reassembled, so the classic overlap-underflow cannot occur |
+| 180 | icmp-redirect-ignored | an injected ICMP Redirect does not alter the FIB; the forwarding path never installs a redirect route |
+| 181 | land-attack | a src==dst SYN (LAND) is turned around exactly once (no self-perpetuating loop); the box stays healthy |
+| 182 | mac-cam-exhaustion | a MAC/CAM flood is bounded by the fixed learning table (floods unknown-unicast once full, no wedge, API responsive) |
+| 183 | ihl-length-underflow | packets with an IHL/total-length underflow (header longer than the packet) are rejected at validation, not mis-parsed |
+| 184 | port-scan-techniques | SYN/NULL/FIN/XMAS/ACK scans across a `tcp-flags` filter: SYN blocked, stateless scans behave per the term, box unharmed |
+| 185 | vlan-double-tag | a double-tagged (QinQ) frame to a single-tag subif is not mis-classified into the inner VLAN (no VLAN hopping) |
+| 186 | weird-ip-proto | uncommon/unknown IP protocol numbers are forwarded on their L3 destination without L4 assumptions |
+| 187 | mac-flap-flood | rapid MAC flapping between ports does not corrupt the bridge table or wedge learning |
+| 188 | ttl-acl-ordering | TTL=0/1 expiry (validation) runs before the ACL, so an expiring packet is dropped/Time-Exceeded regardless of the filter verdict |
+| 189 | syn-flood-transit | a transit SYN flood is forwarded statelessly (no half-open table to exhaust); forwarding and the API stay responsive |
+| 190 | fragmentation-dos | a flood of tiny out-of-order fragments does not exhaust memory (no reassembly holds); each is forwarded and the box stays healthy |
+| 191 | winnuke-urgent | out-of-band/URG-flagged segments (WinNuke) are forwarded normally, no special handling to abuse |
+| 192 | nd-static-poisoning | an unsolicited IPv6 Neighbor Advertisement cannot overwrite a static ND entry (the v6 twin of 177) |
+| 193 | ack-scan-stateless | a stateless ACK scan is forwarded (documented: no connection state), while a SYN to the same port is blocked by the filter |
+| 194 | fraggle-udp | a UDP echo/chargen (fraggle) flood to the router is answered 1:1 (no amplification) and does not starve forwarding |
+| 195 | echo-flood-router | an ICMP echo flood at the router's own address is answered 1:1 and does not starve the datapath or the control plane |
+| 196 | bogon-ingress-filter | a full BCP 38 bogon deny-list blocks every private/loopback/doc/multicast/reserved source at the WAN while a public source passes |
+| 197 | ping-of-death | oversize-reassembly fragments (offset+len past 65535) are forwarded, never assembled, so the reassembly overflow cannot happen |
+| 198 | attack-visibility | a mixed barrage lands on distinct named drop counters (bad-checksum / bad-version / acl-deny / tiny-fragment / no-route): attacks are diagnosable, not silent |
+| 199 | old-school-siege | a concurrent barrage (tiny-fragment + static-ARP poison + malformed + ACK-scan) under a live flow: both fixes and the classic defenses hold together |
+| 200 | hardened-edge-finale | a realistic edge (masquerade + BCP38 bogon filter + tiny-fragment-safe ACL + static-pinned gateway) keeps serving through a sustained old-school barrage |
+| 201 | confirmed-forwarding-recovery | commit-confirmed as a data-plane dead-man's switch: a change that cuts forwarding auto-rolls-back and forwarding recovers; a confirmed cut stays in force |
+| 202 | nat-udp-checksum-integrity | masqueraded UDP keeps a valid recomputed checksum across a wide sweep, and a no-checksum datagram is preserved (fix #15) |
+| 203 | icmp-error-suppression | RFC 1812: a non-first fragment, an ICMP-error payload, and a multicast-source packet that expire draw NO Time Exceeded, while ordinary traceroute still does (fix #16) |
+| 204 | pat-return-fragment-boundary | documented boundary: stateless PAT cannot demux a fragmented reply (only the first fragment returns); forward + static NAT are fine |
+| 205 | ipv6-rh0-not-source-routed | an RH0 packet is forwarded on its destination, never source-routed to the routing-header segment (RFC 5095 amplification immune); dest-opt transit forwarded |
+| 206 | arp-dynamic-still-learns | regression guard for #177: a dynamic ARP entry still re-learns on a legitimate host move (the update a static entry refuses) |
+| 207 | nd-dynamic-still-learns | the IPv6 twin of 206 (regression guard for #192): dynamic ND still updates on a host move |
+| 208 | candidate-isolation | staged candidate edits don't touch the running dataplane until commit; the diff shows them; discard is clean; commit applies atomically |
+| 209 | weighted-ecmp-wire | a 1:3 weighted next-hop split is realized on the wire, and a single flow is pinned to one path |
+| 210 | bridge-flood-scope | broadcast + unknown-unicast flood only within the bridge domain, never leaking to a routed port |
+| 211 | nat-static-fragment | a 1:1 static NAT translates every fragment in both directions (the contrast to the PAT boundary in 204) |
+| 212 | ecn-through-nat | the ECN/DSCP ToS byte (ECT/CE) is preserved through masquerade + routing (RFC 3168) |
+| 213 | config-idempotent-recommit | re-committing the identical config is a no-op: empty diff, no forwarding disruption, byte-identical FIB |
+| 214 | ipv6-hbh-transit | a Hop-by-Hop options header (PadN unknown option, Router Alert) on transit is forwarded on the destination |
+| 215 | tcp-options-transparency | MSS / SACK-permitted / Timestamps / Window Scale and the TCP checksum survive forwarding intact |
+| 216 | lb-ipv6-vip | an IPv6 DSR-L2 VIP spreads flows across v6 backends and pins each flow consistently |
+| 217 | drop-taxonomy-2 | bad-length / no-interface / mtu-exceeded / ttl-expired each land on their own drop counter (extends 198) |
+| 218 | nat-pat-distinct-ports | two inside hosts colliding on the same source port get DISTINCT external ports |
+| 219 | mtu-boundary | a 9216-byte packet forwards intact at the maximum MTU; one byte over gets Frag Needed (mtu 9216); an MTU beyond the largest buffer tier is rejected at validation |
+| 220 | ipv4-multicast-not-forwarded | with only connected routes a multicast destination has no FIB entry and is dropped (documented: no dedicated multicast filter) |
+| 221 | tcp-established-filter | a stateless established filter permits ACK-set segments and blocks new SYNs via tcp-flags |
+| 222 | tcp-rst-transit | a RST / RST-ACK is forwarded intact and the router never originates its own RST (router-silent) |
+| 223 | gre-key-rotation | rotating a GRE key via commit changes the wire encap key live (fix #17) |
+| 224 | ecmp-member-add-consistency | adding an ECMP next-hop moves only ~1/3 of flows (consistent hashing), not a full rehash |
+| 225 | round9-capstone | UDP-checksum + ICMP-suppression + ECN + live GRE key rotation via commit-confirmed all hold under a concurrent barrage |
+| 226 | rib-basic-inject | RIB agent inject lifecycle: register / add / withdraw / flush, traffic follows the injected route |
+| 227 | rib-distance-failover | lower administrative distance wins; withdrawing the winner promotes the runner-up (no black-hole) |
+| 228 | rib-vs-static | config-static (distance 1) vs agent route (distance 20) rank by distance, with handoff on removal/re-add |
+| 229 | rib-ttl-lease | an unrefreshed source's routes are withdrawn (dead-agent cleanup); a refreshed lease survives |
+| 230 | rib-malformed-input | bad prefix/next-hop/family/table + the unspecified next-hop all rejected with 400 (pins fix #18) |
+| 231 | rib-recursive-resolution | a next-hop reachable only via another route resolves; unresolves on underlay loss; re-resolves on restore |
+| 232 | rib-source-isolation | flushing one source withdraws only its routes; re-register is a clean slate |
+| 233 | rib-scale | 60 routes install and forward; flush withdraws all with no leak |
+| 234 | rib-single-path-boundary | documented boundary: the agent push API is single-next-hop per (source,prefix); a re-push replaces |
+| 235 | rib-persist-across-commit | agent routes survive unrelated config candidate/commit cycles |
+| 236 | rib-metric-tiebreak | at equal distance the lower metric wins, with re-selection on a metric change |
+| 237 | rib-capstone | dual-homed dynamic edge: failover under load, malformed push rejected mid-stream |
+| 238 | rib-vrf-injection | agent routes into VRF tables with per-table isolation |
+| 239 | rib-hostile-soak | external-input hardening: malformed + churn + register-spam barrage, daemon stays solid, stable route undisturbed |
+| 240 | rib-infra-protection | an agent cannot hijack a connected subnet or the router's own address (both shadowed by distance-0) |
+| 241 | rib-flap-convergence | rapid add/withdraw settles to the correct final state, no stuck/leaked route |
+| 242 | rib-batch-bounds | a large valid batch installs; an oversized (>1 MB) body is rejected 400, no crash |
+| 243 | rib-dual-stack | one source carries v4 + v6 routes, families independent |
+| 244 | gre-sequence-rotation | live GRE sequence-flag rotation on the wire (the sequence half of fix #17) |
+| 245 | ipv6-pmtud-exact-mtu | a Packet Too Big reports the exact egress MTU; a within-MTU packet forwards |
+| 246 | rib-recursive-via-dynamic | cross-source recursion: an overlay resolves via a dynamic underlay, unresolves/re-resolves with it |
+| 247 | nat-over-rib-route | masquerade works over a RIB-injected route (NAT + dynamic routing interact correctly) |
+| 248 | rib-show-observability | show route explains selected/shadowed/unresolved; all -json valid |
+| 249 | rib-nexthop-glean | a dynamic route resolves its unresolved next-hop on the wire (ARP glean) |
+| 250 | round10-capstone | a dynamic-routing edge holds distance-failover + infra-protection + malformed-reject under a hostile-input siege |
+| 251 | bond-basic-loadbalance | a bond over two veth members into a Linux bridge: reachability both ways, egress load-balanced across both members with per-flow stickiness, RX on either member, show bond |
+| 252 | bond-member-live | live bond member add/remove via commit: adding a member moves only ~1/K of flows (consistent hashing), removing it redistributes just its flows; reachability uninterrupted |
+| 253 | bond-link-detect | bond member link up/down auto-detection: downing a member shifts its flows to the survivor (reachability holds), up re-adds it, all-members-down takes the bond down, one-up restores it; show bond LINK column |
+| 254 | bond-add-then-remote-loss | full bundle lifecycle: grow the bond to three members by commit (traffic on all three), then the REMOTE end of a member link goes away and teraplane auto-detects the carrier loss (back to two, no config change); the remote returning re-adds it |
+| 255 | bond-acl | an ingress ACL attaches to a bond and filters member-independently: telnet denied (and counted), web permitted, http through the bundle |
+| 256 | bond-nat | a bond as the NAT inside interface: a host behind the bundle is masqueraded to the WAN (real source never leaks), return traffic un-NAT'd and routed back out the bond |
+| 257 | bond-member-constraints | the member-vs-bond config policy enforced at commit: a member with its own address/mac/mtu/vlan/bridge/nat, a member in two bonds, a deactivated member, or a shared-memory-driver member are each rejected with a clear reason; the running bond keeps forwarding |
+| 258 | bond-vlan-trunk | a bond carrying two routed 802.1Q subinterfaces (bond0.100/.200) trunked into a Linux bridge: teraplane routes between the VLANs through the bond, tagged frames RX-classify on any member and egress tagged with the bond MAC, load-balanced across both members |
+| 259 | bond-bridge-member | a bond as an L2 bridge member: a host behind the bond and a host on an access port share one bridge domain, switched through teraplane; bridge egress toward the bond load-balances across both members |
+| 260 | bond-min-links | min-links on the wire: a bond with min-links 2 goes fully down (unreachable) when one of two members drops - even though the other member's link is up - and recovers when restored; contrast with the default (one survivor keeps forwarding) |
+
+Scenarios 261-361 are newer and not yet tabled here; the ones below are listed
+out of order (362-363 are the only scenarios that put packets through a real
+Tailscale tunnel - 356-361 cover only the control plane):
+
+| # | Folder | Covers |
+|---|--------|--------|
+| 362 | tailscale-datapath-rx | the tunnel RECEIVE path end to end, no internet (tsswarm peer against a local control server): 20k UDP datagrams cross a real WireGuard tunnel on the dataplane transport, are decrypted by the inline RX fast path (fastPathDecrypted > 0, outerRx > 0), and delivered to a LAN host behind the advertised route; also proves the TX fast path stays dark with TERAPLANE_WG_TX_FASTPATH=0 |
+| 363 | tailscale-datapath-tx | the tunnel TRANSMIT path - the half that historically rotted unnoticed: a LAN host pushes through the router to a peer, so the router encrypts; runs with default flags and pins the default-on inline TX fast path: it carried the traffic (txFastPathEncrypted > 0, zero punts), the peer counted what it decrypted, and the CLI renders the fastpath-tx line. The 15-20M pps performance twin of these lives in benchmarks/tailscale-100g/ |
+| 364 | discard-route | discard (blackhole) routes on the wire: `route 10.66.0.0/16 { discard; }` drops matching traffic at the FIB lookup while the default keeps forwarding; the drop is silent on the wire but attributable (`show counters` advances discard-route, `show route`/`show routes` say "discard"), and a live commit that removes the route restores resolution via the default |
+| 365 | nat-commit-preserves-sessions | a commit that TOUCHES the nat section must not flush live sessions (122 covers the untouched case): adding an unrelated static-nat rule and retuning a timeout both leave the masqueraded flow on its original external port, because the shared store is keyed on the port space it owns rather than rebuilt per generation. Also drives the rest of the M0 operator surface on a live daemon: configured timeouts visible in `show nat`, session filters (`-inside`, `-proto`, matched count), pool utilization, and `clear nat sessions` (which refuses to clear everything without `-all`) |
+| 410 | ibf-basic | Intent-Based Forwarding on the wire: a policy on the LAN steers matched flows to a group member instead of the routed path (the FIB's own answer is the OTHER upstream, so "it left by B" can only mean the policy decided it), `forward fib` and a no-match still route normally, a flow is pinned to one member for its whole life, weights spread new flows, an operator drain stops new flows without moving established ones, disable moves them, and a group with nothing eligible either falls back to routing or drops and counts it |
+| 411 | ibf-multi-isp | three real BGP upstreams (BIRD) all announcing the same prefixes, used the way the operator wants rather than the way best-path picked: general traffic spread 3:2:1, Dutch destinations pinned to one upstream, one destination ASN to the cheap one, a drain that new flows respect and established ones ignore, and the v1 boundary asserted rather than assumed — a member with a live next-hop stays eligible even after its BGP session drops, because v1 health is link and next-hop resolution, not what a neighbour advertised |
+| 412 | bgp-true-multipath | BGP multipath end to end: two eBGP peers advertise the same prefix with equal AS-path length, so neither wins. Without `multipath;` exactly one path is installed (the 288 behaviour, unchanged); with it, both are installed as one ECMP route and traffic uses both upstreams. This closes the gap that made multi-homing dishonest: every dynamic route source could express one next-hop per prefix, so a router with two upstreams to a destination forwarded over one of them whatever its routing said |
+| 423 | mgmt-plane-safety | the management plane is a trust boundary: a memif/vhost-user socket path pointed at a regular file is refused and the file survives (a config leaf is not a delete instruction), a geoip download outside the state directory is refused, trace count and capture maxwait are bounded; and the status page (`system web`) is a read-only listener whose allow-list judges the TCP peer: X-Forwarded-For / X-Real-IP / Forwarded from a client outside the list are still 403, and trace, capture, the geoip download and the candidate are not routed on it |
+| 440 | jumbo-afpacket-forward | 9000-byte frames through afpacket on both receive backends (packetio TPACKET_V3 with multi-descriptor frames linearized into one jumbo-tier buffer, and the native one): v4 and v6 DF pings each way, a max-size UDP datagram at full length with a valid checksum, the same over an 802.1Q sub-interface at 9000 on a 9216 parent, and the counters exactly zero for oversize and drops |
+| 441 | jumbo-afxdp | jumbo on AF_XDP: an AF_XDP chunk carries chunk−256 bytes, so the old 2048 default could not even deliver mtu 1966 (pinned closed: 4096 chunks from mtu 1775 up); above one chunk the socket is bound multi-buffer, teraplane gathers the kernel's descriptor chain into one buffer on receive and scatters on transmit, and in-place mode is declined for such a port. Run at 1966, 9216 single-queue and 9216 two-queue, then one port alone in-place at 1966 and declined at 9216 |
+| 442 | jumbo-pmtud | path MTU discovery from a 9216 ingress into a 1500 egress: Frag Needed 1500 (v4, DF) and Packet Too Big 1500 (v6) on the wire, the sender's kernel converges, a DF-clear v4 jumbo is dropped as frag-not-implemented with NO ICMP (v1 does not fragment; documented), and a GRE tunnel at mtu 9192 over the 9216 underlay carries a 9000-byte inner packet whole and advertises 9192 for one that does not fit |
+| 443 | jumbo-bridge-vxlan | jumbo on the L2 and encap paths, each proved on the wire: a bridge of two 9216 members with a BVI at 9000 (the first jumbo floods, the rest are learned-unicast, a routed jumbo crosses the BVI), a 9216 underlay carrying a 9000-byte overlay frame in ONE 9064-byte VXLAN datagram, and MPLS impose/swap/pop on a 9000-byte packet across PE1–P–PE2 |
+| 444 | jumbo-memif | jumbo over memif: a frame must fit one memif buffer on transmit, so mtu 9000 needs `buffer-size 10240` on the master and the peer — the 2048 default at 9000 is a validate error, not a counted drop; with 10240 both ways a 9000-byte packet crosses whole in each direction (full length and checksum on the wire, byte-for-byte from the ring), and 9100 toward the peer still draws Frag Needed 9000 |
+| 445 | jumbo-lcp-punt | jumbo through the Linux Control Plane: both halves of the punt path at 9000 (wire → pool → TAP write, and TAP read → TxRaw → wire), an 8972-byte ping to the LCP address, and an FRR–BIRD OSPF adjacency whose DBD MTU check (9000 on both ends) is the end-to-end probe — a mismatch never leaves ExStart |
+| 446 | jumbo-live-commit | the pool tier and the live commit: teraplane started at 1500 refuses `set mtu 9000` with a message naming the running 2048-byte tier and the remedy (config file + restart), edits under the tier apply live and raise the kernel netdevs, a port-restart commit (adding an interface) rebuilds the pools and accepts 9000, and on a box started at 9000 the MTU moves freely up to 9216 and back — every rule checked with a DF ping that either crosses or draws Frag Needed |
+| 447 | jumbo-gso-pass | GSO passthrough meets an egress that cannot take the super-frame: a jumbo host with TSO on hands the router gso_size-8960 super-frames, which a 1500-byte egress must software-segment (the pass decision includes the egress MTU; once PMTUD shrinks the MSS they pass intact again — judged by the per-socket IP-ID sequence), and an AF_PACKET egress whose netdev lacks TSO must segment too, because the qdisc-bypass transmit silently drops what the netdev cannot cut |
+| 448 | jumbo-bond | jumbo over a bond: the bond owns its members' MTU (a member with its own `mtu` is refused), both member netdevs sit at 9000 after the open AND after a live raise (a member left at 1500 would take nothing larger on RX and silently lose half the hashed flows on TX), 9000-byte DF pings cross both ways, 120 jumbo UDP flows spread over both members at full length with valid checksums, 9004 draws Frag Needed 9000 from the bond, and a live shrink and raise apply on the wire |
+| 449 | jumbo-nat-acl-dpi | 9000-byte packets through the head-only nodes — CGNAT, ingress and egress ACL, and DPI when the binary carries a classifier — asserted at the far host: translated, full length, valid checksums, byte-exact payload, an 8972-byte reply back through the NAT, 32 MiB of TCP in full-MSS segments, and a 4 MiB HTTP POST classified from its head. The 9004-byte probe found that the router's own Frag Needed / Time Exceeded for a translated flow went to the pool address quoting the translated packet (PMTUD hung, traceroute blind at this hop); the error now gets the RFC 5508 reverse translation; the return probe (inside port lowered to 1500 live, the wan's 9000-byte DF reply) asserts the wan learns mtu 1500 from a Frag Needed that quotes the mapping, not the private host |
+| 450 | lcp-tap-mac | the TAP keeps the port MAC: a port restart that changes the port's MAC with the mirror topology unchanged (the veth's MAC changed, then afpacket → afxdp) rebuilds the mirror so the TAP follows, and a MAC written onto the TAP by the host (udev's persistent MACAddressPolicy racing our SetMAC on the add event, seen on AL2023) is put back by the link listener and logged |
+| 451 | gre-in-vrf | a GRE tunnel in a table other than main: the `route ... { tunnel gre0; }` lands in the table it is written in (`show routes -table cust` lists it, main does not), the outer packet resolves the endpoint in the TUNNEL's table rather than the table the inner packet arrived from, a decapsulated packet is looked up in the tunnel's table and needs an explicit `next-table` leak to reach the customer, and `set interfaces gre0 table main` + commit moves the endpoint resolution live (the ping fails until it is moved back) |
+| 452 | flow-export-live | flow export operated live: `system flows enable` + an export block and NO ACL exports every forwarded flow; a second collector (NetFlow v9 on the same address, told apart by port), the active timeout and an `interfaces [...]` list are live commits (no port restart) through which records keep flowing and the per-collector datagram counters carry on (a kept collector keeps its sink); `interfaces [ lan ]` exports what enters lan and nothing that enters wan; a collector that stops listening is counted as send failures on that collector alone, named by `show flows`, announced by an `export-collector` event, and when it returns the records decode at once because the templates are re-taught after a failure, with a recovery event; deleting a collector by port stops its datagrams and leaves the other alone |
+| 453 | web-ui | the built-in status page: `system web` on loopback serves the page and its two static files (nothing else under /static, no traversal), the same read-only JSON the unix socket serves under /api/v1 (interfaces match `teractl -json show interfaces`), /api/v1/rates with a non-zero rate under a ping flood from the daemon's one-second sampler, /metrics, and the running configuration with the file's WireGuard private key redacted in text and JSON while `show config` on the socket still prints it; POST/PUT are 405 and the candidate/commit/trace paths are not routed; the event stream carries bgp-neighbor transitions when a bird peer is disabled and re-enabled and the commit that moved the listener; `set system web port` moves it live (old port stops answering, `show web` follows); `listen 10.0.99.1` + `allow 10.0.99.10/32` serves that address, 403s a second address on the same host with or without X-Forwarded-For / X-Real-IP / Forwarded, counts the rejections; and off loopback a block without `allow` is refused at boot and at commit |
+| 454 | cgnat-logging-dataplane | attribution records to a collector BEHIND a dataplane port: the collector runs in the WAN namespace at 203.0.113.2, reached only through the afpacket outside interface, and the root namespace has no route there through that port (the exact shape a dpdk/vfio port has, where the kernel would send the datagram out the management default and count it as sent); `test nat logging` and a real block allocation deliver syslog and IPFIX records that decode at that collector, sourced from the dataplane interface's own address with a good UDP checksum, and the block in the record is the block the wire uses; `show nat logging` prints `dataplane via e454w` for it and `kernel` for a loopback collector beside it, which still receives; per-collector `sent` equals the datagrams the collector's socket received with 0 failed; and a collector at an address in the connected /29 that no host answers ARP for is counted failed with `next hop unresolved`, never sent |
+| 366 | cgnat-pool-subscribers | carrier-grade NAT end to end: a `pool` of public addresses expands correctly (a /29 gives all 8: a routed pool prefix has no broadcast domain), a `cgnat` rule translates subscribers behind it, paired pooling keeps each subscriber on ONE external address, and the per-subscriber limits bind the offender without touching its neighbours — with the refusal COUNTED, because a limit enforced silently is an outage nobody can explain. Also drives `show nat subscribers` and `show nat errors`. The pool is ROUTED to the router, not on-link: the dataplane does not answer ARP for addresses no interface owns, which is what a real allocation looks like anyway |
+| 373 | cgnat-pcp-map | Port Control Protocol (RFC 6887) MAP against the CGNAT, driven by the `test/pcp/pcpc` client from the subscriber: ANNOUNCE answers the epoch, MAP grants the suggested port from the subscriber's paired pool address with the lifetime clamped to the configured range, and the mapping WORKS both ways (an unsolicited WAN packet lands on the subscriber, pcap-proven; the subscriber's own socket leaves on the same external port). Refresh keeps the port, a wrong nonce is NOT_AUTHORIZED, lifetime 0 deletes and a never-used port stops admitting inbound, a pcp-only commit keeps the leases, the pinned port counts against the cgnat port quota, `show nat pcp [statistics]` and `clear nat pcp` drive the operator surface (`-inside` with `-all` is refused), removing the pcp block releases every lease and the port it pinned and adding it back serves again. Found the boot-order defect where the first snapshot had no interface roles and every request before the first commit was dropped as not-inside |
+| 374 | cgnat-pcp-peer-announce | PEER adopts the external port a live outbound flow already uses (counted as adopted, not created) and the pin outlives the idle sweep that would have reaped the mapping; PEER with no prior traffic creates one; the ANNOUNCE epoch advances with wall time and restarts after `clear nat sessions -all`, which also drops the leases. The section 8.2 wire refusals from raw frames: unknown opcode UNSUPP_OPCODE, FILTER option UNSUPP_OPTION, version 1 UNSUPP_VERSION, unknown mandatory option refused, unknown optional option ignored, truncated MAP body MALFORMED_REQUEST, truncated header and R-bit packets dropped silently and counted |
+| 375 | cgnat-pcp-policy | the PCP security controls, each driven to its refusal and each refusal counted: a request from the WAN side is never answered (not-inside), a spoofed Client IP is ADDRESS_MISMATCH, an inside host outside every cgnat rule is dropped (not-subscriber), THIRD_PARTY is UNSUPP_OPTION until `third-party` is committed and then confined to the requester's own rule (a non-subscriber target is dropped, naming oneself is MALFORMED_REQUEST, naming the gateway or the subnet broadcast is NOT_AUTHORIZED and counted local-target), `filter pcp-policy` refuses tcp/25 with NOT_AUTHORIZED and the 1800 s long error lifetime while granting tcp/8080, `max-mappings-per-subscriber` and the cgnat `max-ports-per-subscriber` both answer USER_EX_QUOTA, PREFER_FAILURE turns a taken port into CANNOT_PROVIDE_EXTERNAL, a 40-request burst is rate-limited and counted, a commit adding `filtering address-dependent` to the rule is refused while pcp is configured; then under `mode deterministic` the granted port is inside the subscriber's arithmetic block (`show nat reverse` attributes it) and under `port-block-size` it shares the block the subscriber's traffic uses |
+| 376 | cgnat-pcp-vrf | PCP behind two overlapping VPCs (same subnet, same gateway address, a subscriber on the same address in each VRF, one shared CGNAT pool): each VPC's subscriber is answered in its own VPC and VPC B's reply is never seen on VPC A's link (the reply is injected with the request's arrival interface, not resolved from the gateway address), the two leases share an (address, port) key and differ by table, the WAN reaches the right VPC through its mapping, and `clear nat pcp -inside <ip>` clears both VPCs' leases for that address |
+
+## QA findings (bugs this suite caught, fixed in-tree)
+
+- **static-nat masqueraded router-local traffic** — a 1:1-mapped host could not
+  reach its own gateway (nat.go local-dst exclusion, mirroring the masquerade fix).
+- **IPv6 ND was deaf on a BVI** — the BVI answered ARP but not Neighbor
+  Solicitation, so IPv6 routing through any IRB failed (nd.go / nodes.go).
+- **show route printed the wrong egress for a next-table leak** — the explain path
+  treated the leak sentinel as an adjacency; now it follows the leak (mgmt.go).
+- **three IPv6-on-BVI egress bugs** (inter-vlan-irb) — routed/local IPv6 out a BVI
+  leaked to a raw port instead of bridging into its domain: ip6-local echo reply had
+  no isBVI arc, ip6-rewrite had no BVI arc (rewriteArc guarded `!a.V6`), and
+  resolveAdjacency6 sourced from the port MAC not the BVI MAC. Only surfaced with a
+  second bridge domain.
+- **config-plane loopback routing did not forward** (loopback-vrf) — a loopback pair's
+  peer neighbor was never auto-installed, so a route via the peer address stalled on
+  ARP; the runner now resolves the peer to its MAC.
+- **VXLAN broadcast storm in a 3+ VTEP mesh** (vxlan-multi-vtep) — BUM head-end
+  replication only excluded the ingress tunnel, so a frame from one remote VTEP was
+  re-flooded to the others; split-horizon now excludes every overlay member for
+  overlay-sourced BUM traffic (l2.go).
+- **removing a shared-subnet address dropped the whole subnet** (iface-lifecycle) —
+  deleting one interface address unconditionally retired the connected route even when
+  another address on the same interface still occupied it: the RIB kept the route but
+  the FIB went no-route. RemoveInterfaceAddr now keeps the connected route while any
+  remaining address shares the subnet (lifecycle.go).
+- **ECMP route added via the API collapsed to one next-hop** (ecmp-path-add) — the
+  commit-diff apply path rebuilt the RIB entry from the change's primary next-hop alone,
+  dropping NextHops/Weights, so a multipath route added imperatively (route API / candidate
+  edit) installed only its first path (config-file boot was unaffected). applyChange now
+  reads the full route from the effective config (engine.go).
+- **tunnel-ingress TTL expiry dropped silently** (tunnel-ttl) — routing into a GRE tunnel
+  decrements the inner TTL but on expiry dropped without the ICMP Time Exceeded ordinary
+  routing sends (RFC 1812), breaking traceroute through a tunnel. The midchain encap path
+  now emits Time Exceeded (v4 + v6) to the inner sender (nodes.go / packet6.go).
+- **RFC 1858 tiny-fragment tcp-flags evasion** (tiny-fragment-evasion 176/178) — a stateless
+  `tcp-flags` deny (e.g. block inbound SYN) read the flags byte at offset 13 of the first
+  fragment, but a first fragment can legally be as short as 8 bytes (ports + seq only), placing
+  the flags in a *later* fragment. Such a fragment matched no flags and slipped past the filter
+  on default-permit (fail-open) on **both v4 and v6**. Now `aclEval`/`aclEval6` **fail closed**:
+  a TCP first fragment too short to hold the flags is dropped (counter `tiny-fragment`,
+  `ErrTinyFragment`), so the flags-based term cannot be bypassed by fragmentation. Go
+  regressions: `TestACLTinyFragmentSynEvasionFailsClosed` (v4) and the v6 chain in acl6_test.go.
+- **static ARP/ND cache poisoning** (arp-static-poisoning 177 / nd-static-poisoning 192) — a
+  statically-configured neighbor's MAC was overwritable by a dynamically-learned update, so a
+  spoofed gratuitous ARP or unsolicited Neighbor Advertisement could redirect a pinned next-hop.
+  `neighborUpdate`/`neighbor6Update` now treat a `NeighborStatic` entry as **immune** to any
+  non-static update (the operator's pinning wins); dynamic learning of *new* neighbors is
+  unaffected. Go regression: `TestStaticNeighborImmuneToSpoof` (neighbor_test.go).
+- **NAT emitted a computed-zero UDP checksum as 0x0000** (nat-udp-checksum-integrity 202) — a
+  masqueraded/PAT'd UDP datagram whose recomputed checksum folded to zero was written as
+  `0x0000`, which per RFC 768 means "no checksum" and disables the receiver's verification of
+  that datagram. `natRewrite` now clamps a computed zero to all-ones (`0xFFFF`); a genuine
+  no-checksum datagram (field already 0) still passes through untouched (nat.go). Go regression:
+  `TestNATRewriteUDPComputedZeroChecksumBecomesAllOnes`.
+- **ICMP errors were generated where RFC 1812 forbids** (icmp-error-suppression 203) — teraplane
+  would emit a Time Exceeded / Frag Needed / admin-prohibited in reply to another ICMP error, for
+  a non-first fragment (whose quote carries no L4 header), or toward a non-unicast source. The
+  choke points `emitICMPError4`/`emitICMPError6` now suppress all three per RFC 1812 §4.3.2.7 /
+  RFC 4443 §2.4; ordinary traffic (incl. ICMP-echo traceroute) is unaffected (icmp.go). Go
+  regressions: `TestICMPErrorSuppressed4` / `…6`.
+- **live GRE key rotation didn't reach the dataplane** (gre-key-rotation 223) — rotating a GRE
+  tunnel's key (or sequence) via commit updated `show tunnels` and the config store but left the
+  dataplane encapsulating with the OLD key: a silent, security-relevant rotation failure. Two
+  causes, both fixed: the config diff summarized a tunnel by source/destination only (so a
+  key-only change produced an empty diff and no reconcile), and the live `SetGRE` reconcile
+  skipped any already-existing tunnel. `greSummary` now includes key+sequence, and `SetGRE`
+  rebuilds a tunnel whose encap options changed (diff.go / runner.go). Go regressions:
+  `TestDiffDetectsGREKeyChange`, `TestSetGRERekey`.
+- **a RIB agent route with an unspecified next-hop was accepted** (rib-malformed-input 230) — the
+  next-hop validation only checked `IsValid()`, and the unspecified address (`0.0.0.0` / `::`) is
+  "valid". Left accepted, it recursively resolved down to a covering route (e.g. the default), so
+  `rib add s 172.16.0.0/12 0.0.0.0` on a box with a default route silently forwarded the whole /12
+  via the default gateway — masking operator error and clashing with the BGP `0.0.0.0` = next-hop-self
+  convention. `EphemeralApply` now rejects an unspecified next-hop like any other invalid one
+  (ephemeral.go). Go regression: `TestEphemeralRejectsUnspecifiedNextHop`.
+- **a GRE tunnel's `mtu` never reached the dataplane** (jumbo-pmtud 442) — the tunnel block
+  accepted `mtu` and the interface stayed at the default, so a 9000-byte inner packet over a
+  9216 underlay drew Frag Needed 1500 (runner.go).
+- **a BVI ignored its unit's `mtu`** (jumbo-bridge-vxlan 443) — the bridge domain's `mtu`
+  applied to the members and not to the BVI, so a routed jumbo entering through the BVI was
+  refused at 1500 (runner.go). Go regressions: `TestGRETunnelMTUApplied`,
+  `TestIRBUnitMTUApplied`.
+- **injected LCP frames were not counted on the port** (jumbo-lcp-punt 445) — `TxRaw` sent the
+  kernel's frame and counted nothing, so a port whose only traffic was the router's own showed
+  `tx=0` (lcp.go). Go regression: `TestTxRawAccountsOnThePort`.
+- **a live `set mtu` left the kernel netdev where it was** (jumbo-live-commit 446, jumbo-bond
+  448) — the open raised the afpacket/afxdp netdev's MTU and the live commit did not, so a port
+  raised to 9000 live took nothing larger than 1500 off the wire; the same for a bond, whose
+  raise must land on every member netdev (runner.go `SetMTU`, netdevmtu.go). Go regression:
+  `TestSetMTURaisesTheNetdev`.
+- **a GSO super-frame was passed to a netdev that could not segment it** (jumbo-gso-pass 447)
+  — the passthrough decision asked only whether the egress accepted super-frames, not whether the
+  netdev's TSO covered the type (or the egress MTU held the segments); the qdisc-bypass transmit
+  drops what the netdev cannot cut, silently. The pass mask is now per type, read from ethtool
+  at open, and the egress MTU is a term (interface.go, runner/gsocap.go). Go regression:
+  `TestGSOHookCapabilityPerType`, `TestGSOHookCapableEgressSegmentsWhenMTUSmaller`.
+- **the router's own ICMP errors for a CGNAT flow went to the pool address** (jumbo-nat-acl-dpi
+  449) — nat44 runs before ip4-lookup, so Frag Needed / Time Exceeded raised at egress were built
+  for the translated packet: PMTUD hung on the first large packet through CGNAT and traceroute
+  showed nothing at this hop. `emitICMPError4` now applies the RFC 5508 reverse translation
+  (icmp.go). Go regression: `TestRFC5508_RouterOwnErrorReachesTheInsideHost`.
+- **and the same in the return direction** (449, found by `rig-tests/ec2-jumbo.sh mixed` on a
+  9001-byte ENA next to a 1500-byte veth) — a reply from outside has its destination restored
+  before the inside egress refuses it, so the Frag Needed quoted the private address and port;
+  the remote kernel matched it to nothing and never learned the path MTU. `emitICMPError4` now
+  applies the outbound translation when the ingress port is nat outside. Go regression:
+  `TestRFC5508_RouterOwnErrorReachesTheRemoteHost`; the lab's 1500-behind-9000 return probe.
+
+A harness bug was also fixed: `expect_show` piped `rc … | grep -q`, whose first-match pipe
+close SIGPIPE'd teractl mid-write of a large (>48-term) ACL and truncated the stream, so
+a present pattern read as absent; it now captures the output first, then greps
+(lib/common.sh). The Makefile also bounds each scenario with a hard timeout so one hung
+test cannot wedge the serial run.
+
+Round 5 (scenarios 101-125) surfaced no new product bugs — the newer/lower-level areas
+proved clean — but it pinned three **documented boundaries** as regression tests, so a
+future change that silently alters them is caught: NAT hairpin/reflection is not implemented
+and fails safely (119); a broad masquerade also NATs inter-inside (LAN<->DMZ) traffic because
+NAT runs pre-routing at the ingress inside interface, not egress-scoped (121, per
+docs/DESIGN-NAT.md); and teraplane does no implicit source validation, so martian/spoofed sources
+are forwarded unless an anti-spoof ACL is configured (124).
+
+Round 6 (scenarios 126-150) went after malformed-packet handling, ICMP-generation
+correctness, IPv6 extension headers, DSCP/PCP, L2/VLAN depth, and crash recovery — driven by
+a coverage-gap audit of the dataplane. It surfaced two IPv6-classification findings, **both now
+fixed in-tree** (the extension-header evasion 134 and the v4/v6 `fragment` mismatch 146):
+(a) a deep IPv6 extension-header chain that couldn't be L4-classified used to **evade a port-based
+ACL** on default-permit (134, RFC 7112 territory) — **now fixed in-tree:** `ipv6L4` reports a
+`malformed` chain and `aclEval6` **fails closed** (drops it, counter `ipv6-hdr-chain`) instead of
+forwarding; ESP/AH/fragments and within-bound chains are unaffected; scenario 134 asserts the
+corrected behavior and there are Go regressions (`TestACLv6DeepChainFailsClosed`,
+`TestACLv6ESPNotFailedClosed`); (b) `fragment yes` semantics **differed between v4 and v6** — v4 matched the initial
+fragment (MF bit) too, v6 matched only non-initial fragments (146). **(b) is now fixed in-tree:**
+`ipv6L4` reports a `fragmented` flag and `aclEval6` keys on it, so v6 `fragment yes` matches the
+initial fragment too (atomic fragments stay non-fragments on both families); scenario 146 asserts
+the corrected behavior and there are Go regressions (`TestACLv6FragmentMatchesFirstAndLater`,
+`TestACLv6FirstFragmentStillPortClassifiable`). A third item first *looked*
+like an IPv6-on-multi-VLAN-NAT product bug (the capstone's v6 leg wouldn't come up), but the
+investigation traced it to a **harness bug in scenario 150 itself**: the topology spec was
+`:`-delimited while the IPv6 prefix contains colons, so `cut -d:` handed the customer
+`2001::10` with gateway `2001::1` — addresses teraplane never configured. Fixed the delimiter to
+`/`; the v6 leg now passes with a plain `expect_ping6`. teraplane's IPv6-on-nat-inside-VLAN-subif
+path is fine. Every timing-sensitive round-6 scenario was repeat-run to confirm determinism
+before commit, and this dissolved "finding" is the reminder to isolate before blaming the
+product.
+
+Round 7 (scenarios 151-175) targeted corner cases and weird inputs, driven by a source-level
+survey of behaviors we had never exercised. No new product bugs; instead it pinned a set of
+**documented boundaries** as regression tests: no proxy-ARP (151); IPv6 DAD is defended but
+RA/RS are not implemented (152/153); the forwarding plane does not validate the L4 checksum, so
+even an illegal IPv6 checksum-0 UDP is forwarded (154); a routing loop is bounded by the TTL and
+rate-limited ICMP (161); there is no spanning tree, only hairpin drop, so external L2 loops are
+the operator's problem (162); static ECMP has no health-check and blackholes ~1/N of flows when a
+member is dead (170); a self-referential tunnel is bounded by encap headroom + inner TTL (165).
+It also confirmed a batch of safe-failure and robustness properties (route-to-self, unreachable
+tunnel dest, delete-under-traffic, ARP flood, a multi-vector siege capstone). Two of the initial
+red results were, once again, **bugs in the tests, not the product**: scenario 163 used
+off-by-one address arithmetic (`10.50.0.1$i` with `i` from 1, so h1 was `.11` not `.10`, and
+"h1 -> h2" was h1 pinging itself), and scenario 170's mitigation used `set ... next-hop` which
+*appends* to an ECMP route rather than replacing it (delete-then-readd was needed). Both were
+found by isolating the failure before blaming teraplane. Every timing-sensitive round-7 scenario was
+repeat-run before commit.
+
+Round 8 (scenarios 176-200) deliberately went bug-hunting through the canon of classic 1990s/2000s
+network attacks (teardrop, LAND, ping-of-death, WinNuke, smurf/fraggle, CAM exhaustion, tiny-fragment
+evasion, ICMP redirect, VLAN hopping, port scans, bogon spoofing) to see which the forwarding plane
+mishandled. It found **two real bugs**, both fixed in-tree with Go regressions and wire scenarios: the
+**RFC 1858 tiny-fragment tcp-flags evasion** (fail-open on a fragmented first segment, on both v4 and
+v6 - now failed closed) and **static ARP/ND cache poisoning** (a pinned neighbor was overwritable by a
+spoofed gratuitous ARP / unsolicited NA - now immune). The remaining classics turned out to be handled
+correctly by construction (no reassembly defeats teardrop and ping-of-death; no redirect-route install
+ignores ICMP redirects; a stateless flood has no half-open table to exhaust; the fixed learning table
+bounds CAM/MAC floods) and are pinned as boundary regressions. Two scenarios (199 old-school-siege, 200
+hardened-edge-finale) exercise both fixes plus the classic defenses together under a sustained concurrent
+barrage while a legitimate flow keeps running. Every timing-sensitive round-8 scenario was repeat-run
+(3x) to confirm determinism before commit.
+
+Round 9 (scenarios 201-225) went after **packet-transformation correctness** - the places a forwarding
+plane rewrites bytes and can get it subtly wrong - plus stateful lifecycle and protocol corner cases. A
+source-level audit of NAT-of-fragments, checksum recomputation, and ICMP-error construction drove it, and
+it found **three real bugs**, all fixed in-tree with Go regressions and wire scenarios: the **NAT UDP
+computed-zero checksum** (0x0000 vs 0xFFFF, RFC 768), the **missing RFC 1812 ICMP-error suppression**
+(replies to ICMP errors / non-first fragments / non-unicast sources), and **live GRE key rotation not
+reaching the dataplane** (empty diff + a reconcile that skipped existing tunnels). It also confirmed a
+large batch of correctness properties as regressions - static-NAT fragment handling, ECN/ToS and TCP-
+option transparency, weighted-ECMP and consistent-hash member-add, L2 flood containment, IPv6 RH0/HbH
+transit, candidate isolation and idempotent re-commit - and pinned two documented boundaries (stateless
+PAT can't demux a fragmented reply; a multicast destination follows the ordinary FIB, there is no
+dedicated multicast filter). As in earlier rounds, several first-draft "bugs" dissolved under isolation
+and were **test artifacts, not product bugs**: an RH0 packet that appeared to be dropped was a BPF-filter
+limitation (`udp port N` does not match through an IPv6 extension-header chain - capture broadly on `ip6`
+and grep addresses); a "truncated" jumbo UDP was tcpdump decoding port 7000 as the AFS/rx protocol; and a
+commit-confirmed "data path still up" flake was `expect_noping`'s 5x retry loop outliving a short confirm
+window and catching the post-rollback recovery. Every timing-sensitive round-9 scenario was repeat-run
+(3x) before commit.
+
+Round 10 (scenarios 226-250) hardened the **RIB agent API** - the BGP/OSPF-bridge interface where an
+external, untrusted speaker registers as a route source and injects/withdraws routes with an
+administrative distance and a TTL lease. It is external input, so the emphasis was making it *solid*. A
+source-level audit (H1-H6 across the RIB reconciler) found the big properties correct - distance selection
+and promotion-on-withdraw, TTL dead-source cleanup, flush isolation, and recursive resolution all hold,
+and the earlier ECMP-collapse bug stays fixed - and surfaced one real validation gap, now fixed: an
+**unspecified next-hop** (`0.0.0.0` / `::`) was accepted and silently resolved via the default gateway.
+The scenarios cover the full lifecycle (inject/withdraw/flush, distance failover, static-vs-dynamic
+precedence, TTL leases, recursive and cross-source recursive resolution, VRF injection, dual-stack,
+metric tiebreak) and the hardening surface an untrusted agent exposes: malformed-input rejection, a
+sustained hostile-input soak (malformed + churn + register spam with a legit flow undisturbed),
+infrastructure-route protection (an agent cannot hijack a connected subnet or the router's own address),
+flap convergence, request-body bounds (a >1 MB push is rejected, no OOM), and NAT over a dynamic route.
+Two capstones (237, 250) run a dual-homed dynamic edge through failover under load and a full hostile
+siege. As before, isolation kept test artifacts out of the findings - a "zero next-hop is nice, keep it"
+question was resolved by weighing the footgun (masks empty-variable/typo bugs, clashes with BGP
+next-hop-self semantics) against the feature framing, and a flaky API-responsiveness threshold was caught
+by repeat-running before commit.
+
+Each fixed bug has an in-tree regression test alongside the datapath change.
+
+## Layout
+
+```
+lib/common.sh     the harness: preflight, build, topology helpers, start_teraplane,
+                  and assertions (expect_ping[6], expect_tcp_open/refused,
+                  expect_http, capture/pcap_has, expect_show, expect_reject_config, ...)
+NN-name/run.sh    one scenario; sources lib/common.sh, sets a short tag T, builds
+                  a topology, writes a teraplane.conf heredoc, asserts, calls finish
+NN-name/*.py      scapy helpers for scenarios that craft specific packets
+Makefile          runner
+```
+
+## Adding a test
+
+Copy an existing folder, pick the next number and a fresh two-letter-ish tag `T`
+(used to prefix netns/veth names — keep interface names <= 15 chars), write the
+topology + config + assertions, and end with `finish`. It is picked up by `make`
+automatically.
+
+A scenario that reaches `finish` having asserted **nothing** is reported as a
+failure, not a pass — so a setup step that silently no-ops cannot come back green.
+
+### Waiting: `wait_for`, not `sleep`
+
+Most flakiness in this suite comes from fixed sleeps. A `sleep` is a bet that an
+operation completes within a hardcoded window; on a loaded box the bet loses, and
+it loses *silently*, surfacing as a confusing assertion failure further down.
+
+Split waits into two kinds and treat them differently:
+
+**Something is expected to happen** — poll for it:
+
+```bash
+_route_gone() { ! rc "$SOCK" show config 2>/dev/null | grep -q "ingress-acl lockout"; }
+wait_for 30 _route_gone            # returns as soon as it holds; 1 on timeout
+info "observed after ${WAIT_ELAPSED_MS}ms"
+expect_noshow "the ACL was rolled back" "$SOCK" "ingress-acl lockout" -- show config
+```
+
+`wait_for <timeout> <cmd...>` asserts nothing on its own — follow it with a
+normal `expect_*` so a real failure is still attributed to the right assertion.
+`expect_eventually "<desc>" <timeout> <cmd...>` is the asserting form, and
+reports how long the condition actually took. Pick a timeout several times the
+sleep it replaces: it is a failure bound, not an expected duration, so being
+generous costs nothing on a healthy run. Shell functions work as the predicate.
+
+**Something must NOT happen** — keep the sleep. Absence can only be established
+by letting the window elapse; there is no condition to poll for. Say so in a
+comment, or someone will "optimize" it into a `wait_for` that asserts nothing:
+
+```bash
+# NEGATIVE wait: proves the dead-man's switch does NOT fire after a confirm.
+# Do not convert to wait_for.
+sleep 6
+```
+
+Use `make repeat N=5 ONLY="<scenario>"` to find which sleeps actually need
+converting, rather than converting all of them on principle.
+
+## Notes / gotchas baked into the harness
+
+- veth offload is disabled on both ends (`ethtool -K tx off rx off`) — otherwise
+  afpacket sees frames with bad checksums.
+- `rp_filter=0` and `lo up` in every host namespace.
+- teraplane runs with `-state-dir ""` (no rollback ring — ephemeral).
+- HTTP servers are raw-socket listeners, not `python -m http.server` (which hangs
+  on `getfqdn` in a resolver-less namespace).
+- Pings retry a few times to absorb the first-packet ARP/ND resolution drop.

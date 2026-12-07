@@ -1,0 +1,8 @@
+ 45.67%  tx: veth xmit + peer-ns rx (kernel, in-context)
+ 26.22%  tx: skb alloc/free (kernel)
+ 14.62%  tx: sendmmsg other (kernel)
+ 11.24%  rx: recvmmsg other (kernel)
+  1.67%  everything else
+  0.38%  interrupts/timers
+  0.10%  ?: syscall plumbing (kernel)
+  0.09%  ?: skb alloc/free (kernel)

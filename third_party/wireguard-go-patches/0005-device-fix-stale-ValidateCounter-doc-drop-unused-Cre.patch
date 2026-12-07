@@ -1,0 +1,50 @@
+From 1c2908d8e01346e1ab02e2d34d94f0bf002cc4ea Mon Sep 17 00:00:00 2001
+From: Andree Toonk <atoonk@gmail.com>
+Date: Tue, 11 Aug 2026 00:37:17 +0000
+Subject: [PATCH 5/5] device: fix stale ValidateCounter doc, drop unused
+ Created accessor
+
+---
+ device/keypair.go | 19 ++++++++++---------
+ 1 file changed, 10 insertions(+), 9 deletions(-)
+
+diff --git a/device/keypair.go b/device/keypair.go
+index 6b8d63b..7e6fa2e 100644
+--- a/device/keypair.go
++++ b/device/keypair.go
+@@ -130,9 +130,6 @@ func (kp *Keypair) LocalIndex() uint32 { return kp.localIndex }
+ // RemoteIndex is the receiver index to stamp into outbound transport headers.
+ func (kp *Keypair) RemoteIndex() uint32 { return kp.remoteIndex }
+ 
+-// Created is when the session was established (for expiry checks).
+-func (kp *Keypair) Created() time.Time { return kp.created }
+-
+ // Expired reports whether this keypair is past RejectAfterTime and must not be
+ // used. A fast path must check this; the slow path checks it in
+ // RoutineReceiveIncoming.
+@@ -142,12 +139,16 @@ func (kp *Keypair) Expired() bool {
+ 
+ // ValidateCounter runs the anti-replay window for a received counter.
+ //
+-// replay.Filter is documented "unsafe for concurrent use" and this method does
+-// NOT add locking: the caller must guarantee that exactly one goroutine
+-// validates a given Keypair at a time. In this package that invariant comes
+-// from the per-peer RoutineSequentialReceiver; a fast path must provide its own
+-// equivalent (e.g. pinning a peer to one worker). Mixing the two paths for the
+-// same keypair concurrently is a bug.
++// It is safe to call concurrently with this package's own receive path for the
++// same keypair: both funnel through validateCounter, which serializes on the
++// keypair's replayMu once the keypair has been exposed to a fast path (which,
++// in this fork, is always -- see markShared, called before every keypair is
++// published). Do NOT reintroduce a "single validator per keypair" assumption or
++// remove replayMu/markShared on the strength of a fast path pinning a peer to
++// one worker: that pinning is a locality optimization, not the concurrency
++// guarantee. A peer's traffic legitimately reaches this package's receive path
++// too (DERP, peer relay, and every punted packet), so two validators on one
++// replay ring is the normal case, and replayMu is what keeps it safe.
+ func (kp *Keypair) ValidateCounter(counter uint64) bool {
+ 	return kp.validateCounter(counter)
+ }
+-- 
+2.43.0
+

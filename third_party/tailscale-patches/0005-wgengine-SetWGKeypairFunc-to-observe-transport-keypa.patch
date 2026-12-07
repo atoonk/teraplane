@@ -1,0 +1,69 @@
+From 78d890be7e63c4f204245aad7d85a69e6afd7eea Mon Sep 17 00:00:00 2001
+From: Andree Toonk <andree@toonk.io>
+Date: Tue, 11 Aug 2026 00:37:34 +0000
+Subject: [PATCH 05/11] wgengine: SetWGKeypairFunc, to observe transport
+ keypairs
+
+Plumbs device.SetKeypairFunc through the engine, mirroring the existing
+SetPeerSessionStateFunc plumbing.
+---
+ go.mod                |  2 ++
+ go.sum                |  2 ++
+ wgengine/userspace.go | 18 ++++++++++++++++++
+ 3 files changed, 22 insertions(+)
+
+diff --git a/go.mod b/go.mod
+index 0db851069..f9f66d184 100644
+--- a/go.mod
++++ b/go.mod
+@@ -530,3 +530,5 @@ require (
+ )
+ 
+ tool github.com/stacklok/frizbee
++
++replace github.com/tailscale/wireguard-go => github.com/atoonk/teraplane-wireguard-go v0.0.0-20260801002526-f3f15726ebee
+diff --git a/go.sum b/go.sum
+index 14850aa4a..8d3312d5e 100644
+--- a/go.sum
++++ b/go.sum
+@@ -142,6 +142,8 @@ github.com/ashanbrown/forbidigo v1.6.0 h1:D3aewfM37Yb3pxHujIPSpTf6oQk9sc9WZi8ger
+ github.com/ashanbrown/forbidigo v1.6.0/go.mod h1:Y8j9jy9ZYAEHXdu723cUlraTqbzjKF1MUyfOKL+AjcU=
+ github.com/ashanbrown/makezero v1.1.1 h1:iCQ87C0V0vSyO+M9E/FZYbu65auqH0lnsOkf5FcB28s=
+ github.com/ashanbrown/makezero v1.1.1/go.mod h1:i1bJLCRSCHOcOa9Y6MyF2FTfMZMFdHvxKHxgO5Z1axI=
++github.com/atoonk/teraplane-wireguard-go v0.0.0-20260801002526-f3f15726ebee h1:kAQ38DFDZma/kXcQhwt0Yo1kbTj3OrWGSeXyc2LK/QU=
++github.com/atoonk/teraplane-wireguard-go v0.0.0-20260801002526-f3f15726ebee/go.mod h1:6SerzcvHWQchKO2BfNdmquA77CHSECZuFl+D9fp4RnI=
+ github.com/atotto/clipboard v0.1.4 h1:EH0zSVneZPSuFR11BlR9YppQTVDbh5+16AmcJi4g1z4=
+ github.com/atotto/clipboard v0.1.4/go.mod h1:ZY9tmq7sm5xIbd9bOK4onWV4S6X0u6GY7Vn0Yu86PYI=
+ github.com/aws/aws-sdk-go-v2 v1.42.1 h1:9eOTgu1z/dVtYpNZ3/8/XbbaX0x/BqE3HUzAzs6K0ek=
+diff --git a/wgengine/userspace.go b/wgengine/userspace.go
+index 8dc6a991f..91986959b 100644
+--- a/wgengine/userspace.go
++++ b/wgengine/userspace.go
+@@ -762,6 +762,24 @@ func (e *userspaceEngine) SetPeerByIPPacketFunc(fn func(netip.Addr) (_ key.NodeP
+ 	})
+ }
+ 
++// SetWGKeypairFunc installs an observer of transport-keypair lifecycle events on
++// the underlying wireguard-go device, so a caller that terminates the tunnel in
++// its own forwarding plane can maintain an index->keypair table and do the
++// symmetric crypto inline. The engine keeps the whole control plane; only the
++// per-packet transport crypto moves.
++//
++// TERAPLANE FORK ADDITION. See device.SetKeypairFunc and FORK.md (Patch 4).
++func (e *userspaceEngine) SetWGKeypairFunc(fn func(*device.Device, *device.Keypair, device.KeypairEvent)) {
++	if fn == nil {
++		e.wgdev.SetKeypairFunc(nil)
++		return
++	}
++	dev := e.wgdev
++	dev.SetKeypairFunc(func(_ device.NoisePublicKey, kp *device.Keypair, ev device.KeypairEvent) {
++		fn(dev, kp, ev)
++	})
++}
++
+ func (e *userspaceEngine) SetPeerSessionStateFunc(fn func(key.NodePublic, PeerWireGuardState)) {
+ 	e.wgdev.SetSessionStateFunc(func(pk device.NoisePublicKey, state device.PeerSessionState) {
+ 		if fn != nil {
+-- 
+2.43.0
+

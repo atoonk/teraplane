@@ -1,0 +1,19 @@
+== rep1 off scatter64k ==
+RECIRC family=4 hops=6 edge_mpps=4.91 decisions_mpps=29.49 pkts=74448896 decisions=446693376 dur=15.148
+== rep1 staged scatter64k ==
+RECIRC family=4 hops=6 edge_mpps=3.69 decisions_mpps=22.16 pkts=55574528 decisions=333447168 dur=15.045
+== rep1 quad scatter64k ==
+RECIRC family=4 hops=6 edge_mpps=1.65 decisions_mpps=9.91 pkts=25165824 decisions=150994944 dur=15.239
+== rep2 off scatter64k ==
+RECIRC family=4 hops=6 edge_mpps=1.63 decisions_mpps=9.77 pkts=25165824 decisions=150994944 dur=15.461
+== rep2 staged scatter64k ==
+RECIRC family=4 hops=6 edge_mpps=1.93 decisions_mpps=11.58 pkts=29360128 decisions=176160768 dur=15.211
+== rep2 quad scatter64k ==
+RECIRC family=4 hops=6 edge_mpps=1.64 decisions_mpps=9.85 pkts=25165824 decisions=150994944 dur=15.324
+== rep3 off scatter64k ==
+RECIRC family=4 hops=6 edge_mpps=1.57 decisions_mpps=9.41 pkts=24117248 decisions=144703488 dur=15.383
+== rep3 staged scatter64k ==
+RECIRC family=4 hops=6 edge_mpps=3.83 decisions_mpps=22.98 pkts=57671680 decisions=346030080 dur=15.055
+== rep3 quad scatter64k ==
+RECIRC family=4 hops=6 edge_mpps=4.82 decisions_mpps=28.95 pkts=73400320 decisions=440401920 dur=15.213
+DONE

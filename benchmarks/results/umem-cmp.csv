@@ -1,0 +1,3 @@
+variant,steady_mpps(median last 5x5s),busy_cores
+copy,6.164,1.31 (worker core4: 19%)
+umem,6.141,1.39 (worker core4: 26%)

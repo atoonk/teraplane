@@ -1,0 +1,680 @@
+From bce84b3cd7edbbc8a14991d42eeaeee79dd8839e Mon Sep 17 00:00:00 2001
+From: Andree Toonk <atoonk@gmail.com>
+Date: Tue, 11 Aug 2026 00:37:17 +0000
+Subject: [PATCH 2/5] device: make the fast-path keypair API safe for
+ concurrent use
+
+Replay validation now locks a per-keypair mutex once the keypair has been
+seen by an observer, retirement is announced from DeleteKeypair so ordinary
+rekeys no longer strand observer entries, and ReserveNonces uses a CAS with
+a clamp so a retrying caller cannot overrun the nonce limit.
+---
+ device/device.go                   |   4 +
+ device/keypair.go                  | 107 ++++++++++++++++++-
+ device/keypair_nonce_test.go       | 146 +++++++++++++++++++++++++
+ device/keypair_replay_race_test.go | 131 +++++++++++++++++++++++
+ device/keypair_retire_test.go      | 166 +++++++++++++++++++++++++++++
+ device/peer.go                     |   9 +-
+ device/receive.go                  |   4 +-
+ 7 files changed, 555 insertions(+), 12 deletions(-)
+ create mode 100644 device/keypair_nonce_test.go
+ create mode 100644 device/keypair_replay_race_test.go
+ create mode 100644 device/keypair_retire_test.go
+
+diff --git a/device/device.go b/device/device.go
+index a67bbc9..7128834 100644
+--- a/device/device.go
++++ b/device/device.go
+@@ -575,6 +575,10 @@ func (device *Device) SetKeypairFunc(f PeerKeypairFunc) {
+ // notifyKeypair delivers a keypair lifecycle event, if an observer is set.
+ func (device *Device) notifyKeypair(pk NoisePublicKey, kp *Keypair, ev KeypairEvent) {
+ 	if fn := device.keypairFn.Load(); fn != nil && kp != nil {
++		// From here on this keypair may be validated by a goroutine outside
++		// this package, so replay validation must serialize. Set BEFORE the
++		// observer can store the pointer anywhere.
++		kp.markShared()
+ 		(*fn)(pk, kp, ev)
+ 	}
+ }
+diff --git a/device/keypair.go b/device/keypair.go
+index 2a8b21e..f64638c 100644
+--- a/device/keypair.go
++++ b/device/keypair.go
+@@ -30,6 +30,27 @@ type Keypair struct {
+ 	created      time.Time
+ 	localIndex   uint32
+ 	remoteIndex  uint32
++
++	// TERAPLANE FORK ADDITION.
++	//
++	// replayFilter is unsynchronized, and upstream keeps it safe by validating
++	// a given keypair only from that peer's RoutineSequentialReceiver. Once a
++	// keypair is handed to an external fast path (SetKeypairFunc) that
++	// invariant no longer holds on its own: the same keypair can be validated
++	// by the fast path AND by this package concurrently, because traffic for
++	// one peer can arrive on paths the fast path never sees (DERP and peer
++	// relay both go straight to RoutineReceiveIncoming), and because a punted
++	// packet is handed back to this package while the fast path keeps running.
++	//
++	// A racing replayFilter is not merely a data race: two goroutines updating
++	// the same ring block lose one another's bit, so a counter that was already
++	// accepted can read as unseen and a REPLAYED packet is accepted.
++	//
++	// shared is set when the keypair escapes to an observer; while it is set,
++	// both paths take replayMu. When no fast path is registered nothing sets
++	// it and the cost is one atomic load.
++	shared   atomic.Bool
++	replayMu sync.Mutex
+ }
+ 
+ type Keypairs struct {
+@@ -47,6 +68,31 @@ func (kp *Keypairs) Current() *Keypair {
+ 
+ func (device *Device) DeleteKeypair(key *Keypair) {
+ 	if key != nil {
++		// TERAPLANE FORK: retire from the one place every deletion passes
++		// through.
++		//
++		// Retirement used to be announced only by ZeroAndFlushAll and
++		// ExpireCurrentKeypairs, which cover the keypairs sitting in the three
++		// slots at teardown. Every ORDINARY rotation deletes a keypair without
++		// going near those: BeginSymmetricSession drops the ones it displaces,
++		// and ReceivedWithKeypair drops the old previous. Each of those left an
++		// observer holding a keypair that this package had already forgotten.
++		//
++		// For a fast path that keeps its own index table, that is both a leak
++		// (one stranded entry per handshake, holding the AEADs and so the key
++		// material) and a correctness problem: a stranded keypair still passes
++		// an Expired() check for up to RejectAfterTime, so it can keep
++		// decrypting traffic for a peer that has already been torn down.
++		//
++		// Announcing here catches every path. Fire BEFORE the index entry goes
++		// away, so an observer that wants to look the peer up still can.
++		if fn := device.keypairFn.Load(); fn != nil {
++			var pk NoisePublicKey
++			if peer := device.FastPathPeerForKeypair(key); peer != nil {
++				pk = peer.handshake.remoteStatic
++			}
++			(*fn)(pk, key, KeypairRetired)
++		}
+ 		device.indexTable.Delete(key.localIndex)
+ 	}
+ }
+@@ -98,9 +144,32 @@ func (kp *Keypair) Expired() bool {
+ // equivalent (e.g. pinning a peer to one worker). Mixing the two paths for the
+ // same keypair concurrently is a bug.
+ func (kp *Keypair) ValidateCounter(counter uint64) bool {
+-	return kp.replayFilter.ValidateCounter(counter, RejectAfterMessages)
++	return kp.validateCounter(counter)
++}
++
++// validateCounter is the single entry point to the replay window. Both this
++// package's receive path and any external fast path go through it, so the two
++// cannot corrupt the window when they run concurrently on one keypair.
++//
++// TERAPLANE FORK ADDITION.
++func (kp *Keypair) validateCounter(counter uint64) bool {
++	if !kp.shared.Load() {
++		// No fast path has ever seen this keypair: upstream's
++		// single-sequential-receiver invariant holds, so stay lock-free.
++		return kp.replayFilter.ValidateCounter(counter, RejectAfterMessages)
++	}
++	kp.replayMu.Lock()
++	ok := kp.replayFilter.ValidateCounter(counter, RejectAfterMessages)
++	kp.replayMu.Unlock()
++	return ok
+ }
+ 
++// markShared records that this keypair has been exposed to an external fast
++// path, which makes replay validation take a lock from now on.
++//
++// TERAPLANE FORK ADDITION.
++func (kp *Keypair) markShared() { kp.shared.Store(true) }
++
+ // ReserveNonces atomically reserves a block of n send nonces, returning the
+ // first. Reserved-but-unsent nonces are harmless (the receiver's window
+ // tolerates gaps); REUSED nonces break the cipher, so a fast path must obtain
+@@ -108,11 +177,41 @@ func (kp *Keypair) ValidateCounter(counter uint64) bool {
+ // package still consumes nonces itself for keepalives and priority messages.
+ // ok is false when the session has exhausted its message budget and must rekey.
+ func (kp *Keypair) ReserveNonces(n uint64) (start uint64, ok bool) {
+-	end := kp.sendNonce.Add(n)
+-	if end > RejectAfterMessages {
++	if n == 0 || n > RejectAfterMessages {
+ 		return 0, false
+ 	}
+-	return end - n, true
++	// A keypair past RejectAfterTime must not send, which is the same check
++	// this package makes alongside the message limit (device/send.go:118, :423).
++	// Without it a caller could keep transmitting on a session that upstream
++	// considers dead.
++	if kp.Expired() {
++		return 0, false
++	}
++	// Reserve with compare-and-swap rather than an unconditional Add.
++	//
++	// An Add that overshoots leaves sendNonce ABOVE the limit, and every
++	// subsequent failed call pushes it further. There are only 8192 counts of
++	// headroom above RejectAfterMessages ((1<<64)-(1<<13)-1), so a caller that
++	// retries after ok==false drives the counter past 2^64, it wraps to a small
++	// value, the limit check starts passing again and low nonces are handed out
++	// a second time. Reusing a nonce with the same ChaCha20-Poly1305 key
++	// destroys both confidentiality and authenticity, so this must be
++	// impossible rather than merely unlikely.
++	//
++	// The loop never advances past the limit, and on exhaustion it parks the
++	// counter exactly at RejectAfterMessages, which is what this package does
++	// on its own send path (device/send.go:157).
++	for {
++		cur := kp.sendNonce.Load()
++		if cur >= RejectAfterMessages || RejectAfterMessages-cur < n {
++			kp.sendNonce.Store(RejectAfterMessages)
++			return 0, false
++		}
++		if kp.sendNonce.CompareAndSwap(cur, cur+n) {
++			return cur, true
++		}
++		// Lost the race to this package's own sender or another reserver; retry.
++	}
+ }
+ 
+ // FastPathReceived reports a BATCH of authenticated, replay-validated transport
+diff --git a/device/keypair_nonce_test.go b/device/keypair_nonce_test.go
+new file mode 100644
+index 0000000..fdb289e
+--- /dev/null
++++ b/device/keypair_nonce_test.go
+@@ -0,0 +1,146 @@
++package device
++
++import (
++	"sync"
++	"testing"
++	"time"
++)
++
++// Reusing a nonce with the same ChaCha20-Poly1305 key destroys both
++// confidentiality and authenticity, so a nonce must never be handed out twice.
++// These tests pin that property, especially at the counter limit, where the
++// previous implementation could wrap and start reissuing low nonces.
++
++// Ordinary reservations must be contiguous and never overlap.
++func TestReserveNoncesHandsOutDisjointRanges(t *testing.T) {
++	kp := &Keypair{created: time.Now()}
++	seen := map[uint64]bool{}
++	for i := 0; i < 100; i++ {
++		start, ok := kp.ReserveNonces(4)
++		if !ok {
++			t.Fatalf("reservation %d failed unexpectedly", i)
++		}
++		for c := start; c < start+4; c++ {
++			if seen[c] {
++				t.Fatalf("nonce %d was handed out twice", c)
++			}
++			seen[c] = true
++		}
++	}
++}
++
++// THE security property. At the limit, repeated calls must keep failing and
++// must never wrap around into nonces that were already used.
++//
++// Before the clamp, each failed call still advanced the counter. With only 8192
++// counts of headroom above RejectAfterMessages, a retrying caller pushed it past
++// 2^64, it wrapped to a small value, and low nonces were reissued.
++func TestReserveNoncesCannotWrapPastTheLimit(t *testing.T) {
++	kp := &Keypair{created: time.Now()}
++	// Park the counter just below the limit, as an exhausted session would be.
++	kp.sendNonce.Store(RejectAfterMessages - 2)
++
++	if _, ok := kp.ReserveNonces(8); ok {
++		t.Fatal("a reservation larger than the remaining space must fail")
++	}
++	// Hammer it far beyond the 8192 counts of headroom that used to exist.
++	for i := 0; i < 100000; i++ {
++		if start, ok := kp.ReserveNonces(64); ok {
++			t.Fatalf("reservation succeeded after exhaustion on attempt %d (start=%d): the counter wrapped and is reissuing nonces", i, start)
++		}
++	}
++	if got := kp.sendNonce.Load(); got != RejectAfterMessages {
++		t.Fatalf("counter is at %d after exhaustion, want it clamped to %d; an unclamped counter is what wraps", got, uint64(RejectAfterMessages))
++	}
++}
++
++// Exhaustion must clamp exactly at the limit, matching what this package does on
++// its own send path.
++func TestReserveNoncesClampsAtLimit(t *testing.T) {
++	kp := &Keypair{created: time.Now()}
++	kp.sendNonce.Store(RejectAfterMessages - 1)
++
++	start, ok := kp.ReserveNonces(1)
++	if !ok {
++		t.Fatal("the last available nonce should be reservable")
++	}
++	if start != RejectAfterMessages-1 {
++		t.Fatalf("last nonce = %d, want %d", start, uint64(RejectAfterMessages-1))
++	}
++	if _, ok := kp.ReserveNonces(1); ok {
++		t.Fatal("reserving past the last nonce must fail")
++	}
++	if got := kp.sendNonce.Load(); got != RejectAfterMessages {
++		t.Fatalf("counter = %d after exhaustion, want %d", got, uint64(RejectAfterMessages))
++	}
++}
++
++// Concurrent reservers must never receive overlapping ranges. Run with -race.
++func TestReserveNoncesConcurrentRangesNeverOverlap(t *testing.T) {
++	kp := &Keypair{created: time.Now()}
++
++	const (
++		goroutines = 8
++		perG       = 500
++		batch      = 3
++	)
++	var (
++		mu   sync.Mutex
++		seen = make(map[uint64]bool, goroutines*perG*batch)
++		wg   sync.WaitGroup
++	)
++	for g := 0; g < goroutines; g++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			local := make([]uint64, 0, perG*batch)
++			for i := 0; i < perG; i++ {
++				start, ok := kp.ReserveNonces(batch)
++				if !ok {
++					return
++				}
++				for c := start; c < start+batch; c++ {
++					local = append(local, c)
++				}
++			}
++			mu.Lock()
++			defer mu.Unlock()
++			for _, c := range local {
++				if seen[c] {
++					t.Errorf("nonce %d handed to two goroutines", c)
++					return
++				}
++				seen[c] = true
++			}
++		}()
++	}
++	wg.Wait()
++}
++
++// A keypair past RejectAfterTime must not be able to send, which is the check
++// this package makes alongside the message limit.
++func TestReserveNoncesRejectsExpiredKeypair(t *testing.T) {
++	kp := &Keypair{created: time.Now().Add(-RejectAfterTime - time.Second)}
++	if !kp.Expired() {
++		t.Fatal("test setup: keypair should be expired")
++	}
++	if _, ok := kp.ReserveNonces(1); ok {
++		t.Fatal("an expired keypair must not hand out nonces")
++	}
++}
++
++// Degenerate requests must fail rather than do something surprising.
++func TestReserveNoncesRejectsDegenerateSizes(t *testing.T) {
++	kp := &Keypair{created: time.Now()}
++	if _, ok := kp.ReserveNonces(0); ok {
++		t.Error("a zero-size reservation should fail")
++	}
++	// A request larger than the entire counter space must not overflow into
++	// looking valid.
++	if _, ok := kp.ReserveNonces(RejectAfterMessages + 10); ok {
++		t.Error("a reservation larger than the counter space should fail")
++	}
++	if _, ok := kp.ReserveNonces(^uint64(0)); ok {
++		t.Error("a maximum-size reservation should fail")
++	}
++}
+diff --git a/device/keypair_replay_race_test.go b/device/keypair_replay_race_test.go
+new file mode 100644
+index 0000000..c2de8fb
+--- /dev/null
++++ b/device/keypair_replay_race_test.go
+@@ -0,0 +1,131 @@
++package device
++
++import (
++	"sync"
++	"testing"
++)
++
++// The replay window is unsynchronized by design: upstream keeps it safe by
++// validating a keypair only from that peer's RoutineSequentialReceiver. Once a
++// keypair is handed to an external fast path via SetKeypairFunc, that invariant
++// no longer holds by itself, because traffic for one peer can reach this
++// package on paths the fast path never sees (DERP, peer relay) while the fast
++// path is validating the same keypair.
++//
++// A racing filter is not just a data race. Two goroutines updating the same
++// ring block lose each other's bit, so a counter that was already accepted can
++// read as unseen, and a replayed packet is accepted. These tests pin the
++// property that matters: a counter is accepted at most once, under concurrency.
++
++// A given counter must be accepted exactly once, no matter how many goroutines
++// race on it. Run with -race for the data-race half of the check.
++func TestSharedKeypairAcceptsEachCounterOnce(t *testing.T) {
++	kp := &Keypair{}
++	kp.markShared()
++
++	const (
++		counters   = 4096
++		goroutines = 8
++	)
++	var (
++		mu       sync.Mutex
++		accepted = make(map[uint64]int, counters)
++		wg       sync.WaitGroup
++	)
++	for g := 0; g < goroutines; g++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			// Every goroutine offers every counter. Exactly one must win each.
++			for c := uint64(0); c < counters; c++ {
++				if kp.validateCounter(c) {
++					mu.Lock()
++					accepted[c]++
++					mu.Unlock()
++				}
++			}
++		}()
++	}
++	wg.Wait()
++
++	for c, n := range accepted {
++		if n != 1 {
++			t.Fatalf("counter %d accepted %d times; a counter must be accepted at most once or a replay got through", c, n)
++		}
++	}
++	if len(accepted) == 0 {
++		t.Fatal("no counters were accepted at all; the test is not exercising the filter")
++	}
++}
++
++// The exported accessor and this package's internal path must share one window.
++// If they ever diverge, a packet rejected by one could be accepted by the other,
++// which is exactly the replay hole.
++func TestExportedAndInternalShareOneWindow(t *testing.T) {
++	kp := &Keypair{}
++	kp.markShared()
++
++	if !kp.ValidateCounter(7) {
++		t.Fatal("first use of counter 7 should be accepted")
++	}
++	if kp.validateCounter(7) {
++		t.Fatal("counter 7 accepted a second time via the internal path: the two paths do not share a window")
++	}
++	if !kp.validateCounter(8) {
++		t.Fatal("counter 8 should be accepted")
++	}
++	if kp.ValidateCounter(8) {
++		t.Fatal("counter 8 accepted a second time via the exported path: the two paths do not share a window")
++	}
++}
++
++// A keypair that never reaches a fast path must stay on the lock-free path, so
++// the guard costs nothing for ordinary use.
++func TestUnsharedKeypairStaysLockFree(t *testing.T) {
++	kp := &Keypair{}
++	if kp.shared.Load() {
++		t.Fatal("a fresh keypair must not be marked shared")
++	}
++	if !kp.validateCounter(1) {
++		t.Fatal("counter 1 should be accepted")
++	}
++	if kp.validateCounter(1) {
++		t.Fatal("counter 1 accepted twice")
++	}
++}
++
++// Handing a keypair to an observer is what makes it shared. If this stops
++// firing, the lock silently disappears and the race comes back.
++func TestNotifyKeypairMarksShared(t *testing.T) {
++	dev := &Device{}
++	var seen *Keypair
++	dev.SetKeypairFunc(func(peer NoisePublicKey, kp *Keypair, ev KeypairEvent) {
++		seen = kp
++		// The mark must already be set by the time an observer can stash the
++		// pointer, otherwise there is a window where the fast path validates
++		// unlocked.
++		if !kp.shared.Load() {
++			t.Error("keypair was handed to the observer before being marked shared")
++		}
++	})
++	kp := &Keypair{}
++	dev.notifyKeypair(NoisePublicKey{}, kp, KeypairEstablished)
++	if seen != kp {
++		t.Fatal("observer did not receive the keypair")
++	}
++	if !kp.shared.Load() {
++		t.Fatal("keypair was not marked shared after notifyKeypair")
++	}
++}
++
++// Overlimit counters must still be rejected on the locked path.
++func TestSharedKeypairRejectsOverlimit(t *testing.T) {
++	kp := &Keypair{}
++	kp.markShared()
++	if kp.validateCounter(RejectAfterMessages) {
++		t.Fatal("a counter at the limit must be rejected")
++	}
++	if kp.validateCounter(RejectAfterMessages + 1) {
++		t.Fatal("a counter past the limit must be rejected")
++	}
++}
+diff --git a/device/keypair_retire_test.go b/device/keypair_retire_test.go
+new file mode 100644
+index 0000000..dded2c4
+--- /dev/null
++++ b/device/keypair_retire_test.go
+@@ -0,0 +1,166 @@
++package device
++
++import (
++	"sync"
++	"testing"
++)
++
++// An external fast path keeps its own index -> keypair table, and prunes it when
++// it is told a keypair has been retired. If a deletion happens without that
++// announcement, the observer is left holding a keypair this package has already
++// forgotten. That is a leak (one stranded entry per handshake, each pinning the
++// AEADs and therefore key material) and a correctness problem: a stranded
++// keypair still looks alive to an Expired() check for up to RejectAfterTime, so
++// it can keep decrypting for a peer that was torn down.
++//
++// Retirement is therefore announced from DeleteKeypair, which is the one place
++// every deletion passes through. These tests pin that.
++
++// recorder collects retirement events.
++type retireRecorder struct {
++	mu      sync.Mutex
++	retired []uint32
++	events  int
++}
++
++func (r *retireRecorder) fn(_ NoisePublicKey, kp *Keypair, ev KeypairEvent) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.events++
++	if ev == KeypairRetired && kp != nil {
++		r.retired = append(r.retired, kp.localIndex)
++	}
++}
++
++func (r *retireRecorder) snapshot() ([]uint32, int) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	out := append([]uint32(nil), r.retired...)
++	return out, r.events
++}
++
++func newRetireTestDevice(fn PeerKeypairFunc) *Device {
++	dev := &Device{}
++	dev.indexTable.Init()
++	if fn != nil {
++		dev.SetKeypairFunc(fn)
++	}
++	return dev
++}
++
++// Every deletion must announce a retirement, exactly once.
++func TestDeleteKeypairAnnouncesRetirement(t *testing.T) {
++	var rec retireRecorder
++	dev := newRetireTestDevice(rec.fn)
++
++	kp := &Keypair{localIndex: 0x1234}
++	dev.DeleteKeypair(kp)
++
++	retired, events := rec.snapshot()
++	if len(retired) != 1 || retired[0] != 0x1234 {
++		t.Fatalf("expected exactly one retirement for index 0x1234, got %v", retired)
++	}
++	if events != 1 {
++		t.Fatalf("expected 1 event, got %d (a double-fire makes the observer do redundant work)", events)
++	}
++}
++
++// The announcement must happen while the index entry is still resolvable, so an
++// observer can still identify the peer it belonged to.
++func TestRetirementFiresBeforeIndexRemoval(t *testing.T) {
++	dev := newRetireTestDevice(nil)
++	kp := &Keypair{localIndex: 77}
++	peer := &Peer{}
++
++	dev.indexTable.Lock()
++	dev.indexTable.table[77] = IndexTableEntry{peer: peer, keypair: kp}
++	dev.indexTable.Unlock()
++
++	var resolvedDuringCallback bool
++	dev.SetKeypairFunc(func(_ NoisePublicKey, k *Keypair, ev KeypairEvent) {
++		if ev != KeypairRetired {
++			return
++		}
++		// The entry must still be there at this instant.
++		if e := dev.indexTable.Lookup(77); e.keypair == k {
++			resolvedDuringCallback = true
++		}
++	})
++
++	dev.DeleteKeypair(kp)
++
++	if !resolvedDuringCallback {
++		t.Fatal("retirement fired after the index entry was removed; an observer can no longer identify the peer")
++	}
++	if e := dev.indexTable.Lookup(77); e.keypair != nil {
++		t.Fatal("index entry survived DeleteKeypair")
++	}
++}
++
++// The leak this fixes: ordinary rotation deletes displaced keypairs without
++// going near teardown. An observer tracking live keypairs must end up with only
++// the ones that were not deleted.
++func TestRotationLeavesNoStrandedKeypairs(t *testing.T) {
++	var mu sync.Mutex
++	live := map[uint32]*Keypair{}
++
++	dev := newRetireTestDevice(func(_ NoisePublicKey, kp *Keypair, ev KeypairEvent) {
++		if kp == nil {
++			return
++		}
++		mu.Lock()
++		defer mu.Unlock()
++		switch ev {
++		case KeypairEstablished, KeypairPromoted:
++			live[kp.localIndex] = kp
++		case KeypairRetired:
++			delete(live, kp.localIndex)
++		}
++	})
++
++	// Three rotations: each establishes a keypair and displaces the previous.
++	var prev *Keypair
++	for i := uint32(1); i <= 3; i++ {
++		kp := &Keypair{localIndex: i}
++		dev.notifyKeypair(NoisePublicKey{}, kp, KeypairEstablished)
++		if prev != nil {
++			dev.DeleteKeypair(prev) // what BeginSymmetricSession does to the displaced one
++		}
++		prev = kp
++	}
++
++	mu.Lock()
++	defer mu.Unlock()
++	if len(live) != 1 {
++		t.Fatalf("observer holds %d keypairs after 3 rotations, want 1; the rest are stranded (this is the leak)", len(live))
++	}
++	if _, ok := live[3]; !ok {
++		t.Fatalf("the surviving keypair should be the newest (index 3), got %v", live)
++	}
++}
++
++// A nil keypair must not announce anything or panic.
++func TestDeleteKeypairNilIsSafe(t *testing.T) {
++	var rec retireRecorder
++	dev := newRetireTestDevice(rec.fn)
++	dev.DeleteKeypair(nil)
++	if _, events := rec.snapshot(); events != 0 {
++		t.Fatalf("deleting nil produced %d events, want 0", events)
++	}
++}
++
++// With no observer registered the deletion path must still work and cost
++// nothing extra.
++func TestDeleteKeypairWithoutObserver(t *testing.T) {
++	dev := newRetireTestDevice(nil)
++	kp := &Keypair{localIndex: 5}
++	dev.indexTable.Lock()
++	dev.indexTable.table[5] = IndexTableEntry{keypair: kp}
++	dev.indexTable.Unlock()
++
++	dev.DeleteKeypair(kp) // must not panic with a nil keypairFn
++
++	if e := dev.indexTable.Lookup(5); e.keypair != nil {
++		t.Fatal("index entry survived DeleteKeypair")
++	}
++}
+diff --git a/device/peer.go b/device/peer.go
+index 5250f03..142b793 100644
+--- a/device/peer.go
++++ b/device/peer.go
+@@ -273,13 +273,8 @@ func (peer *Peer) ZeroAndFlushAll() {
+ 
+ 	keypairs := &peer.keypairs
+ 	keypairs.Lock()
+-	// TERAPLANE FORK: retire before clearing, while the pointers are still
+-	// valid, so a fast path drops its references and stops decrypting with
+-	// dead keys.
+-	pk := peer.handshake.remoteStatic
+-	device.notifyKeypair(pk, keypairs.previous, KeypairRetired)
+-	device.notifyKeypair(pk, keypairs.current, KeypairRetired)
+-	device.notifyKeypair(pk, keypairs.next.Load(), KeypairRetired)
++	// TERAPLANE FORK: DeleteKeypair announces the retirement itself now, so
++	// these three no longer need their own notify (that would fire twice).
+ 	device.DeleteKeypair(keypairs.previous)
+ 	device.DeleteKeypair(keypairs.current)
+ 	device.DeleteKeypair(keypairs.next.Load())
+diff --git a/device/receive.go b/device/receive.go
+index 2ce71e9..ad04a97 100644
+--- a/device/receive.go
++++ b/device/receive.go
+@@ -481,7 +481,9 @@ func (peer *Peer) processInboundContainer(elemsContainer *QueueInboundElementsCo
+ 			continue
+ 		}
+ 
+-		if !elem.keypair.replayFilter.ValidateCounter(elem.counter, RejectAfterMessages) {
++		// TERAPLANE FORK: go through the guarded entry point, so this path and an
++		// external fast path cannot corrupt the replay window concurrently.
++		if !elem.keypair.validateCounter(elem.counter) {
+ 			continue
+ 		}
+ 
+-- 
+2.43.0
+

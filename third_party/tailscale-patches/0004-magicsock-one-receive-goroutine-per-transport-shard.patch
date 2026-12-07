@@ -1,0 +1,208 @@
+From 9f69a2c3c06a7b17c5b9b4a428d8195cd58f3b2f Mon Sep 17 00:00:00 2001
+From: Andree Toonk <andree@toonk.io>
+Date: Tue, 11 Aug 2026 00:37:34 +0000
+Subject: [PATCH 04/11] magicsock: one receive goroutine per transport shard
+
+wireguard-go runs one goroutine per ReceiveFunc and connBind.Open returned
+one per address family, so all inbound ciphertext funnelled through a single
+goroutine. If the conn reports RxShards() > 1, open one receive goroutine
+per shard; a kernel socket reports 1 and keeps the old behavior. Only shard
+0 carries the health ReceiveFuncStats item, so later shards log their own
+exit errors.
+---
+ net/batching/conn.go                 | 28 ++++++++++++++++++++
+ wgengine/magicsock/magicsock.go      | 38 +++++++++++++++++++++++-----
+ wgengine/magicsock/magicsock_test.go |  6 ++---
+ wgengine/magicsock/rebinding_conn.go | 32 +++++++++++++++++++++++
+ 4 files changed, 94 insertions(+), 10 deletions(-)
+
+diff --git a/net/batching/conn.go b/net/batching/conn.go
+index 1843a2cfc..fe3306e22 100644
+--- a/net/batching/conn.go
++++ b/net/batching/conn.go
+@@ -55,3 +55,31 @@ type Conn interface {
+ 	// was disabled as a result of a send error.
+ 	WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error
+ }
++
++// ShardedConn is a [Conn] whose receive queue is split into independent shards,
++// so more than one goroutine can drain it.
++//
++// TERAPLANE FORK ADDITION. wireguard-go runs exactly one goroutine per
++// conn.ReceiveFunc, and magicsock supplies one func per address family, so all
++// inbound traffic for every peer funnels through a single goroutine. For a
++// kernel UDP socket that is fine (the kernel does the queueing), but for a
++// transport that hands packets over in userspace it is the throughput ceiling
++// of the whole tunnel: measured on a 100G subnet router with 100 peers, 58.8%
++// of all inbound datagrams were dropped on a full handoff queue while most
++// cores sat idle.
++//
++// A Conn that implements ShardedConn gets one ReceiveFunc per shard, and
++// therefore one wireguard-go receive goroutine per shard. Implementations must
++// map a datagram to a shard by its SOURCE address so that a given peer's
++// packets always land in the same shard: sharding must not reorder a peer's
++// flow, which would spend WireGuard's replay window rather than buy anything.
++type ShardedConn interface {
++	Conn
++	// RxShards reports the number of shards, which is fixed for the Conn's
++	// lifetime and must be >= 1.
++	RxShards() int
++	// ReadBatchShard is [Conn.ReadBatch] restricted to one shard. The caller
++	// runs at most one goroutine per shard, so an implementation may assume a
++	// single reader per shard.
++	ReadBatchShard(shard int, msgs []ipv6.Message, flags int) (n int, err error)
++}
+diff --git a/wgengine/magicsock/magicsock.go b/wgengine/magicsock/magicsock.go
+index 16e988cb3..5f723f343 100644
+--- a/wgengine/magicsock/magicsock.go
++++ b/wgengine/magicsock/magicsock.go
+@@ -1731,8 +1731,8 @@ func (c *Conn) putReceiveBatch(batch *receiveBatch) {
+ 	c.receiveBatchPool.Put(batch)
+ }
+ 
+-func (c *Conn) receiveIPv4() conn.ReceiveFunc {
+-	return c.mkReceiveFunc(&c.pconn4, c.health.ReceiveFuncStats(health.ReceiveIPv4),
++func (c *Conn) receiveIPv4(shard int) conn.ReceiveFunc {
++	return c.mkReceiveFunc(&c.pconn4, shard, c.shardHealth(health.ReceiveIPv4, shard),
+ 		&c.metrics.inboundPacketsIPv4Total,
+ 		&c.metrics.inboundPacketsPeerRelayIPv4Total,
+ 		&c.metrics.inboundBytesIPv4Total,
+@@ -1741,8 +1741,8 @@ func (c *Conn) receiveIPv4() conn.ReceiveFunc {
+ }
+ 
+ // receiveIPv6 creates an IPv6 ReceiveFunc reading from c.pconn6.
+-func (c *Conn) receiveIPv6() conn.ReceiveFunc {
+-	return c.mkReceiveFunc(&c.pconn6, c.health.ReceiveFuncStats(health.ReceiveIPv6),
++func (c *Conn) receiveIPv6(shard int) conn.ReceiveFunc {
++	return c.mkReceiveFunc(&c.pconn6, shard, c.shardHealth(health.ReceiveIPv6, shard),
+ 		&c.metrics.inboundPacketsIPv6Total,
+ 		&c.metrics.inboundPacketsPeerRelayIPv6Total,
+ 		&c.metrics.inboundBytesIPv6Total,
+@@ -1752,7 +1752,19 @@ func (c *Conn) receiveIPv6() conn.ReceiveFunc {
+ 
+ // mkReceiveFunc creates a ReceiveFunc reading from ruc.
+ // The provided healthItem and metrics are updated if non-nil.
+-func (c *Conn) mkReceiveFunc(ruc *RebindingUDPConn, healthItem *health.ReceiveFuncStats, directPacketMetric, peerRelayPacketMetric, directBytesMetric, peerRelayBytesMetric *expvar.Int) conn.ReceiveFunc {
++// shardHealth returns the health item for a shard's receive func. Only shard 0
++// reports: a health.ReceiveFuncStats is a single Enter/Exit slot, so several
++// goroutines sharing one would corrupt each other's liveness state. Shard 0 is
++// enough to detect a wedged receive path, which is what the item is for.
++// TERAPLANE FORK ADDITION.
++func (c *Conn) shardHealth(kind health.ReceiveFunc, shard int) *health.ReceiveFuncStats {
++	if shard != 0 {
++		return nil
++	}
++	return c.health.ReceiveFuncStats(kind)
++}
++
++func (c *Conn) mkReceiveFunc(ruc *RebindingUDPConn, shard int, healthItem *health.ReceiveFuncStats, directPacketMetric, peerRelayPacketMetric, directBytesMetric, peerRelayBytesMetric *expvar.Int) conn.ReceiveFunc {
+ 	// epCache caches an epAddr->endpoint for hot flows.
+ 	var epCache epAddrEndpointCache
+ 
+@@ -1773,7 +1785,7 @@ func (c *Conn) mkReceiveFunc(ruc *RebindingUDPConn, healthItem *health.ReceiveFu
+ 		batch := c.getReceiveBatchForBuffs(buffs)
+ 		defer c.putReceiveBatch(batch)
+ 		for {
+-			numMsgs, err := ruc.ReadBatch(batch.msgs[:len(buffs)], 0)
++			numMsgs, err := ruc.ReadBatchShard(shard, batch.msgs[:len(buffs)], 0)
+ 			if err != nil {
+ 				if neterror.PacketWasTruncated(err) {
+ 					continue
+@@ -3499,7 +3511,19 @@ func (c *connBind) Open(ignoredPort uint16) ([]conn.ReceiveFunc, uint16, error)
+ 		return nil, 0, errors.New("magicsock: connBind already open")
+ 	}
+ 	c.closed = false
+-	fns := []conn.ReceiveFunc{c.receiveIPv4(), c.receiveIPv6(), c.receiveDERP}
++	// One receive func per shard per family: wireguard-go starts a goroutine
++	// for each, so a sharded transport gets that many parallel readers instead
++	// of the single one every peer used to funnel through. An unsharded pconn
++	// reports one shard, which reproduces the original list exactly.
++	// TERAPLANE FORK: shard loops.
++	fns := make([]conn.ReceiveFunc, 0, 8)
++	for i := 0; i < c.pconn4.RxShards(); i++ {
++		fns = append(fns, c.receiveIPv4(i))
++	}
++	for i := 0; i < c.pconn6.RxShards(); i++ {
++		fns = append(fns, c.receiveIPv6(i))
++	}
++	fns = append(fns, c.receiveDERP)
+ 	if runtime.GOOS == "js" {
+ 		fns = []conn.ReceiveFunc{c.receiveDERP}
+ 	}
+diff --git a/wgengine/magicsock/magicsock_test.go b/wgengine/magicsock/magicsock_test.go
+index 488c2e5f7..38b196ce7 100644
+--- a/wgengine/magicsock/magicsock_test.go
++++ b/wgengine/magicsock/magicsock_test.go
+@@ -512,7 +512,7 @@ func TestNewConn(t *testing.T) {
+ 		sizes := make([]int, 1)
+ 		eps := make([]wgconn.Endpoint, 1)
+ 		pkts[0] = make([]byte, 64<<10)
+-		receiveIPv4 := conn.receiveIPv4()
++		receiveIPv4 := conn.receiveIPv4(0)
+ 		for {
+ 			_, err := receiveIPv4(pkts, sizes, eps)
+ 			if err != nil {
+@@ -1684,7 +1684,7 @@ func setUpReceiveFrom(tb testing.TB) (roundTrip func()) {
+ 	buffs[0] = make([]byte, 2<<10)
+ 	sizes := make([]int, 1)
+ 	eps := make([]wgconn.Endpoint, 1)
+-	receiveIPv4 := conn.receiveIPv4()
++	receiveIPv4 := conn.receiveIPv4(0)
+ 	return func() {
+ 		if _, err := sendConn.WriteTo(sendBuf, dstAddr); err != nil {
+ 			tb.Fatalf("WriteTo: %v", err)
+@@ -1920,7 +1920,7 @@ func TestRebindStress(t *testing.T) {
+ 		sizes := make([]int, 1)
+ 		eps := make([]wgconn.Endpoint, 1)
+ 		buffs[0] = make([]byte, 1500)
+-		receiveIPv4 := conn.receiveIPv4()
++		receiveIPv4 := conn.receiveIPv4(0)
+ 		for {
+ 			_, err := receiveIPv4(buffs, sizes, eps)
+ 			if ctx.Err() != nil {
+diff --git a/wgengine/magicsock/rebinding_conn.go b/wgengine/magicsock/rebinding_conn.go
+index c361a6b09..ffee0aaa0 100644
+--- a/wgengine/magicsock/rebinding_conn.go
++++ b/wgengine/magicsock/rebinding_conn.go
+@@ -140,6 +140,38 @@ func (c *RebindingUDPConn) ReadBatch(msgs []ipv6.Message, flags int) (int, error
+ 	}
+ }
+ 
++// RxShards reports how many receive shards the current pconn has, or 1 when it
++// is not a [batching.ShardedConn]. TERAPLANE FORK ADDITION; see ShardedConn.
++func (c *RebindingUDPConn) RxShards() int {
++	pconn := *c.pconnAtomic.Load()
++	if s, ok := pconn.(batching.ShardedConn); ok {
++		if n := s.RxShards(); n > 1 {
++			return n
++		}
++	}
++	return 1
++}
++
++// ReadBatchShard is [RebindingUDPConn.ReadBatch] restricted to one shard,
++// falling back to a whole-conn read when the pconn is not sharded. A rebind can
++// swap a sharded pconn for an unsharded one under a reader; that reader then
++// drains the whole conn, which is correct but means the other shards' readers
++// have nothing to do until the next rebind. TERAPLANE FORK ADDITION.
++func (c *RebindingUDPConn) ReadBatchShard(shard int, msgs []ipv6.Message, flags int) (int, error) {
++	for {
++		pconn := *c.pconnAtomic.Load()
++		s, ok := pconn.(batching.ShardedConn)
++		if !ok || shard >= s.RxShards() {
++			return c.ReadBatch(msgs, flags)
++		}
++		n, err := s.ReadBatchShard(shard, msgs, flags)
++		if err != nil && pconn != c.currentConn() {
++			continue
++		}
++		return n, err
++	}
++}
++
+ func (c *RebindingUDPConn) Port() uint16 {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
+-- 
+2.43.0
+

@@ -1,0 +1,5 @@
+# Private, deterministic nDPI application identities.  The test client sends
+# these in HTTP Host; no DNS delegation or public Internet access is involved.
+host:"work.vpc.test"@WorkApp
+host:"stream.vpc.test"@StreamApp
+host:"blocked.vpc.test"@BlockApp

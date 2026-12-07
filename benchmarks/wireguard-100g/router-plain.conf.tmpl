@@ -1,0 +1,17 @@
+system { hostname wgb-rtr0; }
+# Arm D: no-tunnel routed baseline on the exact two-VLAN shape the WireGuard
+# arms use (the WireGuard-tax denominator). queues MUST equal the NIC channel
+# count or RSS delivers flows to queues the dataplane never bound, and they
+# vanish with no counter. Rendered by dut-up.sh; @VAR@ tokens from rig.env.
+interfaces {
+    @NIC@ {
+        driver afxdp; queues @QUEUES@; zerocopy;
+        cores [ @CORES@ ];
+        vlan @VLAN_ENC@   { address @DUT_ENC_IP@/24; }
+        vlan @VLAN_PLAIN@ { address @DUT_PLAIN_IP@/24; }
+    }
+}
+routing { table main {
+    route @INNER_PEER_NET@ { next-hop @PEER_ENC_IP@; }
+    route @INNER_SINK_NET@ { next-hop @PLAIN_BOX_IP@; }
+} }

@@ -1,0 +1,96 @@
+// Package bgp embeds a GoBGP speaker whose BGP TCP sessions ride the teraplane host
+// stack (userspace netstack) instead of the kernel — so BGP peers over a real
+// dataplane IP, all userspace, no TAP. It watches GoBGP's best paths and injects
+// them into the RIB (the "protocol seat" of docs/DESIGN-RIB.md).
+//
+// GoBGP comes from the Teraplane fork (github.com/atoonk/teraplane-gobgp, via a
+// replace directive), which adds two transport hooks (server.HostListen /
+// server.HostDial) and the fixes listed in third_party/SYNC-FORKS.md.
+package bgp
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+
+	gobgpsrv "github.com/osrg/gobgp/v3/pkg/server"
+
+	"github.com/atoonk/teraplane/internal/hoststack"
+)
+
+// hostStack is the stack the transport hooks dial and listen on. Swapped
+// atomically because the hooks below are read by every speaker's FSM goroutines
+// while another speaker is starting.
+var hostStack atomic.Pointer[hoststack.Stack]
+
+// hooksOnce installs the package-level gobgp hooks exactly once.
+//
+// They are process-global in gobgp, and Start is called once per routing table
+// and again on every speaker restart -- so writing them on each call is a data
+// race against the FSM goroutines of the speakers already running, whatever the
+// value being written. The hooks are installed once and read the current stack
+// through hostStack instead.
+var hooksOnce sync.Once
+
+// UseHostStack routes GoBGP's BGP listen + dial through the host stack s.
+// Safe to call from every speaker's Start: the stack is published atomically and
+// the process-global hooks are installed once.
+func UseHostStack(s *hoststack.Stack) {
+	hostStack.Store(s)
+	hooksOnce.Do(installHostStackHooks)
+}
+
+func installHostStackHooks() {
+	// Make a tightened export filter take effect on routes the peer already
+	// holds. Without this, gobgp's soft reset out re-runs the export policy and
+	// simply stops sending what no longer passes -- it never withdraws it, and
+	// it keeps no adj-rib-out that would notice -- so a peer goes on announcing
+	// a prefix the operator has just forbidden until the session bounces. For
+	// filters that are a safety boundary, "it will clear up eventually" is not
+	// an answer. Set here because this is where the fork's hooks are wired.
+	gobgpsrv.SoftResetOutWithdrawsFiltered = true
+	// The other half of the same contract: a peer the export filter never sent
+	// a route to is not sent its withdrawal either. Without it, a transit
+	// session dropping a full table sent every other peer one WITHDRAW per
+	// prefix (measured: 200,001 UPDATEs to each IX peer for one 200k flap).
+	gobgpsrv.SuppressNeverSentWithdrawals = true
+	gobgpsrv.HostListen = func(address string, port uint32) (net.Listener, error) {
+		addr, err := netip.ParseAddr(address)
+		if err != nil {
+			return nil, fmt.Errorf("bgp listen: bad address %q: %w", address, err)
+		}
+		return hostStack.Load().ListenTCP(netip.AddrPortFrom(addr, uint16(port)))
+	}
+	gobgpsrv.HostDial = func(ctx context.Context, laddr, raddr string) (net.Conn, error) {
+		host, portStr, err := net.SplitHostPort(raddr)
+		if err != nil {
+			return nil, err
+		}
+		ap, err := netip.ParseAddrPort(net.JoinHostPort(host, portStr))
+		if err != nil {
+			return nil, err
+		}
+		// GoBGP passes the session's configured source; honor it. Letting the
+		// stack choose sends from whatever address it picks first, which the
+		// peer may not accept at all (over a tunnel, a packet from an
+		// unexpected source is dropped before it reaches BGP). A bad source
+		// is an error, not a fallback: dialing from the wrong address would
+		// produce a session the peer silently ignores.
+		if h, _, err := net.SplitHostPort(laddr); err == nil {
+			laddr = h // GoBGP hands the source as host:port (":0" when unset)
+		}
+		if laddr != "" {
+			src, err := netip.ParseAddr(laddr)
+			if err != nil {
+				return nil, fmt.Errorf("bgp dial: bad local address %q: %w", laddr, err)
+			}
+			if !src.IsUnspecified() {
+				return hostStack.Load().DialContextTCPFrom(ctx, netip.AddrPortFrom(src, 0), ap)
+			}
+		}
+		return hostStack.Load().DialContextTCP(ctx, ap)
+	}
+}

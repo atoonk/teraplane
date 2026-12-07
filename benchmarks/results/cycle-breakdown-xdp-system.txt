@@ -1,0 +1,20 @@
+ 30.24%  ixgbe driver rx/tx (kernel)
+ 20.09%  xsk ring/umem (kernel)
+ 14.55%  everything else
+  8.61%  idle wait (ppoll)
+  7.20%  rx bookkeeping: alloc, iovec setup, meta (user)
+  3.60%  go runtime
+  3.21%  tx bookkeeping: iovec setup, per-port runs (user)
+  2.35%  ipv4 parse+validate incl csum verify (user)
+  2.21%  rx: syscall plumbing (kernel)
+  1.92%  rewrite: ttl/csum/macs (user)
+  1.61%  ?: syscall plumbing (kernel)
+  1.26%  tx: syscall plumbing (kernel)
+  1.02%  graph scheduler + frames (user)
+  0.90%  route lookup (user)
+  0.44%  interrupts/timers
+  0.40%  tx: veth xmit + peer-ns rx (kernel, in-context)
+  0.36%  ethernet parsing (user)
+  0.03%  ?: skb alloc/free (kernel)
+  0.00%  ?: packet copy (kernel)
+  0.00%  rx: recvmmsg other (kernel)

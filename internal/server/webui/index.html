@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Teraplane</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>Teraplane</h1>
+  <span id="host" class="host"></span>
+  <nav>
+    <a href="#health">Health</a>
+    <a href="#interfaces">Interfaces</a>
+    <a href="#routing">Routing</a>
+    <a href="#traffic">Traffic</a>
+    <a href="#events">Events</a>
+    <a href="#config">Config</a>
+  </nav>
+  <span id="conn" class="conn" title="connection to the daemon">connecting</span>
+</header>
+
+<main>
+
+<section id="health">
+  <h2>Health</h2>
+  <div id="degraded" class="notice" hidden></div>
+  <div id="confirm" class="notice" hidden></div>
+  <div class="kv" id="health-kv"></div>
+  <div class="chips" id="features"></div>
+</section>
+
+<section id="interfaces">
+  <h2>Interfaces</h2>
+  <div class="totals" id="totals"></div>
+  <div class="scroll">
+    <table id="if-table">
+      <thead><tr>
+        <th>interface</th><th>driver</th><th>link</th><th>mtu</th>
+        <th class="num">rx</th><th class="num">tx</th><th class="num">drops</th>
+        <th class="spark">rx / tx, last 10 min</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div id="if-detail" class="detail" hidden>
+    <div class="detail-head"><h3 id="if-detail-name"></h3><button id="if-detail-close" type="button">close</button></div>
+    <div class="chart-wrap"><svg id="if-chart" class="chart"></svg></div>
+    <p class="muted" id="if-chart-note"></p>
+    <div class="kv" id="if-detail-kv"></div>
+  </div>
+</section>
+
+<section id="routing">
+  <h2>Routing</h2>
+  <div class="cols">
+    <div>
+      <h3>BGP neighbors</h3>
+      <div class="scroll"><table id="bgp-table">
+        <thead><tr><th>neighbor</th><th>AS</th><th>table</th><th>state</th><th>up</th><th class="num">received</th><th class="num">accepted</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <p class="muted" id="bgp-note"></p>
+    </div>
+    <div>
+      <h3>Tables</h3>
+      <div class="scroll"><table id="tables-table">
+        <thead><tr><th>table</th><th class="num">routes</th><th>interfaces</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <h3>Linux control plane</h3>
+      <div class="scroll"><table id="lcp-table">
+        <thead><tr><th>interface</th><th>host</th><th>table</th><th class="num">routes</th><th class="num">neighbors</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <p class="muted" id="lcp-note"></p>
+    </div>
+  </div>
+</section>
+
+<section id="traffic">
+  <h2>Traffic</h2>
+  <div class="kv" id="flow-kv"></div>
+  <div class="cols">
+    <div>
+      <h3>Busiest flows</h3>
+      <div class="scroll"><table id="flows-table">
+        <thead><tr><th>proto</th><th>source</th><th>destination</th><th>state</th><th>app</th><th class="num">bytes</th><th class="num">age</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <p class="muted" id="flows-note"></p>
+    </div>
+    <div>
+      <h3>Applications</h3>
+      <div class="scroll"><table id="apps-table">
+        <thead><tr><th>application</th><th class="num">flows</th><th class="num">bytes</th><th class="bar"></th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <p class="muted" id="apps-note"></p>
+      <h3>Destinations by country</h3>
+      <div class="scroll"><table id="geo-table">
+        <thead><tr><th>country</th><th class="num">flows</th><th class="num">bytes</th><th class="bar"></th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <p class="muted" id="geo-note"></p>
+    </div>
+  </div>
+  <h3>NAT</h3>
+  <div class="kv" id="nat-kv"></div>
+  <div class="scroll"><table id="nat-table">
+    <thead><tr><th>pool address</th><th class="num">ports used</th><th class="num">ports free</th><th class="bar">utilization</th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+  <p class="muted" id="nat-note"></p>
+  <h3>Flow export</h3>
+  <div class="scroll"><table id="export-table">
+    <thead><tr><th>collector</th><th>format</th><th class="num">datagrams</th><th class="num">send failures</th><th>last error</th></tr></thead>
+    <tbody></tbody>
+  </table></div>
+  <p class="muted" id="export-note"></p>
+</section>
+
+<section id="events">
+  <h2>Events</h2>
+  <ul id="event-list" class="events"></ul>
+</section>
+
+<section id="config">
+  <h2>Running configuration</h2>
+  <p class="muted">Generation <span id="config-gen"></span>. Secrets are redacted. This page cannot change it.</p>
+  <details><summary>show</summary><pre id="config-text"></pre></details>
+</section>
+
+<footer>
+  <span id="version"></span> · read-only · JSON under <a href="/api/v1/status">/api/v1/</a> · <a href="/api/v1/events">events</a> · <a href="/metrics">metrics</a>
+</footer>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

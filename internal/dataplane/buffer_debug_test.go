@@ -1,0 +1,123 @@
+package dataplane
+
+import "testing"
+
+// The debug facility exists because the free list is a bare LIFO: a
+// double-free puts the same id on the stack twice and two packets later share
+// memory at an arbitrary distance from the bug. These tests pin the contract:
+// with debug on, the bug panics AT the bad free/alloc, and freed buffers are
+// poisoned so use-after-free reads garbage instead of plausible stale bytes.
+
+func mustPanic(t *testing.T, name string, fn func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Fatalf("%s: expected panic, got none", name)
+		}
+	}()
+	fn()
+}
+
+func TestPoolDebugDoubleFreePanics(t *testing.T) {
+	p := NewBufferPool(8, 256)
+	p.EnableDebug()
+	id, ok := p.Alloc()
+	if !ok {
+		t.Fatal("alloc failed")
+	}
+	p.Free(id)
+	mustPanic(t, "double Free", func() { p.Free(id) })
+}
+
+func TestPoolDebugForeignFreePanics(t *testing.T) {
+	p := NewBufferPool(8, 256)
+	p.EnableDebug()
+	// id 3 was never allocated: freeing it is a foreign-id bug.
+	mustPanic(t, "foreign Free", func() { p.Free(3) })
+}
+
+func TestPoolDebugFreeNCatchesDoubleFree(t *testing.T) {
+	p := NewBufferPool(8, 256)
+	p.EnableDebug()
+	a, _ := p.Alloc()
+	b, _ := p.Alloc()
+	mustPanic(t, "FreeN with duplicate", func() { p.FreeN([]BufferID{a, b, a}) })
+}
+
+func TestPoolDebugFreeChainCatchesDoubleFree(t *testing.T) {
+	p := NewBufferPool(8, 256)
+	p.EnableDebug()
+	head, ok := p.AllocChainFrom(make([]byte, 400)) // head + one tail at 256B bufs
+	if !ok {
+		t.Fatal("chain alloc failed")
+	}
+	p.FreeChain(head)
+	mustPanic(t, "double FreeChain", func() { p.FreeChain(head) })
+}
+
+func TestPoolDebugPoisonOnFree(t *testing.T) {
+	p := NewBufferPool(8, 256)
+	p.EnableDebug()
+	id, _ := p.Alloc()
+	copy(p.Data(id), []byte("live packet bytes"))
+	p.Free(id)
+	for i, c := range p.Data(id) {
+		if c != poisonByte {
+			t.Fatalf("byte %d not poisoned after Free: 0x%02x", i, c)
+		}
+	}
+}
+
+func TestPoolDebugAllocFreeCycleClean(t *testing.T) {
+	p := NewBufferPool(4, 256)
+	p.EnableDebug()
+	// Exhaust, free, exhaust again: normal churn must not trip anything.
+	for round := 0; round < 3; round++ {
+		var ids []BufferID
+		for {
+			id, ok := p.Alloc()
+			if !ok {
+				break
+			}
+			ids = append(ids, id)
+		}
+		if len(ids) != 4 {
+			t.Fatalf("round %d: allocated %d, want 4", round, len(ids))
+		}
+		p.FreeN(ids)
+		if p.NumFree() != p.Cap() {
+			t.Fatalf("round %d: NumFree %d != Cap %d", round, p.NumFree(), p.Cap())
+		}
+	}
+}
+
+func TestPoolDebugResetToFullClearsOwnership(t *testing.T) {
+	p := NewBufferPool(8, 256)
+	p.EnableDebug()
+	id, _ := p.Alloc()
+	if !p.Owned(id) {
+		t.Fatal("allocated buffer not marked owned")
+	}
+	p.ResetToFull() // panic-recovery path: everything is free again
+	if p.Owned(id) {
+		t.Fatal("ResetToFull left a buffer marked owned")
+	}
+	// The id can be allocated and freed again without tripping the checker.
+	got, ok := p.Alloc()
+	if !ok {
+		t.Fatal("alloc after reset failed")
+	}
+	p.Free(got)
+}
+
+func TestPoolDebugOffHasNoChecks(t *testing.T) {
+	p := NewBufferPool(8, 256)
+	// Debug off: a double free is (dangerously) silent, exactly today's
+	// behavior. This pins that the facility changes nothing when disabled.
+	id, _ := p.Alloc()
+	p.Free(id)
+	p.Free(id) // no panic
+	if p.Owned(id) {
+		t.Fatal("Owned must be false with debug off")
+	}
+}

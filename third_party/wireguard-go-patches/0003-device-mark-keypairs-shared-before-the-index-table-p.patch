@@ -1,0 +1,244 @@
+From 55ca0f21ab282303f0005bbb29a832107e80c0cc Mon Sep 17 00:00:00 2001
+From: Andree Toonk <atoonk@gmail.com>
+Date: Tue, 11 Aug 2026 00:37:17 +0000
+Subject: [PATCH 3/5] device: mark keypairs shared before the index table
+ publishes them
+
+Marking at notify time left a window where the receive path could validate
+a counter lock-free before the observer learned of the keypair. Mark
+unconditionally before publish; without an observer the cost is one
+uncontended mutex.
+---
+ device/device.go                   |   4 +
+ device/keypair.go                  |   8 +-
+ device/keypair_replay_race_test.go | 141 +++++++++++++++++++++++++++++
+ device/noise-protocol.go           |  19 ++++
+ 4 files changed, 170 insertions(+), 2 deletions(-)
+
+diff --git a/device/device.go b/device/device.go
+index 7128834..cb07a37 100644
+--- a/device/device.go
++++ b/device/device.go
+@@ -558,6 +558,10 @@ const (
+ // The callback must be cheap, concurrent-safe, and must not call back into
+ // Device. It does not replay current state: set it before peers are created.
+ //
++// The callback is invoked with internal locks held (the peer's keypairs lock,
++// and for retirements possibly from the receive path itself), so blocking in
++// it stalls handshake processing for that peer.
++//
+ // TERAPLANE FORK ADDITION.
+ type PeerKeypairFunc func(peer NoisePublicKey, kp *Keypair, ev KeypairEvent)
+ 
+diff --git a/device/keypair.go b/device/keypair.go
+index f64638c..4698b5d 100644
+--- a/device/keypair.go
++++ b/device/keypair.go
+@@ -86,12 +86,16 @@ func (device *Device) DeleteKeypair(key *Keypair) {
+ 		//
+ 		// Announcing here catches every path. Fire BEFORE the index entry goes
+ 		// away, so an observer that wants to look the peer up still can.
+-		if fn := device.keypairFn.Load(); fn != nil {
++		if device.keypairFn.Load() != nil {
+ 			var pk NoisePublicKey
+ 			if peer := device.FastPathPeerForKeypair(key); peer != nil {
+ 				pk = peer.handshake.remoteStatic
+ 			}
+-			(*fn)(pk, key, KeypairRetired)
++			// Through notifyKeypair, not (*fn) directly, so the "anything the
++			// observer has ever seen is shared" invariant has one enforcement
++			// point. A keypair established before the observer was installed
++			// would otherwise be handed out unshared here.
++			device.notifyKeypair(pk, key, KeypairRetired)
+ 		}
+ 		device.indexTable.Delete(key.localIndex)
+ 	}
+diff --git a/device/keypair_replay_race_test.go b/device/keypair_replay_race_test.go
+index c2de8fb..d7bd124 100644
+--- a/device/keypair_replay_race_test.go
++++ b/device/keypair_replay_race_test.go
+@@ -3,6 +3,9 @@ package device
+ import (
+ 	"sync"
+ 	"testing"
++	"time"
++
++	"github.com/tailscale/wireguard-go/tai64n"
+ )
+ 
+ // The replay window is unsynchronized by design: upstream keeps it safe by
+@@ -129,3 +132,141 @@ func TestSharedKeypairRejectsOverlimit(t *testing.T) {
+ 		t.Fatal("a counter past the limit must be rejected")
+ 	}
+ }
++
++// A keypair must already be marked shared at the moment SwapIndexForKeypair
++// publishes it to the receive path, not merely by the time the observer hears
++// about it. Between those two points BeginSymmetricSession rotates slots and
++// retires displaced keypairs, so the window is real: a transport packet
++// arriving for the new index would validate lock-free while the fast path,
++// told about the keypair moments later, validates under replayMu -- two
++// writers on one replay ring.
++//
++// The Retired callback fired during rotation runs exactly inside that window,
++// which makes this test deterministic: on the third handshake the initiator
++// retires the keypair from the first, and at that instant the third handshake's
++// keypair is already visible in the index table.
++func TestKeypairSharedBeforeIndexPublish(t *testing.T) {
++	dev1 := randDevice(t) // initiator side
++	dev2 := randDevice(t)
++	defer dev1.Close()
++	defer dev2.Close()
++
++	sawUnshared := false
++	checked := 0
++	var pendingIdx uint32
++	dev1.SetKeypairFunc(func(_ NoisePublicKey, _ *Keypair, ev KeypairEvent) {
++		if ev != KeypairRetired {
++			return
++		}
++		// We are inside BeginSymmetricSession, after the index swap and
++		// before the Established notification. The new keypair is live.
++		if e := dev1.indexTable.Lookup(pendingIdx); e.keypair != nil {
++			checked++
++			if !e.keypair.shared.Load() {
++				sawUnshared = true
++			}
++		}
++	})
++
++	peer1, err := dev2.NewPeer(dev1.staticIdentity.privateKey.publicKey())
++	if err != nil {
++		t.Fatal(err)
++	}
++	peer2, err := dev1.NewPeer(dev2.staticIdentity.privateKey.publicKey())
++	if err != nil {
++		t.Fatal(err)
++	}
++	peer1.Start()
++	peer2.Start()
++
++	for hs := 0; hs < 4; hs++ {
++		// Back-to-back handshakes trip the flood and timestamp-replay guards
++		// (initiation timestamps are whitened to a coarse grain). Reset them:
++		// this test is about keypair publication order, not initiation rates.
++		peer1.handshake.mutex.Lock()
++		peer1.handshake.lastTimestamp = tai64n.Timestamp{}
++		peer1.handshake.lastInitiationConsumption = time.Time{}
++		peer1.handshake.mutex.Unlock()
++
++		msg1, err := dev1.CreateMessageInitiation(peer2)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if dev2.ConsumeMessageInitiation(msg1, &initAwareEP{}) == nil {
++			t.Fatal("initiation rejected")
++		}
++		msg2, err := dev2.CreateMessageResponse(peer1)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if dev1.ConsumeMessageResponse(msg2) == nil {
++			t.Fatal("response rejected")
++		}
++		if err := peer1.BeginSymmetricSession(); err != nil {
++			t.Fatal(err)
++		}
++		pendingIdx = peer2.handshake.localIndex
++		if err := peer2.BeginSymmetricSession(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if checked == 0 {
++		t.Fatal("no rotation retired a keypair while the new one was published; the test no longer covers the window")
++	}
++	if sawUnshared {
++		t.Fatal("keypair was visible in the index table before being marked shared: the slow path could validate it lock-free while the fast path locks")
++	}
++}
++
++// TestKeypairMarkedSharedWithoutObserver pins the M1 fix: a keypair is marked
++// shared before it is published to the index table EVEN WHEN no keypair
++// observer is registered. The window this closes is an observer installed after
++// a keypair is already live (the consumer installs it once its control plane is
++// up). If the unconditional markShared in BeginSymmetricSession is ever gated on
++// keypairFn again, this fails while TestKeypairSharedBeforeIndexPublish (which
++// installs an observer) would not.
++func TestKeypairMarkedSharedWithoutObserver(t *testing.T) {
++	dev1 := randDevice(t)
++	dev2 := randDevice(t)
++	defer dev1.Close()
++	defer dev2.Close()
++	// Deliberately NO dev1.SetKeypairFunc.
++
++	peer2, err := dev1.NewPeer(dev2.staticIdentity.privateKey.publicKey())
++	if err != nil {
++		t.Fatal(err)
++	}
++	peer2.Start()
++
++	peer1, err := dev2.NewPeer(dev1.staticIdentity.privateKey.publicKey())
++	if err != nil {
++		t.Fatal(err)
++	}
++	peer1.Start()
++
++	msg1, err := dev1.CreateMessageInitiation(peer2)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if dev2.ConsumeMessageInitiation(msg1, &initAwareEP{}) == nil {
++		t.Fatal("initiation rejected")
++	}
++	msg2, err := dev2.CreateMessageResponse(peer1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if dev1.ConsumeMessageResponse(msg2) == nil {
++		t.Fatal("response rejected")
++	}
++	idx := peer2.handshake.localIndex
++	if err := peer2.BeginSymmetricSession(); err != nil {
++		t.Fatal(err)
++	}
++	e := dev1.indexTable.Lookup(idx)
++	if e.keypair == nil {
++		t.Fatal("keypair not published to the index table")
++	}
++	if !e.keypair.shared.Load() {
++		t.Fatal("keypair published unshared with no observer: a later-installed fast path could then race the slow path on the replay ring")
++	}
++}
+diff --git a/device/noise-protocol.go b/device/noise-protocol.go
+index 75148ec..849c912 100644
+--- a/device/noise-protocol.go
++++ b/device/noise-protocol.go
+@@ -678,6 +678,25 @@ func (peer *Peer) BeginSymmetricSession() error {
+ 	keypair.localIndex = peer.handshake.localIndex
+ 	keypair.remoteIndex = peer.handshake.remoteIndex
+ 
++	// TERAPLANE FORK: mark the keypair shared NOW, unconditionally, before
++	// SwapIndexForKeypair publishes it to the receive path.
++	//
++	// It must be unconditional, not gated on an observer already being
++	// registered. An observer can be installed AFTER a keypair is published
++	// (the consumer installs it once its control plane is up, by which time
++	// peers can be mid-handshake). If we only marked shared when keypairFn was
++	// already set, such a keypair would be published unshared, validated on the
++	// lock-free branch by this package's receive path, and THEN handed to the
++	// fast path by the notifyKeypair below -- so a lock-free and a locked
++	// validator could run on one replay ring concurrently and lose each other's
++	// bits, accepting a replayed packet. Marking before publish removes the
++	// window entirely: any validator that reaches the keypair through the
++	// (RWMutex-guarded) index table observes shared==true. The cost is that a
++	// deployment which never registers a fast path also takes replayMu on the
++	// slow path; that trade buys an invariant that holds without reasoning
++	// about observer-install timing. Pinned by TestKeypairSharedBeforeIndexPublish.
++	keypair.markShared()
++
+ 	// remap index
+ 
+ 	device.indexTable.SwapIndexForKeypair(handshake.localIndex, keypair)
+-- 
+2.43.0
+

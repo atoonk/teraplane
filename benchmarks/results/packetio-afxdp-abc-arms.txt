@@ -1,0 +1,87 @@
+# A/B/C campaign: A=go-afxdp v0.10.0 baseline, B=v0.11.0 bump only, C=packetio swap
+# 64B tagged frames, VLAN 2043, offered ~148.8 Mpps unpaced from sao-2, DUT sao-1 eno2
+# rate = tx_packets_phy delta over an 8s window; cores/sirq = whole-machine /proc/stat
+p1-A-q1        q=1 fwd=10.03 Mpps offered=148.8 cores=2.0 sirq=1.0 mpwqe_mid=on after=on/1 restored
+p1-B-q1        q=1 fwd=9.62 Mpps offered=148.9 cores=1.9 sirq=1.0 mpwqe_mid=off after=on/1 restored
+p1-C-q1        q=1 fwd=9.12 Mpps offered=148.9 cores=1.9 sirq=1.0 mpwqe_mid=off after=on/1 restored
+p1-A-q4        q=4 fwd=40.57 Mpps offered=148.8 cores=7.9 sirq=4.0 mpwqe_mid=on after=on/4 restored
+p1-B-q4        q=4 fwd=37.82 Mpps offered=148.8 cores=7.8 sirq=4.0 mpwqe_mid=off after=on/4 restored
+p1-C-q4        q=4 fwd=37.63 Mpps offered=148.8 cores=7.9 sirq=4.0 mpwqe_mid=off after=on/4 restored
+p1-A-q8        q=8 fwd=63.95 Mpps offered=148.8 cores=13.0 sirq=6.9 mpwqe_mid=on after=on/8 restored
+p1-B-q8        q=8 fwd=61.94 Mpps offered=148.9 cores=12.8 sirq=7.0 mpwqe_mid=on after=on/8 restored
+p1-C-q8        q=8 fwd=62.24 Mpps offered=148.8 cores=12.9 sirq=6.9 mpwqe_mid=on after=on/8 restored
+p2-A-q1        q=1 fwd=10.59 Mpps offered=148.8 cores=2.0 sirq=1.0 mpwqe_mid=on after=on/1 restored
+p2-B-q1        q=1 fwd=9.12 Mpps offered=148.9 cores=1.9 sirq=1.0 mpwqe_mid=off after=on/1 restored
+p2-A-q4        q=4 fwd=41.99 Mpps offered=148.8 cores=8.0 sirq=4.0 mpwqe_mid=on after=on/4 restored
+p2-C-q4        q=4 fwd=39.44 Mpps offered=148.8 cores=7.9 sirq=4.0 mpwqe_mid=off after=on/4 restored
+p2-A-q8        q=8 fwd=62.59 Mpps offered=148.8 cores=12.9 sirq=7.0 mpwqe_mid=on after=on/8 restored
+p2-B-q8        q=8 fwd=61.97 Mpps offered=148.9 cores=12.8 sirq=6.9 mpwqe_mid=on after=on/8 restored
+p2-C-q8        q=8 fwd=63.11 Mpps offered=148.8 cores=12.9 sirq=6.9 mpwqe_mid=on after=on/8 restored
+p3-A-q1        q=1 fwd=10.05 Mpps offered=148.9 cores=2.0 sirq=1.0 mpwqe_mid=on after=on/1 restored
+p3-B-q1        q=1 fwd=9.17 Mpps offered=148.9 cores=2.0 sirq=1.0 mpwqe_mid=off after=on/1 restored
+p3-C-q1        q=1 fwd=9.77 Mpps offered=148.9 cores=2.0 sirq=1.0 mpwqe_mid=off after=on/1 restored
+p3-A-q4        q=4 fwd=41.28 Mpps offered=148.8 cores=7.9 sirq=4.0 mpwqe_mid=on after=on/4 restored
+p3-B-q4        q=4 fwd=38.17 Mpps offered=148.8 cores=7.8 sirq=4.0 mpwqe_mid=off after=on/4 restored
+p3-C-q4        q=4 fwd=38.60 Mpps offered=148.8 cores=7.9 sirq=4.0 mpwqe_mid=off after=on/4 restored
+p3-A-q8        q=8 fwd=63.43 Mpps offered=148.8 cores=13.0 sirq=7.0 mpwqe_mid=on after=on/8 restored
+p3-B-q8        q=8 fwd=62.76 Mpps offered=148.8 cores=12.9 sirq=7.0 mpwqe_mid=on after=on/8 restored
+p3-C-q8        q=8 fwd=63.05 Mpps offered=148.8 cores=12.9 sirq=6.9 mpwqe_mid=on after=on/8 restored
+p2-C-q1        q=1 fwd=9.68 Mpps offered=148.8 cores=2.0 sirq=1.0 mpwqe_mid=off after=on/1 restored (rerun)
+p2-B-q4        q=4 fwd=38.02 Mpps offered=148.8 cores=7.8 sirq=4.0 mpwqe_mid=off after=on/4 restored (rerun)
+
+# mpwqe ladder: C=packetio (library tunes xdp_tx_mpwqe), D=packetio + WithoutMPWQETune
+d1-D-q1        q=1 fwd=10.86 Mpps offered=148.9 cores=2.0 sirq=1.0 mpwqe_mid=on after=on/1 restored
+d1-C-q1        q=1 fwd=9.88 Mpps offered=148.9 cores=2.0 sirq=1.0 mpwqe_mid=off after=on/1 restored
+d1-D-q4        q=4 fwd=41.68 Mpps offered=148.8 cores=8.0 sirq=4.0 mpwqe_mid=on after=on/4 restored
+d1-C-q4        q=4 fwd=39.99 Mpps offered=148.8 cores=7.9 sirq=4.0 mpwqe_mid=off after=on/4 restored
+d2-D-q1        q=1 fwd=10.86 Mpps offered=148.8 cores=2.0 sirq=1.0 mpwqe_mid=on after=on/1 restored
+d2-C-q1        q=1 fwd=9.83 Mpps offered=148.9 cores=2.0 sirq=1.0 mpwqe_mid=off after=on/1 restored
+d2-D-q4        q=4 fwd=41.07 Mpps offered=148.8 cores=8.0 sirq=4.0 mpwqe_mid=on after=on/4 restored
+d2-C-q4        q=4 fwd=38.71 Mpps offered=148.8 cores=7.9 sirq=4.0 mpwqe_mid=off after=on/4 restored
+d3-D-q1        q=1 fwd=10.41 Mpps offered=148.8 cores=2.0 sirq=1.0 mpwqe_mid=on after=on/1 restored
+d3-C-q1        q=1 fwd=9.28 Mpps offered=148.8 cores=2.0 sirq=1.0 mpwqe_mid=off after=on/1 restored
+d3-D-q4        q=4 fwd=43.03 Mpps offered=148.8 cores=8.0 sirq=4.0 mpwqe_mid=on after=on/4 restored
+d3-C-q4        INVALID: a port counter reset mid-window
+d3-C-q4        q=4 fwd=37.88 Mpps offered=148.8 cores=7.9 sirq=4.0 mpwqe_mid=off after=on/4 restored (rerun)
+
+# line-rate ladder: 16 queues, NO cores stanza (go-afxdp places workers), 64B wire
+# A=v0.10.0 baseline, D=packetio+WithoutMPWQETune (shipping)
+L1-A-q16       q=16 fwd=136.97 Mpps offered=148.8 cores=29.0 sirq=15.4 mpwqe_mid=on after=on/16 restored
+L1-D-q16       q=16 fwd=137.30 Mpps offered=148.8 cores=29.8 sirq=15.5 mpwqe_mid=on after=on/16 restored
+L2-A-q16       q=16 fwd=137.11 Mpps offered=148.8 cores=28.6 sirq=15.2 mpwqe_mid=on after=on/16 restored
+L2-D-q16       q=16 fwd=137.20 Mpps offered=148.8 cores=29.7 sirq=15.5 mpwqe_mid=on after=on/16 restored
+L3-A-q16       q=16 fwd=137.07 Mpps offered=148.8 cores=28.8 sirq=15.3 mpwqe_mid=on after=on/16 restored
+L3-D-q16       q=16 fwd=137.08 Mpps offered=148.8 cores=29.2 sirq=15.2 mpwqe_mid=on after=on/16 restored
+
+# queue-count exploration with go-afxdp placement (arm D)
+explore-D-q48  q=48 fwd=92.15 Mpps offered=148.9 cores=17.9 sirq=8.7 mpwqe_mid=on after=on/48 ok
+explore-D-q16  q=16 fwd=137.10 Mpps offered=148.8 cores=29.6 sirq=15.4 mpwqe_mid=on after=on/16 restored
+explore-D-q24  INVALID: a port counter reset mid-window
+
+# the same 16 queues HAND-PINNED to cores 2-17: 2.5x worse, and two arm-A runs
+# lost to the counter-reset guard from the channel reconfiguration
+w1-A-q16       INVALID: a port counter reset mid-window
+w1-D-q16       q=16 fwd=54.45 Mpps offered=148.8 cores=14.4 sirq=8.7 mpwqe_mid=on after=on/16 restored
+w2-A-q16       INVALID: a port counter reset mid-window
+
+# version ladder at 16q, free placement: A0=go-afxdp v0.8.0 (master's pin),
+# A=v0.10.0 (branch pin), D=shipping (v0.11.0 + packetio + WithoutMPWQETune)
+V1-A0-q16      q=16 fwd=135.87 Mpps offered=148.8 cores=30.0 sirq=15.7 mpwqe_mid=on after=on/16 restored
+V1-A-q16       q=16 fwd=137.06 Mpps offered=148.8 cores=28.4 sirq=15.1 mpwqe_mid=on after=on/16 restored
+V1-D-q16       q=16 fwd=136.99 Mpps offered=148.8 cores=29.3 sirq=15.2 mpwqe_mid=on after=on/16 restored
+V2-A0-q16      q=16 fwd=135.74 Mpps offered=148.8 cores=30.2 sirq=15.6 mpwqe_mid=on after=on/16 restored
+V2-A-q16       q=16 fwd=136.95 Mpps offered=148.8 cores=28.4 sirq=15.1 mpwqe_mid=on after=on/16 restored
+V2-D-q16       q=16 fwd=137.03 Mpps offered=148.8 cores=29.3 sirq=15.3 mpwqe_mid=on after=on/16 restored
+V3-A0-q16      q=16 fwd=135.79 Mpps offered=148.8 cores=30.1 sirq=15.7 mpwqe_mid=on after=on/16 restored
+V3-A-q16       q=16 fwd=136.77 Mpps offered=148.8 cores=28.3 sirq=15.1 mpwqe_mid=on after=on/16 restored
+V3-D-q16       q=16 fwd=137.08 Mpps offered=148.8 cores=29.3 sirq=15.3 mpwqe_mid=on after=on/16 restored
+
+# worker placement: explicit cores [...] vs letting go-afxdp place (arm D)
+P1-pin-q4      INVALID: a port counter reset mid-window
+P1-free-q4     q=4 fwd=53.33 Mpps offered=148.8 cores=7.5 sirq=4.0 mpwqe_mid=on after=on/4 restored
+P2-pin-q4      q=4 fwd=40.68 Mpps offered=148.8 cores=8.0 sirq=4.0 mpwqe_mid=on after=on/4 restored
+P2-free-q4     q=4 fwd=53.21 Mpps offered=148.8 cores=7.6 sirq=4.0 mpwqe_mid=on after=on/4 restored
+P3-pin-q4      q=4 fwd=42.73 Mpps offered=148.8 cores=8.0 sirq=4.0 mpwqe_mid=on after=on/4 restored
+P3-free-q4     q=4 fwd=53.03 Mpps offered=148.8 cores=7.5 sirq=4.0 mpwqe_mid=on after=on/4 restored
+P1-pin-q16     q=16 fwd=54.12 Mpps offered=148.9 cores=14.4 sirq=8.6 mpwqe_mid=on after=on/16 restored
+P2-pin-q16     q=16 fwd=54.52 Mpps offered=148.8 cores=14.5 sirq=8.7 mpwqe_mid=on after=on/16 restored

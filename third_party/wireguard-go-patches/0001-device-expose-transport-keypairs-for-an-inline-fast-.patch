@@ -1,0 +1,263 @@
+From f7bd66970deb6ab7cd7427bfe81f0cc64ddf3dfa Mon Sep 17 00:00:00 2001
+From: Andree Toonk <atoonk@gmail.com>
+Date: Tue, 11 Aug 2026 00:37:17 +0000
+Subject: [PATCH 1/5] device: expose transport keypairs for an inline fast path
+
+Read-only accessors for the negotiated transport state plus a keypair
+lifecycle callback, so an embedder can do the symmetric crypto inline
+instead of paying three goroutine handoffs per packet. Raw key material
+is not exposed, only the constructed AEADs.
+---
+ device/device.go         |  47 ++++++++++++++++
+ device/keypair.go        | 116 +++++++++++++++++++++++++++++++++++++++
+ device/noise-protocol.go |   8 +++
+ device/peer.go           |  12 ++++
+ 4 files changed, 183 insertions(+)
+
+diff --git a/device/device.go b/device/device.go
+index 9e000a7..a67bbc9 100644
+--- a/device/device.go
++++ b/device/device.go
+@@ -61,6 +61,7 @@ type Device struct {
+ 	}
+ 
+ 	peerStateFn   atomic.Pointer[PeerSessionStateFunc]    // observes peer session state changes, nil if unset
++	keypairFn     atomic.Pointer[PeerKeypairFunc]         // TERAPLANE FORK: observes transport-keypair lifecycle, nil if unset
+ 	priorityMsgFn atomic.Pointer[PeerPriorityMessageFunc] // returns a priority message to be sent around session establishment, nil if unset
+ 
+ 	rate struct {
+@@ -532,6 +533,52 @@ func (device *Device) SetPeerByIPPacketFunc(f PeerByIPPacketFunc) {
+ 	device.allowedips.device = device
+ }
+ 
++// KeypairEvent describes what happened to a transport keypair.
++//
++// TERAPLANE FORK ADDITION.
++type KeypairEvent int
++
++const (
++	// KeypairEstablished: a handshake completed and produced this keypair. For
++	// the responder it lands in the "next" slot and is not yet confirmed.
++	KeypairEstablished KeypairEvent = iota
++	// KeypairPromoted: the first authenticated data packet arrived on a "next"
++	// keypair, so it became "current". A fast path holding the old current must
++	// switch over.
++	KeypairPromoted
++	// KeypairRetired: the keypair is expired, flushed or deleted. A fast path
++	// MUST drop its reference and stop using it.
++	KeypairRetired
++)
++
++// PeerKeypairFunc observes the lifecycle of a peer's transport keypairs, so a
++// forwarding plane can maintain its own index->keypair table and do the
++// symmetric crypto inline (see the accessors on Keypair).
++//
++// The callback must be cheap, concurrent-safe, and must not call back into
++// Device. It does not replay current state: set it before peers are created.
++//
++// TERAPLANE FORK ADDITION.
++type PeerKeypairFunc func(peer NoisePublicKey, kp *Keypair, ev KeypairEvent)
++
++// SetKeypairFunc sets the transport-keypair lifecycle observer.
++//
++// TERAPLANE FORK ADDITION.
++func (device *Device) SetKeypairFunc(f PeerKeypairFunc) {
++	if f == nil {
++		device.keypairFn.Store(nil)
++		return
++	}
++	device.keypairFn.Store(&f)
++}
++
++// notifyKeypair delivers a keypair lifecycle event, if an observer is set.
++func (device *Device) notifyKeypair(pk NoisePublicKey, kp *Keypair, ev KeypairEvent) {
++	if fn := device.keypairFn.Load(); fn != nil && kp != nil {
++		(*fn)(pk, kp, ev)
++	}
++}
++
+ // SetSessionStateFunc sets the function used to observe peer WireGuard session
+ // state changes.
+ //
+diff --git a/device/keypair.go b/device/keypair.go
+index 2689ee2..2a8b21e 100644
+--- a/device/keypair.go
++++ b/device/keypair.go
+@@ -50,3 +50,119 @@ func (device *Device) DeleteKeypair(key *Keypair) {
+ 		device.indexTable.Delete(key.localIndex)
+ 	}
+ }
++
++// TERAPLANE FORK ADDITIONS -------------------------------------------------
++//
++// A forwarding plane that terminates WireGuard in its own packet-processing
++// graph needs to do the symmetric transport crypto itself: routing every packet
++// through this package's goroutine pipeline (RoutineReceiveIncoming ->
++// RoutineDecryption -> RoutineSequentialReceiver) costs three goroutine
++// handoffs and two queues per packet, which breaks the batching its NIC rings
++// depend on. The accessors below hand out the negotiated transport state so
++// such a fast path can decrypt inline, while this package keeps ownership of
++// the handshake, rekey timers, roaming and DERP.
++//
++// Deliberately NOT exposed: the raw key bytes. They are zeroed right after the
++// AEADs are constructed (BeginSymmetricSession), and handing out an
++// already-constructed cipher.AEAD keeps that hygiene intact.
++
++// ReceiveCipher is the AEAD for decrypting transport messages FROM the peer.
++func (kp *Keypair) ReceiveCipher() cipher.AEAD { return kp.receive }
++
++// SendCipher is the AEAD for encrypting transport messages TO the peer.
++func (kp *Keypair) SendCipher() cipher.AEAD { return kp.send }
++
++// LocalIndex is the receiver index this side advertised; it is the value a peer
++// puts in the transport header, so it is the key a fast path demuxes on.
++func (kp *Keypair) LocalIndex() uint32 { return kp.localIndex }
++
++// RemoteIndex is the receiver index to stamp into outbound transport headers.
++func (kp *Keypair) RemoteIndex() uint32 { return kp.remoteIndex }
++
++// Created is when the session was established (for expiry checks).
++func (kp *Keypair) Created() time.Time { return kp.created }
++
++// Expired reports whether this keypair is past RejectAfterTime and must not be
++// used. A fast path must check this; the slow path checks it in
++// RoutineReceiveIncoming.
++func (kp *Keypair) Expired() bool {
++	return time.Since(kp.created) >= RejectAfterTime
++}
++
++// ValidateCounter runs the anti-replay window for a received counter.
++//
++// replay.Filter is documented "unsafe for concurrent use" and this method does
++// NOT add locking: the caller must guarantee that exactly one goroutine
++// validates a given Keypair at a time. In this package that invariant comes
++// from the per-peer RoutineSequentialReceiver; a fast path must provide its own
++// equivalent (e.g. pinning a peer to one worker). Mixing the two paths for the
++// same keypair concurrently is a bug.
++func (kp *Keypair) ValidateCounter(counter uint64) bool {
++	return kp.replayFilter.ValidateCounter(counter, RejectAfterMessages)
++}
++
++// ReserveNonces atomically reserves a block of n send nonces, returning the
++// first. Reserved-but-unsent nonces are harmless (the receiver's window
++// tolerates gaps); REUSED nonces break the cipher, so a fast path must obtain
++// every nonce it sends from here rather than keeping its own counter -- this
++// package still consumes nonces itself for keepalives and priority messages.
++// ok is false when the session has exhausted its message budget and must rekey.
++func (kp *Keypair) ReserveNonces(n uint64) (start uint64, ok bool) {
++	end := kp.sendNonce.Add(n)
++	if end > RejectAfterMessages {
++		return 0, false
++	}
++	return end - n, true
++}
++
++// FastPathReceived reports a BATCH of authenticated, replay-validated transport
++// packets that a fast path decrypted itself, so this package can keep the
++// session alive. It mirrors exactly the liveness bookkeeping that
++// processInboundContainer does for the slow path (device/receive.go), minus the
++// crypto and the TUN write.
++//
++// Call it ONCE PER BATCH, not per packet: everything here is either idempotent
++// per batch or a counter add.
++//
++//   - kp:        the keypair the batch was decrypted with
++//   - packets:   how many authenticated packets (incl. keepalives)
++//   - dataBytes: total plaintext bytes, 0 for a keepalive-only batch
++//   - anyData:   true if at least one packet carried a payload (not a keepalive)
++//
++// Skipping this call is NOT an option: without it the peer never rekeys, its
++// endpoint never updates, and the session dies at RejectAfterTime.
++//
++// TERAPLANE FORK ADDITION.
++func (peer *Peer) FastPathReceived(kp *Keypair, packets int, dataBytes uint64, anyData bool) {
++	if kp == nil || packets == 0 {
++		return
++	}
++	// A "next" keypair that just carried its first authenticated packet is
++	// confirmed: promote it and release anything staged behind the handshake.
++	if peer.ReceivedWithKeypair(kp) {
++		peer.timersHandshakeComplete()
++		peer.SendPriorityMessage()
++		peer.SendStagedPackets()
++	}
++	peer.rxBytes.Add(dataBytes + uint64(packets)*MinMessageSize)
++	peer.keepKeyFreshReceiving() // triggers rekey before RejectAfterTime
++	peer.timersAnyAuthenticatedPacketTraversal()
++	peer.timersAnyAuthenticatedPacketReceived()
++	if anyData {
++		peer.timersDataReceived()
++	}
++}
++
++// FastPathPeerForKeypair returns the peer that owns a keypair, so a fast path
++// can call FastPathReceived without maintaining its own peer map.
++//
++// TERAPLANE FORK ADDITION.
++func (device *Device) FastPathPeerForKeypair(kp *Keypair) *Peer {
++	if kp == nil {
++		return nil
++	}
++	if e := device.indexTable.Lookup(kp.localIndex); e.keypair == kp {
++		return e.peer
++	}
++	return nil
++}
+diff --git a/device/noise-protocol.go b/device/noise-protocol.go
+index dadf6e5..75148ec 100644
+--- a/device/noise-protocol.go
++++ b/device/noise-protocol.go
+@@ -710,6 +710,11 @@ func (peer *Peer) BeginSymmetricSession() error {
+ 		device.DeleteKeypair(previous)
+ 	}
+ 
++	// TERAPLANE FORK: publish the new transport keypair so a fast path can
++	// decrypt inline. Fired after the rotation above so the observer sees the
++	// keypair in its final slot.
++	device.notifyKeypair(peer.handshake.remoteStatic, keypair, KeypairEstablished)
++
+ 	return nil
+ }
+ 
+@@ -729,5 +734,8 @@ func (peer *Peer) ReceivedWithKeypair(receivedKeypair *Keypair) bool {
+ 	peer.device.DeleteKeypair(old)
+ 	keypairs.current = keypairs.next.Load()
+ 	keypairs.next.Store(nil)
++	// TERAPLANE FORK: the "next" keypair is now "current"; a fast path holding
++	// the old current must switch over.
++	peer.device.notifyKeypair(peer.handshake.remoteStatic, keypairs.current, KeypairPromoted)
+ 	return true
+ }
+diff --git a/device/peer.go b/device/peer.go
+index 08be35e..5250f03 100644
+--- a/device/peer.go
++++ b/device/peer.go
+@@ -273,6 +273,13 @@ func (peer *Peer) ZeroAndFlushAll() {
+ 
+ 	keypairs := &peer.keypairs
+ 	keypairs.Lock()
++	// TERAPLANE FORK: retire before clearing, while the pointers are still
++	// valid, so a fast path drops its references and stops decrypting with
++	// dead keys.
++	pk := peer.handshake.remoteStatic
++	device.notifyKeypair(pk, keypairs.previous, KeypairRetired)
++	device.notifyKeypair(pk, keypairs.current, KeypairRetired)
++	device.notifyKeypair(pk, keypairs.next.Load(), KeypairRetired)
+ 	device.DeleteKeypair(keypairs.previous)
+ 	device.DeleteKeypair(keypairs.current)
+ 	device.DeleteKeypair(keypairs.next.Load())
+@@ -313,6 +320,11 @@ func (peer *Peer) ExpireCurrentKeypairs() {
+ 	if next := keypairs.next.Load(); next != nil {
+ 		next.sendNonce.Store(RejectAfterMessages)
+ 	}
++	// TERAPLANE FORK: these keypairs are now poisoned for sending and the
++	// session is being torn down; a fast path must stop using them.
++	pkExp := peer.handshake.remoteStatic
++	peer.device.notifyKeypair(pkExp, keypairs.current, KeypairRetired)
++	peer.device.notifyKeypair(pkExp, keypairs.next.Load(), KeypairRetired)
+ 	keypairs.Unlock()
+ 
+ 	peer.sessionState.Lock()
+-- 
+2.43.0
+

@@ -1,0 +1,2 @@
+# per-run outputs are transient; the committed baseline is the reference
+perf-*.csv

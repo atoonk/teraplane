@@ -1,0 +1,845 @@
+package engine
+
+// Wiring of the embedded BGP speaker(s) (internal/bgp, GoBGP over the host stack).
+// Off unless the config carries a routing { bgp { ... } } block AND the host stack
+// is up (BGP sessions bind the router's own dataplane IP, which only the host stack
+// can terminate).
+//
+// VRF isolation is achieved by running ONE GoBGP speaker PER ROUTING TABLE that has
+// neighbors. Each speaker rides the shared host stack, listens only on its table's
+// addresses, sees only its table's neighbors, and therefore imports, selects, and
+// re-advertises only that table's routes -- gobgp has no VRF for plain unicast, so
+// the isolation lives here, in one instance per table. Each speaker's best paths
+// sync into ITS table of the RIB via the shared "bgp"/"bgp-ibgp" ephemeral sources
+// (table-scoped, so instances never clobber each other), at eBGP/iBGP distance.
+//
+// StartBGP wires it at boot; reconcileBGPLocked keeps the set of speakers in sync on
+// every commit. See docs/DESIGN-BGP.md.
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"net/netip"
+	"reflect"
+	"slices"
+	"sort"
+
+	"github.com/atoonk/teraplane/internal/bgp"
+	"github.com/atoonk/teraplane/internal/config"
+	"github.com/atoonk/teraplane/internal/dataplane"
+	"github.com/atoonk/teraplane/internal/rib"
+)
+
+// Administrative distances and RIB source names for learned BGP routes. eBGP
+// routes (from a peer in another AS) are preferred over iBGP (from a peer in our
+// own AS) by the usual Cisco values, so an eBGP path wins over an iBGP path — and
+// over an IGP — for the same prefix, while iBGP loses to a lower-distance IGP.
+const (
+	bgpDistance  = 20  // eBGP
+	ibgpDistance = 200 // iBGP
+)
+
+const (
+	ebgpSource = "bgp"      // RIB source for eBGP-learned routes
+	ibgpSource = "bgp-ibgp" // RIB source for iBGP-learned routes
+)
+
+// tableKey normalises a table name for map keying and RIB placement: the empty
+// name (an interface/neighbor with no explicit table) is the "main" table.
+func tableKey(t string) string {
+	if t == "" {
+		return "main"
+	}
+	return t
+}
+
+// StartBGP brings up the embedded speakers from the active config's BGP block and
+// wires their best-path tables into the RIB. No-op if there is no bgp block. Requires
+// EnableHostStack to have run first (the sessions ride the host stack). Boot-time,
+// idempotent (a second call is a no-op). Captures the logger for later reconciles.
+func (e *Engine) StartBGP(log *slog.Logger) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.bgpLog = log
+	if len(e.bgpMgrs) > 0 {
+		return nil
+	}
+	full := e.active.Load().Effective
+	if full.Routing.BGP == nil {
+		return nil
+	}
+	if e.host == nil {
+		err := fmt.Errorf("bgp: host stack must be enabled (bgp sessions bind the router's own IP)")
+		e.BootProblem(fmt.Sprintf("the BGP speaker did not start: %v", err))
+		return err
+	}
+	// Boot: there is no commit result to carry a filter that did not install,
+	// so it goes where a commit also puts it, the degraded list (and
+	// PolicyHealth and the log, as before).
+	for _, p := range e.applyBGPLocked(nil, full) {
+		e.BootProblem(p)
+	}
+	return nil
+}
+
+// bgpInstance is the per-table slice of the BGP config one speaker is started from.
+type bgpInstance struct {
+	cfg        *config.BGPConfig // only this table's neighbors + listens; shared local-as/router-id/filters
+	listenNets []netip.Prefix    // this table's listen addresses with their interface subnets
+}
+
+// bgpPlan partitions the single bgp{} block into one instance per table that has
+// neighbors. Neighbors are grouped by their `table`; each listen address goes to the
+// instance of the table owning its interface; local-as, router-id, filters and the
+// redistribute set are shared. nil if BGP is off or has no neighbors.
+func bgpPlan(full *config.Config) map[string]bgpInstance {
+	if full == nil {
+		return nil
+	}
+	bg := full.Routing.BGP
+	if bg == nil || len(bg.Neighbors) == 0 {
+		return nil
+	}
+
+	// interface address -> (its subnet prefix, its table)
+	ownerPfx := map[netip.Addr]netip.Prefix{}
+	ownerTbl := map[netip.Addr]string{}
+	for _, ifc := range full.Interfaces {
+		for _, a := range ifc.Addrs {
+			ownerPfx[a.Addr()] = a
+			ownerTbl[a.Addr()] = tableKey(ifc.Table)
+		}
+		for _, sub := range ifc.VLANs {
+			for _, a := range sub.Addrs {
+				ownerPfx[a.Addr()] = a
+				ownerTbl[a.Addr()] = tableKey(sub.Table)
+			}
+		}
+	}
+	listenPfx := func(l netip.Addr) netip.Prefix {
+		if p, ok := ownerPfx[l]; ok {
+			return p
+		}
+		bits := 32
+		if l.Is6() {
+			bits = 128
+		}
+		return netip.PrefixFrom(l, bits)
+	}
+	listenTbl := func(l netip.Addr) string {
+		if t := ownerTbl[l]; t != "" {
+			return t
+		}
+		return "main"
+	}
+
+	_ = listenTbl // (interface owner-table lookup no longer needed here)
+
+	type acc struct {
+		neighbors map[netip.Addr]*config.BGPNeighbor
+		srcSeen   map[netip.Addr]bool
+		listens   []netip.Addr
+	}
+	byTable := map[string]*acc{}
+	get := func(t string) *acc {
+		a := byTable[t]
+		if a == nil {
+			a = &acc{neighbors: map[netip.Addr]*config.BGPNeighbor{}, srcSeen: map[netip.Addr]bool{}}
+			byTable[t] = a
+		}
+		return a
+	}
+	for ip, n := range bg.Neighbors {
+		t := tableKey(n.Table)
+		a := get(t)
+		a.neighbors[ip] = n
+		// The session's source address: an explicit local-address, else the router's
+		// address on the peer's own connected link (auto). It is also the table's
+		// listen/bind address.
+		src := n.LocalAddress
+		if !src.IsValid() {
+			if s, ok := connectedSourceFor(full, ip, t); ok {
+				src = s
+			}
+		}
+		if src.IsValid() && !a.srcSeen[src] {
+			a.srcSeen[src] = true
+			a.listens = append(a.listens, src)
+		}
+	}
+
+	out := map[string]bgpInstance{}
+	for t, a := range byTable {
+		sort.Slice(a.listens, func(i, j int) bool { return a.listens[i].Less(a.listens[j]) })
+		nets := make([]netip.Prefix, len(a.listens))
+		for i, l := range a.listens {
+			nets[i] = listenPfx(l)
+		}
+		out[t] = bgpInstance{
+			cfg: &config.BGPConfig{
+				LocalAS:      bg.LocalAS,
+				RouterID:     bg.RouterID,
+				Redistribute: bg.Redistribute,
+				Filters:      bg.Filters,
+				// A per-table speaker is built field by field here, so
+				// anything global that is NOT copied is silently lost: that is
+				// how multipath first shipped configured-but-inert.
+				Multipath: bg.Multipath,
+				Neighbors: a.neighbors,
+			},
+			listenNets: nets,
+		}
+	}
+	return out
+}
+
+// samePrefixes reports whether two source-address sets are equal (both are sorted).
+// A change here means a session source was added/removed, so the speaker restarts to
+// rebind its listen addresses.
+func samePrefixes(a, b []netip.Prefix) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// connectedSourceFor returns the router's interface address on a directly-connected
+// neighbor's subnet within its table (its natural BGP source), or false if the
+// neighbor is not directly connected there (multihop -- then a `listen` is required).
+func connectedSourceFor(full *config.Config, ip netip.Addr, table string) (netip.Addr, bool) {
+	scan := func(t string, addrs []netip.Prefix) (netip.Addr, bool) {
+		if tableKey(t) != table {
+			return netip.Addr{}, false
+		}
+		for _, a := range addrs {
+			if a.Addr().Is4() == ip.Is4() && a.Contains(ip) {
+				return a.Addr(), true
+			}
+		}
+		return netip.Addr{}, false
+	}
+	for _, ifc := range full.Interfaces {
+		if a, ok := scan(ifc.Table, ifc.Addrs); ok {
+			return a, true
+		}
+		for _, sub := range ifc.VLANs {
+			if a, ok := scan(sub.Table, sub.Addrs); ok {
+				return a, true
+			}
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// effectiveBGPListens is the set of source/listen addresses the speaker actually
+// uses: each neighbor's source -- its explicit `local-address`, or the router's
+// address on its connected link (auto). The host stack already owns all router
+// addresses, so binding any of them is free.
+func effectiveBGPListens(full *config.Config) []netip.Addr {
+	bg := full.Routing.BGP
+	if bg == nil {
+		return nil
+	}
+	seen := map[netip.Addr]bool{}
+	var out []netip.Addr
+	add := func(a netip.Addr) {
+		if a.IsValid() && !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
+	for ip, n := range bg.Neighbors {
+		if n.LocalAddress.IsValid() {
+			add(n.LocalAddress)
+		} else if a, ok := connectedSourceFor(full, ip, tableKey(n.Table)); ok {
+			add(a)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Less(out[j]) })
+	return out
+}
+
+// applyBGPLocked brings the running set of speakers in line with new (the just-
+// committed config), diffing against old (nil at boot). The caller holds e.mu.
+// Non-fatal: it logs warnings and never aborts the commit.
+func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
+	var problems []string
+	reported := map[string]bool{} // tables that already contributed a problem
+	newPlan := bgpPlan(new)
+	e.buildPeerTableLocked(new.Routing.BGP) // host-stack egress map covers ALL peers
+
+	if len(newPlan) == 0 { // BGP off (or removed): stop everything, flush the sources
+		e.stopAllBGPLocked()
+		return nil
+	}
+	if e.host == nil {
+		if e.bgpLog != nil {
+			e.bgpLog.Warn("bgp: configured but the host stack is off; not started")
+		}
+		return []string{"bgp is configured but the host stack is off, so no speaker started"}
+	}
+	// Register the shared RIB sources before any path arrives (idempotent; flushed
+	// only when BGP goes fully off). eBGP/iBGP are separate sources for distance.
+	_ = e.registerEphemeralLocked(ebgpSource, bgpDistance, 0)
+	_ = e.registerEphemeralLocked(ibgpSource, ibgpDistance, 0)
+	if e.bgpMgrs == nil {
+		e.bgpMgrs = map[string]*bgp.Manager{}
+	}
+	var oldPlan map[string]bgpInstance
+	if old != nil {
+		oldPlan = bgpPlan(old)
+	}
+
+	// Stop speakers for tables that no longer have BGP, and clear their routes.
+	for t := range e.bgpMgrs {
+		if _, ok := newPlan[t]; !ok {
+			e.bgpStopSpeakerLocked(t)
+			e.clearBGPTableLocked(t)
+		}
+	}
+	// Create / reconcile / restart each table's speaker.
+	for t, inst := range newPlan {
+		m := e.bgpMgrs[t]
+		oldInst, hadOld := oldPlan[t]
+		switch {
+		case m == nil: // new table
+			if err := e.startInstanceLocked(t, inst, new); err != nil {
+				problems = append(problems, err.Error())
+			}
+		case hadOld && !bgp.NeedsRestart(oldInst.cfg, inst.cfg):
+			// Running, no global change: reconcile neighbors/filters live when the
+			// block changed, and always re-sync redistribution (statics/connected can
+			// change even when the bgp block does not). The per-neighbor source set
+			// can shift as neighbors come and go; refresh it before reconciling so a
+			// new peer on a freshly-connected subnet is auto-sourced correctly. No
+			// restart is needed -- sources are applied per peer at add time.
+			// PeersInSync is the third condition on purpose: a reconcile that
+			// half-failed (a peer deleted, its re-add refused) leaves the
+			// speaker missing a neighbor the config still lists, and every
+			// later commit compares config to config, sees no change, and
+			// leaves it missing. Comparing against what the speaker HOLDS is
+			// what makes the next commit repair it.
+			if !reflect.DeepEqual(oldInst.cfg, inst.cfg) || !samePrefixes(oldInst.listenNets, inst.listenNets) ||
+				!m.PeersInSync(inst.cfg) {
+				if err := m.SetListens(inst.listenNets); err != nil {
+					if e.bgpLog != nil {
+						e.bgpLog.Warn("bgp: listen addresses", "table", t, "err", err)
+					}
+					problems = append(problems, fmt.Sprintf("bgp table %s: %v", t, err))
+				}
+				if err := m.Reconcile(oldInst.cfg, inst.cfg); err != nil {
+					if e.bgpLog != nil {
+						e.bgpLog.Warn("bgp: reconcile", "table", t, "err", err)
+					}
+					// A filter that did not install is the one BGP fault an
+					// operator must not have to infer from missing routes, so
+					// it rides the commit result rather than only the log.
+					problems = append(problems, fmt.Sprintf("bgp table %s: %v", t, err))
+					reported[t] = true
+				}
+			}
+			m.SetOriginated(redistributeRoutes(new, t, inst.listenNets))
+		default: // global param changed (or no old to compare): restart this speaker
+			e.bgpStopSpeakerLocked(t)
+			e.clearBGPTableLocked(t)
+			if err := e.startInstanceLocked(t, inst, new); err != nil {
+				problems = append(problems, err.Error())
+			}
+		}
+	}
+	// Report any speaker whose filters are not enforcing what the config says --
+	// including one that STARTED that way, which no reconcile error would cover.
+	// Skipping tables that already contributed a problem keeps one fault to one
+	// line: Reconcile's error and this health state are the same event seen from
+	// two places.
+	for _, t := range slices.Sorted(maps.Keys(e.bgpMgrs)) {
+		if reported[t] {
+			continue
+		}
+		if h := e.bgpMgrs[t].PolicyHealth(); h.State != "" && h.State != bgp.PolicyEnforced {
+			problems = append(problems, fmt.Sprintf("bgp table %s: filters are %s: %s",
+				t, h.State, h.Err))
+		}
+	}
+	return problems
+}
+
+// BGPPolicyHealth reports each speaker's filtering state, for `show bgp` and
+// the metrics: the running policy either is what the config asked for or it is
+// not, and an operator should not have to infer which from missing routes.
+func (e *Engine) BGPPolicyHealth() map[string]bgp.PolicyHealth {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.bgpMgrs) == 0 {
+		return nil
+	}
+	out := make(map[string]bgp.PolicyHealth, len(e.bgpMgrs))
+	for t, m := range e.bgpMgrs {
+		out[t] = m.PolicyHealth()
+	}
+	return out
+}
+
+// rebindBGPForAddrsLocked restarts any speaker whose session source is one of
+// addrs — once per speaker, however many of its addresses just appeared.
+// Needed when a router address is LEARNED rather than configured: a tailscale
+// interface's tailnet address arrives after boot, so a speaker told to peer
+// from it could not bind its listener when it started. Restarting once the
+// address exists is what makes "BGP over the tailscale tunnel" work.
+// No-op when no speaker uses any of the addresses. Caller holds e.mu.
+func (e *Engine) rebindBGPForAddrsLocked(addrs []netip.Addr) {
+	if len(e.bgpMgrs) == 0 || len(addrs) == 0 {
+		return
+	}
+	full := e.active.Load().Effective
+	plan := bgpPlan(full)
+	for t, inst := range plan {
+		m := e.bgpMgrs[t]
+		if m == nil {
+			continue
+		}
+		uses := false
+		for _, p := range inst.listenNets {
+			for _, a := range addrs {
+				if p.Addr() == a {
+					uses = true
+					break
+				}
+			}
+		}
+		if !uses {
+			continue
+		}
+		if e.bgpLog != nil {
+			e.bgpLog.Info("bgp: rebinding on a learned address", "table", t, "addresses", addrs)
+		}
+		e.bgpStopSpeakerLocked(t)
+		e.clearBGPTableLocked(t)
+		if err := e.startInstanceLocked(t, inst, full); err != nil && e.bgpLog != nil {
+			e.bgpLog.Warn("bgp: restart on a learned address", "table", t, "err", err)
+		}
+	}
+}
+
+// startInstanceLocked starts one table's speaker and seeds its redistribution.
+func (e *Engine) startInstanceLocked(table string, inst bgpInstance, full *config.Config) error {
+	m, err := bgp.Start(inst.cfg, inst.listenNets, e.host, e.bgpLog, e.bgpOnBest(table, e.bgpEpoch[table]))
+	if err != nil {
+		if e.bgpLog != nil {
+			e.bgpLog.Warn("bgp: start", "table", table, "err", err)
+		}
+		return fmt.Errorf("bgp table %s: the speaker did not start: %w", table, err)
+	}
+	e.bgpMgrs[table] = m
+	// Its eligibility targets, from the moment it starts. The first paths
+	// arrive within milliseconds of a session coming up, and a table built
+	// without the targets says no member has a path to anything — which,
+	// because the gate is never bypassed, means every bound member is
+	// ineligible and the whole group falls back. Setting this only on the
+	// commit path left a router that BOOTED with a policy in exactly that
+	// state until someone happened to commit something.
+	if run := e.run.Load(); run != nil {
+		for _, t := range run.ForwardingEligTargets() {
+			if t.Table == table {
+				m.SetEligTargets(t.Bits)
+			}
+		}
+	}
+	m.SetOriginated(redistributeRoutes(full, table, inst.listenNets))
+	if e.bgpLog != nil {
+		e.bgpLog.Info("bgp up", "table", table, "local-as", inst.cfg.LocalAS,
+			"router-id", inst.cfg.RouterID, "neighbors", len(inst.cfg.Neighbors))
+	}
+	return nil
+}
+
+// bgpStopSpeakerLocked stops one table's speaker and retires its generation, so a
+// push that speaker had already queued cannot land after this returns. Every stop
+// goes through here for that reason. The caller holds e.mu.
+func (e *Engine) bgpStopSpeakerLocked(table string) {
+	if m := e.bgpMgrs[table]; m != nil {
+		m.Stop()
+		delete(e.bgpMgrs, table)
+	}
+	// Initialised here and not only where the speakers are, because this is
+	// reached on shutdown and from the lease loop for engines that never applied
+	// a BGP config at all -- and a nil map write is a panic on a goroutine that
+	// takes the whole daemon down with it.
+	if e.bgpEpoch == nil {
+		e.bgpEpoch = map[string]uint64{}
+	}
+	e.bgpEpoch[table]++
+}
+
+// stopAllBGPLocked stops every speaker and unregisters the shared sources (which
+// flushes all learned routes from the RIB). The caller holds e.mu.
+func (e *Engine) stopAllBGPLocked() {
+	if len(e.bgpMgrs) == 0 {
+		return
+	}
+	for t := range e.bgpMgrs {
+		e.bgpStopSpeakerLocked(t)
+	}
+	_ = e.unregisterEphemeralLocked(ebgpSource)
+	_ = e.unregisterEphemeralLocked(ibgpSource)
+}
+
+// clearBGPTableLocked withdraws one table's learned routes from both shared sources
+// (used when a table's speaker stops but BGP stays up elsewhere, so the sources
+// cannot be flushed wholesale). The caller holds e.mu.
+func (e *Engine) clearBGPTableLocked(table string) {
+	var ops []rib.Op
+	for _, src := range []string{ebgpSource, ibgpSource} {
+		o, _ := e.rib.SyncSourceTable(src, table, nil)
+		ops = append(ops, o...)
+	}
+	if r := e.run.Load(); r != nil {
+		r.ApplyRoutes(ops)
+	}
+}
+
+// redistributeRoutes computes the routes a table's speaker originates into BGP,
+// per `redistribute static|connected`, dual-stack. Static = that table's configured
+// routes with a next-hop, and its discard routes; connected = that table's
+// interface/VLAN subnets. A prefix whose family has no listen in this table is
+// skipped.
+//
+// Discard routes count because a null-routed aggregate is how an ISP
+// originates its address space (Junos `route ... discard` exported as static,
+// IOS `ip route ... Null0` plus `network`): the more-specifics inside it
+// forward, and the aggregate is what the world is told. Leaving them out made
+// that pattern announce nothing. Routes that continue in another table or
+// enter a tunnel are not originated.
+//
+// The next-hop is deliberately left UNSPECIFIED. The speaker fills in each
+// session's own local address, which is the only correct answer when one table
+// peers with the same router over more than one link: pinning the table's first
+// listen address advertised, over the backup session, a next-hop reachable only
+// across the primary link, so the "standby" path pointed at the link that had
+// just failed.
+func redistributeRoutes(full *config.Config, table string, listenNets []netip.Prefix) []bgp.Route {
+	bg := full.Routing.BGP
+	if bg == nil || len(bg.Redistribute) == 0 {
+		return nil
+	}
+	var v4, v6 netip.Addr
+	for _, l := range listenNets {
+		if l.Addr().Is4() {
+			if !v4.IsValid() {
+				v4 = l.Addr()
+			}
+		} else if !v6.IsValid() {
+			v6 = l.Addr()
+		}
+	}
+	kinds := map[string]bool{}
+	for _, k := range bg.Redistribute {
+		kinds[k] = true
+	}
+	seen := map[netip.Prefix]bool{}
+	var out []bgp.Route
+	add := func(p netip.Prefix) {
+		p = p.Masked()
+		if seen[p] {
+			return
+		}
+		if p.Addr().IsLinkLocalUnicast() {
+			return // fe80::/10 is scoped to a link: never advertise it
+		}
+		listen, unspec := v4, netip.IPv4Unspecified()
+		if p.Addr().Is6() {
+			listen, unspec = v6, netip.IPv6Unspecified()
+		}
+		if !listen.IsValid() {
+			// The listen address is no longer the next-hop, but it still
+			// answers a question worth asking: whether this table peers in
+			// this family at all. Nothing to advertise it over, nothing to
+			// advertise.
+			return
+		}
+		seen[p] = true
+		out = append(out, bgp.Route{Prefix: p, NextHop: unspec})
+	}
+	if kinds["static"] {
+		if t := full.Routing.Tables[table]; t != nil {
+			for pfx, rt := range t.Routes {
+				if rt.NextHop.IsValid() || len(rt.NextHops) > 0 || rt.Discard {
+					add(pfx)
+				}
+			}
+		}
+	}
+	if kinds["connected"] {
+		for _, ifc := range full.Interfaces {
+			if tableKey(ifc.Table) == table {
+				for _, a := range ifc.Addrs {
+					add(a)
+				}
+			}
+			for _, sub := range ifc.VLANs {
+				if tableKey(sub.Table) == table {
+					for _, a := range sub.Addrs {
+						add(a)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// bgpOnBest is one table's best-path callback: it maps that table's learned routes
+// into ITS table of the RIB declaratively (table-scoped, so it never disturbs other
+// tables' entries in the shared sources). Runs on the speaker's watch goroutine, so
+// EphemeralApplyTable correctly blocks (not deadlocks) on e.mu during a commit.
+//
+// epoch is the generation of the speaker this callback belongs to. Blocking on
+// e.mu means the commit it waits behind may be the one that STOPPED that speaker
+// and cleared its table -- and then this push would write a dead speaker's routes
+// back in, with no speaker left to ever withdraw them again. The write is
+// therefore conditional on the epoch still being current, checked under the same
+// lock that the stop takes (bgpStopSpeakerLocked).
+func (e *Engine) bgpOnBest(table string, epoch uint64) func([]bgp.Route) {
+	current := func() bool { return e.bgpEpoch[table] == epoch }
+	return func(routes []bgp.Route) {
+		// Split by peer type: eBGP and iBGP land in separate sources so they carry
+		// distance 20 vs 200. With multipath off a prefix carries one best path;
+		// with it on, every equal-best path rides along as a multipath route.
+		var ebgp, ibgp []EphemeralRoute
+		for _, r := range routes {
+			er := EphemeralRoute{Prefix: r.Prefix, NextHop: r.NextHop}
+			if len(r.NextHops) > 1 {
+				er.NextHops = r.NextHops
+			}
+			if r.IsIBGP {
+				ibgp = append(ibgp, er)
+			} else {
+				ebgp = append(ebgp, er)
+			}
+		}
+		for _, s := range []struct {
+			name   string
+			routes []EphemeralRoute
+		}{{ebgpSource, ebgp}, {ibgpSource, ibgp}} {
+			err := e.ephemeralApplyTableGuarded(s.name, table, s.routes, current)
+			if errors.Is(err, errStaleWriter) {
+				return // this speaker was stopped while we waited; its table is not ours
+			}
+			if err != nil && e.bgpLog != nil {
+				e.bgpLog.Warn("bgp: could not install learned routes into the RIB",
+					"table", table, "source", s.name, "routes", len(s.routes), "err", err)
+			}
+		}
+		e.pushEligibility(table, routes)
+	}
+}
+
+// pushEligibility compiles this table's per-destination forwarding eligibility
+// from the same route set the RIB just took, and installs it on the workers
+// (docs/DESIGN-IBF.md, F2).
+//
+// It rides the best-path push rather than watching separately because the mask
+// is already computed there, over every ACCEPTED path and not merely the ones
+// that won selection. A prefix carrying mask 0 is offered too: "no bound target
+// has a path here" is an answer, and leaving it out would let a covering prefix
+// speak for it.
+func (e *Engine) pushEligibility(table string, routes []bgp.Route) {
+	run := e.run.Load()
+	if run == nil {
+		return
+	}
+	// Only tables with an opted-in group have targets, and without targets the
+	// mask is 0 everywhere and there is nothing to say.
+	bound := false
+	for _, t := range run.ForwardingEligTargets() {
+		if t.Table == table && len(t.Bits) > 0 {
+			bound = true
+			break
+		}
+	}
+	if !bound {
+		return
+	}
+	b := dataplane.NewEligBuilder(len(routes))
+	for _, r := range routes {
+		if tableKey(r.Table) != table {
+			// One manager serves one table, but collectDest emits a route per
+			// (destination, table) -- and a path from a peer this manager has
+			// no table for lands under "". Letting those through would file one
+			// table's prefixes in another's trie, and -- since the counting
+			// sort is stable -- let a mask of 0 win outright over the real one,
+			// silently making a member ineligible.
+			//
+			// tableKey on BOTH sides: the callback is registered with the
+			// normalised name ("main") while a Route carries the raw config
+			// value (""), so comparing them directly discards every route in
+			// the default table.
+			continue
+		}
+		b.Add(r.Prefix, r.EligMask)
+	}
+	// PENDING until this speaker has actually delivered something.
+	//
+	// The push that runs at commit time carries ZERO routes, because no session
+	// has come up yet. Labelling that FRESH tells an operator that an empty
+	// view is current -- so `show forwarding` reports every member as covering
+	// nothing and `explain` says "no accepted BGP path to this destination",
+	// which reads as a wrong `bgp-neighbor` rather than as a router that has
+	// not finished booting. PENDING is the state that says "nothing has been
+	// learned for this table yet", and it is what the fallback documentation,
+	// the CLI's NO DATA YET branch and the eligibility metric all describe.
+	//
+	// The latch is deliberately NOT read from e.mu: this runs on the speaker's
+	// watch goroutine, which a commit can drive synchronously through
+	// Resync/pushBest while already holding that lock.
+	state := dataplane.EligPending
+	if len(routes) > 0 {
+		e.eligPrimed.Store(table, struct{}{})
+	}
+	if _, primed := e.eligPrimed.Load(table); primed {
+		state = dataplane.EligFresh
+	}
+	run.SetForwardingEligibility(table, b.Build(), state)
+}
+
+// reconcileBGPLocked brings the set of speakers in line with the just-committed
+// config, comparing against old. The caller holds e.mu. Non-fatal.
+//
+// If the commit introduces a bgp block and the host stack is not up yet, the stack
+// is auto-enabled here (the sessions bind the router's own IP, which only the host
+// stack terminates) -- so adding BGP via `config load`+commit or `set` just works,
+// no flag and no restart. Suppressed only by --no-host-stack (hostStackAllowed).
+func (e *Engine) reconcileBGPLocked(old, new *config.Config) []string {
+	if new.Routing.BGP != nil && e.host == nil && e.hostStackAllowed {
+		if err := e.enableHostStackLocked(routerAddrs(new), e.hostStackMTU, e.bgpLog, false); err != nil {
+			if e.bgpLog != nil {
+				e.bgpLog.Warn("bgp: auto-enable host stack", "err", err)
+			}
+		} else if e.bgpLog != nil {
+			e.bgpLog.Info("host stack auto-enabled (a bgp block was committed)")
+		}
+	}
+	return e.applyBGPLocked(old, new)
+}
+
+// buildPeerTableLocked publishes the peer-IP -> routing-table map the host-stack
+// egress consults to resolve a BGP session in the right VRF. Covers ALL peers across
+// all tables. "" = main. The caller holds e.mu.
+func (e *Engine) buildPeerTableLocked(cfg *config.BGPConfig) {
+	m := map[netip.Addr]string{}
+	if cfg != nil {
+		for ip, n := range cfg.Neighbors {
+			m[ip] = n.Table
+		}
+	}
+	e.peerTable.Store(&m)
+}
+
+// BGPListens returns the effective source/listen addresses the speaker binds
+// (explicit `listen` plus auto-derived connected sources), for `show bgp`.
+func (e *Engine) BGPListens() []netip.Addr {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return effectiveBGPListens(e.active.Load().Effective)
+}
+
+// BGPEnabled reports whether any BGP speaker is running (for show bgp / metrics).
+func (e *Engine) BGPEnabled() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.bgpMgrs) > 0
+}
+
+// speakerForPeerLocked resolves a neighbor address to the speaker that owns it.
+// The caller holds e.mu.
+func (e *Engine) speakerForPeerLocked(peer string) (*bgp.Manager, netip.Addr, error) {
+	ip, err := netip.ParseAddr(peer)
+	if err != nil {
+		return nil, netip.Addr{}, fmt.Errorf("bad neighbor address %q", peer)
+	}
+	pt := e.peerTable.Load()
+	if pt == nil || len(e.bgpMgrs) == 0 {
+		return nil, ip, fmt.Errorf("bgp not configured")
+	}
+	tbl, ok := (*pt)[ip]
+	if !ok {
+		return nil, ip, fmt.Errorf("no bgp neighbor %s", peer)
+	}
+	m := e.bgpMgrs[tableKey(tbl)]
+	if m == nil {
+		return nil, ip, fmt.Errorf("no bgp speaker for neighbor %s", peer)
+	}
+	return m, ip, nil
+}
+
+// BGPPeerRoutes returns a peer's received (advertised=false) or advertised
+// (advertised=true) routes, from that peer's table's speaker.
+func (e *Engine) BGPPeerRoutes(peer string, advertised bool) ([]bgp.AdjRoute, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m, _, err := e.speakerForPeerLocked(peer)
+	if err != nil {
+		return nil, err
+	}
+	return m.AdjRIB(peer, advertised), nil
+}
+
+// BGPPeerFilters returns the filter chain the speaker is ACTUALLY running for a
+// peer, in both directions, read back out of gobgp. What `show config` shows is
+// what was asked for; this is what is enforcing.
+func (e *Engine) BGPPeerFilters(peer string) ([]bgp.InstalledPolicy, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m, ip, err := e.speakerForPeerLocked(peer)
+	if err != nil {
+		return nil, err
+	}
+	return m.InstalledPolicies(ip)
+}
+
+// ClearBGPPeer brings a peer's session back after an administrative shutdown --
+// which for this speaker means it tripped its prefix limit and gobgp latched it
+// down. soft re-runs policy on what the peer already sent instead of resetting.
+func (e *Engine) ClearBGPPeer(peer string, soft bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m, ip, err := e.speakerForPeerLocked(peer)
+	if err != nil {
+		return err
+	}
+	return m.ClearPeer(ip, soft)
+}
+
+// BGPNeighbors aggregates per-neighbor session state across every table's speaker,
+// sorted by address for stable output (for show bgp / metrics).
+// BGPSessions is every peer's address and session state, without route
+// counts. It never walks a RIB, so a caller on a timer can afford it at any
+// table size (BGPNeighbors walks the RIB, under e.mu).
+func (e *Engine) BGPSessions() []bgp.Session {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []bgp.Session
+	for _, m := range e.bgpMgrs {
+		out = append(out, m.Sessions()...)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Address < out[j].Address })
+	return out
+}
+
+func (e *Engine) BGPNeighbors() []bgp.NeighborState {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []bgp.NeighborState
+	for _, m := range e.bgpMgrs {
+		out = append(out, m.Neighbors()...)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Address < out[j].Address })
+	return out
+}

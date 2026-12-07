@@ -1,0 +1,535 @@
+goos: linux
+goarch: amd64
+pkg: github.com/atoonk/teraplane/internal/dataplane
+cpu: AMD EPYC 4244P 6-Core Processor                
+BenchmarkACLScanAB/terms=8/miss/scalar         	100000000	        11.38 ns/op
+BenchmarkACLScanAB/terms=8/miss/scalar         	100000000	        11.37 ns/op
+BenchmarkACLScanAB/terms=8/miss/scalar         	100000000	        11.37 ns/op
+BenchmarkACLScanAB/terms=8/miss/scalar         	100000000	        11.37 ns/op
+BenchmarkACLScanAB/terms=8/miss/scalar         	100000000	        11.38 ns/op
+BenchmarkACLScanAB/terms=8/miss/scalar         	100000000	        11.39 ns/op
+BenchmarkACLScanAB/terms=8/miss/simd           	100000000	        11.91 ns/op
+BenchmarkACLScanAB/terms=8/miss/simd           	100000000	        11.91 ns/op
+BenchmarkACLScanAB/terms=8/miss/simd           	99972748	        11.90 ns/op
+BenchmarkACLScanAB/terms=8/miss/simd           	100000000	        11.90 ns/op
+BenchmarkACLScanAB/terms=8/miss/simd           	97724102	        11.91 ns/op
+BenchmarkACLScanAB/terms=8/miss/simd           	100000000	        12.13 ns/op
+BenchmarkACLScanAB/terms=8/hit-mix/scalar      	85233555	        14.03 ns/op
+BenchmarkACLScanAB/terms=8/hit-mix/scalar      	85655538	        11.94 ns/op
+BenchmarkACLScanAB/terms=8/hit-mix/scalar      	100000000	        11.67 ns/op
+BenchmarkACLScanAB/terms=8/hit-mix/scalar      	100000000	        11.77 ns/op
+BenchmarkACLScanAB/terms=8/hit-mix/scalar      	100000000	        13.56 ns/op
+BenchmarkACLScanAB/terms=8/hit-mix/scalar      	87118574	        11.67 ns/op
+BenchmarkACLScanAB/terms=8/hit-mix/simd        	94468684	        12.74 ns/op
+BenchmarkACLScanAB/terms=8/hit-mix/simd        	94523474	        12.72 ns/op
+BenchmarkACLScanAB/terms=8/hit-mix/simd        	94099822	        12.75 ns/op
+BenchmarkACLScanAB/terms=8/hit-mix/simd        	94519908	        12.73 ns/op
+BenchmarkACLScanAB/terms=8/hit-mix/simd        	93378673	        12.73 ns/op
+BenchmarkACLScanAB/terms=8/hit-mix/simd        	93458023	        12.76 ns/op
+BenchmarkACLScanAB/terms=8/match-last/scalar   	88997828	        13.32 ns/op
+BenchmarkACLScanAB/terms=8/match-last/scalar   	90158716	        13.32 ns/op
+BenchmarkACLScanAB/terms=8/match-last/scalar   	88827340	        13.33 ns/op
+BenchmarkACLScanAB/terms=8/match-last/scalar   	89740922	        13.33 ns/op
+BenchmarkACLScanAB/terms=8/match-last/scalar   	88382938	        13.33 ns/op
+BenchmarkACLScanAB/terms=8/match-last/scalar   	89599338	        13.32 ns/op
+BenchmarkACLScanAB/terms=8/match-last/simd     	88608518	        13.44 ns/op
+BenchmarkACLScanAB/terms=8/match-last/simd     	89045463	        13.44 ns/op
+BenchmarkACLScanAB/terms=8/match-last/simd     	88592000	        13.45 ns/op
+BenchmarkACLScanAB/terms=8/match-last/simd     	89241511	        13.54 ns/op
+BenchmarkACLScanAB/terms=8/match-last/simd     	88393432	        13.44 ns/op
+BenchmarkACLScanAB/terms=8/match-last/simd     	89038777	        19.49 ns/op
+BenchmarkACLScanAB/terms=8/fulltuple-miss/scalar         	90174760	        12.95 ns/op
+BenchmarkACLScanAB/terms=8/fulltuple-miss/scalar         	96180680	        12.53 ns/op
+BenchmarkACLScanAB/terms=8/fulltuple-miss/scalar         	94144716	        12.47 ns/op
+BenchmarkACLScanAB/terms=8/fulltuple-miss/scalar         	96428775	        12.45 ns/op
+BenchmarkACLScanAB/terms=8/fulltuple-miss/scalar         	96560467	        12.46 ns/op
+BenchmarkACLScanAB/terms=8/fulltuple-miss/scalar         	96297674	        12.46 ns/op
+BenchmarkACLScanAB/terms=8/fulltuple-miss/simd           	100000000	        11.89 ns/op
+BenchmarkACLScanAB/terms=8/fulltuple-miss/simd           	99473510	        11.96 ns/op
+BenchmarkACLScanAB/terms=8/fulltuple-miss/simd           	100000000	        11.95 ns/op
+BenchmarkACLScanAB/terms=8/fulltuple-miss/simd           	100000000	        11.89 ns/op
+BenchmarkACLScanAB/terms=8/fulltuple-miss/simd           	100000000	        11.94 ns/op
+BenchmarkACLScanAB/terms=8/fulltuple-miss/simd           	100000000	        11.92 ns/op
+BenchmarkACLScanAB/terms=16/miss/scalar                  	77982864	        15.64 ns/op
+BenchmarkACLScanAB/terms=16/miss/scalar                  	77668936	        15.70 ns/op
+BenchmarkACLScanAB/terms=16/miss/scalar                  	77628058	        15.58 ns/op
+BenchmarkACLScanAB/terms=16/miss/scalar                  	77633040	        15.58 ns/op
+BenchmarkACLScanAB/terms=16/miss/scalar                  	77860340	        15.50 ns/op
+BenchmarkACLScanAB/terms=16/miss/scalar                  	78003585	        15.51 ns/op
+BenchmarkACLScanAB/terms=16/miss/simd                    	79996372	        14.92 ns/op
+BenchmarkACLScanAB/terms=16/miss/simd                    	80566808	        14.92 ns/op
+BenchmarkACLScanAB/terms=16/miss/simd                    	80067442	        14.93 ns/op
+BenchmarkACLScanAB/terms=16/miss/simd                    	80348250	        14.93 ns/op
+BenchmarkACLScanAB/terms=16/miss/simd                    	80398136	        14.93 ns/op
+BenchmarkACLScanAB/terms=16/miss/simd                    	80538372	        14.92 ns/op
+BenchmarkACLScanAB/terms=16/hit-mix/scalar               	66689896	        18.01 ns/op
+BenchmarkACLScanAB/terms=16/hit-mix/scalar               	66576831	        17.83 ns/op
+BenchmarkACLScanAB/terms=16/hit-mix/scalar               	64965487	        18.01 ns/op
+BenchmarkACLScanAB/terms=16/hit-mix/scalar               	67072461	        18.00 ns/op
+BenchmarkACLScanAB/terms=16/hit-mix/scalar               	67213642	        18.01 ns/op
+BenchmarkACLScanAB/terms=16/hit-mix/scalar               	66968919	        17.98 ns/op
+BenchmarkACLScanAB/terms=16/hit-mix/simd                 	70163206	        17.07 ns/op
+BenchmarkACLScanAB/terms=16/hit-mix/simd                 	70009294	        17.29 ns/op
+BenchmarkACLScanAB/terms=16/hit-mix/simd                 	61342887	        18.08 ns/op
+BenchmarkACLScanAB/terms=16/hit-mix/simd                 	68246532	        17.69 ns/op
+BenchmarkACLScanAB/terms=16/hit-mix/simd                 	70033323	        17.13 ns/op
+BenchmarkACLScanAB/terms=16/hit-mix/simd                 	69914037	        17.10 ns/op
+BenchmarkACLScanAB/terms=16/match-last/scalar            	67447744	        17.42 ns/op
+BenchmarkACLScanAB/terms=16/match-last/scalar            	69168602	        17.43 ns/op
+BenchmarkACLScanAB/terms=16/match-last/scalar            	69146122	        17.49 ns/op
+BenchmarkACLScanAB/terms=16/match-last/scalar            	68775128	        17.39 ns/op
+BenchmarkACLScanAB/terms=16/match-last/scalar            	69305403	        17.94 ns/op
+BenchmarkACLScanAB/terms=16/match-last/scalar            	68787487	        18.09 ns/op
+BenchmarkACLScanAB/terms=16/match-last/simd              	72722062	        16.77 ns/op
+BenchmarkACLScanAB/terms=16/match-last/simd              	72649106	        16.81 ns/op
+BenchmarkACLScanAB/terms=16/match-last/simd              	72410089	        16.79 ns/op
+BenchmarkACLScanAB/terms=16/match-last/simd              	69380155	        16.67 ns/op
+BenchmarkACLScanAB/terms=16/match-last/simd              	72536908	        16.72 ns/op
+BenchmarkACLScanAB/terms=16/match-last/simd              	73040829	        16.89 ns/op
+BenchmarkACLScanAB/terms=16/fulltuple-miss/scalar        	68021194	        17.97 ns/op
+BenchmarkACLScanAB/terms=16/fulltuple-miss/scalar        	67940859	        17.56 ns/op
+BenchmarkACLScanAB/terms=16/fulltuple-miss/scalar        	68109424	        17.65 ns/op
+BenchmarkACLScanAB/terms=16/fulltuple-miss/scalar        	68110893	        17.68 ns/op
+BenchmarkACLScanAB/terms=16/fulltuple-miss/scalar        	68282868	        17.93 ns/op
+BenchmarkACLScanAB/terms=16/fulltuple-miss/scalar        	66275563	        17.75 ns/op
+BenchmarkACLScanAB/terms=16/fulltuple-miss/simd          	79164627	        14.94 ns/op
+BenchmarkACLScanAB/terms=16/fulltuple-miss/simd          	80129632	        14.93 ns/op
+BenchmarkACLScanAB/terms=16/fulltuple-miss/simd          	80223180	        14.94 ns/op
+BenchmarkACLScanAB/terms=16/fulltuple-miss/simd          	79880332	        14.93 ns/op
+BenchmarkACLScanAB/terms=16/fulltuple-miss/simd          	80537718	        14.98 ns/op
+BenchmarkACLScanAB/terms=16/fulltuple-miss/simd          	77773530	        15.25 ns/op
+BenchmarkACLScanAB/terms=32/miss/scalar                  	47011940	        25.61 ns/op
+BenchmarkACLScanAB/terms=32/miss/scalar                  	50706160	        25.45 ns/op
+BenchmarkACLScanAB/terms=32/miss/scalar                  	49912384	        24.87 ns/op
+BenchmarkACLScanAB/terms=32/miss/scalar                  	50213324	        25.40 ns/op
+BenchmarkACLScanAB/terms=32/miss/scalar                  	50914094	        25.29 ns/op
+BenchmarkACLScanAB/terms=32/miss/scalar                  	48750855	        24.89 ns/op
+BenchmarkACLScanAB/terms=32/miss/simd                    	57101648	        21.39 ns/op
+BenchmarkACLScanAB/terms=32/miss/simd                    	57044677	        21.31 ns/op
+BenchmarkACLScanAB/terms=32/miss/simd                    	57202414	        21.45 ns/op
+BenchmarkACLScanAB/terms=32/miss/simd                    	55337022	        21.45 ns/op
+BenchmarkACLScanAB/terms=32/miss/simd                    	57091604	        21.36 ns/op
+BenchmarkACLScanAB/terms=32/miss/simd                    	57055382	        21.35 ns/op
+BenchmarkACLScanAB/terms=32/hit-mix/scalar               	48352677	        25.09 ns/op
+BenchmarkACLScanAB/terms=32/hit-mix/scalar               	45091868	        25.66 ns/op
+BenchmarkACLScanAB/terms=32/hit-mix/scalar               	45832294	        24.46 ns/op
+BenchmarkACLScanAB/terms=32/hit-mix/scalar               	49602064	        25.07 ns/op
+BenchmarkACLScanAB/terms=32/hit-mix/scalar               	50199414	        25.10 ns/op
+BenchmarkACLScanAB/terms=32/hit-mix/scalar               	50230465	        25.23 ns/op
+BenchmarkACLScanAB/terms=32/hit-mix/simd                 	53298970	        22.19 ns/op
+BenchmarkACLScanAB/terms=32/hit-mix/simd                 	52427328	        22.50 ns/op
+BenchmarkACLScanAB/terms=32/hit-mix/simd                 	54253684	        22.53 ns/op
+BenchmarkACLScanAB/terms=32/hit-mix/simd                 	56564260	        20.70 ns/op
+BenchmarkACLScanAB/terms=32/hit-mix/simd                 	50586000	        22.55 ns/op
+BenchmarkACLScanAB/terms=32/hit-mix/simd                 	49268044	        22.78 ns/op
+BenchmarkACLScanAB/terms=32/match-last/scalar            	46621459	        26.18 ns/op
+BenchmarkACLScanAB/terms=32/match-last/scalar            	45548320	        26.23 ns/op
+BenchmarkACLScanAB/terms=32/match-last/scalar            	44822401	        26.27 ns/op
+BenchmarkACLScanAB/terms=32/match-last/scalar            	44598344	        25.99 ns/op
+BenchmarkACLScanAB/terms=32/match-last/scalar            	46965342	        25.55 ns/op
+BenchmarkACLScanAB/terms=32/match-last/scalar            	46598859	        25.70 ns/op
+BenchmarkACLScanAB/terms=32/match-last/simd              	53092082	        22.56 ns/op
+BenchmarkACLScanAB/terms=32/match-last/simd              	52941192	        22.70 ns/op
+BenchmarkACLScanAB/terms=32/match-last/simd              	53247814	        22.92 ns/op
+BenchmarkACLScanAB/terms=32/match-last/simd              	49497423	        22.98 ns/op
+BenchmarkACLScanAB/terms=32/match-last/simd              	53227275	        22.93 ns/op
+BenchmarkACLScanAB/terms=32/match-last/simd              	52976970	        22.98 ns/op
+BenchmarkACLScanAB/terms=32/fulltuple-miss/scalar        	38026178	        28.47 ns/op
+BenchmarkACLScanAB/terms=32/fulltuple-miss/scalar        	40386145	        28.47 ns/op
+BenchmarkACLScanAB/terms=32/fulltuple-miss/scalar        	43165898	        28.40 ns/op
+BenchmarkACLScanAB/terms=32/fulltuple-miss/scalar        	43069412	        28.36 ns/op
+BenchmarkACLScanAB/terms=32/fulltuple-miss/scalar        	41918361	        28.44 ns/op
+BenchmarkACLScanAB/terms=32/fulltuple-miss/scalar        	41995624	        28.40 ns/op
+BenchmarkACLScanAB/terms=32/fulltuple-miss/simd          	53585209	        21.40 ns/op
+BenchmarkACLScanAB/terms=32/fulltuple-miss/simd          	56768253	        21.34 ns/op
+BenchmarkACLScanAB/terms=32/fulltuple-miss/simd          	57115209	        21.32 ns/op
+BenchmarkACLScanAB/terms=32/fulltuple-miss/simd          	57205202	        21.44 ns/op
+BenchmarkACLScanAB/terms=32/fulltuple-miss/simd          	52654413	        21.51 ns/op
+BenchmarkACLScanAB/terms=32/fulltuple-miss/simd          	57197907	        21.44 ns/op
+BenchmarkACLScanAB/terms=48/miss/scalar                  	36492706	        35.20 ns/op
+BenchmarkACLScanAB/terms=48/miss/scalar                  	34806428	        40.68 ns/op
+BenchmarkACLScanAB/terms=48/miss/scalar                  	33774860	        34.44 ns/op
+BenchmarkACLScanAB/terms=48/miss/scalar                  	35300145	        34.11 ns/op
+BenchmarkACLScanAB/terms=48/miss/scalar                  	37408508	        34.28 ns/op
+BenchmarkACLScanAB/terms=48/miss/scalar                  	36260812	        34.44 ns/op
+BenchmarkACLScanAB/terms=48/miss/simd                    	43173693	        27.17 ns/op
+BenchmarkACLScanAB/terms=48/miss/simd                    	43741010	        27.18 ns/op
+BenchmarkACLScanAB/terms=48/miss/simd                    	44100528	        27.36 ns/op
+BenchmarkACLScanAB/terms=48/miss/simd                    	43949098	        27.53 ns/op
+BenchmarkACLScanAB/terms=48/miss/simd                    	43799010	        27.35 ns/op
+BenchmarkACLScanAB/terms=48/miss/simd                    	44266252	        27.13 ns/op
+BenchmarkACLScanAB/terms=48/hit-mix/scalar               	37515118	        33.37 ns/op
+BenchmarkACLScanAB/terms=48/hit-mix/scalar               	36785587	        32.76 ns/op
+BenchmarkACLScanAB/terms=48/hit-mix/scalar               	36918496	        32.67 ns/op
+BenchmarkACLScanAB/terms=48/hit-mix/scalar               	36545439	        32.62 ns/op
+BenchmarkACLScanAB/terms=48/hit-mix/scalar               	36865159	        32.57 ns/op
+BenchmarkACLScanAB/terms=48/hit-mix/scalar               	36889251	        32.70 ns/op
+BenchmarkACLScanAB/terms=48/hit-mix/simd                 	47186035	        25.00 ns/op
+BenchmarkACLScanAB/terms=48/hit-mix/simd                 	47382183	        24.99 ns/op
+BenchmarkACLScanAB/terms=48/hit-mix/simd                 	48013306	        25.72 ns/op
+BenchmarkACLScanAB/terms=48/hit-mix/simd                 	45258675	        26.49 ns/op
+BenchmarkACLScanAB/terms=48/hit-mix/simd                 	45203095	        27.42 ns/op
+BenchmarkACLScanAB/terms=48/hit-mix/simd                 	41484860	        26.76 ns/op
+BenchmarkACLScanAB/terms=48/match-last/scalar            	34739205	        33.84 ns/op
+BenchmarkACLScanAB/terms=48/match-last/scalar            	34336942	        33.87 ns/op
+BenchmarkACLScanAB/terms=48/match-last/scalar            	35687770	        33.97 ns/op
+BenchmarkACLScanAB/terms=48/match-last/scalar            	35622082	        33.96 ns/op
+BenchmarkACLScanAB/terms=48/match-last/scalar            	35813304	        33.94 ns/op
+BenchmarkACLScanAB/terms=48/match-last/scalar            	35738170	        33.78 ns/op
+BenchmarkACLScanAB/terms=48/match-last/simd              	41657133	        28.61 ns/op
+BenchmarkACLScanAB/terms=48/match-last/simd              	41994843	        28.61 ns/op
+BenchmarkACLScanAB/terms=48/match-last/simd              	42044919	        28.59 ns/op
+BenchmarkACLScanAB/terms=48/match-last/simd              	41905659	        28.58 ns/op
+BenchmarkACLScanAB/terms=48/match-last/simd              	42006758	        28.61 ns/op
+BenchmarkACLScanAB/terms=48/match-last/simd              	41857188	        28.67 ns/op
+BenchmarkACLScanAB/terms=48/fulltuple-miss/scalar        	31545235	        38.07 ns/op
+BenchmarkACLScanAB/terms=48/fulltuple-miss/scalar        	31326146	        38.18 ns/op
+BenchmarkACLScanAB/terms=48/fulltuple-miss/scalar        	31557710	        38.59 ns/op
+BenchmarkACLScanAB/terms=48/fulltuple-miss/scalar        	27216054	        38.64 ns/op
+BenchmarkACLScanAB/terms=48/fulltuple-miss/scalar        	31573716	        38.01 ns/op
+BenchmarkACLScanAB/terms=48/fulltuple-miss/scalar        	31611565	        38.14 ns/op
+BenchmarkACLScanAB/terms=48/fulltuple-miss/simd          	44357991	        27.07 ns/op
+BenchmarkACLScanAB/terms=48/fulltuple-miss/simd          	44393784	        27.09 ns/op
+BenchmarkACLScanAB/terms=48/fulltuple-miss/simd          	43939214	        27.08 ns/op
+BenchmarkACLScanAB/terms=48/fulltuple-miss/simd          	44316024	        27.12 ns/op
+BenchmarkACLScanAB/terms=48/fulltuple-miss/simd          	44049940	        27.20 ns/op
+BenchmarkACLScanAB/terms=48/fulltuple-miss/simd          	44073769	        27.22 ns/op
+BenchmarkACLSimdVsTSS/terms=64/tss                       	89935794	        13.31 ns/op
+BenchmarkACLSimdVsTSS/terms=64/tss                       	90135109	        13.32 ns/op
+BenchmarkACLSimdVsTSS/terms=64/tss                       	90524574	        13.33 ns/op
+BenchmarkACLSimdVsTSS/terms=64/tss                       	89585866	        13.33 ns/op
+BenchmarkACLSimdVsTSS/terms=64/tss                       	89764658	        13.31 ns/op
+BenchmarkACLSimdVsTSS/terms=64/tss                       	88999544	        13.25 ns/op
+BenchmarkACLSimdVsTSS/terms=64/simd-linear               	36188658	        35.15 ns/op
+BenchmarkACLSimdVsTSS/terms=64/simd-linear               	31270548	        46.87 ns/op
+BenchmarkACLSimdVsTSS/terms=64/simd-linear               	35995376	        33.30 ns/op
+BenchmarkACLSimdVsTSS/terms=64/simd-linear               	35966560	        33.30 ns/op
+BenchmarkACLSimdVsTSS/terms=64/simd-linear               	36031023	        33.30 ns/op
+BenchmarkACLSimdVsTSS/terms=64/simd-linear               	36006079	        33.30 ns/op
+BenchmarkACLSimdVsTSS/terms=128/tss                      	96070130	        12.53 ns/op
+BenchmarkACLSimdVsTSS/terms=128/tss                      	96430953	        12.52 ns/op
+BenchmarkACLSimdVsTSS/terms=128/tss                      	96390133	        12.55 ns/op
+BenchmarkACLSimdVsTSS/terms=128/tss                      	96161527	        12.50 ns/op
+BenchmarkACLSimdVsTSS/terms=128/tss                      	96253492	        12.53 ns/op
+BenchmarkACLSimdVsTSS/terms=128/tss                      	96606572	        12.52 ns/op
+BenchmarkACLSimdVsTSS/terms=128/simd-linear              	20942161	        57.50 ns/op
+BenchmarkACLSimdVsTSS/terms=128/simd-linear              	20919070	        57.39 ns/op
+BenchmarkACLSimdVsTSS/terms=128/simd-linear              	20772846	        57.42 ns/op
+BenchmarkACLSimdVsTSS/terms=128/simd-linear              	20922681	        57.69 ns/op
+BenchmarkACLSimdVsTSS/terms=128/simd-linear              	20020312	        58.35 ns/op
+BenchmarkACLSimdVsTSS/terms=128/simd-linear              	20811774	        57.65 ns/op
+BenchmarkACLSimdVsTSS/terms=256/tss                      	90481694	        13.35 ns/op
+BenchmarkACLSimdVsTSS/terms=256/tss                      	89121528	        13.29 ns/op
+BenchmarkACLSimdVsTSS/terms=256/tss                      	90613190	        13.37 ns/op
+BenchmarkACLSimdVsTSS/terms=256/tss                      	89120529	        13.40 ns/op
+BenchmarkACLSimdVsTSS/terms=256/tss                      	90084536	        13.35 ns/op
+BenchmarkACLSimdVsTSS/terms=256/tss                      	90188931	        13.34 ns/op
+BenchmarkACLSimdVsTSS/terms=256/simd-linear              	11267290	       106.4 ns/op
+BenchmarkACLSimdVsTSS/terms=256/simd-linear              	11285094	       106.4 ns/op
+BenchmarkACLSimdVsTSS/terms=256/simd-linear              	11252382	       106.2 ns/op
+BenchmarkACLSimdVsTSS/terms=256/simd-linear              	11343078	       106.4 ns/op
+BenchmarkACLSimdVsTSS/terms=256/simd-linear              	11323233	       105.9 ns/op
+BenchmarkACLSimdVsTSS/terms=256/simd-linear              	11348559	       106.0 ns/op
+BenchmarkChecksumBulk/len20/off0/scalar                  	679546034	         1.764 ns/op
+BenchmarkChecksumBulk/len20/off0/scalar                  	680425393	         1.763 ns/op
+BenchmarkChecksumBulk/len20/off0/scalar                  	679772113	         1.763 ns/op
+BenchmarkChecksumBulk/len20/off0/scalar                  	681674119	         1.764 ns/op
+BenchmarkChecksumBulk/len20/off0/scalar                  	681372807	         1.767 ns/op
+BenchmarkChecksumBulk/len20/off0/scalar                  	678126085	         1.767 ns/op
+BenchmarkChecksumBulk/len20/off0/simd                    	100000000	        10.90 ns/op
+BenchmarkChecksumBulk/len20/off0/simd                    	100000000	        11.03 ns/op
+BenchmarkChecksumBulk/len20/off0/simd                    	100000000	        11.05 ns/op
+BenchmarkChecksumBulk/len20/off0/simd                    	100000000	        10.98 ns/op
+BenchmarkChecksumBulk/len20/off0/simd                    	100000000	        10.94 ns/op
+BenchmarkChecksumBulk/len20/off0/simd                    	100000000	        11.00 ns/op
+BenchmarkChecksumBulk/len20/off3/scalar                  	677610360	         1.772 ns/op
+BenchmarkChecksumBulk/len20/off3/scalar                  	677689952	         1.774 ns/op
+BenchmarkChecksumBulk/len20/off3/scalar                  	678260182	         1.769 ns/op
+BenchmarkChecksumBulk/len20/off3/scalar                  	677984100	         1.771 ns/op
+BenchmarkChecksumBulk/len20/off3/scalar                  	677438358	         1.770 ns/op
+BenchmarkChecksumBulk/len20/off3/scalar                  	678284350	         1.770 ns/op
+BenchmarkChecksumBulk/len20/off3/simd                    	100000000	        10.82 ns/op
+BenchmarkChecksumBulk/len20/off3/simd                    	100000000	        11.07 ns/op
+BenchmarkChecksumBulk/len20/off3/simd                    	100000000	        10.87 ns/op
+BenchmarkChecksumBulk/len20/off3/simd                    	100000000	        10.90 ns/op
+BenchmarkChecksumBulk/len20/off3/simd                    	100000000	        10.77 ns/op
+BenchmarkChecksumBulk/len20/off3/simd                    	100000000	        10.78 ns/op
+BenchmarkChecksumBulk/len40/off0/scalar                  	277067732	         4.382 ns/op
+BenchmarkChecksumBulk/len40/off0/scalar                  	277917000	         4.391 ns/op
+BenchmarkChecksumBulk/len40/off0/scalar                  	278852660	         4.358 ns/op
+BenchmarkChecksumBulk/len40/off0/scalar                  	273238887	         4.336 ns/op
+BenchmarkChecksumBulk/len40/off0/scalar                  	276233412	         4.403 ns/op
+BenchmarkChecksumBulk/len40/off0/scalar                  	275287950	         4.376 ns/op
+BenchmarkChecksumBulk/len40/off0/simd                    	100000000	        12.05 ns/op
+BenchmarkChecksumBulk/len40/off0/simd                    	97891497	        12.02 ns/op
+BenchmarkChecksumBulk/len40/off0/simd                    	100000000	        11.93 ns/op
+BenchmarkChecksumBulk/len40/off0/simd                    	98579314	        11.99 ns/op
+BenchmarkChecksumBulk/len40/off0/simd                    	99993532	        12.12 ns/op
+BenchmarkChecksumBulk/len40/off0/simd                    	99549892	        12.03 ns/op
+BenchmarkChecksumBulk/len40/off3/scalar                  	271704614	         4.350 ns/op
+BenchmarkChecksumBulk/len40/off3/scalar                  	271277491	         4.381 ns/op
+BenchmarkChecksumBulk/len40/off3/scalar                  	273947283	         4.346 ns/op
+BenchmarkChecksumBulk/len40/off3/scalar                  	275432278	         4.375 ns/op
+BenchmarkChecksumBulk/len40/off3/scalar                  	273412059	         4.365 ns/op
+BenchmarkChecksumBulk/len40/off3/scalar                  	274245195	         4.343 ns/op
+BenchmarkChecksumBulk/len40/off3/simd                    	99661722	        12.76 ns/op
+BenchmarkChecksumBulk/len40/off3/simd                    	100000000	        12.29 ns/op
+BenchmarkChecksumBulk/len40/off3/simd                    	94312700	        12.21 ns/op
+BenchmarkChecksumBulk/len40/off3/simd                    	96685959	        12.19 ns/op
+BenchmarkChecksumBulk/len40/off3/simd                    	100000000	        12.14 ns/op
+BenchmarkChecksumBulk/len40/off3/simd                    	96021378	        12.07 ns/op
+BenchmarkChecksumBulk/len60/off0/scalar                  	210282913	         5.610 ns/op
+BenchmarkChecksumBulk/len60/off0/scalar                  	215539760	         5.581 ns/op
+BenchmarkChecksumBulk/len60/off0/scalar                  	214258573	         5.531 ns/op
+BenchmarkChecksumBulk/len60/off0/scalar                  	212731897	         5.653 ns/op
+BenchmarkChecksumBulk/len60/off0/scalar                  	208931961	         5.888 ns/op
+BenchmarkChecksumBulk/len60/off0/scalar                  	215267389	         5.553 ns/op
+BenchmarkChecksumBulk/len60/off0/simd                    	80614095	        14.97 ns/op
+BenchmarkChecksumBulk/len60/off0/simd                    	80833729	        14.89 ns/op
+BenchmarkChecksumBulk/len60/off0/simd                    	80426641	        14.94 ns/op
+BenchmarkChecksumBulk/len60/off0/simd                    	81601860	        15.05 ns/op
+BenchmarkChecksumBulk/len60/off0/simd                    	80751108	        14.91 ns/op
+BenchmarkChecksumBulk/len60/off0/simd                    	82881850	        14.92 ns/op
+BenchmarkChecksumBulk/len60/off3/scalar                  	211646181	         5.612 ns/op
+BenchmarkChecksumBulk/len60/off3/scalar                  	212946801	         5.631 ns/op
+BenchmarkChecksumBulk/len60/off3/scalar                  	214843842	         5.600 ns/op
+BenchmarkChecksumBulk/len60/off3/scalar                  	216569034	         5.621 ns/op
+BenchmarkChecksumBulk/len60/off3/scalar                  	216502872	         5.588 ns/op
+BenchmarkChecksumBulk/len60/off3/scalar                  	216131157	         5.561 ns/op
+BenchmarkChecksumBulk/len60/off3/simd                    	89003775	        13.24 ns/op
+BenchmarkChecksumBulk/len60/off3/simd                    	87883719	        13.31 ns/op
+BenchmarkChecksumBulk/len60/off3/simd                    	90625124	        13.29 ns/op
+BenchmarkChecksumBulk/len60/off3/simd                    	92280958	        13.33 ns/op
+BenchmarkChecksumBulk/len60/off3/simd                    	90610651	        13.34 ns/op
+BenchmarkChecksumBulk/len60/off3/simd                    	89922019	        13.31 ns/op
+BenchmarkChecksumBulk/len128/off0/scalar                 	100000000	        10.77 ns/op
+BenchmarkChecksumBulk/len128/off0/scalar                 	123702927	         9.728 ns/op
+BenchmarkChecksumBulk/len128/off0/scalar                 	122469391	         9.692 ns/op
+BenchmarkChecksumBulk/len128/off0/scalar                 	124176500	         9.682 ns/op
+BenchmarkChecksumBulk/len128/off0/scalar                 	123668154	         9.709 ns/op
+BenchmarkChecksumBulk/len128/off0/scalar                 	123131203	         9.606 ns/op
+BenchmarkChecksumBulk/len128/off0/simd                   	100000000	        10.52 ns/op
+BenchmarkChecksumBulk/len128/off0/simd                   	100000000	        10.56 ns/op
+BenchmarkChecksumBulk/len128/off0/simd                   	99495152	        10.35 ns/op
+BenchmarkChecksumBulk/len128/off0/simd                   	100000000	        10.58 ns/op
+BenchmarkChecksumBulk/len128/off0/simd                   	100000000	        10.45 ns/op
+BenchmarkChecksumBulk/len128/off0/simd                   	100000000	        10.53 ns/op
+BenchmarkChecksumBulk/len128/off3/scalar                 	124352179	         9.597 ns/op
+BenchmarkChecksumBulk/len128/off3/scalar                 	123699132	        10.52 ns/op
+BenchmarkChecksumBulk/len128/off3/scalar                 	118003608	        10.26 ns/op
+BenchmarkChecksumBulk/len128/off3/scalar                 	100000000	        13.18 ns/op
+BenchmarkChecksumBulk/len128/off3/scalar                 	110737659	        10.12 ns/op
+BenchmarkChecksumBulk/len128/off3/scalar                 	100000000	        14.66 ns/op
+BenchmarkChecksumBulk/len128/off3/simd                   	100000000	        10.11 ns/op
+BenchmarkChecksumBulk/len128/off3/simd                   	100000000	        10.42 ns/op
+BenchmarkChecksumBulk/len128/off3/simd                   	100000000	        12.83 ns/op
+BenchmarkChecksumBulk/len128/off3/simd                   	110418106	        10.25 ns/op
+BenchmarkChecksumBulk/len128/off3/simd                   	100000000	        10.09 ns/op
+BenchmarkChecksumBulk/len128/off3/simd                   	100000000	        10.01 ns/op
+BenchmarkChecksumBulk/len256/off0/scalar                 	68065453	        17.54 ns/op
+BenchmarkChecksumBulk/len256/off0/scalar                 	68282829	        17.64 ns/op
+BenchmarkChecksumBulk/len256/off0/scalar                 	69773895	        18.29 ns/op
+BenchmarkChecksumBulk/len256/off0/scalar                 	66160245	        17.57 ns/op
+BenchmarkChecksumBulk/len256/off0/scalar                 	69794706	        17.58 ns/op
+BenchmarkChecksumBulk/len256/off0/scalar                 	68380560	        17.53 ns/op
+BenchmarkChecksumBulk/len256/off0/simd                   	93581494	        14.34 ns/op
+BenchmarkChecksumBulk/len256/off0/simd                   	89251952	        13.01 ns/op
+BenchmarkChecksumBulk/len256/off0/simd                   	87395659	        13.39 ns/op
+BenchmarkChecksumBulk/len256/off0/simd                   	90076747	        13.22 ns/op
+BenchmarkChecksumBulk/len256/off0/simd                   	91377482	        13.12 ns/op
+BenchmarkChecksumBulk/len256/off0/simd                   	96447802	        13.03 ns/op
+BenchmarkChecksumBulk/len256/off3/scalar                 	57842446	        17.54 ns/op
+BenchmarkChecksumBulk/len256/off3/scalar                 	66531603	        17.54 ns/op
+BenchmarkChecksumBulk/len256/off3/scalar                 	68499331	        17.47 ns/op
+BenchmarkChecksumBulk/len256/off3/scalar                 	69821484	        17.42 ns/op
+BenchmarkChecksumBulk/len256/off3/scalar                 	65818460	        17.40 ns/op
+BenchmarkChecksumBulk/len256/off3/scalar                 	69167110	        17.45 ns/op
+BenchmarkChecksumBulk/len256/off3/simd                   	98150292	        13.51 ns/op
+BenchmarkChecksumBulk/len256/off3/simd                   	94722548	        12.57 ns/op
+BenchmarkChecksumBulk/len256/off3/simd                   	95500462	        12.63 ns/op
+BenchmarkChecksumBulk/len256/off3/simd                   	99289533	        12.68 ns/op
+BenchmarkChecksumBulk/len256/off3/simd                   	96211272	        12.63 ns/op
+BenchmarkChecksumBulk/len256/off3/simd                   	96123021	        12.57 ns/op
+BenchmarkChecksumBulk/len576/off0/scalar                 	32676106	        37.10 ns/op
+BenchmarkChecksumBulk/len576/off0/scalar                 	32621907	        37.49 ns/op
+BenchmarkChecksumBulk/len576/off0/scalar                 	31870077	        37.16 ns/op
+BenchmarkChecksumBulk/len576/off0/scalar                 	32367901	        37.15 ns/op
+BenchmarkChecksumBulk/len576/off0/scalar                 	32402172	        37.10 ns/op
+BenchmarkChecksumBulk/len576/off0/scalar                 	32092716	        37.14 ns/op
+BenchmarkChecksumBulk/len576/off0/simd                   	71902752	        16.76 ns/op
+BenchmarkChecksumBulk/len576/off0/simd                   	72042873	        16.76 ns/op
+BenchmarkChecksumBulk/len576/off0/simd                   	71128101	        16.73 ns/op
+BenchmarkChecksumBulk/len576/off0/simd                   	70445996	        16.75 ns/op
+BenchmarkChecksumBulk/len576/off0/simd                   	71953592	        16.75 ns/op
+BenchmarkChecksumBulk/len576/off0/simd                   	71603748	        16.72 ns/op
+BenchmarkChecksumBulk/len576/off3/scalar                 	32122228	        37.10 ns/op
+BenchmarkChecksumBulk/len576/off3/scalar                 	32581256	        37.32 ns/op
+BenchmarkChecksumBulk/len576/off3/scalar                 	32335857	        36.98 ns/op
+BenchmarkChecksumBulk/len576/off3/scalar                 	32386420	        37.01 ns/op
+BenchmarkChecksumBulk/len576/off3/scalar                 	32564302	        37.17 ns/op
+BenchmarkChecksumBulk/len576/off3/scalar                 	32263162	        37.08 ns/op
+BenchmarkChecksumBulk/len576/off3/simd                   	73094886	        16.91 ns/op
+BenchmarkChecksumBulk/len576/off3/simd                   	70205552	        16.95 ns/op
+BenchmarkChecksumBulk/len576/off3/simd                   	71551353	        16.89 ns/op
+BenchmarkChecksumBulk/len576/off3/simd                   	71561142	        16.87 ns/op
+BenchmarkChecksumBulk/len576/off3/simd                   	71415474	        16.87 ns/op
+BenchmarkChecksumBulk/len576/off3/simd                   	69835473	        16.90 ns/op
+BenchmarkChecksumBulk/len1024/off0/scalar                	18476616	        64.55 ns/op
+BenchmarkChecksumBulk/len1024/off0/scalar                	18671793	        64.98 ns/op
+BenchmarkChecksumBulk/len1024/off0/scalar                	18467448	        64.55 ns/op
+BenchmarkChecksumBulk/len1024/off0/scalar                	18549776	        64.68 ns/op
+BenchmarkChecksumBulk/len1024/off0/scalar                	18740511	        64.46 ns/op
+BenchmarkChecksumBulk/len1024/off0/scalar                	18308889	        64.55 ns/op
+BenchmarkChecksumBulk/len1024/off0/simd                  	66349636	        18.14 ns/op
+BenchmarkChecksumBulk/len1024/off0/simd                  	66663154	        18.13 ns/op
+BenchmarkChecksumBulk/len1024/off0/simd                  	66630600	        18.13 ns/op
+BenchmarkChecksumBulk/len1024/off0/simd                  	66598440	        18.09 ns/op
+BenchmarkChecksumBulk/len1024/off0/simd                  	66027186	        18.11 ns/op
+BenchmarkChecksumBulk/len1024/off0/simd                  	66454182	        18.10 ns/op
+BenchmarkChecksumBulk/len1024/off3/scalar                	17960272	        64.47 ns/op
+BenchmarkChecksumBulk/len1024/off3/scalar                	18470139	        64.62 ns/op
+BenchmarkChecksumBulk/len1024/off3/scalar                	18550390	        64.36 ns/op
+BenchmarkChecksumBulk/len1024/off3/scalar                	18687026	        64.36 ns/op
+BenchmarkChecksumBulk/len1024/off3/scalar                	18635790	        64.43 ns/op
+BenchmarkChecksumBulk/len1024/off3/scalar                	18582325	        64.55 ns/op
+BenchmarkChecksumBulk/len1024/off3/simd                  	66173136	        18.14 ns/op
+BenchmarkChecksumBulk/len1024/off3/simd                  	66296572	        18.12 ns/op
+BenchmarkChecksumBulk/len1024/off3/simd                  	66277714	        18.13 ns/op
+BenchmarkChecksumBulk/len1024/off3/simd                  	66296276	        18.14 ns/op
+BenchmarkChecksumBulk/len1024/off3/simd                  	66232453	        18.12 ns/op
+BenchmarkChecksumBulk/len1024/off3/simd                  	66216416	        18.16 ns/op
+BenchmarkChecksumBulk/len1500/off0/scalar                	12713930	        94.54 ns/op
+BenchmarkChecksumBulk/len1500/off0/scalar                	12827928	        95.03 ns/op
+BenchmarkChecksumBulk/len1500/off0/scalar                	12355345	        97.53 ns/op
+BenchmarkChecksumBulk/len1500/off0/scalar                	12260800	        96.37 ns/op
+BenchmarkChecksumBulk/len1500/off0/scalar                	12432098	        98.07 ns/op
+BenchmarkChecksumBulk/len1500/off0/scalar                	12322276	        97.10 ns/op
+BenchmarkChecksumBulk/len1500/off0/simd                  	44044856	        27.57 ns/op
+BenchmarkChecksumBulk/len1500/off0/simd                  	42453415	        27.69 ns/op
+BenchmarkChecksumBulk/len1500/off0/simd                  	44026563	        27.65 ns/op
+BenchmarkChecksumBulk/len1500/off0/simd                  	42248947	        27.61 ns/op
+BenchmarkChecksumBulk/len1500/off0/simd                  	42987952	        27.77 ns/op
+BenchmarkChecksumBulk/len1500/off0/simd                  	42095828	        27.64 ns/op
+BenchmarkChecksumBulk/len1500/off3/scalar                	12185439	        99.79 ns/op
+BenchmarkChecksumBulk/len1500/off3/scalar                	12145663	        97.12 ns/op
+BenchmarkChecksumBulk/len1500/off3/scalar                	12595700	        97.09 ns/op
+BenchmarkChecksumBulk/len1500/off3/scalar                	12126322	        97.64 ns/op
+BenchmarkChecksumBulk/len1500/off3/scalar                	12496200	        99.51 ns/op
+BenchmarkChecksumBulk/len1500/off3/scalar                	12441866	        99.19 ns/op
+BenchmarkChecksumBulk/len1500/off3/simd                  	41962830	        28.19 ns/op
+BenchmarkChecksumBulk/len1500/off3/simd                  	41173563	        28.35 ns/op
+BenchmarkChecksumBulk/len1500/off3/simd                  	43078647	        28.52 ns/op
+BenchmarkChecksumBulk/len1500/off3/simd                  	41809773	        28.37 ns/op
+BenchmarkChecksumBulk/len1500/off3/simd                  	43067898	        28.30 ns/op
+BenchmarkChecksumBulk/len1500/off3/simd                  	42159098	        28.25 ns/op
+BenchmarkLookupPipeline/routes=1000/hot64/scalar         	  754815	      1655 ns/op	         6.464 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/scalar         	  728746	      1658 ns/op	         6.477 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/scalar         	  700923	      1714 ns/op	         6.697 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/scalar         	  700078	      1655 ns/op	         6.466 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/scalar         	  712650	      1655 ns/op	         6.467 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/scalar         	  716731	      1651 ns/op	         6.449 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/quad           	  605964	      2005 ns/op	         7.831 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/quad           	  608236	      1937 ns/op	         7.565 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/quad           	  621552	      1965 ns/op	         7.674 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/quad           	  622840	      1975 ns/op	         7.715 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/quad           	  604962	      2101 ns/op	         8.205 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/quad           	  608175	      1995 ns/op	         7.793 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/staged         	  656713	      1892 ns/op	         7.389 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/staged         	  645114	      1894 ns/op	         7.400 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/staged         	  609722	      1898 ns/op	         7.416 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/staged         	  609416	      1898 ns/op	         7.414 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/staged         	  641814	      1917 ns/op	         7.489 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/hot64/staged         	  628230	      1998 ns/op	         7.805 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/scalar       	  669902	      1812 ns/op	         7.076 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/scalar       	  649471	      1817 ns/op	         7.097 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/scalar       	  636940	      1813 ns/op	         7.083 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/scalar       	  672470	      1813 ns/op	         7.081 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/scalar       	  672940	      1872 ns/op	         7.311 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/scalar       	  591728	      1822 ns/op	         7.119 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/quad         	  529033	      2215 ns/op	         8.654 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/quad         	  541894	      2211 ns/op	         8.637 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/quad         	  542620	      2211 ns/op	         8.637 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/quad         	  541834	      2211 ns/op	         8.637 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/quad         	  541641	      2237 ns/op	         8.737 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/quad         	  541567	      2257 ns/op	         8.817 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/staged       	  579092	      2185 ns/op	         8.536 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/staged       	  579330	      2120 ns/op	         8.281 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/staged       	  563252	      2110 ns/op	         8.241 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/staged       	  581967	      2070 ns/op	         8.086 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/staged       	  580731	      2069 ns/op	         8.081 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000/uniform/staged       	  581097	      2070 ns/op	         8.087 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/scalar       	  753286	      1598 ns/op	         6.243 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/scalar       	  741799	      1619 ns/op	         6.325 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/scalar       	  749959	      1617 ns/op	         6.317 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/scalar       	  743097	      1621 ns/op	         6.330 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/scalar       	  743781	      1640 ns/op	         6.405 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/scalar       	  754842	      1637 ns/op	         6.394 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/quad         	  625812	      1921 ns/op	         7.503 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/quad         	  623514	      1936 ns/op	         7.563 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/quad         	  626082	      1919 ns/op	         7.497 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/quad         	  621537	      1951 ns/op	         7.623 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/quad         	  610308	      1972 ns/op	         7.702 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/quad         	  603585	      1984 ns/op	         7.750 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/staged       	  669549	      1841 ns/op	         7.192 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/staged       	  652807	      1847 ns/op	         7.214 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/staged       	  648204	      1835 ns/op	         7.166 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/staged       	  651716	      1847 ns/op	         7.213 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/staged       	  648932	      1849 ns/op	         7.221 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/hot64/staged       	  633344	      1843 ns/op	         7.198 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/scalar     	  227192	      4620 ns/op	        18.05 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/scalar     	  256819	      4617 ns/op	        18.04 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/scalar     	  257331	      4624 ns/op	        18.06 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/scalar     	  260547	      4615 ns/op	        18.03 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/scalar     	  257791	      4623 ns/op	        18.06 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/scalar     	  259884	      4617 ns/op	        18.03 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/quad       	  234955	      5109 ns/op	        19.96 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/quad       	  234231	      5107 ns/op	        19.95 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/quad       	  234523	      5110 ns/op	        19.96 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/quad       	  234224	      5110 ns/op	        19.96 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/quad       	  233162	      5120 ns/op	        20.00 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/quad       	  234655	      5126 ns/op	        20.02 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/staged     	  305112	      3920 ns/op	        15.31 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/staged     	  303296	      3921 ns/op	        15.32 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/staged     	  305768	      3924 ns/op	        15.33 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/staged     	  305358	      3920 ns/op	        15.31 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/staged     	  305484	      3919 ns/op	        15.31 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=100000/uniform/staged     	  306411	      3923 ns/op	        15.32 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/scalar      	  704155	      1644 ns/op	         6.422 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/scalar      	  724450	      1655 ns/op	         6.464 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/scalar      	  725895	      1656 ns/op	         6.469 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/scalar      	  727504	      1657 ns/op	         6.473 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/scalar      	  728176	      1654 ns/op	         6.460 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/scalar      	  745252	      1643 ns/op	         6.417 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/quad        	  631725	      1927 ns/op	         7.526 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/quad        	  622324	      1933 ns/op	         7.549 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/quad        	  621493	      1943 ns/op	         7.589 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/quad        	  613922	      1958 ns/op	         7.647 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/quad        	  611456	      1959 ns/op	         7.651 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/quad        	  614616	      1962 ns/op	         7.662 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/staged      	  659281	      1826 ns/op	         7.134 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/staged      	  657243	      1828 ns/op	         7.139 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/staged      	  658633	      1825 ns/op	         7.129 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/staged      	  658952	      1825 ns/op	         7.130 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/staged      	  653698	      1825 ns/op	         7.127 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/hot64/staged      	  656196	      1826 ns/op	         7.131 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/scalar    	  233031	      4335 ns/op	        16.93 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/scalar    	  277742	      4343 ns/op	        16.96 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/scalar    	  275458	      4442 ns/op	        17.35 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/scalar    	  277459	      4352 ns/op	        17.00 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/scalar    	  276939	      4337 ns/op	        16.94 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/scalar    	  276853	      4359 ns/op	        17.03 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/quad      	  237345	      5053 ns/op	        19.74 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/quad      	  237327	      5054 ns/op	        19.74 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/quad      	  239048	      5053 ns/op	        19.74 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/quad      	  234768	      5041 ns/op	        19.69 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/quad      	  236698	      5034 ns/op	        19.67 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/quad      	  232716	      5063 ns/op	        19.78 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/staged    	  333194	      3606 ns/op	        14.09 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/staged    	  333549	      3612 ns/op	        14.11 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/staged    	  331621	      3606 ns/op	        14.08 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/staged    	  330423	      3603 ns/op	        14.07 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/staged    	  331022	      3605 ns/op	        14.08 ns/pkt	       0 B/op	       0 allocs/op
+BenchmarkLookupPipeline/routes=1000000/uniform/staged    	  330397	      3617 ns/op	        14.13 ns/pkt	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/atoonk/teraplane/internal/dataplane	673.808s
+DONE

@@ -1,0 +1,21 @@
+{
+  "agent": "web-health",
+  "ttlSeconds": 30,
+  "interval": "2s",
+  "checks": [
+    {
+      "vip": "web",
+      "type": "http",
+      "port": 80,
+      "path": "/",
+      "expectStatus": 200,
+      "rise": 2,
+      "fall": 3,
+      "timeout": "1s",
+      "backends": [
+        {"address": "10.0.0.11", "weight": 100},
+        {"address": "10.0.0.12", "weight": 100}
+      ]
+    }
+  ]
+}

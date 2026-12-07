@@ -1,0 +1,10 @@
+rep1 off: decisions_mpps=23.64
+rep1 staged: decisions_mpps=26.63
+rep1 quad: decisions_mpps=20.27
+rep2 off: decisions_mpps=22.95
+rep2 staged: decisions_mpps=26.13
+rep2 quad: decisions_mpps=19.64
+rep3 off: decisions_mpps=23.27
+rep3 staged: decisions_mpps=26.30
+rep3 quad: decisions_mpps=19.51
+DONE

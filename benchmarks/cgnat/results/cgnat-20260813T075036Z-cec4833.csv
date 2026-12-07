@@ -1,0 +1,2 @@
+ts,commit,mode,sessions,pktsize,mpps,gbps,sess_active,sess_created,ports_used,out_of_ports,cpu_pct,rss_mb
+20260813T075036Z,cec4833,cgnat,12288,64,23.06,15.5,12288,12288,12288,0,97.9,894

@@ -1,0 +1,145 @@
+From 9f115bc17621a024ccc13521dc4af54e2d997db5 Mon Sep 17 00:00:00 2001
+From: Andree Toonk <andree@toonk.io>
+Date: Tue, 11 Aug 2026 00:37:34 +0000
+Subject: [PATCH 06/11] magicsock: log receive-shard exit errors, bump
+ wireguard-go, update FORK.md
+
+---
+ FORK.md                         | 55 ++++++++++++++++++++++++++++-----
+ go.mod                          |  2 +-
+ go.sum                          |  6 ++--
+ wgengine/magicsock/magicsock.go |  9 ++++++
+ 4 files changed, 59 insertions(+), 13 deletions(-)
+
+diff --git a/FORK.md b/FORK.md
+index b39855821..656cec485 100644
+--- a/FORK.md
++++ b/FORK.md
+@@ -1,10 +1,10 @@
+ # Why this fork exists
+ 
+-This is upstream tailscale.com at commit `cd34d441b` (v1.103.0-pre) plus
+-exactly two patches, 30 changed lines across 3 files, on branch `teraplane`.
+-It exists for one reason: **Teraplane** (a userspace Go forwarding plane,
+-github.com/atoonk/teraplane) terminates Tailscale entirely inside its own
+-dataplane, and upstream exposes a seam for only half of that.
++This is upstream tailscale.com at commit `cd34d441b` (v1.103.0-pre) plus a
++small patch series (~150 changed lines across 9 files, enumerated below), on
++branch `teraplane`. It exists for one reason: **Teraplane** (a userspace Go
++forwarding plane, github.com/atoonk/teraplane) terminates Tailscale entirely
++inside its own dataplane, and upstream exposes a seam for only half of that.
+ 
+ Tailscale's `tsnet.Server.Tun` field already lets an embedder supply the
+ device that carries DECRYPTED packets. That is supported, upstream, untouched
+@@ -72,12 +72,51 @@ batches), mirror it in `conn_default.go` so non-Linux behaves the same,
+ document that `batchSize` is advisory for an already-batching conn, and add a
+ passthrough test.
+ 
++## Patch 3: one receive goroutine per transport shard
++
++Files: `wgengine/magicsock/magicsock.go`, `wgengine/magicsock/rebinding_conn.go`
++(+ test).
++
++Upstream drains each family's UDP socket with ONE `ReceiveFunc` goroutine,
++which is a single-core ceiling on a many-core box: measured on a 48-core
++router, 21.6M of 30.4M offered packets per second were dropped while the box
++sat mostly idle. If the underlying conn reports `RxShards() > 1` (Teraplane's
++dataplane transport does; a kernel socket reports 1, keeping upstream
++behavior), `connBind.Open` starts one receive goroutine per shard, each
++reading its own queue via `ReadBatchShard`.
++
++Notes an upstream submission would need: only shard 0 carries the
++`health.ReceiveFuncStats` item (the stats type is a single Enter/Exit slot,
++so shards sharing one would corrupt liveness state); shards past 0 therefore
++get their own exit-error log line so a dying shard is never silent. After a
++rebind to a non-sharded conn, all shard goroutines fall through to the plain
++`ReadBatch`, which serializes on the conn's read mutex: correct, just no
++longer parallel.
++
++## Patch 4: `SetWGKeypairFunc`, observing transport keypairs
++
++Files: `wgengine/userspace.go` (plumbing to wireguard-go's
++`device.SetKeypairFunc`).
++
++The seam that makes an external inline-decrypt fast path possible: the
++embedder is told when a transport keypair is established, promoted, or
++retired, and receives the `*device.Keypair` so it can maintain its own
++index->keypair table. All safety obligations live in the wireguard-go fork
++(github.com/atoonk/teraplane-wireguard-go): keypairs handed to an observer are
++marked shared BEFORE they are reachable by the receive path, and replay
++validation serializes on a per-keypair mutex from then on. This patch is
++plumbing only; it holds no key material and adds no crypto.
++
+ ## Maintenance
+ 
+-- Consumed by Teraplane via a `go.mod` replace. The patches are also carried
+-  inside that repo (`third_party/tailscale-patches/`, format-patch form), so
+-  this fork is reproducible from any clean upstream checkout:
++- Consumed by Teraplane (github.com/atoonk/teraplane) as the published module
++  `github.com/atoonk/teraplane-tailscale` (branch `teraplane`), pinned by
++  pseudo-version. The patches are also carried inside that repo
++  (`third_party/tailscale-patches/`, format-patch form), so this fork is
++  reproducible from any clean upstream checkout:
+   `git checkout cd34d441b && git am third_party/tailscale-patches/*.patch`.
++  The patch record must be re-exported from this branch's HEAD after every
++  change here; an out-of-date record silently rebuilds an older fork.
+ - Upgrade policy: rebase this branch onto each upstream release the
+   integration tracks (never merge), re-run Teraplane's tsconn/engine tests
+   and the hardware benchmark, then re-export the patch files.
+diff --git a/go.mod b/go.mod
+index f9f66d184..045ca0479 100644
+--- a/go.mod
++++ b/go.mod
+@@ -531,4 +531,4 @@ require (
+ 
+ tool github.com/stacklok/frizbee
+ 
+-replace github.com/tailscale/wireguard-go => github.com/atoonk/teraplane-wireguard-go v0.0.0-20260801002526-f3f15726ebee
++replace github.com/tailscale/wireguard-go => github.com/atoonk/teraplane-wireguard-go v0.0.0-20260801051955-cfc88e57d13a
+diff --git a/go.sum b/go.sum
+index 8d3312d5e..f66408290 100644
+--- a/go.sum
++++ b/go.sum
+@@ -142,8 +142,8 @@ github.com/ashanbrown/forbidigo v1.6.0 h1:D3aewfM37Yb3pxHujIPSpTf6oQk9sc9WZi8ger
+ github.com/ashanbrown/forbidigo v1.6.0/go.mod h1:Y8j9jy9ZYAEHXdu723cUlraTqbzjKF1MUyfOKL+AjcU=
+ github.com/ashanbrown/makezero v1.1.1 h1:iCQ87C0V0vSyO+M9E/FZYbu65auqH0lnsOkf5FcB28s=
+ github.com/ashanbrown/makezero v1.1.1/go.mod h1:i1bJLCRSCHOcOa9Y6MyF2FTfMZMFdHvxKHxgO5Z1axI=
+-github.com/atoonk/teraplane-wireguard-go v0.0.0-20260801002526-f3f15726ebee h1:kAQ38DFDZma/kXcQhwt0Yo1kbTj3OrWGSeXyc2LK/QU=
+-github.com/atoonk/teraplane-wireguard-go v0.0.0-20260801002526-f3f15726ebee/go.mod h1:6SerzcvHWQchKO2BfNdmquA77CHSECZuFl+D9fp4RnI=
++github.com/atoonk/teraplane-wireguard-go v0.0.0-20260801051955-cfc88e57d13a h1:9vDdQ5+No+RzufKEOhj7hTMJv0zXvvpCcfmvk2bZj+o=
++github.com/atoonk/teraplane-wireguard-go v0.0.0-20260801051955-cfc88e57d13a/go.mod h1:6SerzcvHWQchKO2BfNdmquA77CHSECZuFl+D9fp4RnI=
+ github.com/atotto/clipboard v0.1.4 h1:EH0zSVneZPSuFR11BlR9YppQTVDbh5+16AmcJi4g1z4=
+ github.com/atotto/clipboard v0.1.4/go.mod h1:ZY9tmq7sm5xIbd9bOK4onWV4S6X0u6GY7Vn0Yu86PYI=
+ github.com/aws/aws-sdk-go-v2 v1.42.1 h1:9eOTgu1z/dVtYpNZ3/8/XbbaX0x/BqE3HUzAzs6K0ek=
+@@ -1217,8 +1217,6 @@ github.com/tailscale/web-client-prebuilt v0.0.0-20250124233751-d4cd19a26976 h1:U
+ github.com/tailscale/web-client-prebuilt v0.0.0-20250124233751-d4cd19a26976/go.mod h1:agQPE6y6ldqCOui2gkIh7ZMztTkIQKH049tv8siLuNQ=
+ github.com/tailscale/wf v0.0.0-20240214030419-6fbb0a674ee6 h1:l10Gi6w9jxvinoiq15g8OToDdASBni4CyJOdHY1Hr8M=
+ github.com/tailscale/wf v0.0.0-20240214030419-6fbb0a674ee6/go.mod h1:ZXRML051h7o4OcI0d3AaILDIad/Xw0IkXaHM17dic1Y=
+-github.com/tailscale/wireguard-go v0.0.0-20260715223240-2e01ba5b00f0 h1:CnIEL2n7Xql6Ux1k+Vu5S5ubDHCT/kxFgkKCY8FjefU=
+-github.com/tailscale/wireguard-go v0.0.0-20260715223240-2e01ba5b00f0/go.mod h1:6SerzcvHWQchKO2BfNdmquA77CHSECZuFl+D9fp4RnI=
+ github.com/tailscale/xnet v0.0.0-20240729143630-8497ac4dab2e h1:zOGKqN5D5hHhiYUp091JqK7DPCqSARyUfduhGUY8Bek=
+ github.com/tailscale/xnet v0.0.0-20240729143630-8497ac4dab2e/go.mod h1:orPd6JZXXRyuDusYilywte7k094d7dycXXU5YnWsrwg=
+ github.com/tc-hib/winres v0.2.1 h1:YDE0FiP0VmtRaDn7+aaChp1KiF4owBiJa5l964l5ujA=
+diff --git a/wgengine/magicsock/magicsock.go b/wgengine/magicsock/magicsock.go
+index 5f723f343..38753e10e 100644
+--- a/wgengine/magicsock/magicsock.go
++++ b/wgengine/magicsock/magicsock.go
+@@ -1777,6 +1777,15 @@ func (c *Conn) mkReceiveFunc(ruc *RebindingUDPConn, shard int, healthItem *healt
+ 					c.logf("Receive func %s exiting with error: %T, %v", healthItem.Name(), retErr, retErr)
+ 				}
+ 			}()
++		} else if shard != 0 {
++			// TERAPLANE FORK: shards past 0 have no health item (see
++			// shardHealth), but a shard that dies must still say so: an
++			// unlogged exit quietly costs 1/Nth of receive capacity.
++			defer func() {
++				if retErr != nil && !c.closing.Load() {
++					c.logf("magicsock: receive shard %d exiting with error: %T, %v", shard, retErr, retErr)
++				}
++			}()
+ 		}
+ 		if ruc == nil {
+ 			panic("nil RebindingUDPConn")
+-- 
+2.43.0
+

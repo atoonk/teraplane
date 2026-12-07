@@ -1,0 +1,23 @@
+system { hostname sao-rtr0; }
+# 100G TX-encrypt rig router. No NAT: with masquerade the origin sees every
+# client's source as the router's own address, so a push depends on a live NAT
+# session and dies on any restart. queues MUST equal the NIC's channel count
+# or RSS delivers flows to queues the dataplane never bound, and they vanish
+# with no counter. Rendered by fleet-up.sh; @VAR@ tokens come from rig.env.
+interfaces {
+    @NIC@ {
+        driver afxdp; queues @QUEUES@; zerocopy;
+        cores [ @CORES@ ];
+        vlan @VLAN@ { address @TRANSPORT_IP@/24; }
+    }
+    ts0 {
+        driver tailscale; mtu 1280;
+        tailscale {
+            hostname sao-rtr0; auth-key-file /tmp/authkey;
+            state-dir /tmp/dx-ts; login-server http://@CLIENTS@:@CONTROL_PORT@;
+            advertise-routes [ @SUBNET@ ]; port @WG_PORT@;
+            transport dataplane; transport-address @TRANSPORT_IP@;
+        }
+    }
+}
+routing { table main { route @SUBNET@ { next-hop @ORIGIN_VLAN_IP@; } } }

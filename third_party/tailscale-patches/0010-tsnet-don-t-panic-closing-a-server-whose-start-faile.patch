@@ -1,0 +1,30 @@
+From 60d6c7423a96edc9b6076f7f0abf343267391f87 Mon Sep 17 00:00:00 2001
+From: Andree Toonk <andree@toonk.io>
+Date: Tue, 11 Aug 2026 05:58:56 +0000
+Subject: [PATCH 10/11] tsnet: don't panic closing a server whose start failed
+
+---
+ tsnet/tsnet.go | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/tsnet/tsnet.go b/tsnet/tsnet.go
+index 1f04b4059..3e27a4828 100644
+--- a/tsnet/tsnet.go
++++ b/tsnet/tsnet.go
+@@ -672,7 +672,12 @@ func (s *Server) close() {
+ 	}
+ 
+ 	wg.Wait()
+-	s.sys.Bus.Get().Close()
++	if s.sys != nil {
++		// s.sys is assigned partway through start(); Close on a Server whose
++		// start failed early (e.g. no state dir derivable) reaches here with
++		// it still nil. Guard like every other field above. (Teraplane patch.)
++		s.sys.Bus.Get().Close()
++	}
+ }
+ 
+ func (s *Server) doInit() {
+-- 
+2.43.0
+

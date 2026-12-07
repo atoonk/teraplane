@@ -1,0 +1,28 @@
+host-cveth0
+host-sveth0
+host-cveth0 (up):
+  L3 10.1.0.1/16
+host-sveth0 (up):
+  L3 10.2.0.1/16
+local0 (dn):
+              Name                Idx   Link  Hardware
+host-cveth0                        1     up   host-cveth0
+  Link speed: unknown
+  RX Queues:
+    queue thread         mode      
+    0     main (0)       polling   
+  TX Queues:
+    TX Hash: [name: hash-eth-l34 priority: 50 description: Hash ethernet L34 headers]
+    queue shared thread(s)      
+    0     no     0
+host-sveth0                        2     up   host-sveth0
+  Link speed: unknown
+  RX Queues:
+    queue thread         mode      
+    0     main (0)       polling   
+  TX Queues:
+    TX Hash: [name: hash-eth-l34 priority: 50 description: Hash ethernet L34 headers]
+    queue shared thread(s)      
+    0     no     0
+local0                             0    down  local0
+  Link speed: unknown

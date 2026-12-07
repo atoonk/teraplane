@@ -1,0 +1,379 @@
+From c38812a0961a97c56d03195f7693531bb34439b7 Mon Sep 17 00:00:00 2001
+From: Andree Toonk <atoonk@gmail.com>
+Date: Tue, 11 Aug 2026 00:37:17 +0000
+Subject: [PATCH 4/5] device: expose the TX side of the inline fast path
+
+FastPathPeerForPacket, FastPathSendKeypair and FastPathSent. Callers must
+take nonces from ReserveNonces and report sends through FastPathSent,
+otherwise rekey never fires and the session dies at RejectAfterTime; there
+is a test for exactly that.
+---
+ device/keypair.go           |  97 ++++++++++++++
+ device/keypair_send_test.go | 243 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 340 insertions(+)
+ create mode 100644 device/keypair_send_test.go
+
+diff --git a/device/keypair.go b/device/keypair.go
+index 4698b5d..6b8d63b 100644
+--- a/device/keypair.go
++++ b/device/keypair.go
+@@ -7,6 +7,7 @@ package device
+ 
+ import (
+ 	"crypto/cipher"
++	"net/netip"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -269,3 +270,99 @@ func (device *Device) FastPathPeerForKeypair(kp *Keypair) *Peer {
+ 	}
+ 	return nil
+ }
++
++// --- TX fast path -----------------------------------------------------------
++//
++// The receive side above lets a fast path decrypt inline. These three let it
++// ENCRYPT inline: find the peer for an outbound packet, get a keypair that may
++// send, and report what was sent so this package's timers keep working.
++//
++// The fast path is expected to hand the finished datagrams to the EXISTING
++// Peer.SendBuffers, not to send them itself. That keeps endpoint selection,
++// roaming, DERP fallback and the bind entirely in this package (and, under
++// tailscale, in magicsock): the fast path skips the goroutine pipeline and the
++// per-peer staged queue, which is the measured bottleneck, and nothing else.
++
++// FastPathPeerForPacket returns the peer an outbound inner packet belongs to.
++//
++// It is the same lookup RoutineReadFromTUN performs (device/send.go), and it
++// must be used rather than reaching for the AllowedIPs trie directly: when a
++// PeerByIPPacketFunc is registered -- tailscale registers one -- the trie is
++// not consulted at all, so a raw trie lookup would route to the wrong peer or
++// to none. src and ipPkt are forwarded to that callback; with no callback
++// registered only dst is used, exactly like standard WireGuard.
++//
++// Returns nil when no peer owns the destination; the caller must then fall back
++// to the normal path rather than inventing a route.
++//
++// TERAPLANE FORK ADDITION.
++func (device *Device) FastPathPeerForPacket(src, dst netip.Addr, ipPkt []byte) *Peer {
++	if device == nil {
++		return nil
++	}
++	return device.allowedips.LookupFromPacket(src, dst, ipPkt)
++}
++
++// FastPathSendKeypair returns the keypair to encrypt with, or nil if this peer
++// must not send right now.
++//
++// The guard is deliberately identical to SendStagedPackets (device/send.go): a
++// keypair that this package would refuse to send on must not be handed to a
++// fast path either, or we transmit on a session upstream considers dead and the
++// peer silently drops everything until the next rekey. nil is not an error, it
++// means "use the slow path", which will also kick off the handshake.
++//
++// Note this returns the keypair WITHOUT reserving a nonce. The caller must get
++// every nonce it sends from Keypair.ReserveNonces; keeping its own counter
++// would reuse nonces against this package's own keepalives and priority
++// messages, and nonce reuse destroys both confidentiality and authenticity.
++//
++// TERAPLANE FORK ADDITION.
++func (peer *Peer) FastPathSendKeypair() *Keypair {
++	if peer == nil || !peer.isRunning.Load() {
++		return nil
++	}
++	keypair := peer.keypairs.Current()
++	if keypair == nil ||
++		keypair.sendNonce.Load() >= RejectAfterMessages ||
++		time.Since(keypair.created) >= RejectAfterTime {
++		return nil
++	}
++	return keypair
++}
++
++// FastPathSent reports a BATCH of transport packets that a fast path encrypted
++// and handed to SendBuffers, so this package can keep the session alive. It is
++// the send-side twin of FastPathReceived and mirrors the bookkeeping in
++// processOutboundContainer (device/send.go).
++//
++// Call it ONCE PER BATCH, immediately after the send. Everything here is either
++// idempotent per batch or a timer reset. Byte accounting is NOT done here:
++// SendBuffers already adds txBytes for what it actually put on the wire.
++//
++//   - kp:      the keypair the batch was encrypted with
++//   - packets: how many packets were sent (incl. keepalives)
++//   - anyData: true if at least one carried a payload (not a keepalive)
++//
++// Skipping this call is NOT an option. keepKeyFreshSending is what triggers
++// rekey at RekeyAfterMessages/RekeyAfterTime; without it the session runs to
++// RejectAfterTime and dies, and the failure is slow and confusing -- minutes of
++// healthy traffic, then a tunnel that stops.
++//
++// One deliberate difference from the slow path: it resets the traversal/sent
++// timers BEFORE the send and this runs after it. Both orders leave the timers
++// reset for the same event; the microseconds do not matter, and doing it after
++// means we never reset a timer for a send that then failed.
++//
++// TERAPLANE FORK ADDITION.
++func (peer *Peer) FastPathSent(kp *Keypair, packets int, anyData bool) {
++	if peer == nil || kp == nil || packets == 0 {
++		return
++	}
++	peer.timersAnyAuthenticatedPacketTraversal()
++	peer.timersAnyAuthenticatedPacketSent()
++	if anyData {
++		peer.timersDataSent()
++	}
++	peer.keepKeyFreshSending() // triggers rekey before RejectAfterTime
++}
+diff --git a/device/keypair_send_test.go b/device/keypair_send_test.go
+new file mode 100644
+index 0000000..501664d
+--- /dev/null
++++ b/device/keypair_send_test.go
+@@ -0,0 +1,243 @@
++package device
++
++// Tests for the TX fast-path API (FastPathSendKeypair, FastPathSent,
++// FastPathPeerForPacket). The send side has a failure mode the receive side
++// does not: skipping the liveness call does not break anything immediately, it
++// just stops rekey from ever firing, and the tunnel dies minutes later at
++// RejectAfterTime. TestFastPathSentTriggersRekey is the guard for that.
++
++import (
++	"net/netip"
++	"testing"
++	"time"
++)
++
++// sendTestKeypair builds a keypair owned by a running peer, wired into the
++// device's index table the way a completed handshake would leave it.
++func sendTestKeypair(t *testing.T, dev *Device, peer *Peer, isInitiator bool) *Keypair {
++	t.Helper()
++	kp := new(Keypair)
++	kp.created = time.Now()
++	kp.isInitiator = isInitiator
++	idx, err := dev.indexTable.NewIndexForHandshake(peer, &peer.handshake)
++	if err != nil {
++		t.Fatal(err)
++	}
++	kp.localIndex = idx
++	kp.remoteIndex = 0xbeef
++	kp.markShared() // the index table publishes it; shared before reachable
++	dev.indexTable.SwapIndexForKeypair(kp.localIndex, kp)
++	peer.keypairs.Lock()
++	peer.keypairs.current = kp
++	peer.keypairs.Unlock()
++	return kp
++}
++
++// lastSentHandshake reads the marker SendHandshakeInitiation stamps.
++func (peer *Peer) lastSentHandshake() time.Time {
++	peer.handshake.mutex.RLock()
++	defer peer.handshake.mutex.RUnlock()
++	return peer.handshake.lastSentHandshake
++}
++
++func TestFastPathSendKeypairRefusesWhatTheSlowPathWouldRefuse(t *testing.T) {
++	dev := randDevice(t)
++	// isRunning is set by hand below on a peer that was never Start()ed, so
++	// Close would try to tear down queues that do not exist (a WaitGroup panic
++	// that only shows up when these tests run alongside others). Clear it first.
++	defer func() {
++		for _, p := range dev.peers.keyMap {
++			p.isRunning.Store(false)
++		}
++		dev.Close()
++	}()
++	peer, err := dev.NewPeer(dev.staticIdentity.privateKey.publicKey())
++	if err != nil {
++		t.Fatal(err)
++	}
++	peer.isRunning.Store(true)
++
++	// No keypair at all: nothing to send on.
++	if got := peer.FastPathSendKeypair(); got != nil {
++		t.Fatalf("no current keypair: want nil, got %p", got)
++	}
++
++	kp := sendTestKeypair(t, dev, peer, true)
++	if got := peer.FastPathSendKeypair(); got != kp {
++		t.Fatalf("healthy keypair: want %p, got %p", kp, got)
++	}
++
++	// Past RejectAfterMessages: SendStagedPackets would send a handshake
++	// instead, so we must refuse too.
++	kp.sendNonce.Store(RejectAfterMessages)
++	if got := peer.FastPathSendKeypair(); got != nil {
++		t.Fatalf("nonce-exhausted keypair: want nil, got %p", got)
++	}
++	kp.sendNonce.Store(0)
++
++	// Past RejectAfterTime: same.
++	kp.created = time.Now().Add(-RejectAfterTime - time.Second)
++	if got := peer.FastPathSendKeypair(); got != nil {
++		t.Fatalf("expired keypair: want nil, got %p", got)
++	}
++	kp.created = time.Now()
++
++	// A stopped peer must not be handed a keypair either.
++	peer.isRunning.Store(false)
++	if got := peer.FastPathSendKeypair(); got != nil {
++		t.Fatalf("stopped peer: want nil, got %p", got)
++	}
++}
++
++// TestFastPathSentTriggersRekey is the test that matters. If FastPathSent stops
++// calling keepKeyFreshSending -- or a fast path forgets to call FastPathSent --
++// nothing looks wrong for minutes and then the session dies at RejectAfterTime.
++// Assert the handshake actually gets initiated at the message threshold.
++func TestFastPathSentTriggersRekey(t *testing.T) {
++	dev := randDevice(t)
++	// isRunning is set by hand below on a peer that was never Start()ed, so
++	// Close would try to tear down queues that do not exist (a WaitGroup panic
++	// that only shows up when these tests run alongside others). Clear it first.
++	defer func() {
++		for _, p := range dev.peers.keyMap {
++			p.isRunning.Store(false)
++		}
++		dev.Close()
++	}()
++	peer, err := dev.NewPeer(dev.staticIdentity.privateKey.publicKey())
++	if err != nil {
++		t.Fatal(err)
++	}
++	peer.isRunning.Store(true)
++	peer.timersInit()
++	peer.timersStart()
++	kp := sendTestKeypair(t, dev, peer, true)
++
++	// lastSentHandshake is set unconditionally at the top of
++	// SendHandshakeInitiation, before the message is built, so it records the
++	// ATTEMPT and does not depend on the send succeeding (there is no bind in
++	// this test).
++	lastSent := peer.lastSentHandshake()
++
++	// Below the threshold: no rekey.
++	kp.sendNonce.Store(RekeyAfterMessages / 2)
++	peer.FastPathSent(kp, 4, true)
++	if !peer.lastSentHandshake().Equal(lastSent) {
++		t.Fatal("rekey fired below RekeyAfterMessages")
++	}
++
++	// Above it: keepKeyFreshSending must initiate a handshake.
++	kp.sendNonce.Store(RekeyAfterMessages + 1)
++	peer.FastPathSent(kp, 4, true)
++	if peer.lastSentHandshake().Equal(lastSent) {
++		t.Fatal("FastPathSent did not trigger rekey past RekeyAfterMessages: " +
++			"the session will run to RejectAfterTime and die")
++	}
++}
++
++// An initiator past RekeyAfterTime must also rekey, which is the time-based
++// half of the same guard (and the half a message-count test cannot see).
++func TestFastPathSentTriggersTimeBasedRekey(t *testing.T) {
++	dev := randDevice(t)
++	// isRunning is set by hand below on a peer that was never Start()ed, so
++	// Close would try to tear down queues that do not exist (a WaitGroup panic
++	// that only shows up when these tests run alongside others). Clear it first.
++	defer func() {
++		for _, p := range dev.peers.keyMap {
++			p.isRunning.Store(false)
++		}
++		dev.Close()
++	}()
++	peer, err := dev.NewPeer(dev.staticIdentity.privateKey.publicKey())
++	if err != nil {
++		t.Fatal(err)
++	}
++	peer.isRunning.Store(true)
++	peer.timersInit()
++	peer.timersStart()
++	kp := sendTestKeypair(t, dev, peer, true)
++	kp.created = time.Now().Add(-RekeyAfterTime - time.Second)
++
++	lastSent := peer.lastSentHandshake()
++	peer.FastPathSent(kp, 1, true)
++	if peer.lastSentHandshake().Equal(lastSent) {
++		t.Fatal("no rekey past RekeyAfterTime for an initiator")
++	}
++}
++
++func TestFastPathSentIgnoresDegenerateInput(t *testing.T) {
++	dev := randDevice(t)
++	// isRunning is set by hand below on a peer that was never Start()ed, so
++	// Close would try to tear down queues that do not exist (a WaitGroup panic
++	// that only shows up when these tests run alongside others). Clear it first.
++	defer func() {
++		for _, p := range dev.peers.keyMap {
++			p.isRunning.Store(false)
++		}
++		dev.Close()
++	}()
++	peer, err := dev.NewPeer(dev.staticIdentity.privateKey.publicKey())
++	if err != nil {
++		t.Fatal(err)
++	}
++	peer.isRunning.Store(true)
++	peer.timersInit()
++	kp := sendTestKeypair(t, dev, peer, true)
++
++	// Must not panic; a nil peer is reachable when a lookup missed.
++	var nilPeer *Peer
++	nilPeer.FastPathSent(kp, 1, true)
++	peer.FastPathSent(nil, 1, true)
++	peer.FastPathSent(kp, 0, false)
++}
++
++// FastPathPeerForPacket must honour a registered PeerByIPPacketFunc rather than
++// the AllowedIPs trie: tailscale registers one, so a trie lookup would route to
++// the wrong peer entirely.
++func TestFastPathPeerForPacketHonoursTheCallback(t *testing.T) {
++	dev := randDevice(t)
++	// isRunning is set by hand below on a peer that was never Start()ed, so
++	// Close would try to tear down queues that do not exist (a WaitGroup panic
++	// that only shows up when these tests run alongside others). Clear it first.
++	defer func() {
++		for _, p := range dev.peers.keyMap {
++			p.isRunning.Store(false)
++		}
++		dev.Close()
++	}()
++	peer, err := dev.NewPeer(dev.staticIdentity.privateKey.publicKey())
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	dst := netip.MustParseAddr("10.77.0.10")
++	src := netip.MustParseAddr("100.64.0.1")
++
++	// Trie says this destination belongs to nobody.
++	if got := dev.FastPathPeerForPacket(src, dst, nil); got != nil {
++		t.Fatalf("unrouted destination: want nil, got %p", got)
++	}
++
++	// With the destination in the trie, we find the peer.
++	dev.allowedips.Insert(netip.MustParsePrefix("10.77.0.0/24"), peer)
++	if got := dev.FastPathPeerForPacket(src, dst, nil); got != peer {
++		t.Fatalf("trie lookup: want %p, got %p", peer, got)
++	}
++
++	// A registered callback must win over the trie, including by refusing a
++	// destination the trie would have matched.
++	called := false
++	dev.SetPeerByIPPacketFunc(func(s, d netip.Addr, pkt []byte) (NoisePublicKey, bool) {
++		called = true
++		if s != src || d != dst {
++			t.Errorf("callback got src=%v dst=%v, want %v/%v", s, d, src, dst)
++		}
++		return NoisePublicKey{}, false
++	})
++	if got := dev.FastPathPeerForPacket(src, dst, nil); got != nil {
++		t.Fatalf("callback refused the packet but lookup returned %p", got)
++	}
++	if !called {
++		t.Fatal("PeerByIPPacketFunc was not consulted; the trie was used instead")
++	}
++}
+-- 
+2.43.0
+

@@ -1,0 +1,15 @@
+=== phase 1: kernel forwarding ===
+kernel, offloads on : 27.11 Gbps
+kernel, offloads off: 7.53 Gbps, udp64 0.309 Mpps
+=== phase 2: teraplane forwarding (AF_PACKET, offloads off) ===
+teraplane vector/256     : 3.51 Gbps
+teraplane vector/64      : 3.46 Gbps
+teraplane scalar/256     : 3.53 Gbps
+
+=== summary (iperf3, single TCP stream / udp64 flood, 8s each) ===
+config                         TCP Gbps   UDP64 Mpps
+kernel (offloads on)              27.11            -
+kernel (offloads off)              7.53        0.309
+teraplane vector/256                  3.51        0.457
+teraplane vector/64                   3.46            -
+teraplane scalar/256                  3.53            -

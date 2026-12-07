@@ -1,0 +1,233 @@
+# Phase 2 step 3 (GSO) baselines, veth iperf rig (benchmarks/iperfrig shape),
+# single TCP stream, 10s, forwarder pinned; fwd_cpu is the forwarder's own.
+#
+# The veth offload state is half the experiment and is named on every line.
+# ON  = the kernel hands the forwarder GRO'd super-frames; only a
+#       PACKET_VNET_HDR socket can take them.
+# OFF = nothing exceeds the MTU; any forwarder copes.
+# Comparing across the two settings compares two different questions.
+
+# native, GSO on, offloads on -- the shipping default and the real baseline
+base-gso-p1      offloads=on    14499 Mbit/s  retr=0  fwd_cpu=4.89s (49%)
+base-gso-p2      offloads=on    14523 Mbit/s  retr=0  fwd_cpu=4.92s (49%)
+base-gso-p3      offloads=on    14716 Mbit/s  retr=0  fwd_cpu=4.78s (48%)
+
+# native, GSO off, offloads off -- what a forwarder with no offload path gets
+nogso-off-p1     offloads=off    5088 Mbit/s  retr=0  fwd_cpu=9.90s (99%)
+nogso-off-p2     offloads=off    4680 Mbit/s  retr=0  fwd_cpu=9.36s (94%)
+nogso-off-p3     offloads=off    5120 Mbit/s  retr=0  fwd_cpu=9.85s (98%)
+
+# packetio (no offload branch yet), offloads off
+pktio-off-p1     offloads=off    3751 Mbit/s  retr=0  fwd_cpu=10.04s (100%)
+pktio-off-p2     offloads=off    4534 Mbit/s  retr=0  fwd_cpu=9.17s  (92%)
+pktio-off-p3     offloads=off    5097 Mbit/s  retr=0  fwd_cpu=10.02s (100%)
+
+# packetio, offloads ON -- FUNCTIONALLY BROKEN today: ICMP forwards, bulk TCP
+# never establishes. The socket has no PACKET_VNET_HDR, so every GRO'd
+# super-frame is oversize and dropped. This is why step 3 is a capability
+# gap, not a performance nicety.
+pktio-on         offloads=on    INVALID: connection timed out
+
+# Readings:
+#  - GSO is worth ~2.9x TCP throughput and half the forwarder CPU
+#    (14.5 Gbit/s at 49% of a core vs 5.1 Gbit/s at 99%).
+#  - At offloads-off both paths are CORE-BOUND and their ranges overlap
+#    heavily (native 4680-5120, packetio 3751-5097). Medians differ by 11%
+#    but n=3 with a 26% range says "not yet measured", not "11% slower".
+#    More passes before anyone quotes a number here.
+
+# !!! THE BLOCK BELOW IS INVALID -- kept because it was quoted and acted on.
+# !!! It ran against packetio v0.1.1 from the module cache, NOT the tree with
+# !!! the segmented-checksum guard: go.mod had no replace directive and
+# !!! `go list -m` would have said so. Without the guard every super-frame
+# !!! paid a 64 KiB checksum computation. See the corrected block at the end.
+# --- after the offload branch (internal/pktio/offload_linux.go) ---
+# Interleaved, three passes each, veth offloads ON in both arms.
+ab-native-p1     offloads=on    13941 Mbit/s  retr=0  fwd_cpu=4.46s (45%)
+ab-pktio-p1      offloads=on    12608 Mbit/s  retr=0  fwd_cpu=8.04s (80%)
+ab-native-p2     offloads=on    14651 Mbit/s  retr=0  fwd_cpu=4.78s (48%)
+ab-pktio-p2      offloads=on    12162 Mbit/s  retr=0  fwd_cpu=7.90s (79%)
+ab-native-p3     offloads=on    14358 Mbit/s  retr=0  fwd_cpu=4.75s (48%)
+ab-pktio-p3      offloads=on    11961 Mbit/s  retr=0  fwd_cpu=7.77s (78%)
+gso-soak         offloads=on    11884 Mbit/s  retr=0  fwd_cpu=50.15s over 60s (84%)
+
+# medians: native 14358 Mbit/s at 48% of a core; packetio 12162 at 79%.
+#   throughput -15.3%, CPU per Gbit +96%.
+#
+# The gap is TWO 64 KiB copies per super-frame and nothing else: the receive
+# side scatters the backend's contiguous frame into the graph's 2 KiB pool
+# buffers, the transmit side gathers it back. At ~23k super-frames/s and
+# ~10 GB/s that predicts 30 points of a core; measured 31 (48% -> 79%).
+# The native backend pays neither: it copies the ring straight into pool
+# buffers and hands the kernel iovecs pointing at those same buffers.
+#
+# Against the alternative, which is what matters for shipping: on an
+# offload-enabled link the packetio path went from NOT FORWARDING AT ALL to
+# 12.2 Gbit/s. Software segmentation of the same traffic is 5.1 Gbit/s at a
+# full core, so the offload branch is ~2.4x that.
+#
+# Closing the remaining 15% needs one of:
+#   - packetio transmitting from several buffers per packet (what the native
+#     backend does with iovecs; no API for it today), which removes the
+#     gather; or
+#   - the pool and the backend's region being the same memory, which removes
+#     both -- the WithRegion design, held back for its own review.
+
+# --- CORRECTED: against the packetio tree that carries the segmented-checksum
+# --- guard (go.mod replace verified with `go list -m`), n=6 interleaved, 12s.
+n5-native-p1     offloads=on    14544 Mbit/s  retr=0  fwd_cpu=5.67s
+n5-pktio-p1      offloads=on    14510 Mbit/s  retr=0  fwd_cpu=6.21s
+n5-native-p2     offloads=on    14106 Mbit/s  retr=0  fwd_cpu=5.47s
+n5-pktio-p2      offloads=on    13756 Mbit/s  retr=0  fwd_cpu=6.14s
+n5-native-p3     offloads=on    14621 Mbit/s  retr=0  fwd_cpu=5.75s
+n5-pktio-p3      offloads=on    14437 Mbit/s  retr=0  fwd_cpu=6.12s
+n5-native-p4     offloads=on    13979 Mbit/s  retr=0  fwd_cpu=5.52s
+n5-pktio-p4      offloads=on    14634 Mbit/s  retr=0  fwd_cpu=6.29s
+n5-native-p5     offloads=on    14739 Mbit/s  retr=0  fwd_cpu=5.85s
+n5-pktio-p5      offloads=on    14554 Mbit/s  retr=0  fwd_cpu=6.18s
+n5-native-p6     offloads=on    14537 Mbit/s  retr=0  fwd_cpu=5.64s
+n5-pktio-p6      offloads=on    13413 Mbit/s  retr=0  fwd_cpu=5.93s
+#
+# throughput: native 14540 median (13979-14739), packetio 14474 (13413-14634)
+#   -> -0.5%, ranges overlap almost entirely. NOT a measurable difference.
+# CPU:        native 5.47-5.85s, packetio 5.93-6.29s -- DISJOINT.
+#   -> +9% CPU per Gbit, and that one IS real: no run of either arm lands in
+#      the other's range across six passes.
+#
+# So the honest statement is: same throughput, ~9% more CPU to get it. The
+# earlier "-15% throughput, +96% CPU" was measured against v0.1.1 without the
+# checksum guard and is void.
+
+# --- SATURATED comparisons (4 parallel streams, forwarder at 100% of a core).
+# --- The single-stream numbers above were taken with CPU headroom, where the
+# --- link is the constraint and an efficiency difference cannot show. These
+# --- are the numbers that describe a loaded forwarder.
+#
+# GSO path (offloads on):
+p4-native-p1     25491 Mbit/s   p4-pktio-p1     18406 Mbit/s
+p4-native-p2     25571 Mbit/s   p4-pktio-p2     18916 Mbit/s
+p4-native-p3     26806 Mbit/s   p4-pktio-p3     17466 Mbit/s
+#   native 25571 median (25491-26806), packetio 18406 (17466-18916) -> -28%,
+#   ranges DISJOINT. CPU per bit +39% under load against +9% unloaded: the
+#   gap grows with load, which is what an efficiency difference does.
+#
+# Non-GSO path (offloads off):
+ng-native-p1      3237 Mbit/s   ng-pktio-p1      2977 Mbit/s
+ng-native-p2      2806 Mbit/s   ng-pktio-p2      3007 Mbit/s
+ng-native-p3      2717 Mbit/s   ng-pktio-p3      2814 Mbit/s
+#   native 2806 median (2717-3237), packetio 2977 (2814-3007) -> +6.1%,
+#   ranges overlap. At parity, if anything ahead. No super-frames here, so no
+#   64 KiB copies -- which is the whole difference between these two blocks.
+#
+# Saturated profile, cycles per Mbit forwarded (GSO path):
+#   native 1,310,951   packetio 1,740,562   +33%
+#   runtime.memmove    278,473  ->  845,617   +567,144   <-- the entire gap
+#   _copy_from_iter    335,214  ->  223,460   -111,754   (kernel copies less
+#                                                        from one contiguous
+#                                                        frame than from 33
+#                                                        iovecs)
+# memmove by caller:  native 19.7% receive / 0.0% transmit
+#                   packetio 26.6% receive / 14.9% transmit
+#
+# Copy accounting, measured not modelled:
+#   native   1 userspace copy  (ring -> chain; transmit is iovecs, hence 0%)
+#   packetio 3                (ring -> region, region -> chain, chain -> region)
+#   The 3x ratio is exactly the memmove ratio.
+
+# Receive mix on the GSO path, 4 streams, measured (not assumed):
+#   data direction  521,161 packets / 27.3 GB -- 81% of PACKETS segmented,
+#                                                99% of BYTES segmented,
+#                                                average super-frame 63,793 B
+#   ack direction   421,651 packets / 27.8 MB -- 0% segmented
+#
+# So the scatter is not paid on a minority: by bytes it is paid on almost
+# everything. Special-casing the small-packet majority saves nothing, which
+# was the cheap local fix and is now ruled out.
+#
+# Two local alternatives, both closed:
+#   - transmitting the received region frame directly (patching the rewritten
+#     header back into it) needs ingress and egress on ONE device; forwarding
+#     is between two, and a descriptor is only valid against its own region.
+#   - pointing the dataplane pool at packetio's region is two allocators over
+#     one arena with nothing sanctioning it, resting on packetio never calling
+#     Alloc internally. That is the hazard WithRegion was held back for.
+#
+# Which half to remove first: memmove is 26.6% under receive against 14.9%
+# under transmit, so receive chains remove the larger term.
+
+# ============================================================
+# 2026-09-01 -- THE GAP CLOSES: gather TX + multi-buffer RX live
+# ============================================================
+# packetio landed all three asks: the validate gate now admits
+# WithGSO+WithMultiBuffer+small frames, TransmitGather sends packets from
+# caller memory (Capabilities.GatherTx), and the receive-loan contract is
+# written into BACKENDS.md. This side wired writeGather (segments aimed
+# straight at pool chain bytes, freed on return -- sendmmsg is synchronous)
+# and multi-buffer small-frame receive (4 KiB frames, reassembled with
+# AllocChainFromSegs). Copy #3 (chain -> tx region) is GONE; copy #2
+# (region -> chain) remains but now lands hot: the 4 KiB frame was written
+# microseconds earlier, so the second copy runs out of cache.
+#
+# Saturated, 4 streams, interleaved, same harness as the -28% block:
+sat1-native      26593 Mbit/s     sat1-pktio      27092 Mbit/s
+sat2-native      25148 Mbit/s     sat2-pktio      26671 Mbit/s
+sat3-native      26084 Mbit/s     sat3-pktio      27614 Mbit/s
+#   native 26084 median (25148-26806), packetio 27092 (26671-27614)
+#   -> packetio +3.9%, ranges DISJOINT in packetio's favor. Was -28%.
+#   Single stream: 14829 Mbit/s, retr=0 (native ~14350).
+#
+# The memmove ledger, ONE method across all four profiles (symbol period /
+# 8 s window / Mbit/s during window). The previously published 278k/845k
+# figures used a different normalization; the RATIO was the claim (3.04x)
+# and it reproduces exactly (105,702/35,007 = 3.02x):
+#
+#   arm         Mbit/s   total c/Mbit   memmove   _copy_from_iter   both
+#   OLD native  24347      208,155      34,809        41,901       76,710
+#   OLD pktio   18538      271,861     105,702        27,932      133,634
+#   NEW native  24492      206,060      33,137        38,091       71,228
+#   NEW pktio   26513      190,841      35,007        23,208       58,215
+#
+#   memmove: packetio 105,702 -> 35,007 cycles/Mbit, now within 5.6% of
+#   native. That was the acceptance test and it names the mechanism.
+#   Note it fell 3x while only ONE of two copies was removed: the surviving
+#   region->chain copy reads a 4 KiB frame still hot in cache, which is the
+#   locality effect this campaign measured twice before.
+#   Kernel gather (_copy_from_iter) is 39% cheaper in the packetio arm --
+#   observed, unexplained, in packetio's favor; both arms gather from pool
+#   chains with the same layout.
+#   TOTAL: packetio forwards a Mbit for 7.4% fewer cycles than native.
+#
+# Gates: pktio/afpacket/dataplane suites, labs 01/04/09 on the pktio path,
+# one POOL_DEBUG run under traffic (clean, retr=0). Knob for the A/B:
+# TERAPLANE_PKTIO_GATHER_TX=0 forces the old one-big-frame copying config.
+#
+# Known preexisting cosmetic defect, BOTH paths: interface RX/TX-BYTES
+# count only a chain's head buffer (~1.9 KB per super-frame instead of up
+# to 64 KB). The pktio receive-mix log line is correct; teractl is not.
+# Predates this work (reproduced on native); not fixed here.
+
+# ============================================================
+# 2026-09-01 -- Phase 2 step 5: the default flips to packetio
+# ============================================================
+# Full synthetic-e2e sweep, TERAPLANE_AFPACKET_PKTIO=1: 296 labs executed,
+# 285 PASS first pass, 11 triaged:
+#   - 342/347/349: a LEFTOVER bgpd held host port 179 (and a stray teraplane)
+#     from earlier runs; all three pass after cleanup. Sweep-hygiene, not
+#     datapath. Keep a leftover-process check before any sweep.
+#   - 402/403/404/405/420: SKIP, teraplane built without nDPI. 407: SKIP,
+#     needs E2E_GEOIP_LIVE=1. Environment.
+#   - 384-wireguard-lifecycle-commit: FAILS AT THE PRE-SESSION COMMIT TOO
+#     ("set peer p2 public-key") -- pre-existing branch defect, unrelated.
+#   - 201-confirmed-forwarding-recovery: pre-existing RACY LAB. `show
+#     config` reflects the already-reverted candidate during a pending
+#     commit-confirm, so the lab's rollback-wait fires ~9s early and its
+#     ping patience races the real 12s timer. Measured recovery after the
+#     true rollback restart: native commit+13s, pktio commit+14s -- the
+#     window plus a second, both paths. Natively flaky 1-in-3 (incl. at
+#     pre-session 01603fb); pktio's extra ~1s makes the race near-
+#     deterministic. Not a datapath defect.
+# ZERO pktio-attributable failures -> default flipped
+# (TERAPLANE_AFPACKET_PKTIO=0 is the one-release escape hatch).
+# Post-flip sanity: labs 01/04/09/353 green on the default, lab 01 green on
+# the escape hatch, saturated A/B on one binary: default 27757 Mbit/s vs
+# escape-hatch native 25606 (+8.4%).

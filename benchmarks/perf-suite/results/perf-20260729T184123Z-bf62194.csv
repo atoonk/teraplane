@@ -1,0 +1,5 @@
+ts,commit,system,feature,queues,pktsize,rep,offered_mpps,router_missed_mpps,forwarded_mpps,delivered_mpps,sink_missed_mpps,loss_pct,busy_cores,mpps_per_busy_core,hot_cores
+20260729T184123Z,bf62194,teraplane,baseline,1,64,1,5.085,8.506,5.085,5.392,0.000,0.0,2.01,2.530,"1:85 7:100 "
+20260729T184123Z,bf62194,teraplane,baseline,2,64,1,13.507,0.085,11.540,12.084,0.000,14.6,3.41,3.384,"1:89 2:41 7:100 9:100 "
+20260729T184123Z,bf62194,teraplane,baseline,4,64,1,12.245,1.347,12.243,12.916,0.000,0.0,7.46,1.641,"1:97 2:34 3:98 4:100 7:100 9:100 10:100 11:100 "
+20260729T184123Z,bf62194,teraplane,baseline,6,64,1,12.763,0.829,10.382,10.931,0.000,18.7,8.49,1.223,"0:100 1:100 2:58 3:85 4:100 7:100 9:100 10:100 11:100 "
