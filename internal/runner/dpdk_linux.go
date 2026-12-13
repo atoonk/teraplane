@@ -49,27 +49,6 @@ import (
 
 func init() { compiledDrivers["dpdk"] = true }
 
-// dpdkFrameSizeFor is the frame a dpdk device is opened with for a pool
-// tier. A packet starts 320 bytes into a packetio frame (mempool + mbuf +
-// headroom), so the backend's 2048 default carries 1728 bytes -- less than
-// the default tier's MTU plus an Ethernet header. 4096 carries 3776, which
-// holds the 4096 tier's largest MTU with a VLAN tag with room; the jumbo
-// tier takes 16384 (16064 usable; packetio wants a power of two). It has to
-// be the tier's ceiling and not the interface's configured MTU because
-// `mtu` is a live attribute (SetMTU) while a PMD's frame size is fixed at
-// Open: opening at the configured value would leave a later `set ... mtu`
-// accepted by the dataplane and dropped by the NIC.
-func dpdkFrameSizeFor(poolBufSize int) int {
-	if poolBufSize > config.PoolBufSizeMid {
-		return 16384
-	}
-	return 4096
-}
-
-// dpdkHeaderRoom is the L2 overhead a frame must carry beyond the MTU:
-// Ethernet header, one VLAN tag, FCS -- packetio's own "mtu + 22" rule.
-const dpdkHeaderRoom = 22
-
 // dpdkEALStarted is set before the first Open of this process, whether or
 // not it succeeds: a failed EAL initialisation leaves DPDK in a state a
 // second attempt cannot repair either, so from the engine's point of view
@@ -225,9 +204,10 @@ func (r *Runner) openDpdkDevice(cfg *config.Config, name string, rx, tx int) (*p
 			"(intel_iommu=on or amd_iommu=on, iommu=pt)", name, device, info.IOVAMode)
 	}
 	if tier := r.PoolMTUCeiling(); caps.MaxFrameSize > 0 && caps.MaxFrameSize < tier+dpdkHeaderRoom {
-		// Cannot happen at dpdkFrameSizeFor's sizes (4096 - 320 leaves 3776,
-		// 16384 - 320 leaves 16064); it is the guard that says so if the
-		// function is ever lowered.
+		// dpdkFrameSizeFor sizes the frame for exactly this, from the 320
+		// bytes packetio's frame layout takes today. This asks the backend
+		// what it really left, so a layout that grows refuses here by name
+		// instead of dropping the tier's largest packets.
 		dev.Close()
 		return nil, fmt.Errorf("dpdk %s (%s): frames carry %d bytes, and the pool tier's largest MTU (%d) "+
 			"needs %d; the frame size is dpdkFrameSizeFor in the runner", name, device,
