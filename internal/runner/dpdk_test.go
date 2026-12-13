@@ -143,3 +143,35 @@ func TestDpdkReopenBlocker(t *testing.T) {
 		}
 	}
 }
+
+// A dpdk port is opened with a frame that must carry the largest MTU of the
+// pool tier the config selects, because `mtu` can be raised to that value
+// without a restart. The middle tier once got a 4096-byte frame, which
+// carries 3776 bytes where its largest MTU needs 4036, and every dpdk port
+// with an mtu of 1967 to 4014 refused to open. Checked for every MTU a config
+// can name, so a new tier or a changed boundary cannot bring it back.
+func TestDpdkFrameCarriesTierMTU(t *testing.T) {
+	for mtu := 68; mtu <= config.MaxMTU; mtu++ {
+		buf := config.PoolBufSizeFor(mtu)
+		frame := dpdkFrameSizeFor(buf)
+		if frame&(frame-1) != 0 {
+			t.Fatalf("mtu %d: frame %d is not a power of two", mtu, frame)
+		}
+		carries, needs := frame-dpdkFrameOverhead, config.PoolMTUCeiling(buf)+dpdkHeaderRoom
+		if carries < needs {
+			t.Fatalf("mtu %d (pool buffer %d): a %d-byte frame carries %d and the tier's largest MTU needs %d",
+				mtu, buf, frame, carries, needs)
+		}
+	}
+	// The sizes themselves, because each one is hugepage memory per port:
+	// a change here is a change to what a deployment has to reserve.
+	for _, c := range []struct{ buf, frame int }{
+		{config.PoolBufSizeDefault, 4096},
+		{config.PoolBufSizeMid, 8192},
+		{config.PoolBufSizeJumbo, 16384},
+	} {
+		if got := dpdkFrameSizeFor(c.buf); got != c.frame {
+			t.Errorf("pool buffer %d: frame %d, want %d", c.buf, got, c.frame)
+		}
+	}
+}

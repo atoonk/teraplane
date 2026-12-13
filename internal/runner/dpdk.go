@@ -104,6 +104,42 @@ func dpdkReopenBlocker(name string, info DpdkPortInfo) string {
 		name, info.Driver, info.Device, why)
 }
 
+// dpdkFrameOverhead is what comes before the packet in a packetio dpdk
+// frame: the mempool's object header (64), the mbuf (128) and the headroom
+// (128). The device reports what is left as Capabilities().MaxFrameSize,
+// and the open path checks the two against each other.
+const dpdkFrameOverhead = 320
+
+// dpdkHeaderRoom is the L2 overhead a frame must carry beyond the MTU:
+// Ethernet header, one VLAN tag, FCS -- packetio's own "mtu + 22" rule.
+const dpdkHeaderRoom = 22
+
+// dpdkFrameSizeFor is the frame a dpdk device is opened with for a pool
+// tier: the smallest power of two (packetio wants one) that holds the
+// tier's largest MTU, its L2 overhead and the frame's own overhead.
+//
+//	tier     largest MTU   needs   frame   carries
+//	default  1966          2308    4096    3776
+//	middle   4014          4356    8192    7872
+//	jumbo    9262          9604    16384   16064
+//
+// It is computed and not a table because the table was wrong once: the
+// middle tier was given 4096, which carries 3776 where 4036 are needed, and
+// every dpdk port with an mtu of 1967 to 4014 refused to open.
+//
+// It has to be the tier's ceiling and not the interface's configured MTU
+// because `mtu` is a live attribute (SetMTU) while a PMD's frame size is
+// fixed at Open: opening at the configured value would leave a later
+// `set ... mtu` accepted by the dataplane and dropped by the NIC.
+func dpdkFrameSizeFor(poolBufSize int) int {
+	need := config.PoolMTUCeiling(poolBufSize) + dpdkHeaderRoom + dpdkFrameOverhead
+	n := 4096
+	for n < need {
+		n <<= 1
+	}
+	return n
+}
+
 // PortMTUCeiling reports the MTU a port is capped at below the pool's own
 // ceiling, when its backend was opened with a frame that carries less: a
 // dpdk PMD that would not take the tier's MTU, an AF_XDP UMEM chunk, an
