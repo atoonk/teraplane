@@ -307,6 +307,13 @@ func (st *cgStore) subscriberRelease(idx uint32) {
 	lk := &st.subLocks[mix32(inAddr)&(cgMapLockShards-1)]
 	lk.Lock()
 	defer lk.Unlock()
+	st.subscriberFreeIfIdle(idx, inAddr, vrf)
+}
+
+// subscriberFreeIfIdle frees a subscriber record that holds no sessions, no
+// ports and no blocks. The caller holds the subscriber's lock stripe.
+func (st *cgStore) subscriberFreeIfIdle(idx, inAddr, vrf uint32) {
+	sub := st.subs.at(idx)
 	// Re-read under the lock: another worker may have acquired this subscriber
 	// (a new flow from a host whose last session just aged out) between the
 	// decrement and here, and its reservation is what says "still in use".
@@ -327,6 +334,23 @@ func (st *cgStore) subscriberRelease(idx uint32) {
 	}
 	st.subRemove(subKey(inAddr, vrf))
 	st.subs.free(idx)
+}
+
+// subscriberPortGone takes one port off a subscriber's count for a mapping
+// that was freed by a caller holding no session on that subscriber: an inbound
+// session refused at admission, whose looked-up reference turned out to be the
+// mapping's last. The record is found by key under its lock stripe; it cannot
+// have been freed and reissued, because the port counted here is what kept it.
+func (st *cgStore) subscriberPortGone(inAddr, vrf uint32) {
+	lk := &st.subLocks[mix32(inAddr)&(cgMapLockShards-1)]
+	lk.Lock()
+	defer lk.Unlock()
+	idx, ok := st.subLookup(subKey(inAddr, vrf))
+	if !ok {
+		return
+	}
+	st.subs.at(idx).ports.Add(-1)
+	st.subscriberFreeIfIdle(idx, inAddr, vrf)
 }
 
 // reapSubscriber frees a subscriber record that the block sweep has just taken

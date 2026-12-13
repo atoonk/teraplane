@@ -116,22 +116,19 @@ func (s *mapSlab) free(idx uint32) {
 	m := s.at(idx)
 	// Clear the record field by field rather than with `*m = cgMapping{}`.
 	//
-	// A lock-free reader can still be inside tryRef on this mapping: mappingFor
-	// reads the index out of the forward table, drops the index shard lock, and
-	// only then does its CAS, so releaseMapping can remove the entries and get
-	// here in between. tryRef's LOGIC already copes with that (sessions is zero,
-	// so it refuses to revive a dying mapping, which is the whole point of the
-	// count-and-test being one step). What it cannot cope with is the count
-	// being rewritten by a whole-struct assignment: that is a plain write racing
-	// an atomic load, a data race whatever a given CPU happens to do with it,
-	// and the race detector fails the build on it.
+	// The count is an atomic and is cleared as one. A whole-struct assignment
+	// would be a plain write to it, which is a data race against any atomic
+	// load however unlikely the reader, and the race detector fails the build
+	// on it.
 	//
-	// Storing the refcount atomically keeps the racing reader's view well
-	// defined: it sees the old value or zero, never something torn, and zero is
-	// exactly what makes it walk away. The remaining fields are safe to clear
-	// plainly because both index entries are removed before this runs, and
-	// mapProbe only dereferences a mapping while holding the shard lock that
-	// removal takes.
+	// No reader should be left by now: both index entries are removed before
+	// this runs, mapProbe only dereferences a mapping while holding the shard
+	// lock that removal takes, and a lookup takes its reference under that same
+	// lock (mapLookupRef). It used not to: mappingFor read the index, dropped
+	// the shard lock and only then did its CAS, so it could be inside tryRef
+	// here, and if the slot had been handed out again its reference landed on
+	// the new owner. Should a path like that reappear, zero is what makes
+	// tryRef walk away from a slot that is still free.
 	m.sessions.Store(0)
 	m.pin.Store(0)
 	m.inAddr, m.vrf, m.extAddr = 0, 0, 0
@@ -377,19 +374,22 @@ func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool,
 	proto, inAddr, inPort, vrf := req.Proto, req.InAddr, req.InPort, req.VRF
 	wantExt, retIf, nowSec := req.ExtAddr, req.RetIf, req.NowSec
 	fk := mapFwdKey(proto, inAddr, inPort, vrf)
-	if idx, ok := st.mapLookup(st.mapFwd, fk, false); ok {
-		if st.mappings.at(idx).tryRef() {
-			return idx, false, true
-		}
-		// Found, but its last session has already gone and releaseMapping owns
-		// it now. Fall through to the locked path rather than reviving it.
+	// The probe and the reference are one locked step. As two steps, with no
+	// lock held here, the slot could be freed and handed to another socket's
+	// mapping in between, and the reference would land on that mapping: this
+	// subscriber's session translated to another subscriber's port.
+	if _, idx, ok := st.mapLookupRef(st.mapFwd, fk, false); ok {
+		return idx, false, true
 	}
+	// Absent, or found with its last session already gone and releaseMapping
+	// owning it now. The locked path tells the two apart.
 
 	lk := &st.mapLocks[mix32(inAddr^uint32(inPort))&(cgMapLockShards-1)]
 	lk.Lock()
 	defer lk.Unlock()
 	// Re-check under the lock: another worker may have created it between the
-	// probe above and here.
+	// probe above and here. Two steps are safe on this side of the lock: a
+	// mapping for this socket is unindexed and freed only under it.
 	if idx, ok := st.mapLookup(st.mapFwd, fk, false); ok {
 		if st.mappings.at(idx).tryRef() {
 			return idx, false, true
@@ -599,13 +599,21 @@ func (st *cgStore) createOnMapping(mapIdx uint32, m mappingSnapshot,
 	// outbound connections would then be the ones refused.
 	subIdx, _, ok := st.subscriberAcquire(m.inAddr, m.vrf, nowSec)
 	if !ok {
-		st.releaseMapping(mapIdx) // give back the reference mapLookupRef took
+		// Give back the reference mapLookupRef took. It can be the mapping's
+		// last one (its final session ended after the lookup): then the port
+		// has gone back to the pool, and the subscriber's count goes with it.
+		// No session is held on the subscriber here, so it is found by key.
+		if st.releaseMapping(mapIdx) {
+			st.subscriberPortGone(m.inAddr, m.vrf)
+		}
 		return nil, cgNil
 	}
 
 	idx := st.sessions.alloc()
 	if idx == cgNil {
-		st.releaseMapping(mapIdx)
+		if st.releaseMapping(mapIdx) {
+			st.subs.at(subIdx).ports.Add(-1)
+		}
 		st.subscriberRelease(subIdx)
 		st.full.Add(1)
 		return nil, cgNil
@@ -634,7 +642,9 @@ func (st *cgStore) createOnMapping(mapIdx uint32, m mappingSnapshot,
 		st.remove(rk)
 		st.remove(fk)
 		st.sessions.free(idx)
-		st.releaseMapping(mapIdx)
+		if st.releaseMapping(mapIdx) {
+			st.subs.at(subIdx).ports.Add(-1)
+		}
 		st.subscriberRelease(subIdx)
 		st.full.Add(1)
 		return nil, cgNil
