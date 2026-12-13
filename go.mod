@@ -164,7 +164,7 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-replace github.com/osrg/gobgp/v3 => github.com/atoonk/teraplane-gobgp/v3 v3.0.0-20261206165332-255ea61ae7b4
+replace github.com/osrg/gobgp/v3 => github.com/atoonk/teraplane-gobgp/v3 v3.0.0-20261213032052-084a55de4e3f
 
 replace tailscale.com => github.com/atoonk/teraplane-tailscale v0.0.0-20261206174350-a9f4b66516b8
 

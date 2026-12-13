@@ -19,8 +19,8 @@ github.com/atoonk/go-afxdp v0.12.0 h1:ZP1iVBZDlrBu69ZoBCF1R821/gVTisQCS0yRe9y5Pb
 github.com/atoonk/go-afxdp v0.12.0/go.mod h1:ipiAvzdDnAivvbR/GbOvKgEQidjDGjkeIkv1Lv0aJVU=
 github.com/atoonk/packetio v0.1.14 h1:357N4+7v8WY7UcSaItGyNmvYFG6RTuUDhhffGOwWZ/0=
 github.com/atoonk/packetio v0.1.14/go.mod h1:I/9BIzdnu2O3Y5i0MMFXA2R8m20NElGsDzjbh0EN4D8=
-github.com/atoonk/teraplane-gobgp/v3 v3.0.0-20261206165332-255ea61ae7b4 h1:ARotC8bkkWENwo0oNEPbKKQXVXvfojjzQXrG+hOM888=
-github.com/atoonk/teraplane-gobgp/v3 v3.0.0-20261206165332-255ea61ae7b4/go.mod h1:kVHVFy1/fyZHJ8P32+ctvPeJogn9qKwa1YCeMRXXrP0=
+github.com/atoonk/teraplane-gobgp/v3 v3.0.0-20261213032052-084a55de4e3f h1:wwwP4kqJVkqWNKOwElRW1+gYcynoH0HFPS3uYADp6fI=
+github.com/atoonk/teraplane-gobgp/v3 v3.0.0-20261213032052-084a55de4e3f/go.mod h1:kVHVFy1/fyZHJ8P32+ctvPeJogn9qKwa1YCeMRXXrP0=
 github.com/atoonk/teraplane-tailscale v0.0.0-20261206174350-a9f4b66516b8 h1:xbjufOLtoQktegwSjEcarO/VuLjzCdfeyMVWES3ojD4=
 github.com/atoonk/teraplane-tailscale v0.0.0-20261206174350-a9f4b66516b8/go.mod h1:BvYn+hh+ihM8UdNJe2oiUWLbtFYYkGZv0XcCU9hKggY=
 github.com/atoonk/teraplane-wireguard-go v0.0.0-20260811003717-1c2908d8e013 h1:UOxcIEB88m+JrRERj6gD81rhUuXjHLANwB5pmDLYmnI=
