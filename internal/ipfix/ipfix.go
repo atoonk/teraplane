@@ -170,6 +170,11 @@ type Encoder struct {
 	// written, so AddRecord can verify the template was satisfied without a
 	// heap-allocated counter.
 	varsWritten int
+	// varBudget is the variable-length payload the open record may still write:
+	// the template's MaxVarOctets minus the values already written. Bytes bounds
+	// each value to it, so a value larger than the template declared is truncated
+	// rather than making AddRecord reject the whole record.
+	varBudget int
 }
 
 // NewEncoder returns an encoder for an observation domain. pathMTU <= 0 uses
@@ -308,9 +313,15 @@ func (w RecordWriter) Millis(t time.Time) {
 // corrupt the set that carries a hundred good records.
 func (w RecordWriter) Bytes(b []byte) {
 	w.e.varsWritten++
-	if len(b) > maxVarValue {
-		b = b[:maxVarValue]
+	n := len(b)
+	if n > maxVarValue {
+		n = maxVarValue
 	}
+	if n > w.e.varBudget {
+		n = w.e.varBudget
+	}
+	b = b[:n]
+	w.e.varBudget -= n
 	if len(b) < 255 {
 		w.e.buf = append(w.e.buf, uint8(len(b)))
 	} else {
@@ -370,6 +381,10 @@ func (e *Encoder) AddRecord(t Template, fill func(RecordWriter)) bool {
 	e.openSet(t.ID)
 	start := len(e.buf)
 	e.varsWritten = 0
+	e.varBudget = t.MaxVarOctets
+	if e.varBudget < 0 {
+		e.varBudget = 0
+	}
 	fill(RecordWriter{e})
 	wrote := e.varsWritten
 	got := len(e.buf) - start

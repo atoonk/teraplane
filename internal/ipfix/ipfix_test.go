@@ -535,6 +535,25 @@ func TestVarLenOversizedIsTruncated(t *testing.T) {
 	}
 }
 
+// A value longer than the template's MaxVarOctets is truncated to that
+// reservation, not rejected: the template promised the room, and losing the
+// whole record over a long application name is worse than clipping the name.
+func TestVarLenValueOverTemplateCapIsTruncated(t *testing.T) {
+	tmpl := Template{ID: 304, Fields: []Field{{ID: 96, Length: VarLen}}, MaxVarOctets: 32}
+	e := NewEncoder(7, DefaultPathMTU)
+	e.AddTemplate(tmpl)
+	if !e.AddRecord(tmpl, func(w RecordWriter) { w.String(strings.Repeat("q", 100)) }) {
+		t.Fatal("AddRecord refused a value longer than MaxVarOctets")
+	}
+	data, _ := setPayload(decode(t, e.Flush(time.Unix(1000, 0))), 304)
+	if n := int(data[0]); n != 32 {
+		t.Fatalf("encoded length %d, want 32 (the template's MaxVarOctets)", n)
+	}
+	if got := string(data[1:33]); got != strings.Repeat("q", 32) {
+		t.Fatalf("value not truncated to MaxVarOctets: %q", got)
+	}
+}
+
 // A fill that skips a declared variable field must unwind the whole record,
 // leaving no partial set behind — the fixed-field discipline, extended.
 func TestVarLenMissingFieldUnwinds(t *testing.T) {
