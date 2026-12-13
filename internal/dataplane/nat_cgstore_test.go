@@ -769,3 +769,46 @@ func TestCGStoreSweepBudgetOverflow(t *testing.T) {
 		t.Fatalf("%d index entries leaked", used)
 	}
 }
+
+// An inbound accept resolves a mapping and takes its reference in one locked
+// step: otherwise the last outbound session can end in the gap, free the
+// mapping, and the inbound path can resurrect the zeroed slot (or a mapping
+// later allocated there). This pins the reference-transfer contract.
+func TestMapLookupRefPinsMappingForInboundSession(t *testing.T) {
+	st := newTestStore(t, 1024)
+	se, _ := st.create(mkReq(protoTCP, lanHost, 1234, wanHost, 80, 100))
+	if se == nil {
+		t.Fatal("setup: outbound create failed")
+	}
+	snap, mapIdx, ok := st.mapLookupRef(st.mapRev, mapRevKey(protoTCP, se.extAddr, se.extPort), true)
+	if !ok {
+		t.Fatal("reverse mapping not found")
+	}
+	if snap.inAddr != lanHost || snap.extAddr != se.extAddr || snap.extPort != se.extPort || snap.proto != protoTCP {
+		t.Fatalf("snapshot lost mapping identity: %+v", snap)
+	}
+
+	// The outbound session ends while the inbound path is between its lookup
+	// and the session installation. The lookup's reference must keep the
+	// mapping alive; releasing it here must not free the slot.
+	if st.releaseMapping(mapIdx) {
+		t.Fatal("mapping was freed while mapLookupRef's reference was held")
+	}
+	if _, ok := st.mapLookup(st.mapRev, mapRevKey(protoTCP, se.extAddr, se.extPort), true); !ok {
+		t.Fatal("mapping vanished from the reverse index")
+	}
+
+	in, _ := st.createOnMapping(mapIdx, snap, wanHost, 81, 200)
+	if in == nil {
+		t.Fatal("inbound session on the referenced mapping was refused")
+	}
+	if in.inAddr != lanHost || in.extAddr != se.extAddr || in.extPort != se.extPort {
+		t.Fatalf("inbound session has the wrong mapping: %+v", in)
+	}
+
+	// The created session owns the reference now; dropping it retires the
+	// mapping (the reference count is not a leak).
+	if !st.releaseMapping(mapIdx) {
+		t.Fatal("the inbound session's reference did not retire the mapping")
+	}
+}

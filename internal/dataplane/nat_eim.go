@@ -233,6 +233,36 @@ func (st *cgStore) mapLookup(ix *cgMapIndex, k cgKey, reverse bool) (uint32, boo
 	return idx, ok
 }
 
+// mapLookupRef resolves a mapping and takes a reference to it in the same
+// locked section. A plain mapLookup followed by tryRef leaves a window in
+// which releaseMapping can free the slot and a new mapping can be installed
+// there; the caller would then take a reference to the wrong record. Holding
+// the shard read lock across both the probe and tryRef closes that window,
+// because releaseMapping removes the index entries under the shard's write
+// lock before it frees the slot.
+//
+// The snapshot is the caller's view of the mapping after the lock is gone:
+// values, not a pointer into a slab entry that can be freed and reused.
+func (st *cgStore) mapLookupRef(ix *cgMapIndex, k cgKey, reverse bool) (mappingSnapshot, uint32, bool) {
+	h := k.hash()
+	sh := ix.shardFor(h)
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	idx, ok := st.mapProbe(sh, k, h, reverse)
+	if !ok {
+		return mappingSnapshot{}, 0, false
+	}
+	m := st.mappings.at(idx)
+	if !m.tryRef() {
+		return mappingSnapshot{}, 0, false
+	}
+	return mappingSnapshot{
+		inAddr: m.inAddr, extAddr: m.extAddr, vrf: m.vrf,
+		inPort: m.inPort, extPort: m.extPort,
+		proto: m.proto, retIf: m.retIf,
+	}, idx, true
+}
+
 func (st *cgStore) mapProbe(sh *cgIndexShard, k cgKey, h uint32, reverse bool) (uint32, bool) {
 	i := h & sh.mask
 	for {
@@ -485,7 +515,10 @@ func (st *cgStore) releaseMapping(idx uint32) bool {
 // underneath it.
 type mappingSnapshot struct {
 	inAddr, extAddr uint32
+	vrf             uint32
 	inPort, extPort uint16
+	proto           uint8
+	retIf           uint16
 }
 
 // mappingByExternal resolves an external socket to its mapping — the inbound
@@ -511,8 +544,9 @@ func (st *cgStore) mappingByExternal(proto uint8, extAddr uint32, extPort uint16
 	}
 	m := st.mappings.at(idx)
 	out := mappingSnapshot{
-		inAddr: m.inAddr, extAddr: m.extAddr,
+		inAddr: m.inAddr, extAddr: m.extAddr, vrf: m.vrf,
 		inPort: m.inPort, extPort: m.extPort,
+		proto: m.proto, retIf: m.retIf,
 	}
 	sh.mu.RUnlock()
 	return out, true
@@ -538,11 +572,10 @@ func (st *cgStore) acceptInbound(proto uint8, remAddr uint32, remPort uint16,
 	if !st.eif.Load() {
 		return nil, cgNil, false
 	}
-	mapIdx, ok := st.mapLookup(st.mapRev, mapRevKey(proto, extAddr, extPort), true)
+	m, mapIdx, ok := st.mapLookupRef(st.mapRev, mapRevKey(proto, extAddr, extPort), true)
 	if !ok {
 		return nil, cgNil, false
 	}
-	m := st.mappings.at(mapIdx)
 	se, idx := st.createOnMapping(mapIdx, m, remAddr, remPort, nowSec)
 	if se == nil {
 		return nil, cgNil, false
@@ -552,7 +585,10 @@ func (st *cgStore) acceptInbound(proto uint8, remAddr uint32, remPort uint16,
 }
 
 // createOnMapping installs a session for a new remote on an existing mapping.
-func (st *cgStore) createOnMapping(mapIdx uint32, m *cgMapping,
+// m is a snapshot of the mapping, and its reference is already held by
+// mapLookupRef: this call owns that reference and either transfers it to the
+// new session or releases it on the failure paths.
+func (st *cgStore) createOnMapping(mapIdx uint32, m mappingSnapshot,
 	remAddr uint32, remPort uint16, nowSec uint32) (*cgSession, uint32) {
 
 	// The inbound path is subject to the same session quota as the outbound
@@ -563,10 +599,10 @@ func (st *cgStore) createOnMapping(mapIdx uint32, m *cgMapping,
 	// outbound connections would then be the ones refused.
 	subIdx, _, ok := st.subscriberAcquire(m.inAddr, m.vrf, nowSec)
 	if !ok {
+		st.releaseMapping(mapIdx) // give back the reference mapLookupRef took
 		return nil, cgNil
 	}
 
-	m.sessions.Add(1)
 	idx := st.sessions.alloc()
 	if idx == cgNil {
 		st.releaseMapping(mapIdx)
