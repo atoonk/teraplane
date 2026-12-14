@@ -176,6 +176,7 @@ func (s *Server) readRoutes() []readRoute {
 		both("GET /v1/state/bridge-domains", s.stateBridgeDomains),
 		both("GET /v1/state/tunnels", s.stateTunnels),
 		both("GET /v1/state/bonds", s.stateBonds),
+		both("GET /v1/state/vrrp", s.stateVRRP),
 		both("GET /v1/state/policers", s.statePolicers),
 		both("GET /v1/rib", s.ribList),
 		both("GET /v1/rib/sources", s.ribSources),

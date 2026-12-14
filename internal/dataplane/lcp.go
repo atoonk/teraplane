@@ -35,11 +35,16 @@ func (dp *Dataplane) ifLCP(ifID uint16) bool {
 }
 
 // puntToTap hands a punted frame (the full L2 frame in the buffer) to the sink.
+// A frame that came in for a VRRP virtual MAC is readdressed to the
+// interface's own first (vrrpPuntMAC), in place.
 // Returns true when the frame was punted (caller drops it). No-op / false when
 // no sink is attached.
 func (dp *Dataplane) puntToTap(ifID uint16, frame []byte) bool {
 	if dp.puntSink == nil {
 		return false
+	}
+	if dp.hasVRRP {
+		dp.vrrpPuntMAC(ifID, frame)
 	}
 	dp.puntSink.PuntFrame(ifID, frame)
 	return true

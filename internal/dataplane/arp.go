@@ -44,7 +44,9 @@ func arpInputFn(dp *Dataplane, n *Node, in *Frame) {
 		// arpLearn is idempotent, but double-counting requests-learned and
 		// re-fanning the same neighbor to every peer under punt-queue pressure
 		// is exactly when those counters are being read.
-		if dp.ifs.entries[m.InputIf].lcp && dp.puntSink != nil {
+		// (A request for an address of a VRRP virtual router this router is
+		// Active for is the exception: the dataplane answers it, vrrp.go.)
+		if dp.ifs.entries[m.InputIf].lcp && dp.puntSink != nil && !(dp.hasVRRP && dp.vrrpArpOurs(id, m)) {
 			// Linux owns ARP on this interface -- but the dataplane GLEANS
 			// from the frame before punting it. Without the glean, the
 			// dataplane's own adjacencies could never resolve here: its
@@ -202,6 +204,19 @@ func (dp *Dataplane) processArp(id BufferID, m *PacketBuffer) bool {
 	}
 	ourIP := targetIP
 	ourMAC := dp.ifMAC(m.InputIf)
+	if dp.hasVRRP {
+		// A gratuitous request for a virtual router's address is another
+		// router of that virtual router saying it has taken over, and it is
+		// not answered. The reply would leave from the virtual MAC, and the
+		// switch would move that MAC back to this router's port just as this
+		// router is about to stand down: the hosts' traffic then goes to a
+		// Backup until the new Active Router's next advertisement.
+		if senderIP == targetIP && e0.vrrp != nil && e0.vrrp.group4(targetIP) != nil {
+			return false
+		}
+		// a virtual router's address answers with its virtual MAC
+		ourMAC = dp.vrrpMAC4(m.InputIf, ourIP, ourMAC)
+	}
 
 	// Rewrite the request into a reply in place: swap the ARP sender/target,
 	// then rebuild the L2 header via the interface's adjacency format so VLAN
@@ -373,6 +388,12 @@ func (dp *Dataplane) sendArpRequest(ifID uint16, targetIP uint32) {
 	e := dp.ifs.entries[ifID]
 	ourMAC := dp.ifMAC(ifID)
 	ourIP := e.srcAddrFor(targetIP)
+	if dp.hasVRRP {
+		// The owner of a virtual address asks from it with the virtual MAC:
+		// with its physical one, every host that hears the request would
+		// learn that for the address (RFC 9568 8.1.2).
+		ourMAC = dp.vrrpMAC4(ifID, ourIP, ourMAC)
+	}
 
 	l2 := NewAdjacency(broadcastMAC, ourMAC, e.vlan, e.port)
 	setEtherType(&l2, etherTypeARP)
@@ -409,6 +430,9 @@ func (dp *Dataplane) SendGratuitousArp(ifID uint16) {
 	e := dp.ifs.entries[ifID]
 	ourMAC := dp.ifMAC(ifID)
 	for _, ip := range e.addrs {
+		if e.vrrp.group4(ip) != nil {
+			continue // a virtual router's address: VRRP announces it, with the virtual MAC
+		}
 		id, ok := dp.Pool.Alloc()
 		if !ok {
 			return

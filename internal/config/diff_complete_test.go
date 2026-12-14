@@ -39,9 +39,15 @@ policers {
 interfaces {
     wan0 { driver afpacket; mtu 1600; address 203.0.113.1/30; ingress-acl [ scrub ];
         vlan 10 { address 10.10.0.1/24; mtu 1500; }
-        vlan 11 { address 10.11.0.1/24; mtu 1600; }
+        vlan 11 { address 10.11.0.1/24; mtu 1600;
+            vrrp 11 { address 10.11.0.254; version 2; advertise-interval 3; }
+        }
     }
-    lan0 { driver afpacket; address 10.0.0.1/24; address 2001:db8::1/64; }
+    lan0 { driver afpacket; address 10.0.0.1/24; address 2001:db8::1/64;
+        vrrp 7 { address 10.0.0.254; address 2001:db8::fe; address fe80::7;
+            priority 110; advertise-interval 0.5; preempt off; accept off; }
+        vrrp 8 { address 10.0.0.253; version 3; checksum pseudo-header; }
+    }
     up0 { driver afpacket; }
     up1 { driver afpacket; }
     bond0 { address 198.51.100.1/24;

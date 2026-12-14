@@ -147,6 +147,13 @@ type Engine struct {
 	// given, by interface name: what makes them local entries in the RIB
 	// (mirrorsLocked). Kept and dropped as tsLearned is. Under mu.
 	tsAddrs map[string][]netip.Prefix
+	// vrrpAddrs is the virtual addresses the runner last said it holds as
+	// Active Router, by interface: local entries in the RIB too (vrrp.go).
+	// Under mu. vrrpPending is the runner's doorbell, rung without the lock;
+	// vrrpClosed stops a reader that arrives after Close. Under mu.
+	vrrpAddrs   map[config.LogicalIf][]netip.Addr
+	vrrpPending atomic.Bool
+	vrrpClosed  bool
 	// wgNodes/wgFailed/wgLog are the static-wireguard twins of the tailscale
 	// trio above: one running node per `driver wireguard` interface, why a
 	// configured one could not start, and the logger captured at
@@ -270,7 +277,13 @@ func New(boot *config.Config, run *runner.Runner, confPath, stateDir string) *En
 	// boot FIB programming: mirrors, statics and the tailnet ranges of
 	// tailscale interfaces into the RIB, selection output to the workers (the
 	// runner no longer programs routes itself)
+	//
+	// Under the lock from here: the runner's virtual routers are already
+	// running, and one that takes over rings for a reader that syncs the RIB.
+	e.mu.Lock()
+	e.vrrpAttachLocked(run)
 	run.ApplyRoutes(e.syncRoutesFromConfig(a.Effective))
+	e.mu.Unlock()
 	// Temp files of a daemon that was killed between creating one and
 	// renaming it. Each is a whole configuration.
 	e.ring.removeStaleTemp()
@@ -1156,6 +1169,7 @@ func (e *Engine) restartRunner(old *config.Config) error {
 		back, err2 := runner.Start(old, fs)
 		if err2 == nil {
 			e.run.Store(back)
+			e.vrrpAttachLocked(back) // before the routes: the mirrors follow this runner now
 			e.replayEphemeralPorts(back)
 			if len(e.k8sSvcs) > 0 {
 				back.SetLBServices(e.k8sSvcs)
@@ -1175,6 +1189,7 @@ func (e *Engine) restartRunner(old *config.Config) error {
 		return fmt.Errorf("port restart failed AND restore failed, dataplane down: %w", err)
 	}
 	e.run.Store(next)
+	e.vrrpAttachLocked(next)     // before the routes: the mirrors follow this runner now
 	e.replayEphemeralPorts(next) // hot-plugged ports first: routes may point at them
 	if len(e.k8sSvcs) > 0 {
 		next.SetLBServices(e.k8sSvcs) // K8s service overlay is runtime state, replay it
@@ -1349,6 +1364,12 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 		}
 	case config.KindBond:
 		run.SetBond(cfg)
+	case config.KindVRRP:
+		// Declarative, like a bond: the runner keeps the virtual routers the
+		// commit left alone and replaces the rest. Which addresses that moves
+		// is read straight away, not when the bell's reader gets the lock.
+		run.SetVRRP(cfg)
+		e.vrrpSyncLocked(cfg)
 	case config.KindAddress:
 		if c.Verb == config.Delete {
 			run.RemoveAddress(c.If.Device, c.If.VID, *c.If.Prefix, addrsOf(cfg, c.If.Device, c.If.VID))
@@ -1583,6 +1604,10 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 			}
 		case config.KindBond:
 			run.SetBond(old) // re-push the old member set (declarative)
+		case config.KindVRRP:
+			// A virtual router the commit took away comes back as a new one,
+			// which starts as Backup: nothing for the RIB yet.
+			run.SetVRRP(old)
 		case config.KindFlows:
 			if !c.PortRestart {
 				if err := run.SetFlows(old); err != nil { // re-push the old export plan

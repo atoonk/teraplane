@@ -45,6 +45,20 @@ func ip4LocalFn(dp *Dataplane, n *Node, in *Frame) {
 			nexts[i] = localNextGRE
 			continue
 		}
+		if dp.hasVRRP { // to a virtual address: a ping at most (vrrp.go)
+			if virtual, reply := dp.vrrpDeliver(id, m); virtual {
+				switch {
+				case !reply:
+					nexts[i] = NextDrop
+				case dp.isBVI(m.InputIf):
+					m.OutputIf = m.InputIf
+					nexts[i] = localNextBvi
+				default:
+					nexts[i] = NextForward
+				}
+				continue
+			}
+		}
 		if dp.ifs.entries[m.InputIf].lcp && dp.puntLocalToTap(id, m) { // Linux Control Plane owns it
 			if m.Error == 0 { // else a super-frame that would not split, and why
 				m.Error = ErrLocalConsumed
@@ -88,6 +102,20 @@ func ip6LocalFn(dp *Dataplane, n *Node, in *Frame) {
 		if dp.isGRE6Arrival(m, p.Bytes(id, m)) { // next-header-47 to us for a known tunnel -> decap
 			nexts[i] = localNext6GRE
 			continue
+		}
+		if dp.hasVRRP { // to a virtual address: a ping at most (vrrp.go)
+			if virtual, reply := dp.vrrpDeliver(id, m); virtual {
+				switch {
+				case !reply:
+					nexts[i] = NextDrop
+				case dp.isBVI(m.InputIf):
+					m.OutputIf = m.InputIf
+					nexts[i] = localNext6Bvi
+				default:
+					nexts[i] = NextForward
+				}
+				continue
+			}
 		}
 		if dp.ifs.entries[m.InputIf].lcp && dp.puntLocalToTap(id, m) { // Linux Control Plane owns it
 			if m.Error == 0 { // else a super-frame that would not split, and why
@@ -528,8 +556,8 @@ func (dp *Dataplane) borrowGlobal6(inIf uint16) IP6 {
 			continue
 		}
 		for _, a := range e.addrs6 {
-			if isLinkLocal6(a[:]) {
-				continue
+			if isLinkLocal6(a[:]) || (e.vrrp != nil && e.vrrp.virtual6(a)) {
+				continue // a virtual address is not ours to answer from
 			}
 			if e.loopPeer != 0 {
 				return a

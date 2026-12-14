@@ -26,6 +26,7 @@ import (
 const (
 	ndOptSourceLLA  = 1
 	ndOptTargetLLA  = 2
+	naFlagRouter    = 0x80
 	naFlagSolicited = 0x40
 	naFlagOverride  = 0x20
 )
@@ -62,7 +63,11 @@ func ndInputFn(dp *Dataplane, n *Node, in *Frame) {
 		// incomplete for ever. At an IX that is every IPv6 route a route
 		// server hands over: the next hop is a member the router has no
 		// session with, so nothing but the dataplane ever solicits it.
-		if dp.ifs.entries[m.InputIf].lcp && dp.puntSink != nil {
+		//
+		// (A solicitation for an address of a VRRP virtual router this router
+		// is Active for is the exception: the dataplane answers it, vrrp.go.)
+		if dp.ifs.entries[m.InputIf].lcp && dp.puntSink != nil &&
+			!(dp.hasVRRP && dp.vrrpNDOurs(m.InputIf, pool.Bytes(id, m), int(m.L3Off))) {
 			dp.ndGlean(id, m)
 			if dp.puntToTap(m.InputIf, pool.Bytes(id, m)) {
 				m.Error = ErrArpConsumed
@@ -255,6 +260,13 @@ func (dp *Dataplane) ndLearn(id BufferID, m *PacketBuffer) (nd ndMsg, ok bool) {
 func (dp *Dataplane) buildNA(m *PacketBuffer, buf []byte, l3 int, targetIP, solIP IP6, solMAC [6]byte, haveSolMAC bool) bool {
 	e := dp.ifs.entries[m.InputIf]
 	ourMAC := dp.ifMAC(m.InputIf)
+	flags := byte(naFlagSolicited | naFlagOverride)
+	if dp.hasVRRP { // a virtual router's address answers with its virtual MAC
+		var router bool
+		if ourMAC, router = dp.vrrpMAC6(m.InputIf, targetIP, ourMAC); router {
+			flags |= naFlagRouter
+		}
+	}
 
 	// destination = solicitor (or all-nodes ff02::1 if NS came from ::)
 	dstIP := solIP
@@ -267,7 +279,7 @@ func (dp *Dataplane) buildNA(m *PacketBuffer, buf []byte, l3 int, targetIP, solI
 	// ICMPv6 NA: type 136, flags solicited|override, target, TLLA option
 	na := make([]byte, 32)
 	na[0] = icmp6NeighAdv
-	na[4] = naFlagSolicited | naFlagOverride
+	na[4] = flags
 	copy(na[8:24], targetIP[:])
 	na[24] = ndOptTargetLLA
 	na[25] = 1 // length in units of 8 bytes
@@ -346,6 +358,13 @@ func (dp *Dataplane) sendNS(ifID uint16, targetIP IP6) {
 	e := dp.ifs.entries[ifID]
 	ourMAC := dp.ifMAC(ifID)
 	srcIP := e.srcAddr6For(targetIP)
+	if dp.hasVRRP {
+		// The owner of a virtual address asks from it with the virtual MAC
+		// (RFC 9568 8.2.2). A solicitation from an address of the router's
+		// own keeps the interface MAC: the two belong together whichever
+		// router is Active.
+		ourMAC, _ = dp.vrrpMAC6(ifID, srcIP, ourMAC)
+	}
 	dstIP := solicitedNodeMcast(targetIP)
 	dstMAC := [6]byte{0x33, 0x33, dstIP[12], dstIP[13], dstIP[14], dstIP[15]}
 
@@ -458,6 +477,9 @@ type NdStats struct {
 func (dp *Dataplane) SendUnsolicitedNA(ifID uint16) {
 	e := dp.ifs.entries[ifID]
 	for _, ip := range e.addrs6 {
+		if e.vrrp.group6(ip) != nil {
+			continue // a virtual router's address: VRRP announces it, with the virtual MAC
+		}
 		id, ok := dp.Pool.Alloc()
 		if !ok {
 			return

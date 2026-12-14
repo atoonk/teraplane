@@ -264,6 +264,13 @@ func (c *Client) Bonds(ctx context.Context) ([]api.BondInfo, error) {
 	return out, err
 }
 
+// VRRP returns the virtual routers and their state.
+func (c *Client) VRRP(ctx context.Context) (api.VRRPState, error) {
+	var out api.VRRPState
+	err := c.do(ctx, "GET", "/v1/state/vrrp", nil, &out, nil)
+	return out, err
+}
+
 // Policers lists all policers with their conform/exceed counters.
 func (c *Client) Policers(ctx context.Context) ([]api.PolicerInfo, error) {
 	var out []api.PolicerInfo

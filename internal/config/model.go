@@ -750,10 +750,13 @@ type Interface struct {
 	// ForwardingPolicy names the Intent-Based Forwarding policy applied to
 	// traffic arriving here (docs/DESIGN-IBF.md). "" = none: traffic is routed
 	// normally and the feature costs nothing.
-	ForwardingPolicy string                   `json:"forwardingPolicy,omitempty"`
-	VLANs            map[uint16]*Subinterface `json:"vlans,omitempty"`
-	Inactive         bool                     `json:"inactive,omitempty"` // deactivated: kept in config, invisible to the dataplane
-	Comment          string                   `json:"comment,omitempty"`  // preserved '#' comment lines
+	ForwardingPolicy string `json:"forwardingPolicy,omitempty"`
+	// VRRP holds the interface's virtual routers by VRID (vrrp.go). A change
+	// here is applied live: it is not a port attribute.
+	VRRP     map[uint8]*VRRPGroup     `json:"vrrp,omitempty"`
+	VLANs    map[uint16]*Subinterface `json:"vlans,omitempty"`
+	Inactive bool                     `json:"inactive,omitempty"` // deactivated: kept in config, invisible to the dataplane
+	Comment  string                   `json:"comment,omitempty"`  // preserved '#' comment lines
 }
 
 // BearsSecrets reports whether this configuration carries key material inline,
@@ -1043,9 +1046,11 @@ type Subinterface struct {
 	// interface's TAP (lcp-<iface>.<vid> by default), so a routing daemon can
 	// peer on the VLAN. The parent must be linux-cp too -- there has to be a
 	// TAP to stack on. See LinuxCPConfig.
-	LinuxCP  *LinuxCPConfig `json:"linuxCp,omitempty"`
-	Inactive bool           `json:"inactive,omitempty"`
-	Comment  string         `json:"comment,omitempty"`
+	LinuxCP *LinuxCPConfig `json:"linuxCp,omitempty"`
+	// VRRP holds this VLAN's virtual routers by VRID (vrrp.go).
+	VRRP     map[uint8]*VRRPGroup `json:"vrrp,omitempty"`
+	Inactive bool                 `json:"inactive,omitempty"`
+	Comment  string               `json:"comment,omitempty"`
 }
 
 // Routing holds the L3 configuration.
@@ -1691,6 +1696,7 @@ func (c *Config) Clone() *Config {
 		ni.Addrs = append([]netip.Prefix(nil), ifc.Addrs...)
 		ni.IngressACL = append([]string(nil), ifc.IngressACL...)
 		ni.EgressACL = append([]string(nil), ifc.EgressACL...)
+		ni.VRRP = cloneVRRP(ifc.VRRP)
 		ni.VLANs = map[uint16]*Subinterface{}
 		for vid, sub := range ifc.VLANs {
 			ns := *sub
@@ -1701,6 +1707,7 @@ func (c *Config) Clone() *Config {
 				l := *sub.LinuxCP
 				ns.LinuxCP = &l
 			}
+			ns.VRRP = cloneVRRP(sub.VRRP)
 			ni.VLANs[vid] = &ns
 		}
 		out.Interfaces[name] = &ni

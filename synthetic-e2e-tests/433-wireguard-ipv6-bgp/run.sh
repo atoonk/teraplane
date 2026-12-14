@@ -119,13 +119,11 @@ else
 fi
 
 section "an unsolicited IPv6 inbound connection is denied by the tunnel ACL"
-innns $T-ha bash -c 'timeout 5 nc -6 -l -p 9443 >/dev/null 2>&1 &' 
-sleep 0.2
-if innns $T-hb bash -c 'echo nope | timeout 2 nc -6 -w1 2001:db8:aa::10 9443' >/dev/null 2>&1; then
-  fail "unsolicited IPv6 inbound tunnel traffic was accepted"
-else
-  pass "unsolicited IPv6 inbound tunnel traffic was denied"
-fi
+# The listener is checked from its own host first: "denied" read off a
+# connection to a port nothing listens on proves nothing.
+http_server $T-ha 2001:db8:aa::10 9443
+expect_tcp_open "a service listens on host A's IPv6 address" $T-ha 2001:db8:aa::10 9443
+expect_tcp_refused "unsolicited IPv6 inbound tunnel traffic was denied" $T-hb 2001:db8:aa::10 9443
 
 section "healthy"
 for s in "$SA" "$SB"; do

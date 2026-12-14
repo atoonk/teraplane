@@ -280,6 +280,9 @@ func (sm *sampler) notices(run *runner.Runner) {
 		switch n := n.(type) {
 		case runner.BondChange:
 			sm.s.engine.Publish(api.EventBond, api.BondEvent{Bond: n.Bond, Member: n.Member, From: n.From, To: n.To})
+		case runner.VRRPChange:
+			sm.s.engine.Publish(api.EventVRRP, api.VRRPEvent{Interface: lifName(n.If), VRID: n.VRID, Family: vrrpFamily(n.V6),
+				What: n.What, From: n.From, To: n.To, Detail: n.Detail})
 		}
 	}
 }

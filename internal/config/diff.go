@@ -50,6 +50,12 @@ const (
 	KindTunnel   Kind = "tunnel"       // rank 13 — GRE tunnel interfaces (declarative reconcile); the routes into them are KindRoute
 	KindLB       Kind = "loadbalancer" // rank 14 — L4 load balancer (live; restart only when a feature node appears or goes)
 	KindBond     Kind = "bond"         // rank 15 — a bond's members, min-links and LACP settings (declarative reconcile)
+	// KindVRRP covers every `vrrp <id> { }` block on every interface as ONE
+	// declarative reconcile (Runner.SetVRRP), always live. Ranked after
+	// addresses and bonds, which a virtual router stands on; being a modify it
+	// is applied before the deletes, so a group that goes with its VLAN or its
+	// address stops (and says so on the wire) before they do.
+	KindVRRP Kind = "vrrp" // rank 16 — virtual routers (live declarative reconcile)
 	// KindFlows covers system flows + system dpi: the flow table and the
 	// application classifier. Both are built when the runner starts, so any
 	// change is a port restart rather than a live update. Emitting the change
@@ -144,7 +150,7 @@ func rank(k Kind) int {
 		return 14
 	case KindBond:
 		return 15
-	case KindWireguard:
+	case KindWireguard, KindVRRP:
 		return 16
 	case KindMPLS:
 		return 19
@@ -453,6 +459,14 @@ func Diff(old, new *Config) []Change {
 	if bondSummary(old) != bondSummary(new) {
 		add(Change{Kind: KindBond, Verb: Modify, Path: "bond",
 			Old: bondSummary(old), New: bondSummary(new)})
+	}
+
+	// VRRP (KindVRRP): one coarse declarative change when any virtual router
+	// differs. SetVRRP reconciles them live: a group that is unchanged keeps
+	// its state, so editing one never makes another give up its addresses.
+	if vrrpSummary(old) != vrrpSummary(new) {
+		add(Change{Kind: KindVRRP, Verb: Modify, Path: "vrrp",
+			Old: vrrpShown(old), New: vrrpShown(new)})
 	}
 
 	// neighbors — live

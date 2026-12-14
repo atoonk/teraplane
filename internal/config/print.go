@@ -1082,6 +1082,7 @@ func printInterface(b *strings.Builder, name string, ifc *Interface) {
 	if ifc.ForwardingPolicy != "" {
 		fmt.Fprintf(b, "        forwarding-policy %s;\n", ifc.ForwardingPolicy)
 	}
+	printVRRP(b, "        ", ifc.VRRP)
 	subKW := "vlan"
 	if name == IRBDevice {
 		subKW = "unit" // irb interface units, not 802.1Q subinterfaces
@@ -1116,6 +1117,7 @@ func printInterface(b *strings.Builder, name string, ifc *Interface) {
 				b.WriteString("            linux-cp on;\n")
 			}
 		}
+		printVRRP(b, "            ", sub.VRRP)
 		b.WriteString("        }\n")
 	}
 	b.WriteString("    }\n")

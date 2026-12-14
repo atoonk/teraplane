@@ -262,6 +262,7 @@ func (r *Runner) syncBond(name string, now time.Time, links, force bool, setMemb
 		if r.bondHook != nil {
 			r.bondHook()
 		}
+		r.vrrpKick() // a virtual router on the bond follows it now, not at its next poll
 	}
 }
 
