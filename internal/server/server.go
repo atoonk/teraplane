@@ -2840,6 +2840,7 @@ func (s *Server) stateCounters(w http.ResponseWriter, r *http.Request) {
 		br.Hairpin += ws.L2.Hairpin
 		br.NoMembers += ws.L2.NoMembers
 		br.LearnFull += ws.L2.LearnFull
+		br.OwnFull += ws.L2.OwnFull
 		br.CloneFail += ws.L2.CloneFail
 		br.Aged += ws.L2.Aged
 		br.BviPunt += ws.L2.BviPunt

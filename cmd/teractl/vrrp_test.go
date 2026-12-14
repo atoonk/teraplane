@@ -136,7 +136,7 @@ func TestPrintVRRP(t *testing.T) {
 		"eth0 vrrp 10 ipv4: 1 advertisements of the other VRRP version, dropped\n",
 		"eth0 vrrp 10 ipv4: 2 advertisements with another interval\n",
 		"eth0 vrrp 10 ipv4: 3 advertisements with another address list\n",
-		"eth0 vrrp 10 ipv4: 5 advertisements from this router's own address, dropped\n",
+		"eth0 vrrp 10 ipv4: 5 advertisements from this router's own address, dropped: another router has the same address (on an irb, give each router's bridge domain its own `mac`), or the LAN loops\n",
 		"eth2 vrrp 2 ipv4: 4 advertisements dropped: this router owns the addresses\n",
 		"eth1: 6 VRRP packets discarded: bad checksum\n",
 		"7 advertisements dropped before they were read: more arrived than VRRP reads at a time\n",

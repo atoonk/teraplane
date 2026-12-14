@@ -536,6 +536,12 @@ func vrrpSummary(c *Config) string {
 		// they decide the source of the advertisements and whether the
 		// router owns its addresses.
 		fmt.Fprintf(&b, "%s addrs %v;", where, ifAddrs)
+		// An irb unit has the link of the ports of its bridge domain, so
+		// those are part of its routers as well: a VLAN added to the domain
+		// or taken out of it reconciles them.
+		if unit, ok := IRBUnit(where); ok {
+			fmt.Fprintf(&b, "%s ports %v;", where, IRBLinks(c, unit))
+		}
 		for _, vrid := range sortedVRIDs(groups) {
 			g := groups[vrid]
 			fmt.Fprintf(&b, "%s vrid %d %v prio=%d int=%d nopreempt=%t noaccept=%t v=%d sum=%s",
@@ -546,6 +552,9 @@ func vrrpSummary(c *Config) string {
 			for _, t := range g.Tracks {
 				bond, netdev := LinkOf(c, t.Interface)
 				fmt.Fprintf(&b, " track %s -%d (%s|%s)", t.Interface, t.Decrement, bond, netdev)
+				if unit, ok := IRBUnit(t.Interface); ok {
+					fmt.Fprintf(&b, " %v", IRBLinks(c, unit))
+				}
 			}
 			b.WriteByte(';')
 		}
@@ -643,14 +652,35 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 			}
 		}
 	}
-	check := func(where, name string, ifc *Interface, addrs []netip.Prefix, bridge string, groups map[uint8]*VRRPGroup) {
+	check := func(where, name string, unit bool, vid uint16, ifc *Interface, addrs []netip.Prefix, bridge string, groups map[uint8]*VRRPGroup) {
 		if len(groups) == 0 {
 			return
 		}
 		switch {
-		case name == IRBDevice:
-			addf("%s: vrrp is not supported on an irb unit", where)
+		case name == IRBDevice && !unit:
+			addf("%s: vrrp belongs on an irb unit, which has the addresses", where)
 			return
+		case name == IRBDevice:
+			// A unit of the irb: the gateway of a bridge domain, and of no
+			// use to a host until a domain names it.
+			bdName, bd := IRBBridge(c, vid)
+			switch {
+			case bd == nil:
+				addf("%s: vrrp needs a bridge domain whose l3-interface is %s.%d", where, name, vid)
+				return
+			case bd.VXLAN != nil:
+				addf("%s: vrrp is not supported on the gateway of a VXLAN bridge domain (%s)", where, bdName)
+				return
+			}
+			if bd.MAC != nil && isVRRPMAC([6]byte(*bd.MAC)) {
+				// The gateway's own MAC is how the bridge reaches the IRB
+				// whatever the virtual routers' state, and a frame for an
+				// address in the VRRP range is taken only by the router that
+				// is Active for exactly that group: with such a MAC the
+				// gateway would drop what hosts send to its own address.
+				addf("%s: bridge domain %s has mac %s, which is in the range of the virtual router MACs (00:00:5e:00:01:xx and 00:00:5e:00:02:xx); give the domain another mac",
+					where, bdName, bd.MAC)
+			}
 		case isVirtualIf(name, ifc) && ifc.Bond == nil:
 			addf("%s: vrrp needs an Ethernet interface: a port, a bond, or a VLAN on one", where)
 			return
@@ -710,24 +740,41 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 			}
 			tracked := map[string]bool{}
 			for _, t := range g.Tracks {
+				// One interface is one entry however it is spelled: irb.02
+				// is irb.2, and two decrements for it would both be taken.
+				tkey := t.Interface
+				if u, ok := IRBUnit(t.Interface); ok {
+					tkey = fmt.Sprintf("%s.%d", IRBDevice, u)
+				}
 				tw := fmt.Sprintf("%s track %s", gw, t.Interface)
 				if t.Decrement < 0 || t.Decrement >= VRRPOwnerPriority {
 					addf("%s: decrement %d out of range (1-254)", tw, t.Decrement)
 				}
 				bond, netdev := LinkOf(c, t.Interface)
+				tunit, tirb := IRBUnit(t.Interface)
 				switch {
-				case tracked[t.Interface]:
+				case tracked[tkey]:
 					addf("%s: tracked twice", tw)
+				case tirb && name == IRBDevice && tunit == vid:
+					addf("%s: that is the interface the virtual router is on, and it follows that link already", tw)
+				case tirb:
+					// An irb unit is tracked through the ports of its bridge
+					// domain: it is down when none of them is up.
+					if _, bd := IRBBridge(c, tunit); bd == nil {
+						addf("%s: no bridge domain has %s as its l3-interface, so it has no link state to follow", tw, t.Interface)
+					} else if !hasLinkState(IRBLinks(c, tunit)) {
+						addf("%s: no port of its bridge domain has a link state to follow (a port on a kernel network device, a bond, a memif or a vhost-user port has)", tw)
+					}
 				case t.Interface == name:
 					addf("%s: that is the interface the virtual router is on, and it follows that link already", tw)
 				case c.Interfaces[t.Interface] == nil || c.Interfaces[t.Interface].Inactive:
-					addf("%s: no such interface, or it is deactivated (a port or a bond is tracked; a VLAN has the link of its interface)", tw)
+					addf("%s: no such interface, or it is deactivated (a port, a bond or an irb unit is tracked; a VLAN has the link of its interface)", tw)
 				case memberOf[t.Interface] != "":
 					addf("%s: it is a member of bond %s; track the bond", tw, memberOf[t.Interface])
 				case bond == "" && netdev == "":
 					addf("%s: that interface has no link state to follow (a port on a kernel network device or a bond has)", tw)
 				}
-				tracked[t.Interface] = true
+				tracked[tkey] = true
 			}
 			own, ownLL := 0, false
 			dup := map[netip.Addr]bool{}
@@ -779,16 +826,55 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 	}
 	for _, name := range sortedKeys(c.Interfaces) {
 		ifc := c.Interfaces[name]
-		check("interface "+name, name, ifc, ifc.Addrs, ifc.Bridge, ifc.VRRP)
+		check("interface "+name, name, false, 0, ifc, ifc.Addrs, ifc.Bridge, ifc.VRRP)
 		for _, vid := range sortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
 			kw := "vlan"
 			if name == IRBDevice {
 				kw = "unit"
 			}
-			check(fmt.Sprintf("interface %s %s %d", name, kw, vid), name, ifc, sub.Addrs, sub.Bridge, sub.VRRP)
+			check(fmt.Sprintf("interface %s %s %d", name, kw, vid), name, true, vid, ifc, sub.Addrs, sub.Bridge, sub.VRRP)
 		}
 	}
+	if n := gatewayMACs(c); n > MaxGatewayMACs {
+		addf("the bridge domains have %d gateway MACs (one for each l3-interface, and one for each virtual router on an irb unit and address family); the MAC table keeps room for %d",
+			n, MaxGatewayMACs)
+	}
+}
+
+// MaxGatewayMACs is how many MACs of its own the router can have across all
+// bridge domains: the room the MAC table keeps for them, which no learned or
+// EVPN entry can take (the dataplane's own-entry reserve; a test in the
+// runner holds the two equal). A configuration within it cannot find the
+// table full when a virtual router takes over.
+const MaxGatewayMACs = 4096
+
+// gatewayMACs counts the MACs the bridge domains hold for the router itself:
+// each gateway's own, and each virtual router's on a gateway, which is in the
+// table while this router is its Active Router.
+func gatewayMACs(c *Config) int {
+	n := 0
+	irb := c.Interfaces[IRBDevice]
+	for _, name := range sortedKeys(c.Bridges) {
+		bd := c.Bridges[name]
+		if bd == nil || bd.L3Interface == "" {
+			continue
+		}
+		n++
+		unit, ok := IRBUnit(bd.L3Interface)
+		if !ok || irb == nil || irb.VLANs[unit] == nil {
+			continue
+		}
+		for _, g := range irb.VLANs[unit].VRRP {
+			if len(g.Family(false)) > 0 {
+				n++
+			}
+			if len(g.Family(true)) > 0 {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // vrrpOnLink reports whether a is a host address inside one of the
@@ -814,4 +900,86 @@ func vrrpOnLink(addrs []netip.Prefix, a netip.Addr) bool {
 		return true
 	}
 	return false
+}
+
+// IRBBridge finds the bridge domain an irb unit is the gateway of: the one
+// place that answers which domain is behind irb.N.
+func IRBBridge(c *Config, unit uint16) (string, *BridgeDomain) {
+	for _, n := range sortedKeys(c.Bridges) {
+		bd := c.Bridges[n]
+		if bd == nil {
+			continue
+		}
+		// By number, as the runner binds it: "irb.01" is unit 1.
+		if u, ok := IRBUnit(bd.L3Interface); ok && u == unit {
+			return n, bd
+		}
+	}
+	return "", nil
+}
+
+// Link is where one link state is read: a bond or a kernel netdev (LinkOf),
+// or a memif or vhost-user port, which is up while its peer is connected.
+// None of them: the port has no link state that can be read.
+type Link struct{ Bond, Netdev, Memif, Vhost string }
+
+// Readable reports a link whose state can be read.
+func (l Link) Readable() bool { return l != Link{} }
+
+// IRBLinks is where the link state of an irb unit is read. An IRB has no link
+// of its own: it is up while a port of its bridge domain is, and this lists
+// those ports, one entry for each that has an interface or a VLAN in the
+// domain, by name.
+func IRBLinks(c *Config, unit uint16) []Link {
+	bridge, _ := IRBBridge(c, unit)
+	if bridge == "" {
+		return nil
+	}
+	var out []Link
+	for _, name := range sortedKeys(c.Interfaces) {
+		ifc := c.Interfaces[name]
+		if ifc.Inactive {
+			continue
+		}
+		in := ifc.Bridge == bridge
+		for _, sub := range ifc.VLANs {
+			in = in || (!sub.Inactive && sub.Bridge == bridge)
+		}
+		if in {
+			bond, netdev := LinkOf(c, name)
+			l := Link{Bond: bond, Netdev: netdev}
+			switch ifc.Driver {
+			case "memif":
+				l.Memif = name
+			case "vhostuser":
+				l.Vhost = name
+			}
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func hasLinkState(links []Link) bool {
+	for _, l := range links {
+		if l.Readable() {
+			return true
+		}
+	}
+	return false
+}
+
+// isVRRPMAC reports an address in the range of the virtual router MACs.
+func isVRRPMAC(m [6]byte) bool {
+	return m[0] == 0x00 && m[1] == 0x00 && m[2] == 0x5e && m[3] == 0x00 && (m[4] == 1 || m[4] == 2)
+}
+
+// VRRPMAC is the MAC of a virtual router (RFC 9568 7.3): 00-00-5E-00-01-VRID
+// for IPv4 and 00-00-5E-00-02-VRID for IPv6.
+func VRRPMAC(v6 bool, vrid uint8) [6]byte {
+	fam := byte(1)
+	if v6 {
+		fam = 2
+	}
+	return [6]byte{0x00, 0x00, 0x5e, 0x00, fam, vrid}
 }

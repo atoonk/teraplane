@@ -397,7 +397,7 @@ func (dp *Dataplane) sendNS(ifID uint16, targetIP IP6) {
 	dp.Nd.SolSent++
 	if dp.isBVI(ifID) { // BVI solicitation: flood into the domain (multicast dst)
 		m.OutputIf = ifID
-		dp.injectTo(dp.bviOutputNode, id)
+		dp.injectTo(dp.bviLocalNode, id)
 		return
 	}
 	m.OutputIf = e.port

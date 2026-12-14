@@ -150,6 +150,11 @@ type Runner struct {
 	FibIDs  map[string]dataplane.FibID  // table name → FibID (create-only)
 	BdIDs   map[string]dataplane.BdID   // bridge name → BdID (create-only)
 	PortMAC map[string][6]byte
+	// bridgeSeed is what makes this router's default gateway MACs its own
+	// (bviMAC): the address of one of its ports, read once, when the first
+	// worker is programmed.
+	bridgeSeed     [6]byte
+	bridgeSeedOnce sync.Once
 	// vhostPorts tracks vhost-user backends by device name (operational state).
 	vhostPorts map[string]*vhostuser.Port
 	// vhostQueuePorts are the per-queue forwarding ports of a multiqueue
@@ -1966,6 +1971,10 @@ func (r *Runner) VhostGSOStats(dev string) (s vhostuser.GSOStats, ok bool) {
 // path. Also records name→id mappings (identical across workers because
 // iteration order is deterministic).
 func (r *Runner) program(dp *dataplane.Dataplane, cfg *config.Config) error {
+	r.bridgeSeedOnce.Do(func() {
+		r.setBridgeSeed()
+		r.bridgeSeed = keepBridgeSeed(r.bridgeSeed)
+	})
 	// create tables in FibID order so dense indexes match FibIDs
 	ids := make([]string, 0, len(r.FibIDs))
 	for n := range r.FibIDs {
@@ -2320,9 +2329,6 @@ func (r *Runner) delConnected(dp *dataplane.Dataplane, ifID uint16, a netip.Pref
 	})
 }
 
-// bviMAC returns a bridge domain's BVI MAC: the configured one, or a stable
-// locally-administered address derived from its BdID (unique per domain,
-// survives restarts).
 // BVIMAC returns the BVI/gateway MAC for an irb unit interface name (e.g.
 // "irb.100") by finding the bridge domain it backs. ok=false if no domain
 // binds this unit as its l3-interface.
@@ -2335,12 +2341,74 @@ func (r *Runner) BVIMAC(cfg *config.Config, unitName string) ([6]byte, bool) {
 	return [6]byte{}, false
 }
 
+// bviMAC returns a bridge domain's BVI MAC: the configured one, or a
+// locally administered address made from the domain's name and the address
+// of one of the router's ports (bridgeSeed).
+//
+// The port's address is what makes it this router's. Two routers that both
+// call a domain "bd1" are the usual case, not an accident, and with the same
+// gateway MAC on one LAN they also share the link-local address derived from
+// it: neither can tell the other's VRRP advertisements from its own. The MAC
+// is the same in every worker, stays what it is while the router runs
+// (keepBridgeSeed), and is the same after a restart for as long as the
+// router's first port (by name) is the same one. A router with no port
+// address at all (memif ports with no `mac`) keeps an address made from the
+// domain's number. A `mac` on the domain pins it for good.
 func (r *Runner) bviMAC(name string, bd *config.BridgeDomain) [6]byte {
 	if bd.MAC != nil {
 		return [6]byte(*bd.MAC)
 	}
-	id := r.BdIDs[name]
-	return [6]byte{0x02, 0x00, 0x00, 0x00, byte(id >> 8), byte(id)}
+	if r.bridgeSeed == ([6]byte{}) {
+		id := r.BdIDs[name]
+		return [6]byte{0x02, 0x00, 0x00, 0x00, byte(id >> 8), byte(id)}
+	}
+	h := uint32(2166136261)
+	for i := 0; i < len(name); i++ {
+		h = (h ^ uint32(name[i])) * 16777619
+	}
+	for _, b := range r.bridgeSeed {
+		h = (h ^ uint32(b)) * 16777619
+	}
+	return [6]byte{0x02, 0xb1, byte(h >> 24), byte(h >> 16), byte(h >> 8), byte(h)}
+}
+
+// setBridgeSeed picks the port whose address the default gateway MACs are
+// made from: the first by name that has one. It runs once (program), after
+// every port that is there at boot has its address.
+func (r *Runner) setBridgeSeed() {
+	names := make([]string, 0, len(r.PortMAC))
+	for n := range r.PortMAC {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if m := r.PortMAC[n]; m != ([6]byte{}) {
+			r.bridgeSeed = m
+			return
+		}
+	}
+}
+
+// processSeed is the seed the first Runner of this process chose. A commit
+// that adds or removes a port starts a new Runner, and the port list it reads
+// may begin with another port: it takes the seed over, so that such a commit
+// does not move a gateway MAC that hosts have in their neighbor tables. It
+// is kept in memory and nowhere on disk: a disk image copied to a second
+// router must not give both the same gateway MAC.
+var processSeed struct {
+	mu  sync.Mutex
+	mac [6]byte
+}
+
+// keepBridgeSeed returns the seed this process uses: the one chosen first, or
+// seed if none was.
+func keepBridgeSeed(seed [6]byte) [6]byte {
+	processSeed.mu.Lock()
+	defer processSeed.mu.Unlock()
+	if processSeed.mac == ([6]byte{}) {
+		processSeed.mac = seed
+	}
+	return processSeed.mac
 }
 
 // irbUnitOf resolves a bridge domain's l3-interface to its irb unit number
@@ -2405,6 +2473,11 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 	var old uint16
 	var hadBVI bool
 	r.execWorker0(func(dp *dataplane.Dataplane) { old, hadBVI = dp.BVIFor(r.BdIDs[name]) })
+	if hadBVI {
+		// The virtual routers on the gateway leave first, while it is still
+		// in the domain to say so from.
+		r.vrrpQuit(old)
+	}
 	var applied []netip.Prefix
 	if hadBVI { // no BVI yet: nothing was ever programmed on it
 		r.mapMu.RLock()
@@ -2497,6 +2570,26 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 		r.IfIDs[config.LogicalIf{Device: config.IRBDevice, VLAN: unit}] = bvi
 	}
 	r.mapMu.Unlock()
+	// The virtual routers of the gateway as it is now. Also the ones of a
+	// unit that had no domain until this commit, and so did not run.
+	if cfg.HasVRRP() {
+		r.SetVRRP(cfg)
+	}
+	// The filters of an irb unit are attached to the number of its gateway,
+	// and that has just changed hands: a unit that moved to another domain
+	// has another number, and a domain that got another unit keeps its own.
+	// Without this the filter stayed where the unit had been, and the unit
+	// went unfiltered.
+	if irb := cfg.Interfaces[config.IRBDevice]; irb != nil {
+		for _, sub := range irb.VLANs {
+			if len(sub.IngressACL) > 0 || len(sub.EgressACL) > 0 {
+				if err := r.SetACL(cfg); err != nil {
+					slog.Error("filters not moved with the irb", "bridge-domain", name, "err", err)
+				}
+				break
+			}
+		}
+	}
 }
 
 // SetBridgeVXLAN reconciles a bridge domain's VXLAN tunnel set live across all

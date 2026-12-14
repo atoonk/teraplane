@@ -421,7 +421,7 @@ routing { table main { } }
 		Ports: map[string]uint16{"eth0": 0},
 	}
 	got := map[vrrpKey][]vrrpTrack{}
-	for _, w := range r.vrrpWanted(cfg, func(uint16) (netip.Addr, bool) { return netip.MustParseAddr("fe80::2"), true }) {
+	for _, w := range r.vrrpWanted(cfg, func(uint16) (netip.Addr, bool) { return netip.MustParseAddr("fe80::2"), true }, nil) {
 		got[w.key] = w.tracks
 	}
 	both := []vrrpTrack{{name: "bond0", bond: "bond0"}, {name: "eth3", netdev: "eth3", decrement: 7}}
@@ -439,7 +439,7 @@ routing { table main { } }
 	// must not be read as an interface with no link state, which counts as up.
 	delete(cfg.Interfaces, "eth3")
 	cfg.Interfaces["bond0"].Inactive = true
-	for _, w := range r.vrrpWanted(cfg, func(uint16) (netip.Addr, bool) { return netip.MustParseAddr("fe80::2"), true }) {
+	for _, w := range r.vrrpWanted(cfg, func(uint16) (netip.Addr, bool) { return netip.MustParseAddr("fe80::2"), true }, nil) {
 		for _, tr := range w.tracks {
 			if !tr.off {
 				t.Errorf("%v: track %+v is not off", w.key, tr)

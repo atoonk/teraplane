@@ -687,17 +687,17 @@ func NewForwarder(cfg Config) *Dataplane {
 	}
 	dp.arpInputNode = dp.AddNode("arp-input", arpInputFn,
 		Arc(NextForward, "tx"), Arc(NextDrop, "drop"),
-		Arc(localNextBvi, "bvi-output"))
+		Arc(localNextBvi, "bvi-local-output"))
 	dp.AddNode("ip4-arp", ip4ArpFn)
 	dp.AddNode("ip4-local", ip4LocalFn,
 		Arc(NextForward, "tx"), Arc(NextDrop, "drop"),
-		Arc(localNextBvi, "bvi-output"),
+		Arc(localNextBvi, "bvi-local-output"),
 		Arc(localNextVXLAN, "vxlan-input"), // UDP:4789 arrivals decapsulate (B3)
 		Arc(localNextGRE, "gre-input"))     // proto-47 arrivals decapsulate (GRE)
 	dp.AddNode("ip6-local", ip6LocalFn,
 		Arc(NextForward, "tx"), Arc(NextDrop, "drop"),
-		Arc(localNext6GRE, "gre6-input"), // proto-47 (GRE over IPv6) arrivals decapsulate
-		Arc(localNext6Bvi, "bvi-output")) // ICMPv6 echo reply from a BVI bridges into its domain
+		Arc(localNext6GRE, "gre6-input"),       // proto-47 (GRE over IPv6) arrivals decapsulate
+		Arc(localNext6Bvi, "bvi-local-output")) // ICMPv6 echo reply from a BVI bridges into its domain
 
 	// IPv6 chain, same shape as IPv4.
 	dp.ip6InputNode = dp.AddNode("ip6-input", ip6InputFn,
@@ -724,7 +724,7 @@ func NewForwarder(cfg Config) *Dataplane {
 	}
 	dp.AddNode("nd-input", ndInputFn,
 		Arc(NextForward, "tx"), Arc(NextDrop, "drop"),
-		Arc(localNextBvi, "bvi-output"))
+		Arc(localNextBvi, "bvi-local-output"))
 	dp.AddNode("ip6-nd", ip6NdFn)
 
 	// L2 bridging chain (l2.go). The IP4/IP6/Arp arcs are the BVI diversion
@@ -734,7 +734,7 @@ func NewForwarder(cfg Config) *Dataplane {
 		Arc(L2NextOutput, "l2-output"), Arc(L2NextFlood, "l2-flood"),
 		Arc(L2NextDrop, "drop"), Arc(L2NextIP4, "ip4-input"),
 		Arc(L2NextIP6, "ip6-input"), Arc(L2NextArp, "arp-input"))
-	dp.AddNode("l2-flood", l2FloodFn,
+	dp.l2FloodNode = dp.AddNode("l2-flood", l2FloodFn,
 		Arc(NextForward, "l2-output"), Arc(NextDrop, "drop"))
 	dp.l2OutputNode = dp.AddNode("l2-output", l2OutputFn,
 		Arc(NextForward, "tx"), Arc(NextDrop, "drop"),
@@ -765,6 +765,12 @@ func NewForwarder(cfg Config) *Dataplane {
 	dp.mplsOutputNode = dp.AddNode("mpls-output", mplsOutputFn)
 	// bvi-output (bvi.go): bridge a BVI-sourced frame into its domain.
 	dp.bviOutputNode = dp.AddNode("bvi-output", bviOutputFn,
+		Arc(L2NextOutput, "l2-output"), Arc(L2NextFlood, "l2-flood"),
+		Arc(L2NextDrop, "drop"))
+	// bvi-local-output: the same for what the router itself sends from a BVI
+	// (ARP, neighbor discovery, ICMP), which no egress filter is applied to,
+	// as on a routed port, where such a packet goes straight to tx.
+	dp.bviLocalNode = dp.AddNode("bvi-local-output", bviLocalOutputFn,
 		Arc(L2NextOutput, "l2-output"), Arc(L2NextFlood, "l2-flood"),
 		Arc(L2NextDrop, "drop"))
 

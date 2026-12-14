@@ -4,7 +4,7 @@ package dataplane
 // outside, on the control side (internal/vrrp, driven by the runner). The
 // dataplane holds, per logical interface, the virtual routers configured
 // there and which of them this router is the Active Router for, and does
-// five things with that:
+// these things with that:
 //
 //   - An advertisement (IP protocol 112) arriving on such an interface is
 //     handed to the VRRPSink and consumed: as one of the interface's own
@@ -24,6 +24,8 @@ package dataplane
 //     would go to whichever router is Active by then.
 //
 // Every worker holds its own copy, programmed by SetVRRP.
+
+import "math/bits"
 
 // protoVRRP is the IP protocol number of VRRP.
 const protoVRRP = 112
@@ -140,7 +142,10 @@ func (dp *Dataplane) SetVRRP(ifID uint16, groups []VRRPGroup) bool {
 		}
 	}
 	e = &dp.ifs.entries[ifID]
+	dp.vrrpBridgeMACs(ifID, old, false)
 	e.vrrp = v
+	dp.vrrpBridgeMACs(ifID, v, true)
+	dp.restoreOwn() // a group that left Active made room
 	for _, ip := range want4 {
 		if has4(had4, ip) {
 			v.added4 = append(v.added4, ip)
@@ -165,6 +170,33 @@ func (dp *Dataplane) SetVRRP(ifID uint16, groups []VRRPGroup) bool {
 		}
 	}
 	return true
+}
+
+// vrrpBridgeMACs puts (on) or takes off the virtual router MACs of an IRB's
+// Active groups in its bridge domain's MAC table, as entries that lead to
+// the IRB like its own MAC does. Without one a frame for the virtual MAC is
+// switched, not routed. Taken off, the address is learned again from
+// whichever router advertises from it, so a Backup's bridge carries the
+// hosts' frames toward the Active Router. Nothing to do for an interface
+// that is not an IRB, or an IRB out of its domain (DetachBVI, AddBVI).
+func (dp *Dataplane) vrrpBridgeMACs(ifID uint16, v *vrrpIf, on bool) {
+	e := &dp.ifs.entries[ifID]
+	if v == nil || e.bviBd == 0 || dp.bds[e.bviBd-1].bvi != ifID+1 {
+		return
+	}
+	for fam := 0; fam < 2; fam++ {
+		for w, set := range v.active[fam] {
+			for ; set != 0; set &= set - 1 {
+				mac := vrrpMAC(fam == 1, uint8(w<<6+bits.TrailingZeros64(set)))
+				key := l2Key(e.bviBd-1, macU64(mac[:]))
+				if on {
+					dp.ownInsert(key, ifID)
+				} else if out, ok := dp.l2fib.lookup(key); ok && out == ifID {
+					dp.l2fib.delete(key)
+				}
+			}
+		}
+	}
 }
 
 // vrrpDelAddr4 takes a virtual address off the interface. Unlike
@@ -293,7 +325,8 @@ func (dp *Dataplane) vrrpMAC6(ifID uint16, ip IP6, own [6]byte) (mac [6]byte, ro
 }
 
 // vrrpRx is the receive hook, run after classification for a routed frame on
-// an interface with virtual routers. It returns ErrNone for a frame that
+// an interface with virtual routers, and for a frame a bridge domain hands up
+// to its IRB. It returns ErrNone for a frame that
 // goes on, or the reason it stops here.
 func (dp *Dataplane) vrrpRx(m *PacketBuffer, d []byte, next uint8) ErrorCode {
 	if int(m.InputIf) >= len(dp.ifs.entries) {

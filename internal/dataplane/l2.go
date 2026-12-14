@@ -73,6 +73,9 @@ func l2InputFn(dp *Dataplane, n *Node, in *Frame) {
 			nexts[i], _, _ = bviL3Arc(dp, m, data)
 			if nexts[i] == L2NextDrop {
 				m.Error = ErrNotIPv4
+			} else if e := dp.bviVRRP(m, data); e != ErrNone {
+				m.Error = e
+				nexts[i] = L2NextDrop
 			}
 		case out == m.InputIf: // hairpin: bridges filter these
 			dp.L2.Hairpin++
@@ -135,7 +138,16 @@ func l2FloodFn(dp *Dataplane, n *Node, in *Frame) {
 				if pid, ok := dp.cloneBuffer(id, m); ok {
 					pm := p.Meta(pid)
 					pm.InputIf = bd.bvi - 1
-					if _, to, ok := bviL3Arc(dp, pm, p.Bytes(pid, pm)); ok {
+					if e := dp.bviVRRP(pm, p.Bytes(pid, pm)); e != ErrNone {
+						// A VRRP advertisement: VRRP has it now. The
+						// original goes on to the other members, which
+						// may be routers of the same group.
+						if dp.capturing { // it arrived on the BVI all the same
+							dp.captureBviIn(bd.bvi-1, p.Bytes(pid, pm))
+						}
+						dp.Drops[e]++
+						p.Free(pid)
+					} else if _, to, ok := bviL3Arc(dp, pm, p.Bytes(pid, pm)); ok {
 						dp.L2.BviPunt++
 						if dp.capturing { // capture the broadcast punted up to the BVI (RX on the BVI)
 							dp.captureBviIn(bd.bvi-1, p.Bytes(pid, pm))

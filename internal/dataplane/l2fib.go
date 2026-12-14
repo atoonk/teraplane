@@ -46,8 +46,15 @@ type BridgeDomain struct {
 const (
 	l2FibSlots   = 1 << 15 // 32K slots, power of two
 	l2FibMaxLoad = l2FibSlots * 3 / 4
+	// l2FibOwnLoad is how full the table may get with the router's own
+	// entries (insertOwn): 4096 more than stations and EVPN can fill it to.
+	l2FibOwnLoad = l2FibSlots * 7 / 8
 	l2AgeEpochs  = 2 // swept if not seen for this many BridgeTicks
 )
+
+// L2OwnReserve is how many of the router's own MACs the table always has
+// room for. The configuration is validated against it (config.MaxGatewayMACs).
+const L2OwnReserve = l2FibOwnLoad - l2FibMaxLoad
 
 type l2Entry struct {
 	key    uint64 // (bdIdx+1)<<48 | MAC; 0 = empty slot
@@ -120,6 +127,18 @@ func (t *L2Fib) learn(key uint64, ifID uint16) bool {
 
 // insertStatic installs a permanent entry (configuration path).
 func (t *L2Fib) insertStatic(key uint64, ifID uint16) bool {
+	return t.insertPermanent(key, ifID, l2FibMaxLoad)
+}
+
+// insertOwn installs a permanent entry for one of the router's own MACs: a
+// gateway's, or a virtual router's while this router is its Active Router.
+// The stations of the LAN cannot crowd these out: they are admitted past the
+// load at which learning stops, from a reserve no learned entry can take.
+func (t *L2Fib) insertOwn(key uint64, ifID uint16) bool {
+	return t.insertPermanent(key, ifID, l2FibOwnLoad)
+}
+
+func (t *L2Fib) insertPermanent(key uint64, ifID uint16, load int) bool {
 	i := l2Hash(key)
 	for {
 		s := &t.slots[i&(l2FibSlots-1)]
@@ -129,7 +148,7 @@ func (t *L2Fib) insertStatic(key uint64, ifID uint16) bool {
 			return true
 		}
 		if s.key == 0 {
-			if t.count >= l2FibMaxLoad {
+			if t.count >= load {
 				return false
 			}
 			*s = l2Entry{key: key, ifID: ifID, static: true}
@@ -249,6 +268,7 @@ type L2Stats struct {
 	Hairpin      uint64 // dst learned on the ingress interface: filtered
 	NoMembers    uint64 // flood with no other members
 	LearnFull    uint64 // learns refused at max table load
+	OwnFull      uint64 // a gateway or virtual router MAC that found no room: its frames are flooded, not routed
 	CloneFail    uint64 // flood clone dropped: buffer pool empty
 	Aged         uint64 // entries removed by BridgeTick
 	BviPunt      uint64 // frames redirected L2->L3 for a BVI (to its MAC, or bcast)
@@ -281,6 +301,20 @@ func (dp *Dataplane) SetInterfaceL2Bridge(ifID uint16, id BdID) {
 	for _, m := range bd.members {
 		if m == ifID {
 			return
+		}
+	}
+	// From another domain: it leaves that one, and its stations with it.
+	// It used to stay a member there too, and got that domain's floods.
+	if at := dp.ifL2Bd[ifID]; at != 0 && at != idx+1 {
+		was := dp.bds[at-1]
+		for i, m := range was.members {
+			if m == ifID {
+				was.members = append(was.members[:i], was.members[i+1:]...)
+				break
+			}
+		}
+		if dp.l2fib != nil {
+			dp.l2fib.purgeByInterface(ifID)
 		}
 	}
 	bd.members = append(bd.members, ifID)
@@ -358,15 +392,32 @@ const L2AgeEpochs = l2AgeEpochs
 // AddL2FibStatic installs a permanent MAC entry in a bridge domain.
 func (dp *Dataplane) AddL2FibStatic(id BdID, mac [6]byte, ifID uint16) {
 	idx := dp.BdIndex(id)
-	if !dp.l2fib.insertStatic(l2Key(idx, macU64(mac[:])), ifID) {
+	key := l2Key(idx, macU64(mac[:]))
+	if dp.l2OwnEntry(key) {
+		return // the router's own MAC here: no remote station takes it over
+	}
+	if !dp.l2fib.insertStatic(key, ifID) {
 		dp.L2.LearnFull++
 	}
+}
+
+// l2OwnEntry reports whether a MAC table entry is one of the router's own:
+// it leads to the domain's gateway (the gateway's MAC, or the MAC of a
+// virtual router this router is Active for). Only the gateway itself puts
+// such an entry there or takes it away.
+func (dp *Dataplane) l2OwnEntry(key uint64) bool {
+	out, ok := dp.l2fib.lookup(key)
+	return ok && dp.isBVI(out)
 }
 
 // DeleteL2Fib removes a MAC entry (static or learned).
 func (dp *Dataplane) DeleteL2Fib(id BdID, mac [6]byte) {
 	idx := dp.BdIndex(id)
-	dp.l2fib.delete(l2Key(idx, macU64(mac[:])))
+	key := l2Key(idx, macU64(mac[:]))
+	if dp.l2OwnEntry(key) {
+		return
+	}
+	dp.l2fib.delete(key)
 }
 
 // LookupL2Fib returns the interface a MAC is learned on in a domain.
@@ -380,4 +431,5 @@ func (dp *Dataplane) LookupL2Fib(id BdID, mac [6]byte) (uint16, bool) {
 // the classic ~2-minute bridge aging).
 func (dp *Dataplane) BridgeTick() {
 	dp.L2.Aged += uint64(dp.l2fib.sweep())
+	dp.restoreOwn()
 }

@@ -113,6 +113,7 @@ type Dataplane struct {
 	ifL2Bd       []uint16
 	l2fib        *L2Fib
 	l2OutputNode NodeID
+	l2FloodNode  NodeID
 	L2           L2Stats
 
 	// VXLAN (vxlan.go): decap lookup (VNI, remote-VTEP) -> tunnel. Egress uses the
@@ -184,10 +185,12 @@ type Dataplane struct {
 	// bvi-output bridges a BVI-sourced frame into its domain; the input
 	// nodes receive frames l2-flood punts up to a BVI for L3 (ARP/ND/mcast).
 	bviOutputNode NodeID
+	bviLocalNode  NodeID // the router's own frames: no egress filter
 	ip4InputNode  NodeID
 	ip6InputNode  NodeID
 	arpInputNode  NodeID
 	hasBVI        bool // any bridge domain has a BVI: IRB is vector-mode only
+	ownMissing    bool // an own MAC found no room in the MAC table (restoreOwn)
 	hasBond       bool // any interface is a link bundle: gate the tx member-select
 	// LACP (lacp.go): the consumer of slow-protocol frames, and per physical
 	// port what an LACP bond member may receive (lacpRx) and whether it may

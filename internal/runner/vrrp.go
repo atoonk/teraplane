@@ -73,6 +73,16 @@ func (k vrrpKey) String() string {
 	return fmt.Sprintf("%s vrrp %d %s", name, k.vrid, fam)
 }
 
+// tag is the 802.1Q tag its frames are built with: the VLAN of a VLAN
+// interface. An IRB unit's number is no VLAN: its frames are built untagged
+// and each member of the bridge domain adds its own tag.
+func (k vrrpKey) tag() uint16 {
+	if k.lif.Device == config.IRBDevice {
+		return 0
+	}
+	return k.lif.VLAN
+}
+
 // vrrpWant is a virtual router as the configuration asks for it, resolved
 // against the running dataplane.
 type vrrpWant struct {
@@ -85,20 +95,46 @@ type vrrpWant struct {
 	// Where its link state is read: a bond (the bundle's state), a kernel
 	// netdev (operstate), or neither, and then the link counts as up.
 	bond, netdev string
+	// An IRB has no link of its own. It is up while a port of its bridge
+	// domain is: bridged says it is an IRB, ports are where those are read.
+	bridged bool
+	ports   []vrrpLink
 	// tracks are the other interfaces whose link it follows. cfg.Priority is
 	// the configured priority; what the instance advertises is that less the
 	// decrements of the tracked interfaces that are down.
 	tracks []vrrpTrack
 }
 
+// vrrpLink is where one link is read (config.LinkOf).
+type vrrpLink = config.Link
+
 // vrrpTrack is a tracked interface (`track <interface> [decrement <n>]`).
 type vrrpTrack struct {
 	name         string
 	bond, netdev string // where its link is read, as for the router's own
 	off          bool   // not in the configuration: down
+	// An irb unit is tracked through the ports of its bridge domain: up
+	// while one of them is.
+	bridged bool
+	ports   []vrrpLink
 	// decrement lowers the priority while the interface is down. Zero is the
 	// other kind: the router leaves its group for as long.
 	decrement uint8
+}
+
+func (t *vrrpTrack) up(r *Runner) bool {
+	if t.bridged {
+		// A port whose link cannot be read (a DPDK port on vfio) is no
+		// evidence here: tracking was asked for to follow the ports that
+		// say, and such a port would hold the interface up for good.
+		for _, p := range t.ports {
+			if up, readable := r.vrrpPortUp(p); up && readable {
+				return true
+			}
+		}
+		return false
+	}
+	return !t.off && r.vrrpLinkIsUp(t.bond, t.netdev)
 }
 
 // sig is everything about a virtual router that cannot change under a running
@@ -135,6 +171,12 @@ type vrrpRouter struct {
 	reported   bool
 	// lastActive is the Active Router it was last seen Backup to.
 	lastActive netip.Addr
+	// seenRx is how many advertisements it had taken when its state last
+	// changed: more since says another router was heard in this state.
+	seenRx uint64
+	// warnedOwn: the operator was told that advertisements arrive from this
+	// router's own address.
+	warnedOwn bool
 	// since is the configuration it was created in (vrrpBudgets.gen): what
 	// arrived before is not its to take.
 	since uint64
@@ -152,8 +194,11 @@ type vrrpState struct {
 	// up the protocol (vrrpLogQueue).
 	log     vrrpLogQueue
 	routers map[vrrpKey]*vrrpRouter
-	order   []*vrrpRouter // routers, sorted: everything is done in this order
-	byRx    map[vrrpRxKey]*vrrpRouter
+	// stalePorts is set while SetVRRP resolves the configuration: whether a
+	// bridge domain still has a port the configuration took out of it.
+	stalePorts func(cfg *config.Config, bridge string) bool
+	order      []*vrrpRouter // routers, sorted: everything is done in this order
+	byRx       map[vrrpRxKey]*vrrpRouter
 	// ifSig is, per logical interface, the groups last written to the
 	// workers. An interface is written only when they differ.
 	ifSig map[uint16]string
@@ -371,7 +416,10 @@ func (s *vrrpSink) queued(out []vrrpPkt) []vrrpPkt {
 // router is read. The rule is the Linux Control Plane's (engine/lcp_carrier):
 // a bond is its bundle, a port on a kernel netdev is that netdev, and an
 // interface with nothing to read (memif, vhost-user, a DPDK port on vfio)
-// counts as up.
+// counts as up. For a vfio port that is a limit, not a choice: the driver
+// reads its link when the port is opened and has no call to read it later,
+// so a virtual router on one does not see the cable pulled and relies on the
+// other router's advertisements stopping.
 func vrrpLinkOf(cfg *config.Config, name string) (bond, netdev string) {
 	return config.LinkOf(cfg, name)
 }
@@ -458,13 +506,29 @@ const (
 
 // vrrpWanted lists the virtual routers of a configuration, in order.
 // derived6 returns an interface's derived link-local address.
-func (r *Runner) vrrpWanted(cfg *config.Config, derived6 func(ifID uint16) (netip.Addr, bool)) []vrrpWant {
-	out, _ := r.vrrpResolve(cfg, derived6)
+func (r *Runner) vrrpWanted(cfg *config.Config, derived6 func(ifID uint16) (netip.Addr, bool), bvi func(dataplane.BdID) (uint16, bool)) []vrrpWant {
+	out, _ := r.vrrpResolve(cfg, derived6, bvi)
 	return out
 }
 
 // vrrpResolve is vrrpWanted, and the virtual routers that cannot run.
-func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (netip.Addr, bool)) (out []vrrpWant, skipped []VRRPNotRunning) {
+func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (netip.Addr, bool), bvi func(dataplane.BdID) (uint16, bool)) (out []vrrpWant, skipped []VRRPNotRunning) {
+	keysOf := func(groups map[uint8]*config.VRRPGroup, lif config.LogicalIf) []vrrpKey {
+		vrids := make([]int, 0, len(groups))
+		for v := range groups {
+			vrids = append(vrids, int(v))
+		}
+		sort.Ints(vrids)
+		var keys []vrrpKey
+		for _, v := range vrids {
+			for _, v6 := range []bool{false, true} {
+				if len(groups[uint8(v)].Family(v6)) > 0 {
+					keys = append(keys, vrrpKey{lif, uint8(v), v6})
+				}
+			}
+		}
+		return keys
+	}
 	skip := func(key vrrpKey, why string) {
 		r.vrrp.log.add(vrrpLogLine{warn: true, msg: "vrrp: the virtual router does not run", args: []any{"router", key.String(), "why", why}})
 		skipped = append(skipped, VRRPNotRunning{If: key.lif, VRID: key.vrid, V6: key.v6, Why: why})
@@ -476,26 +540,66 @@ func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (net
 		lif := config.LogicalIf{Device: name, VLAN: vid}
 		ifID, okIf := r.IfID(lif)
 		port, okPort := r.TxPort(name)
+		if name == config.IRBDevice {
+			// An IRB has no port: its frames go into the bridge domain,
+			// and the dataplane knows that from the interface itself.
+			port, okPort = ifID, okIf
+		}
 		if !okIf || !okPort {
-			vrids := make([]int, 0, len(groups))
-			for v := range groups {
-				vrids = append(vrids, int(v))
-			}
-			sort.Ints(vrids)
-			for _, v := range vrids {
-				for _, v6 := range []bool{false, true} {
-					if len(groups[uint8(v)].Family(v6)) > 0 {
-						skip(vrrpKey{lif, uint8(v), v6}, vrrpNoInterface)
-					}
-				}
+			for _, k := range keysOf(groups, lif) {
+				skip(k, vrrpNoInterface)
 			}
 			return
 		}
 		bond, netdev := vrrpLinkOf(cfg, name)
+		var ports []vrrpLink
+		if name == config.IRBDevice {
+			// In the middle of a commit that moves gateways about, the unit
+			// can still be the gateway of the domain it is leaving while the
+			// configuration has it on the one it is going to. Its routers
+			// wait for the change of its own domain, which starts them
+			// (SetBridgeIRB): started now they would announce themselves to
+			// the wrong LAN. Nothing to tell the operator about.
+			bdName, _ := config.IRBBridge(cfg, vid)
+			if at, ok := bvi(r.BdIDs[bdName]); bdName == "" || !ok || at != ifID {
+				for _, k := range keysOf(groups, lif) {
+					skipped = append(skipped, VRRPNotRunning{If: k.lif, VRID: k.vrid, V6: k.v6, Why: vrrpNoInterface})
+				}
+				return
+			}
+			// The same in the middle of a commit that changes the ports of
+			// the domain: one that takes a VLAN out and puts another in adds
+			// before it deletes, and a router started between the two (an
+			// owner announces itself at once) would be heard on the LAN that
+			// is leaving, whose Active Router yields to it and is then left
+			// with nobody. The change that takes the port out starts it. A
+			// router that runs already is not held: it is on that LAN now.
+			if r.vrrp.stalePorts != nil && r.vrrp.stalePorts(cfg, bdName) {
+				running := false
+				for _, k := range keysOf(groups, lif) {
+					running = running || r.vrrp.routers[k] != nil
+				}
+				if !running {
+					for _, k := range keysOf(groups, lif) {
+						skipped = append(skipped, VRRPNotRunning{If: k.lif, VRID: k.vrid, V6: k.v6, Why: vrrpNoInterface})
+					}
+					return
+				}
+			}
+			ports = config.IRBLinks(cfg, vid)
+		}
 		tracksOf := func(g *config.VRRPGroup) []vrrpTrack {
 			var out []vrrpTrack
 			for _, t := range g.Tracks {
 				vt := vrrpTrack{name: t.Interface, decrement: uint8(t.Decrement)}
+				if unit, ok := config.IRBUnit(t.Interface); ok {
+					// An irb unit: up while a port of its bridge domain is.
+					// With no port to read (validation refuses that) it
+					// holds the router rather than being read as up.
+					vt.bridged, vt.ports = true, config.IRBLinks(cfg, unit)
+					out = append(out, vt)
+					continue
+				}
 				vt.bond, vt.netdev = vrrpLinkOf(cfg, t.Interface)
 				// Validation refuses a track of an interface that is not
 				// there; one that got here all the same holds the router
@@ -542,6 +646,7 @@ func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (net
 					},
 					ifID: ifID, port: port, owner: owner, accept: !g.NoAccept,
 					bond: bond, netdev: netdev, tracks: tracksOf(g),
+					bridged: name == config.IRBDevice, ports: ports,
 				})
 			}
 		}
@@ -584,7 +689,7 @@ func (r *Runner) programVRRP(dp *dataplane.Dataplane, cfg *config.Config) {
 	for _, w := range r.vrrpWanted(cfg, func(ifID uint16) (netip.Addr, bool) {
 		ll, ok := dp.LinkLocal6(ifID)
 		return netip.AddrFrom16(ll), ok
-	}) {
+	}, dp.BVIFor) {
 		byIf[w.ifID] = append(byIf[w.ifID], w.group(false))
 	}
 	for ifID, groups := range byIf {
@@ -669,7 +774,40 @@ func (r *Runner) vrrpWait(now time.Time) time.Duration {
 // vrrpLinkUp reports whether the interface under a virtual router can carry
 // its advertisements.
 func (r *Runner) vrrpLinkUp(rt *vrrpRouter) bool {
+	if rt.bridged {
+		// With every port of the domain down there is nobody to be a gateway
+		// for and no way to hear another router: the Active Router of such a
+		// domain would hold addresses the rest of the router then answers
+		// for, and announce itself to the LAN the moment a port came back,
+		// over a router that never stopped serving it.
+		for _, p := range rt.ports {
+			if up, _ := r.vrrpPortUp(p); up {
+				return true
+			}
+		}
+		return false
+	}
 	return r.vrrpLinkIsUp(rt.bond, rt.netdev)
+}
+
+// vrrpPortUp reads the link of one port of a bridge domain. readable is false
+// for a port that has no link state to read, which counts as up.
+func (r *Runner) vrrpPortUp(p vrrpLink) (up, readable bool) {
+	switch {
+	case p.Memif != "":
+		if c, ok := r.MemifConnected(p.Memif); ok {
+			return c, true
+		}
+		return true, false
+	case p.Vhost != "":
+		if c, ok := r.VhostConnected(p.Vhost); ok {
+			return c, true
+		}
+		return true, false
+	case p.Bond == "" && p.Netdev == "":
+		return true, false
+	}
+	return r.vrrpLinkIsUp(p.Bond, p.Netdev), true
 }
 
 // vrrpLinkIsUp reads a link where vrrpLinkOf said it is read.
@@ -703,8 +841,9 @@ func (r *Runner) vrrpLinkIsUp(bond, netdev string) bool {
 // down, never under 1, and which are down.
 func (r *Runner) vrrpTracked(w *vrrpWant) (heldBy string, prio uint8, down []string) {
 	p := int(w.cfg.Priority)
-	for _, t := range w.tracks {
-		if !t.off && r.vrrpLinkIsUp(t.bond, t.netdev) {
+	for i := range w.tracks {
+		t := &w.tracks[i]
+		if t.up(r) {
 			continue
 		}
 		down = append(down, t.name)
@@ -883,7 +1022,7 @@ func (r *Runner) vrrpFlush(first []dataplane.RawFrame) {
 		if rt.inst.State() == vrrp.Active && !rt.active {
 			to = &takeover
 		}
-		for _, f := range rt.inst.Frames(rt.key.lif.VLAN) {
+		for _, f := range rt.inst.Frames(rt.key.tag()) {
 			*to = append(*to, dataplane.RawFrame{Port: rt.port, Data: f})
 		}
 	}
@@ -946,8 +1085,10 @@ func (r *Runner) vrrpReport(rt *vrrpRouter) {
 		switch st.State {
 		case vrrp.Init:
 			heldBy, _, _ := r.vrrpTracked(&rt.vrrpWant)
-			switch {
-			case !r.vrrpLinkUp(rt):
+			switch up := r.vrrpLinkUp(rt); {
+			case !up && rt.bridged:
+				detail = "no port of its bridge domain is up"
+			case !up:
 				detail = "link down"
 			case heldBy != "":
 				detail = "tracked interface " + heldBy + " is down"
@@ -962,12 +1103,27 @@ func (r *Runner) vrrpReport(rt *vrrpRouter) {
 				detail = "the address owner"
 			case rt.seen == vrrp.Backup && rt.lastActive.IsValid():
 				detail = fmt.Sprintf("took over from %s", rt.lastActive)
+			case st.Counters.AdvertsRx > rt.seenRx:
+				detail = "the routers heard have a lower priority"
 			default:
 				detail = "no other router was heard"
 			}
 		}
 		r.vrrpNote(rt, "state", rt.seen.String(), st.State.String(), detail)
-		rt.seen = st.State
+		rt.seen, rt.seenRx = st.State, st.Counters.AdvertsRx
+	}
+	if st.Counters.OwnSource > 0 && !rt.warnedOwn {
+		// Another router with this one's address (or a loop in the LAN):
+		// neither hears the other, and both stay Active. On an IRB the
+		// usual cause is two gateways with the same MAC, which gives them
+		// the same link-local address.
+		rt.warnedOwn = true
+		hint := "another router sends from this router's address, or the LAN loops its own back"
+		if rt.bridged {
+			hint += "; give the bridge domain of each router its own `mac`"
+		}
+		r.vrrp.log.add(vrrpLogLine{warn: true, msg: "vrrp: advertisements arrive from this router's own address and are dropped",
+			args: []any{"router", rt.key.String(), "source", rt.cfg.Source.String(), "detail", hint}})
 	}
 	if st.State == vrrp.Backup {
 		rt.lastActive = st.ActiveAddr
@@ -1058,6 +1214,7 @@ func (r *Runner) SetVRRP(cfg *config.Config) {
 		r.ExecEach(func(_ int, dp *dataplane.Dataplane) { dp.SetVRRPSink(sink) })
 		st.sinkOn = true
 	}
+	st.stalePorts = r.vrrpStalePorts
 	wanted, skipped := r.vrrpResolve(cfg, func(ifID uint16) (ll netip.Addr, ok bool) {
 		r.ExecOne(func(dp *dataplane.Dataplane) {
 			var a dataplane.IP6
@@ -1066,7 +1223,11 @@ func (r *Runner) SetVRRP(cfg *config.Config) {
 			}
 		})
 		return ll, ok
+	}, func(id dataplane.BdID) (at uint16, ok bool) {
+		r.ExecOne(func(dp *dataplane.Dataplane) { at, ok = dp.BVIFor(id) })
+		return at, ok
 	})
+	st.stalePorts = nil
 	next := make(map[vrrpKey]*vrrpRouter, len(wanted))
 	var order []*vrrpRouter
 	for i := range wanted {
@@ -1093,7 +1254,7 @@ func (r *Runner) SetVRRP(cfg *config.Config) {
 			continue
 		}
 		old.inst.Shutdown(now)
-		for _, f := range old.inst.Frames(old.key.lif.VLAN) {
+		for _, f := range old.inst.Frames(old.key.tag()) {
 			bye = append(bye, dataplane.RawFrame{Port: old.port, Data: f})
 		}
 		if old.reported && old.seen != vrrp.Init {
@@ -1130,6 +1291,46 @@ func (r *Runner) SetVRRP(cfg *config.Config) {
 	r.vrrpKick() // the timers changed under a monitor that may be waiting on them
 }
 
+// vrrpQuit stops the virtual routers on one interface, each Active one saying
+// so on the wire, and takes their groups, MACs and addresses off the workers.
+// For an interface that is about to stop being what it was: the gateway of a
+// bridge domain that is being moved, given another MAC or taken away
+// (SetBridgeIRB). A domain keeps its interface id through all of that, so the
+// reconcile that follows would take the routers for the same ones and leave
+// them running on an interface whose addresses and link-local source are no
+// longer theirs. SetVRRP after the change starts what the configuration has.
+func (r *Runner) vrrpQuit(ifID uint16) {
+	now := r.vrrpNow()
+	r.vrrpMu.Lock()
+	defer r.vrrpMu.Unlock()
+	st := &r.vrrp
+	if st.stopped {
+		return
+	}
+	var keep []*vrrpRouter
+	var bye []dataplane.RawFrame
+	for _, rt := range st.order {
+		if rt.ifID != ifID {
+			keep = append(keep, rt)
+			continue
+		}
+		rt.inst.Shutdown(now)
+		for _, f := range rt.inst.Frames(rt.key.tag()) {
+			bye = append(bye, dataplane.RawFrame{Port: rt.port, Data: f})
+		}
+		if rt.reported && rt.seen != vrrp.Init {
+			r.vrrpNote(rt, "state", rt.seen.String(), "removed", "the gateway of its bridge domain changed")
+		}
+		delete(st.routers, rt.key)
+		delete(st.byRx, vrrpRxKey{rt.ifID, rt.key.vrid, rt.key.v6})
+	}
+	if len(keep) == len(st.order) {
+		return
+	}
+	st.order = keep
+	r.vrrpFlush(bye)
+}
+
 // vrrpStopMonitor ends the monitor for good (Stop).
 func (r *Runner) vrrpStopMonitor() {
 	r.vrrpMu.Lock()
@@ -1162,6 +1363,45 @@ func (r *Runner) vrrpLeave() {
 		rt.inst.Shutdown(now)
 	}
 	r.vrrpFlush(nil)
+}
+
+// vrrpStalePorts reports whether a bridge domain still has a port in the
+// dataplane that the configuration no longer has in it: a VLAN that is being
+// deleted, an interface on its way to another domain.
+func (r *Runner) vrrpStalePorts(cfg *config.Config, bridge string) bool {
+	id, ok := r.BdIDs[bridge]
+	if !ok {
+		return false
+	}
+	var live []uint16
+	r.ExecOne(func(dp *dataplane.Dataplane) { live = dp.BridgePorts(id) })
+	if len(live) == 0 {
+		return false
+	}
+	want := map[uint16]bool{}
+	for name, ifc := range cfg.Interfaces {
+		if ifc.Inactive {
+			continue
+		}
+		if ifc.Bridge == bridge {
+			if ifID, ok := r.IfID(config.LogicalIf{Device: name}); ok {
+				want[ifID] = true
+			}
+		}
+		for vid, sub := range ifc.VLANs {
+			if !sub.Inactive && sub.Bridge == bridge {
+				if ifID, ok := r.IfID(config.LogicalIf{Device: name, VLAN: vid}); ok {
+					want[ifID] = true
+				}
+			}
+		}
+	}
+	for _, m := range live {
+		if !want[m] {
+			return true
+		}
+	}
+	return false
 }
 
 // SetVRRPHook sets what is rung when the set of virtual addresses this router

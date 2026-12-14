@@ -606,8 +606,16 @@ func (dp *Dataplane) aclEgressAllow(outIf uint16, m *PacketBuffer, data []byte) 
 		return true
 	}
 	// dispatch on the ethertype that sits just before L3 (IPv4 vs IPv6)
-	if l3 := int(m.L3Off); l3 >= 2 && binary.BigEndian.Uint16(data[l3-2:l3]) == EtherTypeIPv6 {
-		return dp.aclEval6(chain, nil, m, data, aclEgress) == aclContinue
+	if l3 := int(m.L3Off); l3 >= 2 {
+		switch binary.BigEndian.Uint16(data[l3-2 : l3]) {
+		case EtherTypeIPv6:
+			return dp.aclEval6(chain, nil, m, data, aclEgress) == aclContinue
+		case etherTypeARP:
+			// The gateway's own ARP: a filter matches IP packets, and read as
+			// one an ARP frame matches nothing, so a filter that ends in a
+			// deny took it and the gateway with it.
+			return true
+		}
 	}
 	return dp.aclEval(chain, nil, m, data, dp.natEgressDir(outIf, m.InputIf)) == aclContinue
 }
@@ -1769,4 +1777,20 @@ func (dp *Dataplane) ACLPolicers() []ACLPolicerStat {
 			Conform: dp.acl.policers[i].conform, Exceed: dp.acl.policers[i].exceed})
 	}
 	return out
+}
+
+// ACLAttached reports how many filters are attached to a logical interface in
+// each direction.
+func (dp *Dataplane) ACLAttached(ifID uint16) (ingress, egress int) {
+	st := dp.acl
+	if st == nil {
+		return 0, 0
+	}
+	if int(ifID) < len(st.ingress) {
+		ingress = len(st.ingress[ifID])
+	}
+	if int(ifID) < len(st.egress) {
+		egress = len(st.egress[ifID])
+	}
+	return ingress, egress
 }

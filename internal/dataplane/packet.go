@@ -96,6 +96,10 @@ const (
 	// does not own, other than a ping it answers. Nothing listens on a
 	// virtual address.
 	ErrVRRPAddress
+	// ErrL2ToSelf: a frame the gateway of a bridge domain sends into it for
+	// a MAC that is the gateway's own. A neighbor entry gave a host the
+	// gateway's MAC; there is no member to send such a frame out of.
+	ErrL2ToSelf
 	NumErrors
 )
 
@@ -146,6 +150,7 @@ var ErrorNames = [NumErrors]string{
 	ErrLACPNotDistributing: "lacp-not-distributing",
 	ErrVRRPNotActive:       "vrrp-not-active",
 	ErrVRRPAddress:         "vrrp-address",
+	ErrL2ToSelf:            "l2-to-self",
 }
 
 // isSuperFrame reports whether this packet is a GSO super-frame carried as a

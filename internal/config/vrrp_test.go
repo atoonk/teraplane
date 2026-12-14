@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -329,29 +330,87 @@ func TestVRRPValidate(t *testing.T) {
 // address of the router's on it.
 func TestVRRPValidateWhere(t *testing.T) {
 	head := "system { hostname t; }\ninterfaces {\n"
-	tail := "\n}\nrouting { table main { } }\nbridge-domains { bd1 { } }"
-	for _, tc := range []struct{ ifs, want string }{
+	tail := "\n}\nrouting { table main { } }\nbridge-domains { "
+	const gw = "bd1 { l3-interface irb.1; }"
+	for _, tc := range []struct{ ifs, want, bd string }{
 		{`eth1 { driver afpacket; } eth2 { driver afpacket; }
-		  bond0 { bond { member eth1; member eth2; } address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; } }`, ""},
+		  bond0 { bond { member eth1; member eth2; } address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; } }`, "", ""},
 		{`eth1 { driver afpacket; } eth2 { driver afpacket; }
-		  bond0 { bond { member eth1; member eth2; } vlan 4 { address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; } } }`, ""},
+		  bond0 { bond { member eth1; member eth2; } vlan 4 { address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; } } }`, "", ""},
 		{`eth1 { driver afpacket; vrrp 7 { address fe80::1; } } eth2 { driver afpacket; }
 		  bond0 { bond { member eth1; member eth2; } address 10.9.0.2/24; }`,
-			"interface eth1: vrrp belongs on bond bond0, which this interface is a member of"},
+			"interface eth1: vrrp belongs on bond bond0, which this interface is a member of", ""},
 		{`lo1 { loopback { peer lo2; } address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; } } lo2 { loopback { peer lo1; } }`,
-			"interface lo1: vrrp needs an Ethernet interface"},
+			"interface lo1: vrrp needs an Ethernet interface", ""},
 		{`eth0 { driver afpacket; address 10.1.0.1/24; }
 		  gre1 { tunnel { source 10.1.0.1; destination 10.1.0.2; } vrrp 7 { address fe80::1; } }`,
-			"interface gre1: vrrp needs an Ethernet interface"},
+			"interface gre1: vrrp needs an Ethernet interface", ""},
 		{`eth0 { driver afpacket; bridge-domain bd1; vrrp 7 { address fe80::1; } }`,
-			"interface eth0: vrrp is not supported on a bridged interface"},
+			"interface eth0: vrrp is not supported on a bridged interface", ""},
 		{`eth0 { driver afpacket; vlan 5 { bridge-domain bd1; vrrp 7 { address fe80::1; } } }`,
-			"interface eth0 vlan 5: vrrp is not supported on a bridged interface"},
+			"interface eth0 vlan 5: vrrp is not supported on a bridged interface", ""},
+		// The gateway of a bridge domain: an irb unit.
 		{`eth0 { driver afpacket; bridge-domain bd1; }
-		  irb { unit 1 { bridge-domain bd1; address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; } } }`,
-			"interface irb unit 1: vrrp is not supported on an irb unit"},
+		  irb { unit 1 { address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; } } }`, "", gw},
+		{`eth0 { driver afpacket; bridge-domain bd1; }
+		  irb { unit 1 { address 10.9.0.2/24; address 2001:db8::2/64; vrrp 7 { address 10.9.0.1; address fe80::1; address 2001:db8::1; } } }`, "", gw},
+		{`eth0 { driver afpacket; bridge-domain bd1; }
+		  irb { unit 1 { address 10.9.0.2/24; vrrp 7 { address 10.8.0.1; } } }`,
+			"interface irb unit 1 vrrp 7", gw},
+		{`eth0 { driver afpacket; bridge-domain bd1; }
+		  irb { vrrp 7 { address fe80::1; } unit 1 { address 10.9.0.2/24; } }`,
+			"interface irb: vrrp belongs on an irb unit", gw},
+		// A unit no bridge domain names is the gateway of nothing.
+		{`eth0 { driver afpacket; bridge-domain bd1; }
+		  irb { unit 1 { address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; } } }`,
+			"interface irb unit 1: vrrp needs a bridge domain whose l3-interface is irb.1", "bd1 { }"},
+		{`eth0 { driver afpacket; bridge-domain bd1; }
+		  irb { unit 1 { address 10.9.0.2/24; } unit 2 { address 10.8.0.2/24; vrrp 7 { address 10.8.0.1; } } }`,
+			"interface irb unit 2: vrrp needs a bridge domain whose l3-interface is irb.2", gw},
+		// The domain's own MAC cannot be in the range of the virtual router
+		// MACs at all: the gateway takes a frame for such an address only
+		// while it is Active for exactly that group, so its own traffic
+		// would stop. Whatever the family, whatever the id.
+		{`eth0 { driver afpacket; bridge-domain bd1; }
+		  irb { unit 1 { address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; } } }`,
+			"bridge domain bd1 has mac 00:00:5e:00:01:07, which is in the range of the virtual router MACs", "bd1 { l3-interface irb.1; mac 00:00:5e:00:01:07; }"},
+		{`eth0 { driver afpacket; bridge-domain bd1; }
+		  irb { unit 1 { address 10.9.0.2/24; address 2001:db8::2/64; vrrp 7 { address 2001:db8::1; } } }`,
+			"bridge domain bd1 has mac 00:00:5e:00:02:07, which is in the range", "bd1 { l3-interface irb.1; mac 00:00:5e:00:02:07; }"},
+		{`eth0 { driver afpacket; bridge-domain bd1; }
+		  irb { unit 1 { address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; } } }`,
+			"bridge domain bd1 has mac 00:00:5e:00:02:07, which is in the range", "bd1 { l3-interface irb.1; mac 00:00:5e:00:02:07; }"},
+		{`eth0 { driver afpacket; bridge-domain bd1; }
+		  irb { unit 1 { address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; } } }`,
+			"bridge domain bd1 has mac 00:00:5e:00:01:08, which is in the range", "bd1 { l3-interface irb.1; mac 00:00:5e:00:01:08; }"},
+		// One octet off the range is an ordinary address.
+		{`eth0 { driver afpacket; bridge-domain bd1; }
+		  irb { unit 1 { address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; } } }`, "", "bd1 { l3-interface irb.1; mac 00:00:5e:00:03:07; }"},
+		// An irb unit is tracked through the ports of its domain.
+		{`eth0 { driver afpacket; bridge-domain bd1; }
+		  eth1 { driver afpacket; address 10.7.0.2/24; vrrp 9 { address 10.7.0.1; track irb.1; } }
+		  irb { unit 1 { address 10.9.0.2/24; } }`, "", gw},
+		{`eth0 { driver afpacket; bridge-domain bd1; }
+		  eth1 { driver afpacket; address 10.7.0.2/24; vrrp 9 { address 10.7.0.1; track irb.2; } }
+		  irb { unit 1 { address 10.9.0.2/24; } }`,
+			"track irb.2: no bridge domain has irb.2 as its l3-interface", gw},
+		{`eth0 { driver afpacket; bridge-domain bd1; }
+		  irb { unit 1 { address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; track irb.1; } } }`,
+			"track irb.1: that is the interface the virtual router is on", gw},
+		{`m0 { driver dpdk; mac 02:00:00:00:00:01; dpdk { device 0000:01:00.0; } bridge-domain bd1; }
+		  eth1 { driver afpacket; address 10.7.0.2/24; vrrp 9 { address 10.7.0.1; track irb.1; } }
+		  irb { unit 1 { address 10.9.0.2/24; } }`,
+			"track irb.1: no port of its bridge domain has a link state to follow", gw},
+		// A VXLAN domain's gateway: not yet.
+		{`eth0 { driver afpacket; address 10.1.0.1/24; }
+		  irb { unit 1 { address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; } } }`,
+			"vrrp is not supported on the gateway of a VXLAN bridge domain (bd1)", "bd1 { l3-interface irb.1; vxlan { vni 5000; local 10.1.0.1; remote 10.1.0.2; } }"},
 	} {
-		c, err := Parse("t", head+tc.ifs+tail)
+		bd := tc.bd
+		if bd == "" {
+			bd = "bd1 { }"
+		}
+		c, err := Parse("t", head+tc.ifs+tail+bd+" }")
 		if err != nil {
 			t.Errorf("%s\n   does not parse: %v", tc.ifs, err)
 			continue
@@ -744,5 +803,124 @@ func TestVRRPChecksum(t *testing.T) {
 		if got := problems(err); want == "" && err != nil || want != "" && !strings.Contains(got, want) {
 			t.Errorf("%s: %q, want %q", body, got, want)
 		}
+	}
+}
+
+// A virtual router on an irb unit has the link of the ports of its bridge
+// domain, so whatever changes that list reconciles the virtual routers: a
+// VLAN created in the domain or deleted from it, which is no edit of the
+// unit, of the group or of an existing interface's membership.
+func TestVRRPDiffFollowsTheBridgePorts(t *testing.T) {
+	const head = `interfaces {
+		eth0 { driver afpacket; vlan 30 { bridge-domain bd1; } }
+		eth1 { driver afpacket; %s }
+		eth2 { driver afpacket; address 10.7.0.2/24; vrrp 9 { address 10.7.0.1; %s } }
+		irb { unit 1 { address 10.9.0.2/24; %s } }
+	}
+	bridge-domains { bd1 { l3-interface irb.1; } }`
+	parse := func(eth1, track, group string) *Config {
+		t.Helper()
+		c := mustParse(t, fmt.Sprintf(head, eth1, track, group))
+		if err := Validate(c); err != nil {
+			t.Fatalf("does not validate: %v", err)
+		}
+		return c
+	}
+	has := func(d []Change) bool {
+		for _, c := range d {
+			if c.Kind == KindVRRP {
+				return true
+			}
+		}
+		return false
+	}
+	const group = "vrrp 7 { address 10.9.0.1; }"
+	for what, tc := range map[string]struct {
+		track, group string
+		want         bool
+	}{
+		"a virtual router on the unit":  {"", group, true},
+		"a router that tracks the unit": {"track irb.1;", "", true},
+		"no virtual router near it":     {"", "", false},
+	} {
+		one, two := parse("", tc.track, tc.group), parse("vlan 30 { bridge-domain bd1; }", tc.track, tc.group)
+		if got := has(Diff(one, two)); got != tc.want {
+			t.Errorf("%s, a VLAN added to the domain: vrrp change %t, want %t", what, got, tc.want)
+		}
+		if got := has(Diff(two, one)); got != tc.want {
+			t.Errorf("%s, a VLAN deleted from the domain: vrrp change %t, want %t", what, got, tc.want)
+		}
+		// A second VLAN of a port that is in the domain already adds no link.
+		three := parse("vlan 30 { bridge-domain bd1; } vlan 31 { bridge-domain bd1; }", tc.track, tc.group)
+		if has(Diff(two, three)) {
+			t.Errorf("%s: a VLAN on a port already in the domain reconciled the virtual routers", what)
+		}
+	}
+}
+
+// The MAC table keeps room for a fixed number of the router's own MACs. A
+// configuration that needs more is refused, so a virtual router that takes
+// over never finds the table full.
+func TestVRRPGatewayMACsAreBounded(t *testing.T) {
+	build := func(units, groups int) *Config {
+		var ifs, bds strings.Builder
+		for u := 1; u <= units; u++ {
+			fmt.Fprintf(&ifs, "unit %d { address 10.%d.0.2/16; address 2001:db8:%x::2/64;\n", u, u, u)
+			for g := 1; g <= groups; g++ {
+				fmt.Fprintf(&ifs, "vrrp %d { address 10.%d.1.%d; address fe80::%x:%x; }\n", g, u, g, u, g)
+			}
+			ifs.WriteString("}\n")
+			fmt.Fprintf(&bds, "bd%d { l3-interface irb.%d; }\n", u, u)
+			fmt.Fprintf(&ifs, "")
+		}
+		var ports strings.Builder
+		for u := 1; u <= units; u++ {
+			fmt.Fprintf(&ports, "eth%d { driver afpacket; bridge-domain bd%d; }\n", u, u)
+		}
+		return mustParse(t, "interfaces {\n"+ports.String()+"irb {\n"+ifs.String()+"}\n}\nbridge-domains {\n"+bds.String()+"}")
+	}
+	c := build(8, 255) // 8 gateways and 8 x 510 virtual routers: 4088
+	if got := gatewayMACs(c); got != 4088 {
+		t.Fatalf("gatewayMACs = %d, want 4088", got)
+	}
+	if err := Validate(c); err != nil {
+		t.Fatalf("4088 gateway MACs refused: %v", err)
+	}
+	c = build(9, 255) // 4599
+	err := Validate(c)
+	if err == nil || !strings.Contains(err.Error(), "4599 gateway MACs") {
+		t.Fatalf("4599 gateway MACs: %v", err)
+	}
+}
+
+// The runner binds an l3-interface by its unit number, so "irb.01" is unit 1.
+// The VRRP side must find the same domain.
+func TestIRBBridgeMatchesByUnitNumber(t *testing.T) {
+	c := &Config{Bridges: map[string]*BridgeDomain{"bd1": {L3Interface: "irb.01"}}}
+	if n, bd := IRBBridge(c, 1); n != "bd1" || bd == nil {
+		t.Fatalf("irb.01 is unit 1: got %q", n)
+	}
+	if n, _ := IRBBridge(c, 2); n != "" {
+		t.Fatalf("unit 2 has no domain: got %q", n)
+	}
+}
+
+// One tracked interface is one entry however its unit number is written.
+func TestVRRPTrackSpellingsOfOneUnit(t *testing.T) {
+	c, err := Parse("t", `interfaces {
+		a { driver afpacket; bridge-domain bd1; }
+		b { driver afpacket; bridge-domain bd2; }
+		irb {
+			unit 1 { address 192.0.2.2/24; vrrp 10 { address 192.0.2.1; priority 150; track irb.2 decrement 30; track irb.02 decrement 30; } }
+			unit 2 { address 198.51.100.2/24; }
+		}
+	}
+	bridge-domains { bd1 { l3-interface irb.1; } bd2 { l3-interface irb.2; } }
+	routing { table main { } }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(c); err == nil || !strings.Contains(err.Error(), "track irb.02: tracked twice") {
+		t.Fatalf("irb.2 and irb.02 are one interface: %v", err)
 	}
 }
