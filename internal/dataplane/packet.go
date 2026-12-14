@@ -87,6 +87,15 @@ const (
 	// request, a reply, a control-plane frame) for a member that LACP has
 	// not placed in the bundle. Only LACP itself is sent on such a link.
 	ErrLACPNotDistributing
+	// ErrVRRPNotActive: a frame addressed to a virtual router MAC on an
+	// interface where this router is not the Active Router of that virtual
+	// router (it is a Backup, or the VRID is not configured there). The
+	// Active Router forwards it; a second copy must not be.
+	ErrVRRPNotActive
+	// ErrVRRPAddress: a packet addressed to a VRRP virtual address the router
+	// does not own, other than a ping it answers. Nothing listens on a
+	// virtual address.
+	ErrVRRPAddress
 	NumErrors
 )
 
@@ -135,6 +144,8 @@ var ErrorNames = [NumErrors]string{
 	ErrDirectedBroadcast:   "directed-broadcast",
 	ErrLACPNotCollecting:   "lacp-not-collecting",
 	ErrLACPNotDistributing: "lacp-not-distributing",
+	ErrVRRPNotActive:       "vrrp-not-active",
+	ErrVRRPAddress:         "vrrp-address",
 }
 
 // isSuperFrame reports whether this packet is a GSO super-frame carried as a

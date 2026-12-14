@@ -595,7 +595,22 @@ const (
 	// Reported by the dataplane's own monitors as they happen, and published
 	// within a second.
 	EventBond EventType = "bond" // BondEvent — a bond, or one member of it, changed state
+	EventVRRP EventType = "vrrp" // VRRPEvent — a virtual router changed state, priority or checksum form
 )
+
+// VRRPEvent is a change of one virtual router. What is "state" (From and To
+// are init, backup, active, or removed), "priority" (what it advertises,
+// which a tracked interface lowers) or "checksum" (the form it sends: rfc or
+// pseudo-header). Detail says why, or who the Active Router is.
+type VRRPEvent struct {
+	Interface string `json:"interface"` // eth0, or eth0.100 for a VLAN
+	VRID      uint8  `json:"vrid"`
+	Family    string `json:"family"` // ipv4 | ipv6
+	What      string `json:"what"`
+	From      string `json:"from"`
+	To        string `json:"to"`
+	Detail    string `json:"detail,omitempty"`
+}
 
 // BondEvent is a state change of a bond (Member empty) or of one member.
 // The states are the ones `show bonds` prints: "up", "down",
@@ -2431,4 +2446,116 @@ type TrafficBucket struct {
 	Flows   int    `json:"flows"`
 	Packets uint64 `json:"packets"`
 	Bytes   uint64 `json:"bytes"`
+}
+
+// VRRPState is GET /v1/state/vrrp: every virtual router this router takes
+// part in (RFC 9568), and the VRRP packets it received and did not use.
+type VRRPState struct {
+	Routers  []VRRPInfo    `json:"routers"`
+	Discards []VRRPDiscard `json:"discards,omitempty"`
+	// RxDropped counts advertisements lost inside this router before the
+	// protocol saw them: more arrived than it reads at a time.
+	RxDropped uint64 `json:"rxDropped,omitempty"`
+	// RxOtherDropped is the same for advertisements of virtual routers not
+	// configured on the interface they arrived on (other routers' groups).
+	// They are read only to be counted, and never at the cost of this
+	// router's own.
+	RxOtherDropped uint64 `json:"rxOtherDropped,omitempty"`
+	// NotRunning are the configured virtual routers that do not run.
+	NotRunning []VRRPNotRunning `json:"notRunning,omitempty"`
+}
+
+// VRRPNotRunning is a configured virtual router that does not run, and why.
+type VRRPNotRunning struct {
+	Interface string `json:"interface"`
+	VRID      uint8  `json:"vrid"`
+	Family    string `json:"family"`
+	Reason    string `json:"reason"`
+}
+
+// VRRPInfo is one virtual router: a VRID on an interface, for one address
+// family. A group with IPv4 and IPv6 addresses is two virtual routers.
+type VRRPInfo struct {
+	Interface string `json:"interface"` // eth0, or eth0.100 for a VLAN
+	VRID      uint8  `json:"vrid"`
+	Family    string `json:"family"`  // ipv4 | ipv6
+	Version   uint8  `json:"version"` // 3, or 2
+	State     string `json:"state"`   // init | backup | active
+	// StateSeconds is how long it has been in that state.
+	StateSeconds float64  `json:"stateSeconds"`
+	Addresses    []string `json:"addresses"` // the virtual addresses
+	VirtualMAC   string   `json:"virtualMac"`
+	Source       string   `json:"source"` // where this router's advertisements come from
+	// Priority is what this router advertises. ConfiguredPriority is what
+	// the configuration gives it: higher than Priority while a tracked
+	// interface with a decrement is down.
+	Priority           uint8 `json:"priority"`
+	ConfiguredPriority uint8 `json:"configuredPriority"`
+	// Owner: the virtual addresses are the interface's own, so the priority
+	// is 255 and this router is Active whenever it is up.
+	Owner   bool `json:"owner,omitempty"`
+	Preempt bool `json:"preempt"`
+	Accept  bool `json:"accept"`
+	// LinkUp is the interface under the virtual router. Down holds it in init.
+	LinkUp bool `json:"linkUp"`
+	// Tracks are the other interfaces whose link it follows (`track`).
+	// HeldBy is the one that is down and holds it in init, if any.
+	Tracks []VRRPTrackInfo `json:"tracks,omitempty"`
+	HeldBy string          `json:"heldBy,omitempty"`
+	// AdvertiseInterval is the configured interval, in seconds.
+	AdvertiseInterval float64 `json:"advertiseInterval"`
+	// Active is the Active Router: this one when State is active, the last
+	// one heard when backup. Absent until a Backup has heard one.
+	Active *VRRPActive `json:"active,omitempty"`
+	// ActiveDownInterval is how long a Backup waits without an advertisement
+	// before it takes over, in seconds.
+	ActiveDownInterval float64 `json:"activeDownInterval"`
+	// Checksum is the form of the checksum in this router's IPv4 version 3
+	// advertisements: "rfc" (RFC 9568: the message alone) or "pseudo-header"
+	// (what several implementations send). Empty for IPv6 and for version 2,
+	// which have one form each. ChecksumConfigured: the form is the
+	// configuration's (`checksum`); otherwise it is the one the peers showed
+	// they need.
+	Checksum           string       `json:"checksum,omitempty"`
+	ChecksumConfigured bool         `json:"checksumConfigured,omitempty"`
+	Counters           VRRPCounters `json:"counters"`
+}
+
+// VRRPTrackInfo is an interface a virtual router tracks.
+type VRRPTrackInfo struct {
+	Interface string `json:"interface"`
+	// Decrement is what the priority drops by while the interface is down.
+	// Absent: the router leaves the virtual router for as long.
+	Decrement uint8 `json:"decrement,omitempty"`
+	LinkUp    bool  `json:"linkUp"`
+}
+
+// VRRPActive describes the Active Router of a virtual router.
+type VRRPActive struct {
+	Address           string  `json:"address"`
+	Local             bool    `json:"local,omitempty"` // it is this router
+	Priority          uint8   `json:"priority"`
+	AdvertiseInterval float64 `json:"advertiseInterval"` // seconds
+}
+
+// VRRPCounters counts what one virtual router saw and did.
+type VRRPCounters struct {
+	AdvertsRx        uint64 `json:"advertsRx"`
+	AdvertsTx        uint64 `json:"advertsTx"`
+	BecameActive     uint64 `json:"becameActive"`
+	PriorityZeroRx   uint64 `json:"priorityZeroRx"` // the Active Router said it was stopping
+	PriorityZeroTx   uint64 `json:"priorityZeroTx"`
+	VersionMismatch  uint64 `json:"versionMismatch,omitempty"`  // dropped: the other VRRP version
+	IntervalMismatch uint64 `json:"intervalMismatch,omitempty"` // another interval (version 2: dropped)
+	AddressMismatch  uint64 `json:"addressMismatch,omitempty"`  // another address list (counted, still used)
+	OwnerDiscards    uint64 `json:"ownerDiscards,omitempty"`    // dropped: this router owns the addresses
+	OwnSource        uint64 `json:"ownSource,omitempty"`        // dropped: sent from this router's own address
+}
+
+// VRRPDiscard counts received VRRP packets that reached no virtual router:
+// a bad checksum or TTL, or a VRID that is not configured on the interface.
+type VRRPDiscard struct {
+	Interface string `json:"interface"`
+	Reason    string `json:"reason"`
+	Packets   uint64 `json:"packets"`
 }

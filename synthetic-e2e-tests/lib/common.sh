@@ -321,9 +321,19 @@ expect_ping6()   { expect_ok   "$1" _ping "$2" -6  "$3"; }
 expect_noping()  { expect_fail "$1" _ping "$2" ""  "$3"; }
 expect_noping6() { expect_fail "$1" _ping "$2" -6  "$3"; }
 
-# expect_tcp_open/refused "<desc>" <ns> <host> <port>  (via nc -z)
-expect_tcp_open()    { local d="$1" ns="$2" h="$3" p="$4"; expect_ok   "$d" ip netns exec "$ns" nc -z -w2 "$h" "$p"; }
-expect_tcp_refused() { local d="$1" ns="$2" h="$3" p="$4"; expect_fail "$d" ip netns exec "$ns" nc -z -w2 "$h" "$p"; }
+# tcp_connect <ns> <host> <port> : a TCP connection to host opens within 2 s,
+# IPv4 or IPv6. Not nc: netcat-traditional has no IPv6 at all (and no -6), so
+# its exit status reads "refused" for every IPv6 address, reachable or not.
+tcp_connect() {
+	ip netns exec "$1" python3 -c 'import socket, sys
+try:
+    socket.create_connection((sys.argv[1], int(sys.argv[2])), 2).close()
+except OSError:
+    sys.exit(1)' "$2" "$3"
+}
+# expect_tcp_open/refused "<desc>" <ns> <host> <port>
+expect_tcp_open()    { local d="$1" ns="$2" h="$3" p="$4"; expect_ok   "$d" tcp_connect "$ns" "$h" "$p"; }
+expect_tcp_refused() { local d="$1" ns="$2" h="$3" p="$4"; expect_fail "$d" tcp_connect "$ns" "$h" "$p"; }
 
 # raw-socket HTTP responder in a server ns (python http.server hangs on
 # getfqdn in a resolver-less netns; a raw socket avoids that).

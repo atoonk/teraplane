@@ -205,7 +205,9 @@ func ip6InputFn(dp *Dataplane, n *Node, in *Frame) {
 		//     adjacency wedges in ExStart. Link-local is never forwarded, so punting
 		//     the whole range on an lcp interface is always correct.
 		// (Global-unicast for-us traffic, incl. global ND NA, is punted at ip6-local.)
-		if dp.ifs.entries[m.InputIf].lcp && l3+40 <= len(data) {
+		//
+		// What a VRRP virtual router answers itself is kept back (vrrp.go).
+		if dp.ifs.entries[m.InputIf].lcp && l3+40 <= len(data) && !(dp.hasVRRP && dp.vrrpNDOurs(m.InputIf, data, l3)) {
 			if d0, d1 := data[l3+24], data[l3+25]; (d0 == 0xff && d1 == 0x02) || (d0 == 0xfe && d1&0xc0 == 0x80) {
 				// An NS/NA among them is gleaned first, as nd-input does: an
 				// answer to the dataplane's own solicitation from its
@@ -545,6 +547,16 @@ func (dp *Dataplane) forwardOne6(id BufferID, m *PacketBuffer, data []byte) bool
 	m.NextHop = adj
 	if a := &dp.Adj[adj]; a.L2Len == 0 {
 		if a.Kind == AdjLocal {
+			if dp.hasVRRP { // parity with ip6-local
+				if virtual, reply := dp.vrrpDeliver(id, m); virtual {
+					if reply {
+						return true
+					}
+					dp.Drops[m.Error]++
+					p.FreeChain(id)
+					return false
+				}
+			}
 			if dp.icmpLocal6(id, m) {
 				return true // buffer now holds an echo reply
 			}

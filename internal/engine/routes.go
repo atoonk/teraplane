@@ -84,7 +84,9 @@ func (e *Engine) mirrorsLocked(eff *config.Config) []rib.Entry {
 				Source: rib.SourceLocal, If: config.LogicalIf{Device: name}})
 		}
 	}
-	return out
+	// And one for each virtual address this router holds as the Active Router
+	// of a VRRP virtual router (vrrp.go): run-time state of the same kind.
+	return append(out, e.vrrpMirrors(eff)...)
 }
 
 // staticsOf derives the static-source candidate set from an effective

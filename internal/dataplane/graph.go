@@ -196,6 +196,11 @@ type Dataplane struct {
 	slowSink SlowSink
 	lacpRx   []uint8
 	lacpTx   []bool
+	// VRRP (vrrp.go): hasVRRP is set while any interface has a virtual
+	// router, and gates every VRRP check in the packet path; vrrpSink is the
+	// consumer of advertisements.
+	hasVRRP  bool
+	vrrpSink VRRPSink
 
 	Sink   Sink                                         // optional custom sink
 	TxHook func(id BufferID, m *PacketBuffer, b []byte) // test hook; nil in benchmarks

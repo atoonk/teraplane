@@ -113,6 +113,7 @@ const usageText = ` [-socket PATH] [-json] <command>
                                         (neighbors: STATE static|lcp|reachable|incomplete)
   show bridge-domains|tunnels|policers  L2 domains + MAC table, GRE, policers
   show bonds                            bond members: port, link, counters, LACP state
+  show vrrp                             virtual routers: state, the Active Router, timers, counters
   show kubernetes                       the cluster connection and the pods this node routes to
   show wireguard|tailscale              encrypted tunnel interfaces: peers, handshakes, counters
   show nat [sessions]|acl|trace         feature state / packet paths
@@ -218,7 +219,7 @@ func run(ctx context.Context, c *client.Client, args []string, asJSON bool) erro
 	case "show":
 		if len(args) < 2 {
 			return fmt.Errorf("show what? config|candidate|diff|commits|rib|route|routes|tables|interfaces|neighbors|workers|graph|trace|counters|" +
-				"nat|acl|loadbalancer|forwarding|bgp|bmp|bridge-domains|tunnels|bonds|policers|flows|applications|dpi|geoip|traffic|" +
+				"nat|acl|loadbalancer|forwarding|bgp|bmp|bridge-domains|tunnels|bonds|vrrp|policers|flows|applications|dpi|geoip|traffic|" +
 				"web|rates|kubernetes|wireguard|tailscale|mpls|linux-cp (teractl -h lists them with their arguments)")
 		}
 		return show(ctx, c, args[1], args[2:], asJSON)
@@ -1806,6 +1807,16 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 		}
 		tw.Flush()
 		printBondLACP(os.Stdout, bs)
+		return nil
+	case "vrrp":
+		st, err := c.VRRP(ctx)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return printJSON(st)
+		}
+		printVRRP(os.Stdout, st)
 		return nil
 	case "policers", "policer":
 		ps, err := c.Policers(ctx)
@@ -4152,6 +4163,19 @@ func eventSummary(ev api.Event) string {
 				return fmt.Sprintf("  %s: %s -> %s", e.Bond, e.From, e.To)
 			}
 			return fmt.Sprintf("  %s member %s: %s -> %s", e.Bond, e.Member, e.From, e.To)
+		}
+	case api.EventVRRP:
+		var e api.VRRPEvent
+		if json.Unmarshal(ev.Data, &e) == nil {
+			what := ""
+			if e.What != "state" {
+				what = e.What + " "
+			}
+			line := fmt.Sprintf("  %s vrrp %d %s: %s%s -> %s", e.Interface, e.VRID, e.Family, what, e.From, e.To)
+			if e.Detail != "" {
+				line += " (" + e.Detail + ")"
+			}
+			return line
 		}
 	case api.EventLink:
 		var e api.LinkEvent

@@ -40,6 +40,13 @@ func (dp *Dataplane) forwardOne(id BufferID, txf *Frame) {
 			dp.RxBytes += ln
 		}
 		dp.countRxPort(port, ln)
+		if dp.hasVRRP { // parity with ethernet-input (vrrp.go)
+			if e := dp.vrrpRx(m, data, EthNextIP4); e != ErrNone {
+				dp.Drops[e]++
+				p.FreeChain(id)
+				return
+			}
+		}
 	} else {
 		next := dp.classifyEthSlow(m, data)
 		if int(m.InputIf) < len(dp.RxPerIf) {
@@ -48,12 +55,19 @@ func (dp *Dataplane) forwardOne(id BufferID, txf *Frame) {
 			dp.RxBytes += ln
 		}
 		dp.countRxPort(port, ln)
+		if dp.hasVRRP && next != EthNextDrop && next != EthNextL2 { // parity with ethernet-input
+			if e := dp.vrrpRx(m, data, next); e != ErrNone {
+				dp.Drops[e]++
+				p.FreeChain(id)
+				return
+			}
+		}
 		switch next {
 		case EthNextArp:
 			// Same lcp discipline as the vector node: glean, then the kernel
 			// owns the frame. Without this the scalar path answered ARP the
 			// kernel should have seen.
-			if dp.ifs.entries[m.InputIf].lcp && dp.puntSink != nil {
+			if dp.ifs.entries[m.InputIf].lcp && dp.puntSink != nil && !(dp.hasVRRP && dp.vrrpArpOurs(id, m)) {
 				dp.arpGlean(id, m)
 				if dp.puntToTap(m.InputIf, data) {
 					dp.Drops[ErrArpConsumed]++
@@ -97,6 +111,16 @@ func (dp *Dataplane) forwardOne(id BufferID, txf *Frame) {
 	}
 	if adj := &dp.Adj[m.NextHop]; adj.L2Len == 0 { // unresolved adjacency
 		if adj.Kind == AdjLocal {
+			if dp.hasVRRP { // parity with ip4-local
+				if virtual, reply := dp.vrrpDeliver(id, m); virtual {
+					if reply {
+						goto transmit
+					}
+					dp.Drops[m.Error]++
+					p.FreeChain(id)
+					return
+				}
+			}
 			if dp.icmpLocal4(id, m) {
 				goto transmit // buffer now holds an echo reply
 			}

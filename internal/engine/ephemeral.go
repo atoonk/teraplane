@@ -479,6 +479,7 @@ func (e *Engine) Close() {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.vrrpClosed = true // a runner that stops after this rings for nobody
 	if e.leaseStop != nil {
 		close(e.leaseStop)
 		e.leaseStop = nil
