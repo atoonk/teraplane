@@ -210,6 +210,12 @@ type lcpManager struct {
 	// wires maps a kernel netdev to the trunk pairs whose link it is part of
 	// (lcp_carrier.go). Fixed at start.
 	wires map[string][]*lcpPair
+	// bonds are the trunk pairs of bonds, bondRun the runner they ask about
+	// their bundle, and bondTrig that runner's doorbell: a bond's state
+	// changed (lcp_carrier.go). bonds is fixed at start.
+	bonds    []*lcpPair
+	bondRun  atomic.Pointer[runner.Runner]
+	bondTrig chan struct{}
 
 	// shadow holds the kernel routes that are NOT mirrored: Linux can hold
 	// several routes for one prefix, at different metrics, and uses one
@@ -553,6 +559,9 @@ func (e *Engine) stopLinuxCPLocked() {
 	}
 	if r := e.run.Load(); r != nil {
 		r.SetPuntSink(nil)
+		if len(m.bonds) > 0 {
+			r.SetBondHook(nil)
+		}
 	}
 	close(m.done)
 	// The EVPN twins first: deleting them is what withdraws this router's EVPN
@@ -729,6 +738,7 @@ func newLCPManager(e *Engine, log *slog.Logger) *lcpManager {
 		mp6:       map[lcpMPKey]lcpMP{},
 		sweepTrig: make(chan string, 1),
 		wires:     map[string][]*lcpPair{},
+		bondTrig:  make(chan struct{}, 1),
 		shadow:    map[netip.Prefix][]lcpPending{},
 		ktabs:     map[uint32]*lcpPair{},
 	}
@@ -801,6 +811,10 @@ func (e *Engine) startLinuxCPLocked(cfg *config.Config, run *runner.Runner, log 
 		// The twin comes up saying what the interface's link says: a daemon
 		// that is already running acts on the first state it sees.
 		link := lcpLinkOf(cfg, name)
+		if ifc.Bond != nil {
+			m.bondRun.Store(run)
+			link.lacp = m.lcpBondUp(name)
+		}
 		carrierOff := false
 		if !link.up() {
 			if err := t.SetCarrier(false); err != nil {
@@ -828,7 +842,7 @@ func (e *Engine) startLinuxCPLocked(cfg *config.Config, run *runner.Runner, log 
 			t.Close()
 			continue
 		}
-		port, ok := run.PortIndex(name)
+		port, ok := run.TxPort(name) // a bond's own interface: the dataplane picks the member
 		if !ok {
 			if log != nil {
 				log.Warn("lcp: interface has no physical port, skipping its TAP",
@@ -854,6 +868,9 @@ func (e *Engine) startLinuxCPLocked(cfg *config.Config, run *runner.Runner, log 
 		m.byVif[p.vif] = p
 		for _, dev := range link.devs {
 			m.wires[dev] = append(m.wires[dev], p)
+		}
+		if link.lacp != nil {
+			m.bonds = append(m.bonds, p)
 		}
 		go e.lcpWriter(p)
 		go e.lcpReader(m, p)
@@ -891,6 +908,7 @@ func (e *Engine) startLinuxCPLocked(cfg *config.Config, run *runner.Runner, log 
 	e.startLCPEVPNLocked(m, cfg, log)
 	e.lcp = m
 	run.SetPuntSink(m)
+	m.lcpBondAttach(run)
 	go e.lcpInjectPump(m)
 	go e.lcpNetlink(m)
 	go e.lcpMplsWatch(m) // AF_MPLS label routes (lcp_mpls.go)
@@ -947,11 +965,12 @@ func (e *Engine) replayLinuxCP(run *runner.Runner, cfg *config.Config) {
 	// their port indices came from the retired runner. Refresh them before the
 	// punt sink goes live, or TAP->wire would target stale port slots.
 	for _, p := range m.pairs {
-		if port, ok := run.PortIndex(p.lif.Device); ok { // lif, not name: a VLAN's name is "eno2.2131"
+		if port, ok := run.TxPort(p.lif.Device); ok { // lif, not name: a VLAN's name is "eno2.2131"
 			p.port = port
 		}
 	}
 	run.SetPuntSink(m)
+	m.lcpBondAttach(run)
 	e.lcpNeighSync(m, run)
 	go e.lcpMplsSync(m)
 	// Twins first, then sync: the set may have changed with this commit, and a
@@ -1171,6 +1190,10 @@ func (e *Engine) lcpNetlink(m *lcpManager) {
 			return
 		case why := <-m.sweepTrig:
 			sweep.ring(why)
+		case <-m.bondTrig:
+			for _, p := range m.bonds {
+				e.lcpCarrier(m, p)
+			}
 		case <-sweep.t:
 			why := sweep.start()
 			if e.lcpSweep(m, why) > 0 {

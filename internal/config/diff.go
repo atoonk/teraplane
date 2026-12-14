@@ -49,7 +49,7 @@ const (
 	KindVXLAN    Kind = "vxlan"        // rank 12 — live VXLAN tunnel membership (after routes: underlay first)
 	KindTunnel   Kind = "tunnel"       // rank 13 — GRE tunnel interfaces (declarative reconcile); the routes into them are KindRoute
 	KindLB       Kind = "loadbalancer" // rank 14 — L4 load balancer (live; restart only when a feature node appears or goes)
-	KindBond     Kind = "bond"         // rank 15 — link-bundle member set (declarative reconcile)
+	KindBond     Kind = "bond"         // rank 15 — a bond's members, min-links and LACP settings (declarative reconcile)
 	// KindFlows covers system flows + system dpi: the flow table and the
 	// application classifier. Both are built when the runner starts, so any
 	// change is a port restart rather than a live update. Emitting the change
@@ -446,9 +446,10 @@ func Diff(old, new *Config) []Change {
 			Old: wgSummary(old), New: wgSummary(new)})
 	}
 
-	// Bond (KindBond): one coarse declarative change if any bond's member set
-	// differs — SetBond reconciles the members live (re-classify + rebuild the
-	// hash buckets), keeping surviving flows put.
+	// Bond (KindBond): one coarse declarative change if any bond's members,
+	// min-links or LACP settings differ. SetBond reconciles them live
+	// (re-classify, rebuild the hash buckets, start or stop LACP), keeping
+	// surviving flows put.
 	if bondSummary(old) != bondSummary(new) {
 		add(Change{Kind: KindBond, Verb: Modify, Path: "bond",
 			Old: bondSummary(old), New: bondSummary(new)})
@@ -1709,9 +1710,9 @@ func vxlanSummary(v *VXLANConfig) string {
 	return s
 }
 
-// bondSummary is a canonical string of all bond interfaces + their ordered
-// member lists, so the differ emits a single reconcile when any member set
-// changes (a member-only change is otherwise invisible to the interface loop).
+// bondSummary is a canonical string of all bond interfaces: their ordered
+// member lists, min-links and LACP settings, so the differ emits a single
+// reconcile when any of them changes (the interface loop sees none of it).
 func bondSummary(c *Config) string {
 	var b strings.Builder
 	for _, name := range sortedKeys(c.Interfaces) {
@@ -1723,7 +1724,22 @@ func bondSummary(c *Config) string {
 				}
 				b.WriteString(m)
 			}
-			fmt.Fprintf(&b, "] min=%d;", bd.MinLinks)
+			b.WriteString("]")
+			// Only what is set, in the words of the config: this is the
+			// line `commit` and `show | compare` print.
+			if bd.MinLinks > 0 {
+				fmt.Fprintf(&b, " min-links %d", bd.MinLinks)
+			}
+			if bd.LACP != "" {
+				fmt.Fprintf(&b, " lacp %s", bd.LACP)
+			}
+			if bd.LACPRate != "" {
+				fmt.Fprintf(&b, " lacp-rate %s", bd.LACPRate)
+			}
+			if bd.LACPSystemPriority != 0 {
+				fmt.Fprintf(&b, " lacp-system-priority %d", bd.LACPSystemPriority)
+			}
+			b.WriteString(";")
 		}
 	}
 	return b.String()

@@ -119,6 +119,15 @@ func ethInputFn(dp *Dataplane, n *Node, in *Frame) {
 		var port uint16
 		if hasBond { // capture the ingress port before classify rewrites it (bonds only)
 			port = m.InputIf
+			if dp.lacpBlocked(port, d) { // an LACP member outside the bundle
+				m.Error = ErrLACPNotCollecting
+				nexts[i] = EthNextDrop
+				if int(port) < len(rxp) { // still counted on the member
+					rxp[port]++
+					rxpb[port] += p.LiveLen(id, m)
+				}
+				continue
+			}
 		}
 		if dp.classifyEthFast(m, d) {
 			nexts[i] = EthNextIP4
@@ -376,7 +385,7 @@ func ip4RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 		} else if dp.hasBond {
 			if bs := dp.ifs.entries[adj.IfID].bond; bs != nil {
 				if len(bs.buckets) == 0 { // all members down: the bond is down
-					m.Error = ErrNoInterface
+					m.Error = bs.downErr()
 					nexts[i] = RewriteNextDrop
 				} else {
 					m.OutputIf = adj.IfID // egress a bond: the tx node hashes to a member port
@@ -396,6 +405,9 @@ func ip4RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 func txFn(dp *Dataplane, n *Node, in *Frame) {
 	p := dp.Pool
 	bytes := uint64(0)
+	if len(dp.lacpTx) != 0 { // some bond runs LACP (lacp.go)
+		dp.lacpTxFilter(in)
+	}
 	for i := 0; i < in.N; i++ {
 		id := in.Buffers[i]
 		m := &p.meta[id]

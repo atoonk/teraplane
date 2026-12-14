@@ -373,6 +373,23 @@ func validate(c *Config) (probs, bootTolerable []string) {
 			if ifc.Bond.MinLinks > len(ifc.Bond.Members) {
 				addf("interface %s: min-links %d exceeds the %d members", name, ifc.Bond.MinLinks, len(ifc.Bond.Members))
 			}
+			switch ifc.Bond.LACP {
+			case "", LACPActive, LACPPassive:
+			default:
+				addf("interface %s: lacp %q: expected active or passive", name, ifc.Bond.LACP)
+			}
+			switch ifc.Bond.LACPRate {
+			case "", LACPFast, LACPSlow:
+			default:
+				addf("interface %s: lacp-rate %q: expected fast or slow", name, ifc.Bond.LACPRate)
+			}
+			// 0 is "not set" (the parser accepts 1-65535 only).
+			if p := ifc.Bond.LACPSystemPriority; p < 0 || p > 65535 {
+				addf("interface %s: lacp-system-priority %d: expected 1-65535, or unset for 32768", name, p)
+			}
+			if ifc.Bond.LACP == "" && (ifc.Bond.LACPRate != "" || ifc.Bond.LACPSystemPriority != 0) {
+				addf("interface %s: lacp-rate and lacp-system-priority need `lacp active` or `lacp passive`", name)
+			}
 			seen := map[string]bool{}
 			for _, m := range ifc.Bond.Members {
 				switch {
@@ -2778,6 +2795,9 @@ func Warnings(c *Config) []string {
 	// address it never used.
 	for _, name := range sortedKeys(c.Interfaces) {
 		ifc := c.Interfaces[name]
+		if ifc.Bond != nil {
+			continue // a bond has no netdev: `mac` is the address it uses
+		}
 		switch ifc.Driver {
 		case "memif", "vhostuser", "dpdk":
 		default:

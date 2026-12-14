@@ -42,6 +42,11 @@ interfaces {
         vlan 11 { address 10.11.0.1/24; mtu 1600; }
     }
     lan0 { driver afpacket; address 10.0.0.1/24; address 2001:db8::1/64; }
+    up0 { driver afpacket; }
+    up1 { driver afpacket; }
+    bond0 { address 198.51.100.1/24;
+        bond { member up0; member up1; min-links 2; lacp passive; lacp-rate slow; lacp-system-priority 100; }
+    }
 }
 routing {
     table main {

@@ -534,23 +534,25 @@ func TestICMPErrorFromBVIBridgesIntoItsDomain(t *testing.T) {
 	}
 }
 
-// A member leaving an L2 bond is not a routed link: SetInterfaceL2Bridge put
-// the member's untagged traffic in the l2Untagged table as the bond, nothing
-// takes it back, and classifyEthSlow reads that table first. Handing it a
-// link-local would advertise an address whose solicitations are bridged away.
-func TestIPv6NoLinkLocalOnAnL2BondMember(t *testing.T) {
+// A member of an L2 bond has no link-local: its untagged traffic bridges as
+// the bond. Once it leaves the bond it is a routed link of its own again and
+// has one, as any routed port does.
+func TestIPv6LinkLocalOfAnL2BondMember(t *testing.T) {
 	dp := NewForwarder(Config{Routes: -1, Outputs: 2})
 	for p := uint16(0); p < 2; p++ {
 		dp.SetPortMAC(p, [6]byte{0x02, 0x0d, 0x57, 0xff, 0xff, byte(p + 1)})
 	}
 	bond := dp.AddBond([6]byte{0x02, 0x0d, 0x57, 0xbb, 0xbb, 0x01}, []uint16{0, 1})
 	dp.SetInterfaceL2Bridge(bond, 1) // an L2 bond: a bridge member
-	dp.SetBondMembers(bond, []uint16{0})
-	if ll, ok := dp.LinkLocal6(1); ok {
-		t.Errorf("a port that left an L2 bond was given link-local %x, which nothing answers", ll)
-	}
 	if _, ok := dp.SetInterfaceLinkLocal6(1); ok {
-		t.Error("a still-bridged port was given a link-local on request")
+		t.Error("a member of an L2 bond was given a link-local on request")
+	}
+	dp.SetBondMembers(bond, []uint16{0})
+	if _, ok := dp.LinkLocal6(1); !ok {
+		t.Error("a port that left an L2 bond has no link-local, and it is a routed link again")
+	}
+	if _, ok := dp.LinkLocal6(0); ok {
+		t.Error("the member that stayed in the L2 bond has a link-local")
 	}
 }
 

@@ -1284,7 +1284,7 @@ func mplsOutputFn(dp *Dataplane, n *Node, in *Frame) {
 		if dp.hasBond {
 			if bs := dp.ifs.entries[adj.IfID].bond; bs != nil {
 				if len(bs.buckets) == 0 {
-					m.Error = ErrNoInterface
+					m.Error = bs.downErr()
 					if dropF == nil {
 						dropF = dp.GetFrame()
 					}

@@ -43,7 +43,9 @@ routing {
 EOF
 start_teraplane "$RUNDIR/teraplane.conf" "$SOCK" || { fail "teraplane start"; finish; exit 1; }
 innns $T-g ping -c1 -W1 10.0.0.1 >/dev/null 2>&1; innns $T-h ping -c1 -W1 10.0.9.1 >/dev/null 2>&1
-upcount() { rc "$SOCK" show bond 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '$3 ~ /'"$T"'m/ && $5=="up"' | wc -l; }
+upcount() { rc "$SOCK" show bond 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '$3 ~ /'"$T"'m/ && $10=="yes"' | wc -l; }
+# LINK is the member's own carrier, whatever the bond does with it.
+linkcol() { rc "$SOCK" show bond 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk -v m="$1" '$3 == m { print $5 }'; }
 
 section "both members up: the bond is up (min-links 2 satisfied)"
 expect_ping "with two members up, gen reaches the host through the bond" $T-g 10.0.9.10
@@ -56,6 +58,8 @@ sleep 1.0   # let the 250ms link monitor poll and reprogram
 [ "$(cat /sys/class/net/${T}m1/operstate)" = up ] && pass "m1's own link is still up (this is a min-links decision, not an m1 failure)" || fail "m1 unexpectedly down"
 # ... but the bond is below min-links, so it forwards on NO member (active set empty).
 [ "$(upcount)" -eq 0 ] && pass "show bond: the bond forwards on no member (below min-links)" || fail "expected 0 forwarding members, got $(upcount)"
+[ "$(linkcol ${T}m1)" = up ] && [ "$(linkcol ${T}m0)" = down ] && pass "show bond: LINK says ${T}m1 is up and ${T}m0 down, IN-USE says neither carries traffic" || fail "LINK column: m0=$(linkcol ${T}m0) m1=$(linkcol ${T}m1)"
+expect_show "show bond says why" "$SOCK" "is down \(below min-links\)" -- show bond
 expect_noping "the bond is down: gen cannot reach the host despite m1's link being up (min-links 2)" $T-g 10.0.9.10
 
 section "member restored: min-links 2 satisfied again, the bond forwards"

@@ -366,7 +366,7 @@ capture() {
 	local pfx
 	if [ "$ns" = root ]; then pfx=(); else pfx=(ip netns exec "$ns"); fi
 	local err="$out.stderr"; : >"$err"
-	"${pfx[@]}" tcpdump -i "$iface" -n -e --immediate-mode -w "$out" $bpf >/dev/null 2>"$err" &
+	"${pfx[@]}" tcpdump -i "$iface" -n -e --immediate-mode -B 8192 -w "$out" $bpf >/dev/null 2>"$err" &
 	_CAP_PID=$!
 	_PIDS+=("$_CAP_PID")
 	# tcpdump prints "listening on <iface>, link-type ..." on stderr once the

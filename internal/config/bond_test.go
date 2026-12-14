@@ -275,3 +275,94 @@ func TestBondVLANValidated(t *testing.T) {
 		t.Fatalf("a valid bond with VLANs was refused: %v", err)
 	}
 }
+
+func lacpConfig(t *testing.T, bond string) *Config {
+	t.Helper()
+	c, err := Parse("t", `system{hostname t;} interfaces{
+		eth0{driver afpacket;} eth1{driver afpacket;}
+		bond0{bond{member eth0; member eth1; `+bond+`} address 10.0.9.1/24;} } routing{table main{}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// The LACP settings parse, validate, print and come back the same.
+func TestBondLACPRoundTrip(t *testing.T) {
+	c := lacpConfig(t, "lacp passive; lacp-rate slow; lacp-system-priority 100; min-links 2;")
+	if err := Validate(c); err != nil {
+		t.Fatal(err)
+	}
+	b := c.Interfaces["bond0"].Bond
+	if b.LACP != LACPPassive || b.LACPRate != LACPSlow || b.LACPSystemPriority != 100 || b.MinLinks != 2 {
+		t.Fatalf("parsed %+v", b)
+	}
+	out := Print(c)
+	want := "bond { member eth0; member eth1; lacp passive; lacp-rate slow; lacp-system-priority 100; min-links 2; }"
+	if !strings.Contains(out, want) {
+		t.Fatalf("printed config lacks %q:\n%s", want, out)
+	}
+	c2, err := Parse("t2", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := *c2.Interfaces["bond0"].Bond; got.LACP != b.LACP || got.LACPRate != b.LACPRate ||
+		got.LACPSystemPriority != b.LACPSystemPriority || got.MinLinks != b.MinLinks {
+		t.Fatalf("round trip changed the bond: %+v", got)
+	}
+	if cs := Diff(c, c2); len(cs) != 0 {
+		t.Fatalf("a printed and reparsed config differs from itself: %v", cs)
+	}
+	// A static bond prints as before: no LACP words at all.
+	if out := Print(lacpConfig(t, "")); strings.Contains(out, "lacp") {
+		t.Fatalf("a static bond prints LACP settings:\n%s", out)
+	}
+	// A clone carries the settings.
+	if got := *c.Clone().Interfaces["bond0"].Bond; got.LACP != LACPPassive || got.LACPRate != LACPSlow || got.LACPSystemPriority != 100 {
+		t.Fatalf("clone lost the LACP settings: %+v", got)
+	}
+}
+
+func TestBondLACPRejects(t *testing.T) {
+	for _, tc := range []struct{ bond, want string }{
+		{"lacp on;", "expected active or passive"},
+		{"lacp active; lacp-rate medium;", "expected fast or slow"},
+		{"lacp active; lacp-system-priority 0;", "expected 1-65535"},
+		{"lacp active; lacp-system-priority 65536;", "expected 1-65535"},
+		{"lacp-rate fast;", "need `lacp active` or `lacp passive`"},
+		{"lacp-system-priority 5;", "need `lacp active` or `lacp passive`"},
+	} {
+		c, err := Parse("t", `system{hostname t;} interfaces{ eth0{driver afpacket;} bond0{bond{member eth0; `+tc.bond+`}} } routing{table main{}}`)
+		if err == nil {
+			err = Validate(c)
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%q: got %v, want an error containing %q", tc.bond, err, tc.want)
+		}
+	}
+	// Values that can only arrive through the API (JSON) are refused too.
+	c := lacpConfig(t, "")
+	c.Interfaces["bond0"].Bond.LACP = "on"
+	if err := Validate(c); err == nil || !strings.Contains(err.Error(), "expected active or passive") {
+		t.Errorf("lacp \"on\" set in the model: %v", err)
+	}
+}
+
+// Every bond setting is a live bond change, and none of them restarts a port.
+func TestBondSettingsAreLiveChanges(t *testing.T) {
+	old := lacpConfig(t, "")
+	for _, next := range []string{
+		"min-links 2;",
+		"lacp active;",
+		"lacp active; lacp-rate slow;",
+		"lacp active; lacp-system-priority 7;",
+	} {
+		cs := Diff(old, lacpConfig(t, next))
+		if len(cs) != 1 || cs[0].Kind != KindBond {
+			t.Errorf("%q: changes %v, want exactly one bond change", next, cs)
+		}
+	}
+	if cs := Diff(lacpConfig(t, "lacp active;"), lacpConfig(t, "lacp passive;")); len(cs) != 1 || cs[0].Kind != KindBond {
+		t.Errorf("active to passive: changes %v, want one bond change", cs)
+	}
+}

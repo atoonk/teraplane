@@ -835,7 +835,16 @@ func (b *binder) interfaces(cfg *Config, sec *stmt) error {
 					return b.errf(c, "expected: bond { member <name>; ... }")
 				}
 				bd := &BondConfig{}
+				said := map[string]bool{}
 				for _, cc := range c.children {
+					// Two `lacp` lines are a mistake, not a choice: the last
+					// one used to win without a word.
+					if k := cc.words[0]; strings.HasPrefix(k, "lacp") {
+						if said[k] {
+							return b.errf(cc, "%s: given twice in one bond", k)
+						}
+						said[k] = true
+					}
 					switch cc.words[0] {
 					case "member":
 						if len(cc.words) < 2 {
@@ -849,9 +858,37 @@ func (b *binder) interfaces(cfg *Config, sec *stmt) error {
 						}
 						n, err := strconv.Atoi(v)
 						if err != nil || n < 0 {
-							return b.errf(cc, "min-links: expected a non-negative integer, got %q", v)
+							return b.errf(cc, "min-links: expected a number of links (0 for no minimum), got %q", v)
 						}
 						bd.MinLinks = n
+					case "lacp":
+						v, err := b.leafValue(cc)
+						if err != nil {
+							return err
+						}
+						if v != LACPActive && v != LACPPassive {
+							return b.errf(cc, "lacp: expected active or passive, got %q", v)
+						}
+						bd.LACP = v
+					case "lacp-rate":
+						v, err := b.leafValue(cc)
+						if err != nil {
+							return err
+						}
+						if v != LACPFast && v != LACPSlow {
+							return b.errf(cc, "lacp-rate: expected fast or slow, got %q", v)
+						}
+						bd.LACPRate = v
+					case "lacp-system-priority":
+						v, err := b.leafValue(cc)
+						if err != nil {
+							return err
+						}
+						n, err := strconv.Atoi(v)
+						if err != nil || n < 1 || n > 65535 {
+							return b.errf(cc, "lacp-system-priority: expected 1-65535, got %q", v)
+						}
+						bd.LACPSystemPriority = n
 					default:
 						return b.errf(cc, "unknown bond field %q", cc.words[0])
 					}

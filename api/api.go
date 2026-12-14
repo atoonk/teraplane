@@ -459,22 +459,79 @@ type TunnelInfo struct {
 // BondInfo is one link bundle in GET /v1/state/bonds: its members with each
 // member's egress (TX) packet count, so an operator can see the load spread.
 type BondInfo struct {
-	Name    string           `json:"name"`
-	Mac     string           `json:"mac"`
+	Name     string `json:"name"`
+	Mac      string `json:"mac"`
+	MinLinks int    `json:"minLinks,omitempty"`
+	// State is "up" when the bond has a member to send on, "down" when it
+	// has none, and "down (below min-links)" when it has members it could
+	// use but fewer than min-links.
+	State   string           `json:"state"`
+	Lacp    *BondLACPInfo    `json:"lacp,omitempty"` // absent for a static bond
 	Members []BondMemberInfo `json:"members"`
+}
+
+// BondLACPInfo is this router's end of an LACP bundle (IEEE 802.1AX).
+type BondLACPInfo struct {
+	Mode           string `json:"mode"` // active | passive
+	Rate           string `json:"rate"` // fast | slow: how often the partner is asked to send
+	SystemPriority uint16 `json:"systemPriority"`
+	System         string `json:"system"` // the system ID: the bond's MAC
+	Key            uint16 `json:"key"`
+	// RxDropped counts slow-protocol frames that never reached the protocol,
+	// router-wide: a member flooding them, or more than the queue holds.
+	RxDropped uint64 `json:"rxDropped"`
+}
+
+// BondMemberLACP is one member link's LACP state. The state strings are the
+// eight flags of the LACPDU in wire order, a letter when set and a dash when
+// clear: Activity, Fast timeout, aGgregation, Synchronization, Collecting,
+// Distributing, defaulted, expired. A member carries traffic at "AFGSCD--"
+// on both ends (the first two letters depend on mode and rate).
+type BondMemberLACP struct {
+	State string `json:"state"` // detached | waiting | attached | collecting | distributing
+	// Detail is State and, when the member carries nothing for a reason the
+	// state does not name, the reason: "attached (link down)",
+	// "waiting (below min-links)", "detached (no partner)".
+	Detail   string `json:"detail"`
+	Selected string `json:"selected"` // selected | unselected | standby
+	Receive  string `json:"receive"`  // port-disabled | expired | defaulted | current
+	Port     uint16 `json:"port"`     // this end's LACP port number
+	Flags    string `json:"flags"`
+
+	// The partner as last heard. Absent until an LACPDU arrives, and again
+	// once the partner has been silent for the timeout.
+	Partner *BondLACPPartner `json:"partner,omitempty"`
+
+	RxPDUs   uint64 `json:"rxPdus"`
+	TxPDUs   uint64 `json:"txPdus"`
+	RxBad    uint64 `json:"rxBad"`    // slow-protocol frames that did not parse
+	RxLoop   uint64 `json:"rxLoop"`   // LACPDUs carrying this router's own system ID
+	Expiries uint64 `json:"expiries"` // times the partner went silent
+}
+
+// BondLACPPartner is the other end of a member link, from its LACPDUs.
+type BondLACPPartner struct {
+	SystemPriority uint16 `json:"systemPriority"`
+	System         string `json:"system"`
+	Key            uint16 `json:"key"`
+	PortPriority   uint16 `json:"portPriority"`
+	Port           uint16 `json:"port"`
+	Flags          string `json:"flags"`
 }
 
 // BondMemberInfo is one member link of a bond. TX is per-member (egress hashes
 // each frame to one member); RX is per physical ingress port (a frame classifies
 // to the bond, but the port it arrived on is counted separately).
 type BondMemberInfo struct {
-	Name    string `json:"name"`
-	Port    uint16 `json:"port"`
-	Up      bool   `json:"up"` // link is up and in the active load-balance set
-	RxPkts  uint64 `json:"rxPkts"`
-	RxBytes uint64 `json:"rxBytes"`
-	TxPkts  uint64 `json:"txPkts"`
-	TxBytes uint64 `json:"txBytes"`
+	Name    string          `json:"name"`
+	Port    uint16          `json:"port"`
+	Up      bool            `json:"up"`   // in the load-balance set: link up and, with LACP, distributing
+	Link    bool            `json:"link"` // the member's own link is up, whether or not the bond uses it
+	RxPkts  uint64          `json:"rxPkts"`
+	RxBytes uint64          `json:"rxBytes"`
+	TxPkts  uint64          `json:"txPkts"`
+	TxBytes uint64          `json:"txBytes"`
+	Lacp    *BondMemberLACP `json:"lacp,omitempty"`
 }
 
 // PolicerInfo is one policer in GET /v1/state/policers, joining the configured
@@ -535,7 +592,21 @@ const (
 	EventFlowTable       EventType = "flow-table"       // FlowTableEvent — at capacity, or recovered
 	EventExportCollector EventType = "export-collector" // ExportCollectorEvent — a collector stopped taking datagrams, or resumed
 	EventNATPool         EventType = "nat-pool"         // NATPoolEvent — a pool ran out of ports, or recovered
+	// Reported by the dataplane's own monitors as they happen, and published
+	// within a second.
+	EventBond EventType = "bond" // BondEvent — a bond, or one member of it, changed state
 )
+
+// BondEvent is a state change of a bond (Member empty) or of one member.
+// The states are the ones `show bonds` prints: "up", "down",
+// "down (below min-links)" for a bond; "distributing", "attached (link
+// down)", "active", "link down", "removed" and the like for a member.
+type BondEvent struct {
+	Bond   string `json:"bond"`
+	Member string `json:"member,omitempty"`
+	From   string `json:"from"`
+	To     string `json:"to"`
+}
 
 // BGPNeighborEvent is a session state transition of one neighbor.
 type BGPNeighborEvent struct {

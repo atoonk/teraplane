@@ -402,10 +402,37 @@ type Runner struct {
 	neighRefresh chan dataplane.NeighborEvent
 	neighStop    chan struct{}
 	neighWG      sync.WaitGroup
-	// bondStop/bondWG drive the link monitor that polls each bond member's
-	// kernel link state and reprograms the active (up) member set (Phase 3).
+	// bondStop/bondWG drive the bond monitor (bondsync.go): member link
+	// state, and LACP for the bonds that run it. bondMu serializes everything
+	// that works out a bond's member state and writes it to the workers, and
+	// guards the fields below it.
 	bondStop chan struct{}
 	bondWG   sync.WaitGroup
+	bondMu   sync.Mutex
+	bondSig  map[string]string    // bond -> the member state last written to the workers
+	bondUp   map[string]bool      // bond -> it has a member to send on
+	bondHook func()               // rung when a bond's bondUp changes
+	lacp     map[string]*lacpBond // the bonds that run LACP (lacp.go)
+	lacpInit bool                 // lacp has been built from the bonds
+	// lacpBye holds, per bond, the leaving LACPDUs of a bundle that was given
+	// up (lacpDiscard) until the bond's next syncBond sends them.
+	bondAnnounced int // interfaces announced by bondAnnounce (tests read it)
+	lacpBye       map[string][]dataplane.RawFrame
+	// bondSeen is each bond's state as last reported (bondReport), so a
+	// change is logged once.
+	bondSeen map[string]bondSeen
+	noteMu   sync.Mutex
+	notes    []any // state changes not yet collected (DrainNotices)
+	// linkState, when set, answers for a member's link in place of sysfs (tests).
+	linkState func(string) bool
+	// clock, when set, is the time a commit's bond change happens at (tests
+	// that own the monitor's clock).
+	clock func() time.Time
+	// slow receives slow-protocol frames from the workers. Created at boot
+	// when the configuration has a bond, never replaced.
+	slow *slowSink
+	// slowTx, when set, takes the LACPDUs instead of the workers (tests).
+	slowTx func([]dataplane.RawFrame)
 
 	// natCGStore is the shared CGNAT session table, handed to every worker so
 	// masquerade works multi-queue. nil when no masquerade/cgnat rule is
@@ -565,6 +592,21 @@ func (r *Runner) PortIndex(dev string) (uint16, bool) {
 	defer r.mapMu.RUnlock()
 	p, ok := r.Ports[dev]
 	return p, ok
+}
+
+// TxPort returns what a frame injected for dev names as its port (the
+// dataplane's RawFrame.Port): a physical interface's own port, or for a bond
+// its logical interface, which the dataplane resolves to a member per frame.
+func (r *Runner) TxPort(dev string) (uint16, bool) {
+	r.mapMu.RLock()
+	defer r.mapMu.RUnlock()
+	if p, ok := r.Ports[dev]; ok {
+		return p, true
+	}
+	if b, ok := r.bonds[dev]; ok {
+		return b.ifID, true
+	}
+	return 0, false
 }
 
 // portIfIndexes returns the current port -> kernel-ifindex snapshot. The
@@ -1003,9 +1045,15 @@ func (r *Runner) MACOf(dev string) string {
 // MACBytes returns a device's MAC and whether the device has one. Callers in
 // other packages must use this rather than indexing PortMAC directly — the map
 // is rewritten by hot-plug, so an unsynchronized read can crash the daemon.
+//
+// A bond has no port of its own but does have a MAC: the one its frames
+// carry, which its Linux twin must carry too.
 func (r *Runner) MACBytes(dev string) ([6]byte, bool) {
 	r.mapMu.RLock()
 	defer r.mapMu.RUnlock()
+	if b, ok := r.bonds[dev]; ok {
+		return b.mac, true
+	}
 	m, ok := r.PortMAC[dev]
 	return m, ok
 }
@@ -1469,6 +1517,9 @@ func Start(cfg *config.Config, frameSize int) (*Runner, error) {
 	for _, w := range r.Workers {
 		go w.run(r.frameSize)
 	}
+	// After the workers: the monitor's first act is to write each bond's
+	// member state to all of them.
+	r.startBondMonitor()
 	return r, nil
 }
 
@@ -2083,15 +2134,6 @@ func (r *Runner) program(dp *dataplane.Dataplane, cfg *config.Config) error {
 	}
 	dp.SetForwarding(fc)
 
-	// Bond link monitor (Phase 3): started once, after all maps are populated,
-	// when the topology has any bond. It polls each member's kernel link state
-	// and keeps the dataplane's active (up) member set in sync. Stopped before
-	// the workers in Stop() so its ExecEach can't race worker teardown.
-	if len(r.bonds) > 0 {
-		r.bondStop = make(chan struct{})
-		r.bondWG.Add(1)
-		go r.monitorBondLinks()
-	}
 	return nil
 }
 
@@ -3701,6 +3743,7 @@ func (r *Runner) Stop() {
 			close(r.bondStop)
 			r.bondWG.Wait()
 		}
+		r.lacpLeave() // after the monitor, before the workers: see lacpLeave
 		// Close every w.stop under r.mu so an in-flight ExecEach sees a
 		// consistent all-or-nothing snapshot of worker liveness (see ExecEach) —
 		// this is what prevents a stat/route poll landing mid-stop (e.g. a
@@ -4215,101 +4258,6 @@ func (r *Runner) programGRE(dp *dataplane.Dataplane, cfg *config.Config) {
 	dp.RestackGRE6Tunnels()
 }
 
-// SetBond reconciles every bond's member set live across all workers (KindBond),
-// declaratively against the applied state: for a bond whose member list changed,
-// re-point the ingress classification of added/removed members and rebuild the
-// hash buckets with minimal flow disruption. A bond appearing or disappearing
-// wholesale is a structural change handled by the port-restart path, not here.
-func (r *Runner) SetBond(cfg *config.Config) {
-	for _, name := range sortedIfNames(cfg) {
-		bc := cfg.Interfaces[name].Bond
-		if bc == nil {
-			continue
-		}
-		r.mapMu.RLock()
-		applied, ok := r.bonds[name]
-		r.mapMu.RUnlock()
-		if !ok || sameStrSlice(applied.members, bc.Members) {
-			continue // brand-new bond (created by restart) or unchanged
-		}
-		r.mapMu.RLock()
-		ports := make([]uint16, 0, len(bc.Members))
-		for _, mn := range bc.Members {
-			ports = append(ports, r.Ports[mn])
-		}
-		r.mapMu.RUnlock()
-		ifID := applied.ifID
-		// SetBondMembers moves the link-local with the membership: a port
-		// that just joined loses its own (the bond answers for the bundle
-		// now), one that left becomes a routed link again and gets it back.
-		r.ExecEach(func(i int, dp *dataplane.Dataplane) {
-			dp.SetBondMembers(ifID, ports)
-		})
-		r.mapMu.Lock()
-		r.bonds[name] = bondApplied{ifID: ifID, members: append([]string(nil), bc.Members...), minLinks: bc.MinLinks}
-		r.mapMu.Unlock()
-	}
-}
-
-// monitorBondLinks polls each bond member's kernel link state (Phase 3) and
-// reprograms the dataplane's active (up) member set when it changes, so the bond
-// only load-balances over links that are actually up. Stopped before the workers
-// in Stop() so its ExecEach can't race worker teardown.
-func (r *Runner) monitorBondLinks() {
-	defer r.bondWG.Done()
-	t := time.NewTicker(250 * time.Millisecond)
-	defer t.Stop()
-	applied := map[string]string{} // bond name -> last-applied active-port signature
-	for {
-		select {
-		case <-r.bondStop:
-			return
-		case <-t.C:
-			r.pollBondLinks(applied)
-		}
-	}
-}
-
-// pollBondLinks reads every bond member's link state and, for any bond whose
-// up-set changed, fans out SetBondActive to the workers. `applied` carries the
-// last-applied signature per bond so an unchanged poll does no work.
-func (r *Runner) pollBondLinks(applied map[string]string) {
-	type bond struct {
-		ifID     uint16
-		members  []string
-		minLinks int
-	}
-	r.mapMu.RLock()
-	bonds := make([]bond, 0, len(r.bonds))
-	ports := map[string]uint16{}
-	for _, ap := range r.bonds {
-		bonds = append(bonds, bond{ap.ifID, ap.members, ap.minLinks})
-		for _, m := range ap.members {
-			ports[m] = r.Ports[m]
-		}
-	}
-	r.mapMu.RUnlock()
-	for _, b := range bonds {
-		up := make([]uint16, 0, len(b.members))
-		for _, m := range b.members {
-			if linkUp(m) {
-				up = append(up, ports[m])
-			}
-		}
-		if b.minLinks > 0 && len(up) < b.minLinks {
-			up = up[:0] // below min-links: the whole bond is down
-		}
-		sig := fmt.Sprint(up)
-		key := fmt.Sprint(b.ifID)
-		if applied[key] == sig {
-			continue // unchanged since the last poll
-		}
-		applied[key] = sig
-		ifID, upCopy := b.ifID, append([]uint16(nil), up...)
-		r.ExecEach(func(i int, dp *dataplane.Dataplane) { dp.SetBondActive(ifID, upCopy) })
-	}
-}
-
 // linkUp reports whether a kernel netdev is usable (administratively up with
 // carrier): operstate "up". A member whose link/carrier is down is excluded
 // from the bond's active set.
@@ -4319,28 +4267,6 @@ func linkUp(ifname string) bool {
 		return false
 	}
 	return strings.TrimSpace(string(b)) == "up"
-}
-
-// BondActiveMembers returns the set of member ports currently UP for a bond,
-// as programmed in the dataplane (for `show bond`). nil if not a bond.
-func (r *Runner) BondActiveMembers(name string) map[uint16]bool {
-	r.mapMu.RLock()
-	ap, ok := r.bonds[name]
-	r.mapMu.RUnlock()
-	if !ok {
-		return nil
-	}
-	var active []uint16
-	r.ExecEach(func(i int, dp *dataplane.Dataplane) {
-		if i == 0 {
-			active = append([]uint16(nil), dp.BondActive(ap.ifID)...)
-		}
-	})
-	set := map[uint16]bool{}
-	for _, p := range active {
-		set[p] = true
-	}
-	return set
 }
 
 func sameStrSlice(a, b []string) bool {
@@ -4492,26 +4418,22 @@ func loopMAC(name string) [6]byte {
 	return [6]byte{0x02, 0x10, byte(h >> 24), byte(h >> 16), byte(h >> 8), byte(h)}
 }
 
-// bondApplied records a bond's programmed state for the KindBond live reconcile
-// and the link monitor.
-type bondApplied struct {
-	ifID     uint16
-	members  []string // member interface names, in config order
-	minLinks int      // bond down if fewer than this many members are up (0 = none)
-}
-
 // programBond creates each configured bond as a virtual load-balancing interface
 // over its member physical ports (docs/DESIGN-BOND.md). The members are already-
 // open physical interfaces (opened in the physical loop); the bond re-classifies
 // their ingress as itself and hashes egress across them. The bond MAC is derived
-// stably from its name (so it is identical across workers), overridable by config.
+// from its name and its first member's address (bondMAC), overridable by config.
 func (r *Runner) programBond(dp *dataplane.Dataplane, cfg *config.Config) {
 	for _, name := range sortedIfNames(cfg) {
 		bc := cfg.Interfaces[name].Bond
 		if bc == nil {
 			continue
 		}
-		mac := bondMACOverride(name, cfg.Interfaces[name].Mac)
+		var first [6]byte
+		if len(bc.Members) > 0 {
+			first = r.PortMAC[bc.Members[0]]
+		}
+		mac := bondMACOverride(name, cfg.Interfaces[name].Mac, first)
 		ports := make([]uint16, 0, len(bc.Members))
 		for _, mn := range bc.Members {
 			ports = append(ports, r.Ports[mn])
@@ -4523,6 +4445,9 @@ func (r *Runner) programBond(dp *dataplane.Dataplane, cfg *config.Config) {
 		// untagged ingress bridges as the bond, and bridge egress hashes to a
 		// member (SetInterfaceL2Bridge is bond-aware). Otherwise it is routed.
 		r.programLogical(dp, ifID, logicalCfg{ifc.Table, ifc.Addrs, ifc.Bridge, ifc.MTU})
+		if ifc.LinuxCP != nil { // Linux Control Plane: punt control traffic to the bond's TAP
+			dp.SetInterfaceLCP(ifID, true)
+		}
 		// 802.1Q subinterfaces of the bond (bond0.<vid>): each is a routed logical
 		// interface with the bond MAC, classified on every member and load-balanced
 		// across them like the bond itself (docs/DESIGN-BOND.md).
@@ -4536,15 +4461,30 @@ func (r *Runner) programBond(dp *dataplane.Dataplane, cfg *config.Config) {
 			subID := dp.AddBondSubif(ifID, uint16(v))
 			r.IfIDs[config.LogicalIf{Device: name, VLAN: uint16(v)}] = subID
 			r.programLogical(dp, subID, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, effMTU(sub.MTU, ifc.MTU)})
+			if sub.LinuxCP != nil { // per logical interface, as on a port's VLANs
+				dp.SetInterfaceLCP(subID, true)
+			}
 		}
-		r.bonds[name] = bondApplied{ifID: ifID, members: append([]string(nil), bc.Members...), minLinks: bc.MinLinks}
+		// The members carry nothing until the monitor has looked: for an LACP
+		// bond that is the protocol's answer, and it starts closed.
+		if bc.LACP != "" {
+			dp.SetBondLACP(ifID, true, nil)
+			dp.SetBondActive(ifID, nil)
+		}
+		// Slow-protocol frames (LACP) from this worker's members. Attached for
+		// a static bond too: a commit can turn LACP on without a restart.
+		if r.slow == nil {
+			r.slow = newSlowSink()
+		}
+		dp.SetSlowSink(r.slow)
+		r.bonds[name] = appliedOf(ifID, mac, bc)
 	}
 }
 
-// bondMACOverride returns a bond's stable derived MAC, replaced by a valid
-// config `mac` override when present.
-func bondMACOverride(name, override string) [6]byte {
-	mac := bondMAC(name)
+// bondMACOverride returns a bond's derived MAC, replaced by a valid config
+// `mac` override when present. first is the MAC of the bond's first member.
+func bondMACOverride(name, override string, first [6]byte) [6]byte {
+	mac := bondMAC(name, first)
 	if override != "" {
 		if hw, err := net.ParseMAC(override); err == nil && len(hw) == 6 {
 			copy(mac[:], hw)
@@ -4553,18 +4493,34 @@ func bondMACOverride(name, override string) [6]byte {
 	return mac
 }
 
-// BondMACStr formats a bond's own MAC for display (a bond has no physical port,
-// so MACOf/PortMAC do not carry it). override is the config `mac`, if any.
-func (r *Runner) BondMACStr(name, override string) string {
-	m := bondMACOverride(name, override)
+// BondMACStr formats a bond's own MAC for display, or "" for a bond that is
+// in the configuration but not running yet (a new bond starts with a restart).
+func (r *Runner) BondMACStr(name string) string {
+	r.mapMu.RLock()
+	b, ok := r.bonds[name]
+	r.mapMu.RUnlock()
+	if !ok {
+		return ""
+	}
+	m := b.mac
 	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5])
 }
 
-// bondMAC derives a stable MAC for a bond interface from its name.
-func bondMAC(name string) [6]byte {
+// bondMAC derives a bond's MAC from its name and the MAC of its first member.
+//
+// The member's address is what makes it this router's: two routers that both
+// call their bond "bond0" must not answer for the same MAC on one LAN, and
+// the MAC is also the bond's LACP system ID, which names the router to its
+// partner. It is the same in every worker and across restarts, for as long as
+// the first member in the configuration is the same port. The bond keeps the
+// MAC it started with when members are changed live.
+func bondMAC(name string, first [6]byte) [6]byte {
 	h := uint32(2166136261)
 	for i := 0; i < len(name); i++ {
 		h = (h ^ uint32(name[i])) * 16777619
+	}
+	for _, b := range first {
+		h = (h ^ uint32(b)) * 16777619
 	}
 	return [6]byte{0x02, 0xbd, byte(h >> 24), byte(h >> 16), byte(h >> 8), byte(h)}
 }

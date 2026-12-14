@@ -448,7 +448,7 @@ func ip6RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 		} else if dp.hasBond {
 			if bs := dp.ifs.entries[adj.IfID].bond; bs != nil {
 				if len(bs.buckets) == 0 { // all members down: the bond is down
-					m.Error = ErrNoInterface
+					m.Error = bs.downErr()
 					nexts[i] = RewriteNextDrop
 				} else {
 					m.OutputIf = adj.IfID // egress a bond: the tx node hashes to a member port

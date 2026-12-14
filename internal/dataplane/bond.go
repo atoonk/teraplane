@@ -36,6 +36,20 @@ type bondState struct {
 	// exactly like the bond. Kept here so a live member change re-points every
 	// subinterface's per-member VLAN classification too.
 	subs []bondSub
+	// lacp is set when LACP decides membership (lacp.go). collecting is then
+	// the members that accept frames; active (above) the members that send.
+	// The two differ for a moment on the way up and on the way down.
+	lacp       bool
+	collecting []uint16
+}
+
+// downErr is the drop reason for a routed packet whose bond has no member to
+// send on: for an LACP bond, the same one its own frames are counted under.
+func (bs *bondState) downErr() uint8 {
+	if bs.lacp {
+		return ErrLACPNotDistributing
+	}
+	return ErrNoInterface
 }
 
 // bondSub is one 802.1Q subinterface of a bond: its logical interface id and VID.
@@ -186,10 +200,17 @@ func (dp *Dataplane) SetBondMembers(ifID uint16, members []uint16) bool {
 		want[p] = true
 	}
 	it := &dp.ifs
+	bridged := int(ifID) < len(dp.ifL2Bd) && dp.ifL2Bd[ifID] != 0
 	for _, p := range members { // added members: classify ingress as the bond
 		if !old[p] {
 			it.ensurePort(p)
-			it.untaggedIf[p] = ifID + 1
+			if bridged { // a bridged bond: the member's untagged ingress bridges as the bond
+				it.untaggedIf[p] = 0
+				it.l2Untagged[p] = ifID + 1
+			} else {
+				it.untaggedIf[p] = ifID + 1
+				it.l2Untagged[p] = 0
+			}
 			dp.ClearInterfaceLinkLocal6(p) // the bond answers for the bundle now
 			for _, sub := range bs.subs {  // and each subinterface's tagged ingress
 				if it.vlans[p] == nil {
@@ -202,22 +223,76 @@ func (dp *Dataplane) SetBondMembers(ifID uint16, members []uint16) bool {
 	for _, p := range bs.members { // removed members: restore their own ingress if
 		if !want[p] {
 			it.ensurePort(p)
-			it.untaggedIf[p] = p + 1      // physical ifID == port
-			dp.SetInterfaceLinkLocal6(p)  // a routed link again, and IPv6 links have one
+			// Only what is still this bond's. A port that moved to another
+			// bond or into a bridge in the same commit may have been written
+			// by its new owner already (bridges are set before bonds, and
+			// the bonds in name order), and is that owner's to classify.
+			switch {
+			case it.untaggedIf[p] == ifID+1:
+				it.untaggedIf[p] = p + 1     // physical ifID == port
+				dp.SetInterfaceLinkLocal6(p) // a routed link again, and IPv6 links have one
+			case it.l2Untagged[p] == ifID+1: // it bridged as the bond: out of that bridge
+				it.l2Untagged[p] = 0
+				it.untaggedIf[p] = p + 1
+				dp.SetInterfaceLinkLocal6(p)
+			}
+			// The LACP gates go unless another bond has the port now: no
+			// one else would ever open them again.
+			if !dp.inAnotherBond(p, ifID) {
+				dp.setLACPRx(p, lacpRxOff)
+				dp.setLACPTx(p, false)
+			}
 			for _, sub := range bs.subs { // drop this member's subinterface classification
-				if it.vlans[p] != nil {
+				if it.vlans[p] != nil && it.vlans[p][sub.vid&0xfff] == sub.ifID+1 {
 					it.vlans[p][sub.vid&0xfff] = 0
 				}
 			}
 		}
 	}
 	bs.members = append([]uint16(nil), members...)
-	bs.active = append([]uint16(nil), members...) // reset active to all; the monitor refines
+	if bs.lacp {
+		// LACP decides who carries traffic: a member that stays keeps its
+		// place, one that just joined waits for its negotiation.
+		bs.active = keepMembers(bs.active, want)
+		bs.collecting = keepMembers(bs.collecting, want)
+		dp.applyLACP(bs)
+	} else {
+		bs.active = append([]uint16(nil), members...) // reset active to all; the monitor refines
+	}
 	bs.updateBuckets()
 	if int(ifID) < len(it.entries) && len(members) > 0 {
 		it.entries[ifID].port = members[0]
 	}
 	return true
+}
+
+// inAnotherBond reports whether port is a member of a bond other than ifID.
+// A bond's VLAN subinterfaces share its bondState and are the same bond.
+func (dp *Dataplane) inAnotherBond(port, ifID uint16) bool {
+	self := dp.ifs.entries[ifID].bond
+	for i := range dp.ifs.entries {
+		bs := dp.ifs.entries[i].bond
+		if bs == nil || bs == self {
+			continue
+		}
+		for _, m := range bs.members {
+			if m == port {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// keepMembers returns the ports of list that are still members.
+func keepMembers(list []uint16, member map[uint16]bool) []uint16 {
+	out := make([]uint16, 0, len(list))
+	for _, p := range list {
+		if member[p] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // SetBondActive marks which of a bond's members are currently UP (Phase 3, link
@@ -246,6 +321,9 @@ func (dp *Dataplane) SetBondActive(ifID uint16, active []uint16) bool {
 	}
 	bs.active = up
 	bs.updateBuckets()
+	if bs.lacp {
+		dp.applyLACP(bs) // a member that does not distribute sends nothing but LACP
+	}
 	if len(up) > 0 {
 		dp.ifs.entries[ifID].port = up[0] // control frames egress a live member
 	} else if len(bs.members) > 0 {

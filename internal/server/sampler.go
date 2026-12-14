@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/atoonk/teraplane/api"
+	"github.com/atoonk/teraplane/internal/runner"
 	"github.com/atoonk/teraplane/internal/wire"
 )
 
@@ -194,6 +195,7 @@ func isPort(i api.Interface) bool {
 
 // tick is one pass: read, then observe.
 func (sm *sampler) tick(now time.Time) {
+	sm.notices(sm.s.engine.Runner())
 	sm.observe(now, sm.s.gatherInterfaces(), sm.s.gatherFlows(), sm.s.gatherNAT(),
 		sm.s.gatherBGPSessions(), flowExportState(sm.s.engine.Runner()))
 }
@@ -264,6 +266,21 @@ func (sm *sampler) observe(now time.Time, ifs []api.Interface, flows api.FlowSta
 	// nothing of ours.
 	for _, ev := range events {
 		sm.s.engine.Publish(ev.t, ev.payload)
+	}
+}
+
+// notices publishes what the runner's own monitors reported since the last
+// tick: changes they saw as they happened, which a once-a-second comparison
+// would miss when a state comes and goes inside the second.
+func (sm *sampler) notices(run *runner.Runner) {
+	if run == nil {
+		return
+	}
+	for _, n := range run.DrainNotices() {
+		switch n := n.(type) {
+		case runner.BondChange:
+			sm.s.engine.Publish(api.EventBond, api.BondEvent{Bond: n.Bond, Member: n.Member, From: n.From, To: n.To})
+		}
 	}
 }
 
