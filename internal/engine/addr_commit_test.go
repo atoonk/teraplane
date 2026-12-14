@@ -65,6 +65,11 @@ func acBoot(t *testing.T, text string) *acRig {
 		dp.SetInterfaceLinkLocal6(0)
 		dp.SetInterfaceLinkLocal6(1)
 	})
+	// The virtual routers, which a boot starts before the engine exists.
+	r.Ports = map[string]uint16{"a": 0, "b": 1}
+	if cfg.HasVRRP() {
+		r.SetVRRP(cfg)
+	}
 	e := New(cfg, r, "", t.TempDir())
 	t.Cleanup(e.Close)
 	// A worker contains a command that panics, so a panic in the code a

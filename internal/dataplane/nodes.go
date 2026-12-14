@@ -107,6 +107,7 @@ func ethInputFn(dp *Dataplane, n *Node, in *Frame) {
 	rx := dp.RxPerIf
 	rxb := dp.RxBytesPerIf
 	hasBond := dp.hasBond
+	hasVRRP := dp.hasVRRP
 	rxp := dp.RxPerPort
 	rxpb := dp.RxBytesPerPort
 	for i := 0; i < in.N; i++ {
@@ -133,6 +134,15 @@ func ethInputFn(dp *Dataplane, n *Node, in *Frame) {
 			nexts[i] = EthNextIP4
 		} else {
 			nexts[i] = dp.classifyEthSlow(m, d)
+		}
+		if hasVRRP && nexts[i] != EthNextDrop && nexts[i] != EthNextL2 {
+			// An advertisement, or a frame to a virtual router MAC this
+			// router is not Active for (vrrp.go). Counted on the interface
+			// like any other frame that arrived.
+			if e := dp.vrrpRx(m, d, nexts[i]); e != ErrNone {
+				m.Error = e
+				nexts[i] = EthNextDrop
+			}
 		}
 		if int(m.InputIf) < len(rx) { // post-classification logical if
 			ln := p.LiveLen(id, m)

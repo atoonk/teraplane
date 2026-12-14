@@ -251,6 +251,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 		}
 	}
 	validateWeb(c, addf)
+	validateVRRP(c, addf)
 
 	// interfaces
 	driver := ""

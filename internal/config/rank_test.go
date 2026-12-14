@@ -19,7 +19,7 @@ func TestRankIsExplicitForEveryKind(t *testing.T) {
 		KindPort: 0, KindTable: 1, KindVLAN: 2, KindBinding: 3, KindBridge: 4,
 		KindIRB: 5, KindAddress: 6, KindNeighbor: 7, KindRoute: 8, KindNAT: 9,
 		KindACL: 10, KindMTU: 11, KindVXLAN: 12, KindTunnel: 13, KindLB: 14,
-		KindBond: 15, KindWireguard: 16, KindFlows: 17, KindGeo: 18,
+		KindBond: 15, KindWireguard: 16, KindVRRP: 16, KindFlows: 17, KindGeo: 18,
 		KindMPLS: 19, KindForwarding: 20,
 		// Reconciled centrally, not via applyOne: rank only places them in the
 		// rendered plan.

@@ -941,6 +941,10 @@ func (b *binder) interfaces(cfg *Config, sec *stmt) error {
 					return err
 				}
 				ifc.ForwardingPolicy = v
+			case "vrrp":
+				if err := b.vrrp(c, &ifc.VRRP); err != nil {
+					return err
+				}
 			case "vlan", "unit":
 				// `unit N` is the irb-interface spelling of a subinterface (a
 				// BVI unit); `vlan N` is an 802.1Q subinterface on a port.
@@ -1018,6 +1022,10 @@ func (b *binder) interfaces(cfg *Config, sec *stmt) error {
 							return err
 						}
 						sub.ForwardingPolicy = v
+					case "vrrp":
+						if err := b.vrrp(cc, &sub.VRRP); err != nil {
+							return err
+						}
 					default:
 						return b.errf(cc, "unknown vlan statement %q", cc.words[0])
 					}

@@ -67,6 +67,8 @@ type ifEntry struct {
 	// puntSink (the paired TAP) instead of being answered in the dataplane, so an
 	// unmodified Linux routing daemon owns it. Transit forwarding is unaffected.
 	lcp bool
+	// vrrp is non-nil when the interface has VRRP virtual routers (vrrp.go).
+	vrrp *vrrpIf
 }
 
 // DefaultMTU is the L3 MTU assumed for an interface with no explicit mtu set.
@@ -222,14 +224,21 @@ func (e *ifEntry) srcAddr6For(target IP6) IP6 {
 	if len(e.addrs6) == 0 {
 		return IP6{}
 	}
+	// A VRRP virtual address the router does not own is never a source: it
+	// is here only while this router is the Active Router, and the answer
+	// would go to whichever router is by then.
+	v := e.vrrp
 	if isLinkLocal6(target[:]) {
 		for _, a := range e.addrs6 {
-			if isLinkLocal6(a[:]) {
+			if isLinkLocal6(a[:]) && !(v != nil && v.virtual6(a)) {
 				return a
 			}
 		}
 	}
 	for _, a := range e.addrs6 {
+		if v != nil && v.virtual6(a) {
+			continue
+		}
 		if a[0] == target[0] && a[1] == target[1] { // crude same-region heuristic
 			var m1, m2 IP6
 			copy(m1[:8], a[:8])
@@ -240,11 +249,16 @@ func (e *ifEntry) srcAddr6For(target IP6) IP6 {
 		}
 	}
 	for _, a := range e.addrs6 {
-		if !isLinkLocal6(a[:]) {
+		if !isLinkLocal6(a[:]) && !(v != nil && v.virtual6(a)) {
 			return a
 		}
 	}
-	return e.addrs6[0]
+	for _, a := range e.addrs6 {
+		if !(v != nil && v.virtual6(a)) {
+			return a
+		}
+	}
+	return IP6{}
 }
 
 // eui64LinkLocal is fe80:: + the modified EUI-64 of mac (RFC 4291 appendix
@@ -348,17 +362,24 @@ func (e *ifEntry) hasAddr(ip uint32) bool {
 }
 
 // srcAddrFor picks the interface address to use as the ARP sender when
-// talking to target: same /16 if available, else the first address.
+// talking to target: same /16 if available, else the first address. A VRRP
+// virtual address the router does not own is never picked (see srcAddr6For).
 func (e *ifEntry) srcAddrFor(target uint32) uint32 {
 	if len(e.addrs) == 0 {
 		return 0
 	}
+	v := e.vrrp
 	for _, a := range e.addrs {
-		if a>>16 == target>>16 {
+		if a>>16 == target>>16 && !(v != nil && v.virtual4(a)) {
 			return a
 		}
 	}
-	return e.addrs[0]
+	for _, a := range e.addrs {
+		if !(v != nil && v.virtual4(a)) {
+			return a
+		}
+	}
+	return 0
 }
 
 // ensurePerIf grows every logical-interface-keyed counter slice so index id is

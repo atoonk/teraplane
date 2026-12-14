@@ -118,13 +118,11 @@ else
 fi
 
 section "an unsolicited IPv6 connection is denied"
-innns $T-a bash -c 'timeout 6 nc -6 -l -p 7777 >/dev/null 2>&1 &'
-sleep 0.3
-if innns $T-b bash -c 'echo x | timeout 2 nc -6 -w1 2001:db8:60::10 7777' >/dev/null 2>&1; then
-    fail "unsolicited IPv6 inbound was permitted"
-else
-    pass "unsolicited IPv6 inbound is denied (no flow, default deny)"
-fi
+# The listener is checked from its own host first: "denied" read off a
+# connection to a port nothing listens on proves nothing.
+http_server $T-a 2001:db8:60::10 7777
+expect_tcp_open "a service listens on the LAN host's IPv6 address" $T-a 2001:db8:60::10 7777
+expect_tcp_refused "unsolicited IPv6 inbound is denied (no flow, default deny)" $T-b 2001:db8:60::10 7777
 
 section "IPv6 ICMP tracking and expiry"
 innns $T-a ping -6 -c1 -W1 2001:db8:61::10 >/dev/null 2>&1

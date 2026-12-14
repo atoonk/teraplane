@@ -434,6 +434,18 @@ type Runner struct {
 	// slowTx, when set, takes the LACPDUs instead of the workers (tests).
 	slowTx func([]dataplane.RawFrame)
 
+	// VRRP (vrrp.go). vrrpMu serializes everything that drives the virtual
+	// routers and writes their state to the workers, and guards vrrp. It is
+	// taken before bondMu, never after.
+	vrrpMu sync.Mutex
+	vrrp   vrrpState
+	vrrpWG sync.WaitGroup
+	// vrrpRx receives advertisements from the workers. Created once, never
+	// replaced. vrrpWake wakes the monitor (vrrpKick).
+	vrrpRx       *vrrpSink
+	vrrpWake     chan struct{}
+	vrrpWakeOnce sync.Once
+
 	// natCGStore is the shared CGNAT session table, handed to every worker so
 	// masquerade works multi-queue. nil when no masquerade/cgnat rule is
 	// configured. natStoreKey fingerprints the config the store was built from
@@ -1520,6 +1532,7 @@ func Start(cfg *config.Config, frameSize int) (*Runner, error) {
 	// After the workers: the monitor's first act is to write each bond's
 	// member state to all of them.
 	r.startBondMonitor()
+	r.startVRRP(cfg)
 	return r, nil
 }
 
@@ -2065,6 +2078,7 @@ func (r *Runner) program(dp *dataplane.Dataplane, cfg *config.Config) error {
 	// physical members. Created after the members' ports exist so a bond can
 	// re-classify their ingress and hash egress across them.
 	r.programBond(dp, cfg)
+	r.programVRRP(dp, cfg) // after every interface it can be on exists
 
 	// Discard (blackhole) routes and next-table route leaks
 	// (docs/DESIGN-NEXT-TABLE.md) are not programmed here: each is a RIB route
@@ -3685,6 +3699,14 @@ func (r *Runner) Rebind(dev string, vid uint16, table string, addrs []netip.Pref
 	assigned := append([]netip.Prefix(nil), r.tsAddrs[ifID]...)
 	r.mapMu.RUnlock()
 	r.Exec(func(dp *dataplane.Dataplane) {
+		// The virtual addresses this router is the Active Router for are in
+		// the same position as the tailnet's: local routes no configured
+		// address accounts for. Each worker takes its own off and puts them
+		// back, so whatever the VRRP monitor wrote last is what returns.
+		virtual := dp.VRRPGroups(ifID)
+		if virtual != nil {
+			dp.SetVRRP(ifID, nil)
+		}
 		for _, a := range addrs {
 			r.delAddr(dp, ifID, a, nil)
 		}
@@ -3697,6 +3719,9 @@ func (r *Runner) Rebind(dev string, vid uint16, table string, addrs []netip.Pref
 		}
 		applyTailscaleAddrs(dp, ifID, nil, assigned)
 		dp.SetInterfaceLinkLocal6(ifID)
+		if virtual != nil {
+			dp.SetVRRP(ifID, virtual)
+		}
 	})
 }
 
@@ -3743,6 +3768,10 @@ func (r *Runner) Stop() {
 			close(r.bondStop)
 			r.bondWG.Wait()
 		}
+		// VRRP says goodbye before LACP does: its advertisement needs the
+		// bundle to leave on.
+		r.vrrpStopMonitor()
+		r.vrrpLeave()
 		r.lacpLeave() // after the monitor, before the workers: see lacpLeave
 		// Close every w.stop under r.mu so an in-flight ExecEach sees a
 		// consistent all-or-nothing snapshot of worker liveness (see ExecEach) —
