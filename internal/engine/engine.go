@@ -1333,6 +1333,12 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 	case config.KindVLAN:
 		if c.Verb == config.Delete {
 			run.RemoveVLAN(old, c.If.Device, c.If.VID)
+			// A virtual router on an irb that waited for this port to
+			// leave its bridge domain starts now.
+			if cfg.HasVRRP() {
+				run.SetVRRP(cfg)
+				e.vrrpSyncLocked(cfg)
+			}
 		} else {
 			run.AddVLAN(cfg, c.If.Device, c.If.VID)
 			// The ACL program is keyed by logical ifID and holds the
@@ -1348,8 +1354,15 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 		run.Rebind(c.If.Device, c.If.VID, c.If.Table, addrsOf(old, c.If.Device, c.If.VID))
 	case config.KindBridge:
 		run.SetBridge(c.If.Device, c.If.VID, c.If.Bridge)
+		// A virtual router on an IRB follows the ports of its domain.
+		if cfg.HasVRRP() {
+			run.SetVRRP(cfg)
+		}
 	case config.KindIRB:
+		// The runner restarts the virtual routers on the gateway; which
+		// addresses that moves is read here, as for a VRRP change.
 		run.SetBridgeIRB(cfg, c.IRB.Bridge)
+		e.vrrpSyncLocked(cfg)
 	case config.KindVXLAN:
 		run.SetBridgeVXLAN(cfg, c.VXLAN.Bridge)
 	case config.KindTunnel:

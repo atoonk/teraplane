@@ -420,7 +420,7 @@ func (dp *Dataplane) emitICMPError4(id BufferID, m *PacketBuffer, icmpType, icmp
 	// steered to a BVI is bridged into a domain it never came from.
 	if dp.isBVI(rxIf) { // a BVI's wire is its bridge domain (as ARP/ND/echo)
 		nm.OutputIf = rxIf
-		dp.injectTo(dp.bviOutputNode, nid)
+		dp.injectTo(dp.bviLocalNode, nid)
 		return true
 	}
 	dp.injectToTx(nid)
@@ -533,7 +533,7 @@ func (dp *Dataplane) emitICMPError6(id BufferID, m *PacketBuffer, icmpType, icmp
 	nm.OutputIf = e.port
 	if dp.isBVI(m.InputIf) { // a BVI's wire is its bridge domain (as ARP/ND/echo)
 		nm.OutputIf = m.InputIf
-		dp.injectTo(dp.bviOutputNode, nid)
+		dp.injectTo(dp.bviLocalNode, nid)
 		return true
 	}
 	dp.injectToTx(nid)

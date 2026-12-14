@@ -1904,6 +1904,7 @@ type BridgeCounters struct {
 	Hairpin      uint64 `json:"hairpin,omitempty"`   // dst learned on the ingress interface: filtered
 	NoMembers    uint64 `json:"noMembers,omitempty"` // flood with no other members
 	LearnFull    uint64 `json:"learnFull,omitempty"` // learns refused at max table load
+	OwnFull      uint64 `json:"ownFull,omitempty"`   // a gateway or virtual router MAC that found no room in the MAC table
 	CloneFail    uint64 `json:"cloneFail,omitempty"` // flood clone dropped: pool empty, or a chain
 	Aged         uint64 `json:"aged,omitempty"`      // entries removed by the bridge tick
 	BviPunt      uint64 `json:"bviPunt,omitempty"`   // frames redirected L2->L3 for a BVI

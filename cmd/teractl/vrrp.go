@@ -120,7 +120,7 @@ func printVRRP(w io.Writer, st api.VRRPState) {
 			{c.IntervalMismatch, "advertisements with another interval"},
 			{c.AddressMismatch, "advertisements with another address list"},
 			{c.OwnerDiscards, "advertisements dropped: this router owns the addresses"},
-			{c.OwnSource, "advertisements from this router's own address, dropped"},
+			{c.OwnSource, "advertisements from this router's own address, dropped: another router has the same address (on an irb, give each router's bridge domain its own `mac`), or the LAN loops"},
 		} {
 			if n.n > 0 {
 				notes = append(notes, fmt.Sprintf("%s: %d %s", who, n.n, n.what))

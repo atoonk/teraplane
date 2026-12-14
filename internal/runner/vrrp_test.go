@@ -1517,7 +1517,7 @@ func TestVRRPWithoutASource(t *testing.T) {
 		t.Fatalf("%d virtual routers, want 2", n)
 	}
 	// The same asked of a dataplane that knows no link-local for eth0.
-	got := v.r.vrrpWanted(v.cfg, func(uint16) (netip.Addr, bool) { return netip.Addr{}, false })
+	got := v.r.vrrpWanted(v.cfg, func(uint16) (netip.Addr, bool) { return netip.Addr{}, false }, nil)
 	if len(got) != 1 || got[0].key != vrrpK4 {
 		t.Fatalf("without a link-local the routers are %v, want the IPv4 one alone", got)
 	}
@@ -1525,21 +1525,21 @@ func TestVRRPWithoutASource(t *testing.T) {
 	cfg := vrrpParse(t, vrrpSrc(vrrpV4Only, "")+"")
 	cfg.Interfaces["eth9"] = cfg.Interfaces["eth0"]
 	delete(cfg.Interfaces, "eth0")
-	if got := v.r.vrrpWanted(cfg, nil); len(got) != 0 {
+	if got := v.r.vrrpWanted(cfg, nil, nil); len(got) != 0 {
 		t.Fatalf("virtual routers on an interface that is not there: %v", got)
 	}
 	// A deactivated interface, and a deactivated VLAN.
 	cfg = vrrpParse(t, vrrpSrc(vrrpV4Only, "vlan 100 { address 203.0.113.2/24; vrrp 7 { address 203.0.113.1; } }"))
 	v2 := newVRRPRig(t, vrrpSrc(vrrpV4Only, "vlan 100 { address 203.0.113.2/24; vrrp 7 { address 203.0.113.1; } }"))
-	if got := v2.r.vrrpWanted(cfg, nil); len(got) != 2 {
+	if got := v2.r.vrrpWanted(cfg, nil, nil); len(got) != 2 {
 		t.Fatalf("%d virtual routers, want 2", len(got))
 	}
 	cfg.Interfaces["eth0"].VLANs[100].Inactive = true
-	if got := v2.r.vrrpWanted(cfg, nil); len(got) != 1 || got[0].key != vrrpK4 {
+	if got := v2.r.vrrpWanted(cfg, nil, nil); len(got) != 1 || got[0].key != vrrpK4 {
 		t.Fatalf("with the VLAN deactivated: %v", got)
 	}
 	cfg.Interfaces["eth0"].Inactive = true
-	if got := v2.r.vrrpWanted(cfg, nil); len(got) != 0 {
+	if got := v2.r.vrrpWanted(cfg, nil, nil); len(got) != 0 {
 		t.Fatalf("with the interface deactivated: %v", got)
 	}
 }

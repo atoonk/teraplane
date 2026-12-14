@@ -3221,6 +3221,7 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 				{"bridge hairpin", b.Hairpin, ""},
 				{"bridge no-members", b.NoMembers, ""},
 				{"bridge learn-full", b.LearnFull, "MAC table at capacity"},
+				{"bridge own-full", b.OwnFull, "MAC table had no room for a gateway or virtual router MAC"},
 				{"bridge clone-fail", b.CloneFail, "flood copies not made: some members missed the frame"},
 				{"bridge aged", b.Aged, ""},
 				{"bridge bvi-punt", b.BviPunt, ""},

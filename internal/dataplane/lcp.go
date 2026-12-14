@@ -50,9 +50,10 @@ func (dp *Dataplane) puntToTap(ifID uint16, frame []byte) bool {
 	return true
 }
 
-// RawFrame is one complete Ethernet frame the Linux Control Plane read from a
-// TAP, and the physical port it leaves on. For a bond's twin Port is the
-// bond's interface, and the dataplane picks the member.
+// RawFrame is one complete Ethernet frame the router itself originated (one
+// the Linux Control Plane read from a TAP, or one of VRRP's), and the
+// interface it leaves on: a physical port, a bond, whose member the dataplane
+// picks, or an IRB, whose bridge domain it is switched into.
 type RawFrame struct {
 	Port uint16
 	Data []byte
@@ -76,6 +77,10 @@ func (dp *Dataplane) TxRaw(port uint16, frame []byte) {
 func (dp *Dataplane) TxRawBatch(frames []RawFrame) {
 	f := dp.GetFrame()
 	for _, rf := range frames {
+		if dp.isBVI(rf.Port) {
+			dp.txRawBVI(rf.Port, rf.Data)
+			continue
+		}
 		id, ok := dp.txRawAlloc(rf.Port, rf.Data)
 		if !ok {
 			continue
@@ -88,6 +93,51 @@ func (dp *Dataplane) TxRawBatch(frames []RawFrame) {
 	}
 	dp.txRawFlush(f)
 	dp.PutFrame(f)
+}
+
+// txRawBVI sends a complete, untagged Ethernet frame the router originated
+// on an IRB (VRRP's advertisements and announcements): it goes into the
+// IRB's bridge domain as a routed frame does, to the member the destination
+// was learned on or to all of them, each adding its own tag. As on a routed
+// port, the interface's output filter is for what the router forwards and
+// does not see these frames: a filter that denied them would leave every
+// router of the group Active.
+func (dp *Dataplane) txRawBVI(bvi uint16, frame []byte) {
+	if len(frame) < EthHeaderLen {
+		dp.Drops[ErrBadLength]++
+		return
+	}
+	if dp.bds[dp.ifs.entries[bvi].bviBd-1].bvi != bvi+1 { // out of its domain
+		dp.Drops[ErrNoRoute]++
+		return
+	}
+	id, ok := dp.Pool.Alloc()
+	if !ok {
+		dp.Drops[ErrNoBuffer]++
+		return
+	}
+	buf := dp.Pool.Data(id)
+	if Headroom+len(frame) > len(buf) {
+		dp.Pool.Free(id)
+		dp.Drops[ErrBadLength]++
+		return
+	}
+	n := copy(buf[Headroom:], frame)
+	m := dp.Pool.Meta(id)
+	m.Reset(uint16(Headroom), uint16(n), bvi)
+	m.L3Off = EthHeaderLen
+	m.OutputIf = bvi
+	bd := dp.ifs.entries[bvi].bviBd - 1
+	to := dp.l2FloodNode
+	switch dp.bviBridge(m, bvi, bd, buf[Headroom:Headroom+6], buf[Headroom:Headroom+n]) {
+	case L2NextOutput:
+		to = dp.l2OutputNode
+	case L2NextDrop: // for the gateway's own MAC: nowhere to send it
+		dp.Drops[m.Error]++
+		dp.Pool.Free(id)
+		return
+	}
+	dp.injectTo(to, id) // runs with the worker's next RunPending
 }
 
 func (dp *Dataplane) txRawFlush(f *Frame) {

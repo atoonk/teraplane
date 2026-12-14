@@ -151,7 +151,7 @@ func TestVRRPNotRunningIsShown(t *testing.T) {
 		t.Fatalf("not running: %v", n)
 	}
 	// No link-local to send from: the IPv6 half does not run.
-	_, skipped := v.r.vrrpResolve(v.cfg, func(uint16) (netip.Addr, bool) { return netip.Addr{}, false })
+	_, skipped := v.r.vrrpResolve(v.cfg, func(uint16) (netip.Addr, bool) { return netip.Addr{}, false }, nil)
 	want := []VRRPNotRunning{{If: vrrpEth0, VRID: 10, V6: true, Why: vrrpNoSource}}
 	if fmt.Sprint(skipped) != fmt.Sprint(want) {
 		t.Fatalf("without a link-local: %v, want %v", skipped, want)
@@ -171,4 +171,42 @@ func TestVRRPNotRunningIsShown(t *testing.T) {
 	if n := v.r.VRRPStatus().NotRunning; len(n) != 0 {
 		t.Fatalf("after a commit that runs them: %v", n)
 	}
+}
+
+// A Backup with the higher priority takes over from a lesser router it
+// hears: the reason given is not that it heard nobody.
+func TestVRRPPreemptionIsReportedAsSuch(t *testing.T) {
+	v := newVRRPRig(t, vrrpSrc(vrrpV4Only, ""))
+	v.link("eth0", false) // the lesser router becomes Active while this one is away
+	v.peer4(50)
+	v.run(5 * time.Second)
+	v.link("eth0", true)
+	v.notes()
+	v.run(5 * time.Second)
+	want := "eth0/10/ipv4 state backup>active (the routers heard have a lower priority)"
+	if got := v.notes(); !strings.HasSuffix(got, want) {
+		t.Fatalf("a lesser router on the LAN:\n%s\nwant, last\n%s", got, want)
+	}
+}
+
+// Two routers with one address never hear each other and both stay Active
+// (two gateways of a bridge domain with the same MAC have the same IPv6
+// link-local address). The router says so, once.
+func TestVRRPWarnsOfItsOwnAddressOnce(t *testing.T) {
+	v := newVRRPRig(t, vrrpSrc(vrrpV4Only, ""))
+	k := vrrpKey{lif: vrrpEth0, vrid: 10}
+	if v.router(k).warnedOwn {
+		t.Fatal("warned before anything arrived")
+	}
+	v.peer(vrrpEth0, vrrp.Config{VRID: 10, Version: 3, Priority: 200, Interval: time.Second,
+		Source: netip.MustParseAddr("192.0.2.2"), Addrs: []netip.Addr{vrrpVIP}})
+	v.run(8 * time.Second)
+	rt := v.router(k)
+	if rt.inst.Status().Counters.OwnSource == 0 {
+		t.Fatal("no advertisement from the router's own address was counted")
+	}
+	if !rt.warnedOwn {
+		t.Fatal("advertisements from the router's own address, and no warning")
+	}
+	v.want("beside a router with its address", k, vrrp.Active)
 }

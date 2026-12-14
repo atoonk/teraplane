@@ -208,7 +208,9 @@ func (dp *Dataplane) lacpTxBlocked(port uint16, frame []byte) bool {
 func (dp *Dataplane) TxSlow(frames []RawFrame) {
 	if dp.capturing {
 		for _, rf := range frames {
-			dp.captureTx(rf.Port, rf.Data)
+			if !dp.isBVI(rf.Port) { // an IRB's are captured where they are bridged (bviBridge)
+				dp.captureTx(rf.Port, rf.Data)
+			}
 		}
 	}
 	dp.TxRawBatch(frames)

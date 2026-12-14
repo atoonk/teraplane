@@ -416,7 +416,7 @@ func (dp *Dataplane) sendArpRequest(ifID uint16, targetIP uint32) {
 	dp.Arp.RequestsSent++
 	if dp.isBVI(ifID) { // BVI request: flood into the domain (broadcast dst)
 		m.OutputIf = ifID
-		dp.injectTo(dp.bviOutputNode, id)
+		dp.injectTo(dp.bviLocalNode, id)
 		return
 	}
 	m.OutputIf = e.port
