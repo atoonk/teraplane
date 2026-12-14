@@ -30,9 +30,11 @@ import (
 	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/dataplane"
 	"github.com/atoonk/teraplane/internal/engine"
+	"github.com/atoonk/teraplane/internal/lacp"
 	"github.com/atoonk/teraplane/internal/nicstats"
 	"github.com/atoonk/teraplane/internal/pcp"
 	"github.com/atoonk/teraplane/internal/rib"
+	"github.com/atoonk/teraplane/internal/runner"
 	"github.com/atoonk/teraplane/internal/sockpath"
 	"github.com/atoonk/teraplane/internal/trafficgen"
 )
@@ -1962,7 +1964,7 @@ func (s *Server) gatherInterfaces() []api.Interface {
 			mac = "" // the irb parent is a container; its units carry the BVI MACs
 		}
 		if ifc.Bond != nil {
-			mac = run.BondMACStr(name, ifc.Mac) // a bond owns its MAC (no physical port)
+			mac = run.BondMACStr(name) // a bond owns its MAC (no physical port)
 		}
 		e := api.Interface{Name: name, Driver: ifc.Driver, Queues: max(1, ifc.Queues),
 			MAC: mac, Table: tableOr(ifc.Table), Inactive: ifc.Inactive, MTU: mtu,
@@ -2668,18 +2670,62 @@ func (s *Server) stateBonds(w http.ResponseWriter, r *http.Request) {
 		if ifc.Bond == nil {
 			continue
 		}
-		bi := api.BondInfo{Name: name, Mac: run.BondMACStr(name, ifc.Mac)}
+		bi := api.BondInfo{Name: name, Mac: run.BondMACStr(name), MinLinks: ifc.Bond.MinLinks}
+		var lacpOf map[string]*api.BondMemberLACP
+		brief, _ := run.BondBriefOf(name)
+		bi.State = brief.State
+		if st, ok := run.BondLACPState(name); ok {
+			bi.Lacp, lacpOf = bondLACPInfo(st, brief.BelowMin)
+		}
 		active := run.BondActiveMembers(name)
 		for _, m := range ifc.Bond.Members {
 			port := run.PortOf(m)
 			bi.Members = append(bi.Members, api.BondMemberInfo{
-				Name: m, Port: port, Up: active[port],
+				Name: m, Port: port, Up: active[port], Link: brief.Link[m],
 				RxPkts: rxPkts[port], RxBytes: rxBytes[port],
-				TxPkts: txPkts[port], TxBytes: txBytes[port]})
+				TxPkts: txPkts[port], TxBytes: txBytes[port],
+				Lacp: lacpOf[m]})
 		}
 		out = append(out, bi)
 	}
 	respond(w, 200, out)
+}
+
+// bondLACPInfo renders a bond's LACP state: the bundle's own identity, and
+// each member's state by interface name.
+func bondLACPInfo(st runner.BondLACP, below bool) (*api.BondLACPInfo, map[string]*api.BondMemberLACP) {
+	mac := func(m [6]byte) string { return net.HardwareAddr(m[:]).String() }
+	bi := &api.BondLACPInfo{
+		Mode: config.LACPActive, Rate: config.LACPFast,
+		SystemPriority: st.Config.SystemPriority, System: mac(st.Config.System),
+		Key: st.Config.Key, RxDropped: st.Dropped,
+	}
+	if st.Config.Passive {
+		bi.Mode = config.LACPPassive
+	}
+	if !st.Config.Fast {
+		bi.Rate = config.LACPSlow
+	}
+	members := map[string]*api.BondMemberLACP{}
+	for _, m := range st.Members {
+		ml := &api.BondMemberLACP{
+			State: m.Mux.String(), Selected: m.Selected.String(), Receive: m.Rx.String(),
+			Detail: runner.LACPMemberState(m.PortStatus, below),
+			Port:   m.Actor.Port, Flags: m.Actor.State.String(),
+			RxPDUs: m.RxPDUs, TxPDUs: m.TxPDUs, RxBad: m.RxBad, RxLoop: m.RxLoop, Expiries: m.Expiries,
+		}
+		// Defaulted: nothing has been heard (or not within the timeout), and
+		// the partner fields hold the protocol's placeholder, not a partner.
+		if m.Actor.State&lacp.Defaulted == 0 {
+			ml.Partner = &api.BondLACPPartner{
+				SystemPriority: m.Partner.SystemPriority, System: mac(m.Partner.System),
+				Key: m.Partner.Key, PortPriority: m.Partner.PortPriority, Port: m.Partner.Port,
+				Flags: m.Partner.State.String(),
+			}
+		}
+		members[m.Name] = ml
+	}
+	return bi, members
 }
 
 // statePolicers lists every policer (named-block and inline-in-a-term), joining

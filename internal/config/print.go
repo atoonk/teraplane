@@ -1028,6 +1028,15 @@ func printInterface(b *strings.Builder, name string, ifc *Interface) {
 		for _, m := range bd.Members {
 			fmt.Fprintf(b, " member %s;", m)
 		}
+		if bd.LACP != "" {
+			fmt.Fprintf(b, " lacp %s;", bd.LACP)
+		}
+		if bd.LACPRate != "" {
+			fmt.Fprintf(b, " lacp-rate %s;", bd.LACPRate)
+		}
+		if bd.LACPSystemPriority > 0 {
+			fmt.Fprintf(b, " lacp-system-priority %d;", bd.LACPSystemPriority)
+		}
 		if bd.MinLinks > 0 {
 			fmt.Fprintf(b, " min-links %d;", bd.MinLinks)
 		}

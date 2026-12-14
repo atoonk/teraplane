@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/atoonk/teraplane/internal/config"
+	"github.com/atoonk/teraplane/internal/runner"
 )
 
 // lcpLinkSrc is where an interface's link state is read from.
@@ -30,6 +31,11 @@ type lcpLinkSrc struct {
 	// of them.
 	bond  bool
 	minUp int
+	// lacp, set for a bond, asks the dataplane: for a bond that runs LACP the
+	// members' link state is not the answer (a link can be up with no partner
+	// on it, or cabled to the wrong switch), the bundle is. isLACP false means
+	// the bond is static and its members are read as above.
+	lacp func() (up, isLACP bool)
 }
 
 // lcpOperstate is a netdev's operstate, "" when there is no such netdev.
@@ -82,6 +88,11 @@ func lcpLinkOf(cfg *config.Config, name string) lcpLinkSrc {
 // up reports whether the link is up now. "unknown" is what a netdev that does
 // not report its state reads (a TUN, a dummy): up, as forwarding groups take it.
 func (s lcpLinkSrc) up() bool {
+	if s.lacp != nil {
+		if up, isLACP := s.lacp(); isLACP {
+			return up
+		}
+	}
 	if len(s.devs) == 0 {
 		return true
 	}
@@ -105,6 +116,10 @@ func (s lcpLinkSrc) up() bool {
 // can be older than what sysfs says by the time it is read here.
 //
 // Called at start, then from the netlink goroutine alone.
+//
+// Two things ring it: a link update for a netdev the link is read from
+// (lcpLink), and for a bond the dataplane's own doorbell (lcpBondBell), since
+// an LACP bundle forms and falls apart with every member's link up.
 func (e *Engine) lcpCarrier(m *lcpManager, p *lcpPair) {
 	up := p.link.up()
 	if up == !p.carrierOff || p.setCarrier == nil {
@@ -122,5 +137,39 @@ func (e *Engine) lcpCarrier(m *lcpManager, p *lcpPair) {
 	if m.log != nil {
 		m.log.Info("lcp: twin carrier follows the interface's link", "iface", p.name,
 			"host", p.host, "carrier", up, "netdevs", strings.Join(p.link.devs, ","))
+	}
+}
+
+// lcpBondAttach points the bond twins at run, the runner whose bonds they
+// mirror, and has it ring when a bond gains its first member to send on or
+// loses its last. Called when the twins are built and again when a commit
+// replaces the runner under them. The bell is rung once here: the bond may
+// have changed between the twin reading its state and the hook being in place.
+func (m *lcpManager) lcpBondAttach(run *runner.Runner) {
+	m.bondRun.Store(run)
+	if len(m.bonds) == 0 {
+		return
+	}
+	run.SetBondHook(m.lcpBondBell)
+	m.lcpBondBell()
+}
+
+// lcpBondBell asks the netlink goroutine to look at the bond twins' carrier.
+// It is called on the runner's bond monitor with its lock held: it only rings.
+func (m *lcpManager) lcpBondBell() {
+	select {
+	case m.bondTrig <- struct{}{}:
+	default:
+	}
+}
+
+// lcpBondUp is a bond twin's lcpLinkSrc.lacp.
+func (m *lcpManager) lcpBondUp(name string) func() (bool, bool) {
+	return func() (bool, bool) {
+		run := m.bondRun.Load()
+		if run == nil {
+			return false, false
+		}
+		return run.BondLACPUp(name)
 	}
 }

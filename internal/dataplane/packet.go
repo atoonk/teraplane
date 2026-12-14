@@ -77,6 +77,16 @@ const (
 	// one of the router's connected subnets, from another interface. Forwarding
 	// it would have one remote sender reach every host on the subnet.
 	ErrDirectedBroadcast
+	// ErrLACPNotCollecting: a frame on a member of an LACP bond that LACP has
+	// not placed in the bundle (no partner, the partner is another system
+	// than the rest of the bundle, or the negotiation is not finished).
+	// Only LACP itself is accepted on such a link.
+	ErrLACPNotCollecting
+	// ErrLACPNotDistributing: a packet for an LACP bond that LACP gives no
+	// member to send on, or a frame of the router's own (an ARP or neighbor
+	// request, a reply, a control-plane frame) for a member that LACP has
+	// not placed in the bundle. Only LACP itself is sent on such a link.
+	ErrLACPNotDistributing
 	NumErrors
 )
 
@@ -115,14 +125,16 @@ var ErrorNames = [NumErrors]string{
 	ErrMPLSUnsupported:  "mpls-unsupported",
 	ErrMPLSStackTooDeep: "mpls-stack-too-deep",
 
-	ErrNoForwardingMember: "no-forwarding-member",
-	ErrLinkLocal:          "link-local-scope",
-	ErrMulticast:          "multicast-not-routed",
-	ErrTunnelDown:         "tunnel-down",
-	ErrMartianSrc:         "martian-source",
-	ErrMartianDst:         "martian-destination",
-	ErrIPv4Options:        "ipv4-options",
-	ErrDirectedBroadcast:  "directed-broadcast",
+	ErrNoForwardingMember:  "no-forwarding-member",
+	ErrLinkLocal:           "link-local-scope",
+	ErrMulticast:           "multicast-not-routed",
+	ErrTunnelDown:          "tunnel-down",
+	ErrMartianSrc:          "martian-source",
+	ErrMartianDst:          "martian-destination",
+	ErrIPv4Options:         "ipv4-options",
+	ErrDirectedBroadcast:   "directed-broadcast",
+	ErrLACPNotCollecting:   "lacp-not-collecting",
+	ErrLACPNotDistributing: "lacp-not-distributing",
 }
 
 // isSuperFrame reports whether this packet is a GSO super-frame carried as a
@@ -179,6 +191,13 @@ func (dp *Dataplane) classifyEthSlow(m *PacketBuffer, data []byte) uint8 {
 	}
 	et := binary.BigEndian.Uint16(data[12:14])
 	l3 := uint16(EthHeaderLen)
+	if et == etherTypeSlow && dp.consumeSlow(m.InputIf, data) {
+		// LACP on a bond member: m.InputIf is still the physical port, and
+		// the protocol is per link. Before the bridge branch below, since
+		// a bridged bond must not switch its own LACPDUs.
+		m.Error = ErrLocalConsumed
+		return EthNextDrop
+	}
 	if et == EtherTypeVlan {
 		if len(data) < EthHeaderLen+VlanTagLen {
 			m.Error = ErrBadLength

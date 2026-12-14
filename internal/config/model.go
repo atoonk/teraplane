@@ -693,15 +693,35 @@ type LoopbackConfig struct {
 // BondConfig makes an interface a link bundle (docs/DESIGN-BOND.md): a virtual
 // interface (no driver) with one L2/L3 identity backed by several physical
 // Members. Egress traffic is load-balanced across the members by 5-tuple hash
-// (like ECMP); ingress on any member is classified as the bond. "Static/on"
-// mode — no LACP — so it interoperates with a plain L2 switch. Members are
+// (like ECMP); ingress on any member is classified as the bond. Without LACP
+// the bond is static ("on" mode): every member with link carries traffic, which
+// suits a switch configured the same way. With LACP (IEEE 802.1AX) a member
+// carries traffic only once the other end has agreed to bundle it. Members are
 // physical interfaces that carry no address/bridge/nat/acl of their own.
 type BondConfig struct {
 	Members []string `json:"members"`
 	// MinLinks: the bond is considered DOWN (drops traffic) when fewer than this
 	// many members are up. 0 = no minimum (up while any one member is up).
+	// With LACP a member is up when it is in the bundle, not when it has link.
 	MinLinks int `json:"minLinks,omitempty"`
+	// LACP: "" (static bond), "active" (sends LACPDUs unasked) or "passive"
+	// (answers a partner that does; two passive ends never form a bundle).
+	LACP string `json:"lacp,omitempty"`
+	// LACPRate: how often the partner is asked to send. "" or "fast" is every
+	// second (a silent member is dropped after 3 s), "slow" every 30 s (90 s).
+	LACPRate string `json:"lacpRate,omitempty"`
+	// LACPSystemPriority: 0 = 32768. The system with the lower value decides
+	// which links are in the bundle when the two ends disagree.
+	LACPSystemPriority int `json:"lacpSystemPriority,omitempty"`
 }
+
+// LACP mode and rate values.
+const (
+	LACPActive  = "active"
+	LACPPassive = "passive"
+	LACPFast    = "fast"
+	LACPSlow    = "slow"
+)
 
 // Interface is one physical port and its logical main interface.
 type Interface struct {

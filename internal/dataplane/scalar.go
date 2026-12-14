@@ -27,6 +27,12 @@ func (dp *Dataplane) forwardOne(id BufferID, txf *Frame) {
 	}
 	port := m.InputIf // physical ingress port, before classification overwrites it
 	ln := p.LiveLen(id, m)
+	if dp.hasBond && dp.lacpBlocked(port, data) { // an LACP member outside the bundle
+		dp.countRxPort(port, ln)
+		dp.Drops[ErrLACPNotCollecting]++
+		p.FreeChain(id)
+		return
+	}
 	if dp.classifyEthFast(m, data) {
 		if int(m.InputIf) < len(dp.RxPerIf) {
 			dp.RxPerIf[m.InputIf]++

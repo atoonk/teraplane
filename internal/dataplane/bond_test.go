@@ -342,3 +342,147 @@ func TestBondMemberChangeMinimalDisruption(t *testing.T) {
 		t.Fatalf("after removal a surviving member is idle: p0=%d p1=%d", c0, c1)
 	}
 }
+
+// A member moves from one bond to another in one commit. The runner
+// reconciles the bonds in name order, so the bond that gains the port may be
+// written before the bond that loses it; the loser must not take back a port
+// that is someone else's by then.
+func TestBondMemberMovesToAnotherBond(t *testing.T) {
+	for _, lacp := range []bool{false, true} {
+		dp := NewForwarder(Config{Routes: -1, Outputs: 4})
+		for p := uint16(0); p < 3; p++ {
+			dp.SetPortMAC(p, [6]byte{2, 0, 0, 0, 0, byte(p + 1)})
+		}
+		a := dp.AddBond([6]byte{2, 0xb0, 0xbd, 0, 0, 1}, []uint16{0})
+		z := dp.AddBond([6]byte{2, 0xb0, 0xbd, 0, 0, 2}, []uint16{1, 2})
+		subA := dp.AddBondSubif(a, 100)
+		dp.AddBondSubif(z, 100)
+		if lacp {
+			dp.SetBondLACP(a, true, []uint16{0})
+			dp.SetBondLACP(z, true, []uint16{1, 2})
+		}
+		// The gaining bond first, as bondA sorts before bondZ.
+		dp.SetBondMembers(a, []uint16{0, 1})
+		if lacp {
+			dp.SetBondLACP(a, true, []uint16{0})
+		}
+		dp.SetBondMembers(z, []uint16{2})
+
+		if got := dp.ifs.untaggedIf[1]; got != a+1 {
+			t.Errorf("lacp=%v: untagged frames on the moved port go to interface %d, want the new bond %d", lacp, got-1, a)
+		}
+		if got := dp.ifs.vlans[1][100]; got != subA+1 {
+			t.Errorf("lacp=%v: VLAN 100 on the moved port goes to interface %d, want the new bond's %d", lacp, got-1, subA)
+		}
+		if lacp {
+			if int(1) >= len(dp.lacpRx) || dp.lacpRx[1] != lacpRxBlocked {
+				t.Errorf("lacp=%v: the moved port has lost its LACP receive gate", lacp)
+			}
+			if int(1) >= len(dp.lacpTx) || !dp.lacpTx[1] {
+				t.Errorf("lacp=%v: the moved port has lost its LACP transmit gate", lacp)
+			}
+		}
+		if ll := dp.ifs.entries[1].ll6; ll != (IP6{}) {
+			t.Errorf("lacp=%v: the moved port has a link-local of its own again", lacp)
+		}
+	}
+}
+
+// A member of an LACP bond that had no partner (its ingress and egress
+// blocked) becomes a bridge port of its own in one commit. Bridges are set
+// before bonds, so the port is no longer the bond's to classify when the bond
+// lets it go; its LACP gates must go all the same, for nothing would open
+// them again.
+func TestBondMemberMovesIntoABridge(t *testing.T) {
+	dp := NewForwarder(Config{Routes: -1, Outputs: 4})
+	for p := uint16(0); p < 3; p++ {
+		dp.SetPortMAC(p, [6]byte{2, 0, 0, 0, 0, byte(p + 1)})
+	}
+	b := dp.AddBond([6]byte{2, 0xb0, 0xbd, 0, 0, 1}, []uint16{0, 1})
+	dp.SetBondLACP(b, true, []uint16{0}) // port 1 hears no partner: blocked
+	dp.SetBondActive(b, []uint16{0})
+	if len(dp.lacpRx) < 2 || len(dp.lacpTx) < 2 {
+		t.Fatalf("setup: port 1 has no gate")
+	}
+	if dp.lacpRx[1] != lacpRxBlocked || !dp.lacpTx[1] {
+		t.Fatalf("setup: port 1 is not gated (rx %v, tx %v)", dp.lacpRx[1], dp.lacpTx[1])
+	}
+	dp.SetInterfaceL2Bridge(2, 7)
+	dp.SetInterfaceL2Bridge(1, 7) // the bridge first
+	dp.SetBondMembers(b, []uint16{0})
+
+	if dp.lacpRx[1] != lacpRxOff {
+		t.Errorf("the port that left the bond still has its LACP receive gate")
+	}
+	if dp.lacpTx[1] {
+		t.Errorf("the port that left the bond still has its LACP transmit gate")
+	}
+	if got := dp.ifs.l2Untagged[1]; got != 1+1 {
+		t.Errorf("the port bridges as interface %d, want itself", int(got)-1)
+	}
+	if got := dp.ifs.untaggedIf[1]; got != 0 {
+		t.Errorf("the bridged port is routed as interface %d", int(got)-1)
+	}
+}
+
+// A port leaves an LACP bond that has a VLAN subinterface. The subinterface
+// shares the bond's state and is the same bond, not another one that still
+// has the port: the port's gates must go, or it stays blocked for good.
+func TestBondMemberLeavesABondWithAVLAN(t *testing.T) {
+	for _, bridge := range []bool{false, true} {
+		dp := NewForwarder(Config{Routes: -1, Outputs: 4})
+		for p := uint16(0); p < 3; p++ {
+			dp.SetPortMAC(p, [6]byte{2, 0, 0, 0, 0, byte(p + 1)})
+		}
+		b := dp.AddBond([6]byte{2, 0xb0, 0xbd, 0, 0, 1}, []uint16{0, 1})
+		if dp.AddBondSubif(b, 100) == 0 {
+			t.Fatal("setup: no subinterface")
+		}
+		dp.SetBondLACP(b, true, []uint16{0}) // port 1 hears no partner: blocked
+		dp.SetBondActive(b, []uint16{0})
+		if dp.lacpRx[1] != lacpRxBlocked || !dp.lacpTx[1] {
+			t.Fatalf("setup: port 1 is not gated (rx %v, tx %v)", dp.lacpRx[1], dp.lacpTx[1])
+		}
+		if bridge {
+			dp.SetInterfaceL2Bridge(2, 7)
+			dp.SetInterfaceL2Bridge(1, 7)
+		}
+		dp.SetBondMembers(b, []uint16{0})
+		if dp.lacpRx[1] != lacpRxOff || dp.lacpTx[1] {
+			t.Errorf("into a bridge %v: the port that left still has its LACP gates (rx %v, tx %v)",
+				bridge, dp.lacpRx[1], dp.lacpTx[1])
+		}
+	}
+}
+
+// A bond that is a bridge port loses a member, then gains one. The member
+// that left must not go on bridging as the bond, and the one that joined
+// must bridge as the bond rather than be routed as it.
+func TestBridgedBondMemberLeavesAndJoins(t *testing.T) {
+	dp := NewForwarder(Config{Routes: -1, Outputs: 4})
+	for p := uint16(0); p < 4; p++ {
+		dp.SetPortMAC(p, [6]byte{2, 0, 0, 0, 0, byte(p + 1)})
+	}
+	b := dp.AddBond([6]byte{2, 0xb0, 0xbd, 0, 0, 1}, []uint16{0, 1})
+	dp.SetInterfaceL2Bridge(b, 7)
+	dp.SetInterfaceL2Bridge(2, 7)
+
+	dp.SetBondMembers(b, []uint16{0})
+	if got := dp.ifs.l2Untagged[1]; got != 0 {
+		t.Errorf("the port that left still bridges as interface %d", int(got)-1)
+	}
+	if got := dp.ifs.untaggedIf[1]; got != 1+1 {
+		t.Errorf("the port that left is interface %d on ingress, want itself", int(got)-1)
+	}
+	if got := dp.ifs.l2Untagged[0]; got != b+1 {
+		t.Errorf("the member that stayed bridges as interface %d, want the bond", int(got)-1)
+	}
+
+	dp.SetBondMembers(b, []uint16{0, 3})
+	if got := dp.ifs.l2Untagged[3]; got != b+1 {
+		t.Errorf("the port that joined bridges as interface %d, want the bond %d", int(got)-1, b)
+	}
+	if got := dp.ifs.untaggedIf[3]; got != 0 {
+		t.Errorf("the port that joined a bridged bond is routed as interface %d", int(got)-1)
+	}
+}

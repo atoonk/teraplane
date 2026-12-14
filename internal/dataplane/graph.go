@@ -189,6 +189,13 @@ type Dataplane struct {
 	arpInputNode  NodeID
 	hasBVI        bool // any bridge domain has a BVI: IRB is vector-mode only
 	hasBond       bool // any interface is a link bundle: gate the tx member-select
+	// LACP (lacp.go): the consumer of slow-protocol frames, and per physical
+	// port what an LACP bond member may receive (lacpRx) and whether it may
+	// send anything but LACP (lacpTx: true = it may not). Both stay empty
+	// until a bond runs LACP.
+	slowSink SlowSink
+	lacpRx   []uint8
+	lacpTx   []bool
 
 	Sink   Sink                                         // optional custom sink
 	TxHook func(id BufferID, m *PacketBuffer, b []byte) // test hook; nil in benchmarks

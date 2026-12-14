@@ -46,7 +46,8 @@ func (dp *Dataplane) puntToTap(ifID uint16, frame []byte) bool {
 }
 
 // RawFrame is one complete Ethernet frame the Linux Control Plane read from a
-// TAP, and the physical port it leaves on.
+// TAP, and the physical port it leaves on. For a bond's twin Port is the
+// bond's interface, and the dataplane picks the member.
 type RawFrame struct {
 	Port uint16
 	Data []byte
@@ -100,11 +101,47 @@ func (dp *Dataplane) txRawFlush(f *Frame) {
 	f.N = 0
 }
 
+// rawFlowHash is the flow hash of a complete Ethernet frame (one 802.1Q tag
+// allowed): the same hash tx gives a routed packet, so a connection the host
+// originates stays on one member. Anything that is not IP hashes to 0.
+func rawFlowHash(frame []byte) uint32 {
+	l3 := EthHeaderLen
+	if len(frame) >= 18 && frame[12] == 0x81 && frame[13] == 0x00 {
+		l3 = 18
+	}
+	if len(frame) < l3 {
+		return 0
+	}
+	switch uint16(frame[l3-2])<<8 | uint16(frame[l3-1]) {
+	case 0x0800:
+		return flowHash4(frame, l3)
+	case 0x86dd:
+		return flowHash6(frame, l3)
+	}
+	return 0
+}
+
 // txRawAlloc copies one control-plane frame into a pool buffer addressed to
 // port and accounts it on that port. False means it was dropped and counted.
 func (dp *Dataplane) txRawAlloc(port uint16, frame []byte) (BufferID, bool) {
 	if len(frame) < 14 {
 		dp.Drops[ErrBadLength]++
+		return 0, false
+	}
+	// A bond's twin names the bond: the frame leaves on the member its flow
+	// hashes to, as a routed packet for the bond does (tx). With no member to
+	// send on it is dropped under the reason a routed packet would be.
+	if dp.hasBond && int(port) < len(dp.ifs.entries) {
+		if bs := dp.ifs.entries[port].bond; bs != nil {
+			if len(bs.buckets) == 0 {
+				dp.Drops[bs.downErr()]++
+				return 0, false
+			}
+			port = bs.buckets[rawFlowHash(frame)%uint32(len(bs.buckets))]
+		}
+	}
+	if dp.lacpTxBlocked(port, frame) { // an LACP member outside the bundle (lacp.go)
+		dp.Drops[ErrLACPNotDistributing]++
 		return 0, false
 	}
 	id, ok := dp.Pool.Alloc()

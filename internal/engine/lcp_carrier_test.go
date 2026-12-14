@@ -190,3 +190,84 @@ func TestLCPLinkSwitchesTwinCarrier(t *testing.T) {
 		t.Error("bond carrierOff left set")
 	}
 }
+
+// A bond that runs LACP is up when its bundle is, whatever its members' links
+// say: a member's link is up for the whole negotiation, and stays up when the
+// partner goes silent. A static bond is still read from its members.
+func TestLCPCarrierOfAnLACPBond(t *testing.T) {
+	state := map[string]string{"eth1": "up", "eth2": "up"}
+	stubOperstate(t, state)
+	e := &Engine{}
+	m := newLCPManager(e, nil)
+
+	bundle, isLACP := false, true
+	var calls []string
+	p := &lcpPair{name: "bond0", host: "tap-bond0", vif: 71,
+		link: lcpLinkSrc{devs: []string{"eth1", "eth2"}, bond: true, minUp: 1,
+			lacp: func() (bool, bool) { return bundle, isLACP }}}
+	p.setCarrier = func(on bool) error {
+		calls = append(calls, map[bool]string{true: "on", false: "off"}[on])
+		return nil
+	}
+	m.byVif[71] = p
+	m.bonds = append(m.bonds, p)
+	for _, dev := range p.link.devs {
+		m.wires[dev] = append(m.wires[dev], p)
+	}
+	// What the netlink goroutine does when the dataplane rings.
+	bell := func() {
+		for _, bp := range m.bonds {
+			e.lcpCarrier(m, bp)
+		}
+	}
+	expect := func(why string, want ...string) {
+		t.Helper()
+		if !slices.Equal(calls, want) {
+			t.Errorf("%s: carrier calls %q, want %q", why, calls, want)
+		}
+		calls = nil
+	}
+
+	bell()
+	expect("both links up, no partner yet", "off")
+	bundle = true
+	bell()
+	expect("the bundle formed", "on")
+	bell()
+	expect("a second ring with nothing changed")
+
+	// A member's link drops; the bundle still has the other.
+	state["eth2"] = "down"
+	e.lcpLink(m, netlink.LinkUpdate{Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK},
+		Link: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eth2", Index: 9000}}})
+	expect("one member down, the bundle stands")
+	state["eth2"] = "up"
+
+	// The partner goes silent on every member: links up, bundle gone.
+	bundle = false
+	bell()
+	expect("the bundle fell apart with the links up", "off")
+
+	// A commit turns LACP off: the members' links decide again.
+	isLACP = false
+	bell()
+	expect("now a static bond with both links up", "on")
+	state["eth1"], state["eth2"] = "down", "down"
+	bell()
+	expect("a static bond with no link", "off")
+}
+
+// The dataplane's doorbell never blocks the bond monitor that rings it, and a
+// bond twin with no runner to ask falls back to its members' links.
+func TestLCPBondBell(t *testing.T) {
+	m := newLCPManager(&Engine{}, nil)
+	for i := 0; i < 100; i++ {
+		m.lcpBondBell() // nobody is listening
+	}
+	if len(m.bondTrig) != 1 {
+		t.Fatalf("%d rings queued, want 1", len(m.bondTrig))
+	}
+	if up, isLACP := m.lcpBondUp("bond0")(); up || isLACP {
+		t.Errorf("with no runner: up %v, lacp %v", up, isLACP)
+	}
+}

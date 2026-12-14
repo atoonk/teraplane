@@ -112,7 +112,7 @@ const usageText = ` [-socket PATH] [-json] <command>
   show interfaces|neighbors|workers|graph|counters   dataplane state
                                         (neighbors: STATE static|lcp|reachable|incomplete)
   show bridge-domains|tunnels|policers  L2 domains + MAC table, GRE, policers
-  show bonds                            bond members: port, link, counters
+  show bonds                            bond members: port, link, counters, LACP state
   show kubernetes                       the cluster connection and the pods this node routes to
   show wireguard|tailscale              encrypted tunnel interfaces: peers, handshakes, counters
   show nat [sessions]|acl|trace         feature state / packet paths
@@ -1782,16 +1782,30 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 			fmt.Println("no bonds configured")
 			return nil
 		}
-		fmt.Fprintln(tw, "BOND\tMAC\tMEMBER\tPORT\tLINK\tRX-PKTS\tRX-BYTES\tTX-PKTS\tTX-BYTES")
+		// LINK is the member's own link. IN-USE is whether the bond sends
+		// on it: a member can have its link and carry nothing (LACP has not
+		// agreed, or the bond is below min-links).
+		fmt.Fprintln(tw, "BOND\tMAC\tMEMBER\tPORT\tLINK\tRX-PKTS\tRX-BYTES\tTX-PKTS\tTX-BYTES\tIN-USE")
 		for _, b := range bs {
 			for _, m := range b.Members {
-				link := "down"
-				if m.Up {
+				link, use := "down", "no"
+				if m.Link {
 					link = "up"
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%d\t%d\t%d\t%d\n", b.Name, b.Mac, m.Name, m.Port, link, m.RxPkts, m.RxBytes, m.TxPkts, m.TxBytes)
+				if m.Up {
+					use = "yes"
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%s\n", b.Name, b.Mac, m.Name, m.Port, link, m.RxPkts, m.RxBytes, m.TxPkts, m.TxBytes, use)
 			}
 		}
+		tw.Flush()
+		for _, b := range bs {
+			if b.State != "" && b.State != "up" {
+				fmt.Printf("%s is %s\n", b.Name, b.State)
+			}
+		}
+		tw.Flush()
+		printBondLACP(os.Stdout, bs)
 		return nil
 	case "policers", "policer":
 		ps, err := c.Policers(ctx)
@@ -4130,6 +4144,14 @@ func eventSummary(ev api.Event) string {
 		var e api.BGPNeighborEvent
 		if json.Unmarshal(ev.Data, &e) == nil {
 			return fmt.Sprintf("  %s AS%d (%s): %s -> %s", e.Address, e.PeerAS, e.Table, e.From, e.To)
+		}
+	case api.EventBond:
+		var e api.BondEvent
+		if json.Unmarshal(ev.Data, &e) == nil {
+			if e.Member == "" {
+				return fmt.Sprintf("  %s: %s -> %s", e.Bond, e.From, e.To)
+			}
+			return fmt.Sprintf("  %s member %s: %s -> %s", e.Bond, e.Member, e.From, e.To)
 		}
 	case api.EventLink:
 		var e api.LinkEvent
