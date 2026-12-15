@@ -596,7 +596,19 @@ const (
 	// within a second.
 	EventBond EventType = "bond" // BondEvent — a bond, or one member of it, changed state
 	EventVRRP EventType = "vrrp" // VRRPEvent — a virtual router changed state, priority or checksum form
+	EventDHCP EventType = "dhcp" // DHCPEvent — a DHCP client changed state, or its address or router
 )
+
+// DHCPEvent is a state change of one DHCP client. States are init, selecting,
+// requesting, bound, renewing and rebinding. Address and Router are the
+// lease the client holds after the change, empty when it holds none.
+type DHCPEvent struct {
+	Interface string `json:"interface"` // eth0, or eth0.100 for a VLAN
+	From      string `json:"from"`
+	To        string `json:"to"`
+	Address   string `json:"address,omitempty"`
+	Router    string `json:"router,omitempty"`
+}
 
 // VRRPEvent is a change of one virtual router. What is "state" (From and To
 // are init, backup, active, or removed), "priority" (what it advertises,
@@ -2559,4 +2571,24 @@ type VRRPDiscard struct {
 	Interface string `json:"interface"`
 	Reason    string `json:"reason"`
 	Packets   uint64 `json:"packets"`
+}
+
+// DHCPState is GET /v1/state/dhcp: every DHCP client and the lease it holds.
+type DHCPState struct {
+	Leases []DHCPInfo `json:"leases"`
+}
+
+// DHCPInfo is one DHCP client. Address, Router and Server are empty and the
+// times 0 while it holds no lease.
+type DHCPInfo struct {
+	Interface string `json:"interface"` // eth0, or eth0.100 for a VLAN
+	State     string `json:"state"`
+	Address   string `json:"address,omitempty"` // with the prefix length, 192.0.2.7/24
+	Router    string `json:"router,omitempty"`
+	Server    string `json:"server,omitempty"`
+	// LeaseSeconds is the length of the lease: 4294967295 is infinite.
+	LeaseSeconds uint32 `json:"leaseSeconds"`
+	// ExpiresIn is the seconds until the lease runs out, never below 0, and
+	// -1 for an infinite lease.
+	ExpiresIn int64 `json:"expiresIn"`
 }

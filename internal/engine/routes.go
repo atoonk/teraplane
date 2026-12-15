@@ -86,7 +86,9 @@ func (e *Engine) mirrorsLocked(eff *config.Config) []rib.Entry {
 	}
 	// And one for each virtual address this router holds as the Active Router
 	// of a VRRP virtual router (vrrp.go): run-time state of the same kind.
-	return append(out, e.vrrpMirrors(eff)...)
+	// And the leased addresses of DHCP clients (dhcp.go).
+	out = append(out, e.vrrpMirrors(eff)...)
+	return append(out, e.dhcpMirrors(eff)...)
 }
 
 // staticsOf derives the static-source candidate set from an effective
@@ -143,7 +145,8 @@ func (e *Engine) syncRoutesFromConfig(eff *config.Config) []rib.Op {
 	ops := e.rib.SyncConnected(e.mirrorsLocked(eff))
 	sOps, _ := e.rib.SyncSource(rib.SourceStatic, staticsOf(eff)) // sources pre-registered
 	ops = append(ops, sOps...)
-	return append(ops, e.syncTailscaleRoutesLocked(eff)...)
+	ops = append(ops, e.syncTailscaleRoutesLocked(eff)...)
+	return append(ops, e.syncDHCPRoutesLocked(eff)...)
 }
 
 // RIB exposes the engine's RIB for read-only observability handlers

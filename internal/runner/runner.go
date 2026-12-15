@@ -451,6 +451,15 @@ type Runner struct {
 	vrrpWake     chan struct{}
 	vrrpWakeOnce sync.Once
 
+	// DHCP clients (dhcp.go). dhcpMu serializes everything that drives them
+	// and writes their leases to the workers, and guards dhcp. It is taken
+	// after tsAddrMu (Rebind), never before. dhcpRx receives the replies from
+	// the workers: created once, never replaced.
+	dhcpMu sync.Mutex
+	dhcp   dhcpState
+	dhcpWG sync.WaitGroup
+	dhcpRx dhcpSink
+
 	// natCGStore is the shared CGNAT session table, handed to every worker so
 	// masquerade works multi-queue. nil when no masquerade/cgnat rule is
 	// configured. natStoreKey fingerprints the config the store was built from
@@ -1538,6 +1547,7 @@ func Start(cfg *config.Config, frameSize int) (*Runner, error) {
 	// member state to all of them.
 	r.startBondMonitor()
 	r.startVRRP(cfg)
+	r.SetDHCP(cfg) // after the workers: it writes to them
 	return r, nil
 }
 
@@ -2088,6 +2098,7 @@ func (r *Runner) program(dp *dataplane.Dataplane, cfg *config.Config) error {
 	// re-classify their ingress and hash egress across them.
 	r.programBond(dp, cfg)
 	r.programVRRP(dp, cfg) // after every interface it can be on exists
+	r.programDHCP(dp)
 
 	// Discard (blackhole) routes and next-table route leaks
 	// (docs/DESIGN-NEXT-TABLE.md) are not programmed here: each is a RIB route
@@ -3791,6 +3802,14 @@ func (r *Runner) Rebind(dev string, vid uint16, table string, addrs []netip.Pref
 	r.mapMu.RLock()
 	assigned := append([]netip.Prefix(nil), r.tsAddrs[ifID]...)
 	r.mapMu.RUnlock()
+	// So is a leased address, and the lock holds the DHCP monitor off until
+	// it is back, in the new table.
+	r.dhcpMu.Lock()
+	defer r.dhcpMu.Unlock()
+	leased := r.dhcpAddr(ifID)
+	if leased.IsValid() {
+		addrs = append(append([]netip.Prefix(nil), addrs...), leased)
+	}
 	r.Exec(func(dp *dataplane.Dataplane) {
 		// The virtual addresses this router is the Active Router for are in
 		// the same position as the tailnet's: local routes no configured
@@ -3861,8 +3880,9 @@ func (r *Runner) Stop() {
 			close(r.bondStop)
 			r.bondWG.Wait()
 		}
-		// VRRP says goodbye before LACP does: its advertisement needs the
+		// DHCP and VRRP say goodbye before LACP does: their frames need the
 		// bundle to leave on.
+		r.dhcpStop()
 		r.vrrpStopMonitor()
 		r.vrrpLeave()
 		r.lacpLeave() // after the monitor, before the workers: see lacpLeave

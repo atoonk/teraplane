@@ -56,6 +56,10 @@ const (
 	// is applied before the deletes, so a group that goes with its VLAN or its
 	// address stops (and says so on the wire) before they do.
 	KindVRRP Kind = "vrrp" // rank 16 — virtual routers (live declarative reconcile)
+	// KindDHCP covers every `dhcp` statement on every interface as ONE
+	// declarative reconcile: a client starts, stops or restarts with its
+	// settings, and releases its lease when it goes.
+	KindDHCP Kind = "dhcp" // rank 16 — DHCPv4 clients (live declarative reconcile)
 	// KindFlows covers system flows + system dpi: the flow table and the
 	// application classifier. Both are built when the runner starts, so any
 	// change is a port restart rather than a live update. Emitting the change
@@ -150,7 +154,7 @@ func rank(k Kind) int {
 		return 14
 	case KindBond:
 		return 15
-	case KindWireguard, KindVRRP:
+	case KindWireguard, KindVRRP, KindDHCP:
 		return 16
 	case KindMPLS:
 		return 19
@@ -467,6 +471,12 @@ func Diff(old, new *Config) []Change {
 	if vrrpSummary(old) != vrrpSummary(new) {
 		add(Change{Kind: KindVRRP, Verb: Modify, Path: "vrrp",
 			Old: vrrpShown(old), New: vrrpShown(new)})
+	}
+
+	// DHCP (KindDHCP): one coarse declarative change when any client differs.
+	if dhcpSummary(old) != dhcpSummary(new) {
+		add(Change{Kind: KindDHCP, Verb: Modify, Path: "dhcp",
+			Old: dhcpShown(old), New: dhcpShown(new)})
 	}
 
 	// neighbors — live

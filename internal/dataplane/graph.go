@@ -204,6 +204,10 @@ type Dataplane struct {
 	// consumer of advertisements.
 	hasVRRP  bool
 	vrrpSink VRRPSink
+	// DHCP (dhcp.go): hasDHCP is set while any interface runs a client and
+	// gates the check in the packet path; dhcpSink consumes the replies.
+	hasDHCP  bool
+	dhcpSink DHCPSink
 
 	Sink   Sink                                         // optional custom sink
 	TxHook func(id BufferID, m *PacketBuffer, b []byte) // test hook; nil in benchmarks
