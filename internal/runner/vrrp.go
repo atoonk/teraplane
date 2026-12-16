@@ -66,11 +66,16 @@ func (k vrrpKey) String() string {
 	if k.v6 {
 		fam = "ipv6"
 	}
+	return k.name() + " " + fam
+}
+
+// name is the virtual router as the configuration writes it in `follow`.
+func (k vrrpKey) name() string {
 	name := k.lif.Device
-	if k.lif.VLAN != 0 {
+	if k.lif.VLAN != 0 || name == config.IRBDevice { // irb.0 is a unit
 		name = fmt.Sprintf("%s.%d", name, k.lif.VLAN)
 	}
-	return fmt.Sprintf("%s vrrp %d %s", name, k.vrid, fam)
+	return fmt.Sprintf("%s vrrp %d", name, k.vrid)
 }
 
 // tag is the 802.1Q tag its frames are built with: the VLAN of a VLAN
@@ -103,6 +108,14 @@ type vrrpWant struct {
 	// the configured priority; what the instance advertises is that less the
 	// decrements of the tracked interfaces that are down.
 	tracks []vrrpTrack
+	// follows: it runs no protocol of its own and is whatever lead is
+	// (`follow <interface> vrrp <id>`), as long as its own link is up. cfg
+	// then holds its VRID and addresses and nothing else.
+	follows bool
+	lead    vrrpKey
+	// bits runs beside cfg.Addrs: the prefix length of an address that
+	// brings its subnet to the interface, 0 for one that does not.
+	bits []uint8
 }
 
 // vrrpLink is where one link is read (config.LinkOf).
@@ -140,8 +153,14 @@ func (t *vrrpTrack) up(r *Runner) bool {
 // sig is everything about a virtual router that cannot change under a running
 // instance. Priority, interval, preempt and accept can, and are not in it.
 func (w *vrrpWant) sig() string {
-	return fmt.Sprintf("v%d owner=%t src=%s addrs=%v if=%d port=%d",
+	s := fmt.Sprintf("v%d owner=%t src=%s addrs=%v if=%d port=%d",
 		w.cfg.Version, w.owner, w.cfg.Source, w.cfg.Addrs, w.ifID, w.port)
+	if w.follows {
+		// Which router it follows is not in it: that changes under a running
+		// follower, which is then whatever the new one is.
+		s += fmt.Sprintf(" follows bits=%v", w.bits)
+	}
+	return s
 }
 
 // group is the virtual router as a worker holds it.
@@ -154,13 +173,49 @@ func (w *vrrpWant) group(active bool) dataplane.VRRPGroup {
 			g.Addrs4 = append(g.Addrs4, be32(a))
 		}
 	}
+	if w.key.v6 {
+		g.Bits6 = append([]uint8(nil), w.bits...)
+	} else {
+		g.Bits4 = append([]uint8(nil), w.bits...)
+	}
 	return g
+}
+
+// prefixes are the virtual addresses with what each brings: its subnet for
+// one written with a prefix length, itself alone for any other. Link-local
+// addresses, which are in no table, are left out.
+func (w *vrrpWant) prefixes() []netip.Prefix {
+	var out []netip.Prefix
+	for i, a := range w.cfg.Addrs {
+		if a.Is6() && a.IsLinkLocalUnicast() {
+			continue
+		}
+		bits := a.BitLen()
+		if i < len(w.bits) && w.bits[i] != 0 {
+			bits = int(w.bits[i])
+		}
+		out = append(out, netip.PrefixFrom(a, bits))
+	}
+	return out
 }
 
 // vrrpRouter is a running virtual router.
 type vrrpRouter struct {
 	vrrpWant
-	inst *vrrp.Instance
+	// inst runs the protocol. A virtual router that follows another has
+	// none: its state is fstate, set from the one it follows (vrrpFollow).
+	inst    *vrrp.Instance
+	fstate  vrrp.State
+	fsince  time.Time // when fstate last changed
+	ftook   uint64    // how often it became Active
+	flinkUp bool      // its own link, as last read
+	// fnext is when an Active follower announces its addresses again. It
+	// sends no advertisement, and its forwarded packets leave from the
+	// port's own MAC: without this nothing but the one announcement at
+	// takeover would ever come from its virtual MAC, a switch would forget
+	// the MAC (and flood what hosts send the gateway), and one announcement
+	// lost would leave the MAC on the other router's port.
+	fnext time.Time
 	// active is what the workers were last told. It trails the instance's
 	// state by the write in vrrpFlush and never leads it.
 	active bool
@@ -180,6 +235,14 @@ type vrrpRouter struct {
 	// since is the configuration it was created in (vrrpBudgets.gen): what
 	// arrived before is not its to take.
 	since uint64
+}
+
+// state is the virtual router's state, whichever way it comes by it.
+func (rt *vrrpRouter) state() vrrp.State {
+	if rt.inst != nil {
+		return rt.inst.State()
+	}
+	return rt.fstate
 }
 
 type vrrpRxKey struct {
@@ -205,6 +268,9 @@ type vrrpState struct {
 	// mirror is the Active address set the hook was last rung for.
 	mirror string
 	hook   func()
+	// pulsed is every address the workers held since VRRPTakeAddrs last
+	// asked (see there).
+	pulsed map[vrrpHeld]struct{}
 	// drops counts advertisements that reached no virtual router, per
 	// interface and reason.
 	drops map[uint16]map[string]uint64
@@ -502,6 +568,7 @@ type VRRPNotRunning struct {
 const (
 	vrrpNoInterface = "its interface is not in the dataplane"
 	vrrpNoSource    = "the interface has no address to send advertisements from"
+	vrrpNoLeader    = "the virtual router it follows is not configured, or is deactivated"
 )
 
 // vrrpWanted lists the virtual routers of a configuration, in order.
@@ -553,6 +620,7 @@ func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (net
 		}
 		bond, netdev := vrrpLinkOf(cfg, name)
 		var ports []vrrpLink
+		stale := false
 		if name == config.IRBDevice {
 			// In the middle of a commit that moves gateways about, the unit
 			// can still be the gateway of the domain it is leaving while the
@@ -574,18 +642,10 @@ func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (net
 			// is leaving, whose Active Router yields to it and is then left
 			// with nobody. The change that takes the port out starts it. A
 			// router that runs already is not held: it is on that LAN now.
-			if r.vrrp.stalePorts != nil && r.vrrp.stalePorts(cfg, bdName) {
-				running := false
-				for _, k := range keysOf(groups, lif) {
-					running = running || r.vrrp.routers[k] != nil
-				}
-				if !running {
-					for _, k := range keysOf(groups, lif) {
-						skipped = append(skipped, VRRPNotRunning{If: k.lif, VRID: k.vrid, V6: k.v6, Why: vrrpNoInterface})
-					}
-					return
-				}
-			}
+			// One that does not is, whatever runs beside it: a new router
+			// on a unit that has others would announce its address to the
+			// LAN that is leaving all the same.
+			stale = r.vrrp.stalePorts != nil && r.vrrp.stalePorts(cfg, bdName)
 			ports = config.IRBLinks(cfg, vid)
 		}
 		tracksOf := func(g *config.VRRPGroup) []vrrpTrack {
@@ -624,6 +684,38 @@ func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (net
 					continue
 				}
 				key := vrrpKey{lif, uint8(v), v6}
+				if stale && r.vrrp.routers[key] == nil {
+					skipped = append(skipped, VRRPNotRunning{If: key.lif, VRID: key.vrid, V6: key.v6, Why: vrrpNoInterface})
+					continue
+				}
+				if g.Follow != nil {
+					// It sends no advertisements, so it needs no address to
+					// send them from, and none of what an election needs.
+					llif, lvrid, lv6, ok := g.Leader(cfg, v6)
+					if !ok {
+						skip(key, vrrpNoLeader)
+						continue
+					}
+					if v6 {
+						addrs, _ = vrrpAddrs6(uint8(v), addrs, false, nil,
+							func() (netip.Addr, bool) { return netip.Addr{}, false })
+					}
+					bits := make([]uint8, len(addrs))
+					for i, a := range addrs {
+						if p, ok := g.Prefix(a); ok && p.Bits() < a.BitLen() {
+							bits[i] = uint8(p.Bits())
+						}
+					}
+					out = append(out, vrrpWant{
+						key:  key,
+						cfg:  vrrp.Config{VRID: uint8(v), Addrs: addrs},
+						ifID: ifID, port: port, accept: !g.NoAccept,
+						bond: bond, netdev: netdev,
+						bridged: name == config.IRBDevice, ports: ports,
+						follows: true, lead: vrrpKey{llif, lvrid, lv6}, bits: bits,
+					})
+					continue
+				}
 				var src netip.Addr
 				if v6 {
 					addrs, src = vrrpAddrs6(uint8(v), addrs, owner, ifAddrs,
@@ -759,6 +851,14 @@ func (r *Runner) vrrpWait(now time.Time) time.Duration {
 	defer r.vrrpMu.Unlock()
 	wait := time.Hour
 	for _, rt := range r.vrrp.order {
+		if rt.inst == nil {
+			if rt.active {
+				if d := rt.fnext.Sub(now); d < wait {
+					wait = d
+				}
+			}
+			continue
+		}
 		if at, ok := rt.inst.Deadline(); ok {
 			if d := at.Sub(now); d < wait {
 				wait = d
@@ -956,6 +1056,11 @@ func (l *vrrpLogQueue) write() {
 // a LAN that carries someone else's group.
 const vrrpNoRouter = "no such virtual router here"
 
+// vrrpFollowerRx is the drop reason of an advertisement for a virtual router
+// that follows another: it takes part in no election, so another router
+// advertising its VRID on its LAN is a router configured differently.
+const vrrpFollowerRx = "for a virtual router that follows another"
+
 // vrrpBeforeRouter is the drop reason of an advertisement that arrived
 // before the virtual router it is for was configured as it is now.
 const vrrpBeforeRouter = "arrived before the virtual router was configured"
@@ -975,6 +1080,19 @@ func (r *Runner) vrrpStepLocked(now time.Time, links bool, pkts []vrrpPkt, first
 			r.vrrpDrop(p.ifID, vrrpNoRouter)
 			continue
 		}
+		if rt.inst == nil {
+			r.vrrpDrop(p.ifID, vrrpFollowerRx)
+			if !rt.warnedOwn {
+				// Said once: the other router on this LAN runs the protocol
+				// for this virtual router where this one follows, so it
+				// hears nothing here, becomes Active, and both are.
+				rt.warnedOwn = true
+				st.log.add(vrrpLogLine{warn: true, msg: "vrrp: advertisements arrive for a virtual router that follows another and are dropped",
+					args: []any{"router", rt.key.String(), "from", src.String(),
+						"detail", "the routers of a virtual router must be configured alike: with `follow` on all of them, or on none"}})
+			}
+			continue
+		}
 		if p.gen < rt.since {
 			// Meant for the router this one replaced: a commit held the
 			// monitor up while it waited. Taken now, it would set the
@@ -985,6 +1103,12 @@ func (r *Runner) vrrpStepLocked(now time.Time, links bool, pkts []vrrpPkt, first
 		rt.inst.Receive(a, src, now)
 	}
 	for _, rt := range st.order {
+		if rt.inst == nil {
+			if links {
+				rt.flinkUp = r.vrrpLinkUp(rt)
+			}
+			continue
+		}
 		if links {
 			// The priority first: a router that starts, starts with the one
 			// it has now.
@@ -1001,7 +1125,31 @@ func (r *Runner) vrrpStepLocked(now time.Time, links bool, pkts []vrrpPkt, first
 		}
 		rt.inst.Advance(now)
 	}
-	r.vrrpFlush(first)
+	r.vrrpFlush(now, first)
+}
+
+// vrrpFollow gives every virtual router that follows another the state of
+// the one it follows: Active with it, Backup with it, and out of it (init)
+// while that one is, while it is not there at all, or while the follower's
+// own link is down. The router followed is looked up each time: a commit or
+// a bridge domain that changes takes routers away under their followers.
+func (r *Runner) vrrpFollow(now time.Time) {
+	st := &r.vrrp
+	for _, rt := range st.order {
+		if rt.inst != nil {
+			continue
+		}
+		next := vrrp.Init
+		if lead := st.routers[rt.lead]; lead != nil && lead.inst != nil && rt.flinkUp {
+			next = lead.inst.State()
+		}
+		if next != rt.fstate {
+			rt.fstate, rt.fsince = next, now
+			if next == vrrp.Active {
+				rt.ftook++
+			}
+		}
+	}
 }
 
 // vrrpFlush sends what the instances want sent and brings the workers in
@@ -1014,10 +1162,42 @@ func (r *Runner) vrrpStepLocked(now time.Time, links bool, pkts []vrrpPkt, first
 // and the announcement leaves second. Everything else (the periodic
 // advertisements, the goodbye of a router that stops) leaves before the
 // write: a router that stops is still the Active Router while it says so.
-func (r *Runner) vrrpFlush(first []dataplane.RawFrame) {
+//
+// A virtual router that follows another changes state in the same turn as
+// that one: its workers are written in the same write, and its announcement
+// (it sends no advertisement) leaves with the other's.
+func (r *Runner) vrrpFlush(now time.Time, first []dataplane.RawFrame) {
 	st := &r.vrrp
+	r.vrrpFollow(now)
 	var takeover []dataplane.RawFrame
 	for _, rt := range st.order {
+		if rt.inst == nil {
+			if rt.fstate != vrrp.Active {
+				continue
+			}
+			// Again at the interval of the one it follows: as often as that
+			// one's advertisements teach the switches its MAC.
+			every := vrrp.DefaultInterval
+			if lead := st.routers[rt.lead]; lead != nil && lead.cfg.Interval > 0 {
+				every = lead.cfg.Interval
+			}
+			to := &first
+			switch {
+			case !rt.active:
+				to = &takeover
+			case now.Before(rt.fnext) && !rt.fnext.After(now.Add(every)):
+				// Not due. One further off than a whole interval was set by
+				// an interval that is no longer the one: the router followed
+				// was given a shorter one, or it follows another router now.
+				continue
+			}
+			rt.fnext = now.Add(every)
+			for _, a := range rt.cfg.Addrs {
+				*to = append(*to, dataplane.RawFrame{Port: rt.port,
+					Data: vrrp.AnnounceFrame(rt.key.vrid, a, rt.key.tag())})
+			}
+			continue
+		}
 		to := &first
 		if rt.inst.State() == vrrp.Active && !rt.active {
 			to = &takeover
@@ -1033,13 +1213,23 @@ func (r *Runner) vrrpFlush(first []dataplane.RawFrame) {
 	var mirror strings.Builder
 	for _, rt := range st.order {
 		r.vrrpReport(rt)
-		rt.active = rt.inst.State() == vrrp.Active
+		rt.active = rt.state() == vrrp.Active
 		if rt.active && !rt.owner {
-			fmt.Fprintf(&mirror, "%d %v;", rt.ifID, rt.cfg.Addrs)
+			fmt.Fprintf(&mirror, "%d %v;", rt.ifID, rt.prefixes())
 		}
 	}
 	if s := mirror.String(); s != st.mirror {
 		st.mirror = s
+		if st.pulsed == nil {
+			st.pulsed = map[vrrpHeld]struct{}{}
+		}
+		for _, rt := range st.order {
+			if rt.active && !rt.owner {
+				for _, p := range rt.prefixes() {
+					st.pulsed[vrrpHeld{rt.key.lif, p}] = struct{}{}
+				}
+			}
+		}
 		if st.hook != nil {
 			st.hook()
 		}
@@ -1076,6 +1266,31 @@ func vrrpForm(pseudo bool) string {
 // reported. A new router is in init, and its first step out of it is news.
 // Caller holds vrrpMu.
 func (r *Runner) vrrpReport(rt *vrrpRouter) {
+	if rt.inst == nil {
+		if !rt.reported {
+			rt.reported, rt.seen = true, vrrp.Init
+		}
+		if rt.fstate == rt.seen {
+			return
+		}
+		lead := r.vrrp.routers[rt.lead]
+		detail := "follows " + rt.lead.name()
+		if rt.fstate == vrrp.Init {
+			switch {
+			case !rt.flinkUp && rt.bridged:
+				detail = "no port of its bridge domain is up"
+			case !rt.flinkUp:
+				detail = "link down"
+			case lead == nil:
+				detail = rt.lead.name() + ", which it follows, does not run"
+			default:
+				detail = rt.lead.name() + ", which it follows, left its group"
+			}
+		}
+		r.vrrpNote(rt, "state", rt.seen.String(), rt.fstate.String(), detail)
+		rt.seen = rt.fstate
+		return
+	}
 	st := rt.inst.Status()
 	if !rt.reported {
 		rt.reported, rt.seen, rt.seenPrio, rt.seenPseudo = true, vrrp.Init, st.Priority, st.Pseudo
@@ -1156,7 +1371,7 @@ func (r *Runner) vrrpWrite() int {
 	st := &r.vrrp
 	want := map[uint16][]dataplane.VRRPGroup{}
 	for _, rt := range st.order {
-		want[rt.ifID] = append(want[rt.ifID], rt.group(rt.inst.State() == vrrp.Active))
+		want[rt.ifID] = append(want[rt.ifID], rt.group(rt.state() == vrrp.Active))
 	}
 	type write struct {
 		ifID   uint16
@@ -1233,7 +1448,11 @@ func (r *Runner) SetVRRP(cfg *config.Config) {
 	for i := range wanted {
 		w := wanted[i]
 		rt := st.routers[w.key]
-		if rt != nil && rt.sig() == w.sig() {
+		switch {
+		case rt != nil && rt.sig() == w.sig() && w.follows:
+			// The same follower, of the same router or of another now.
+			rt.vrrpWant = w
+		case rt != nil && rt.sig() == w.sig():
 			// The same virtual router: what may change under it, changes.
 			// Its priority is set in the step below, which knows what the
 			// tracked interfaces make of the configured one.
@@ -1241,7 +1460,9 @@ func (r *Runner) SetVRRP(cfg *config.Config) {
 			rt.inst.SetPreempt(!w.cfg.NoPreempt)
 			rt.inst.SetForm(w.cfg.Pseudo, w.cfg.FixedForm)
 			rt.vrrpWant = w
-		} else {
+		case w.follows:
+			rt = &vrrpRouter{vrrpWant: w}
+		default:
 			rt = &vrrpRouter{vrrpWant: w, inst: vrrp.New(w.cfg)}
 		}
 		next[w.key] = rt
@@ -1253,9 +1474,11 @@ func (r *Runner) SetVRRP(cfg *config.Config) {
 		if next[old.key] == old {
 			continue
 		}
-		old.inst.Shutdown(now)
-		for _, f := range old.inst.Frames(old.key.tag()) {
-			bye = append(bye, dataplane.RawFrame{Port: old.port, Data: f})
+		if old.inst != nil {
+			old.inst.Shutdown(now)
+			for _, f := range old.inst.Frames(old.key.tag()) {
+				bye = append(bye, dataplane.RawFrame{Port: old.port, Data: f})
+			}
 		}
 		if old.reported && old.seen != vrrp.Init {
 			r.vrrpNote(old, "state", old.seen.String(), "removed", "the configuration no longer has it as it was")
@@ -1264,6 +1487,9 @@ func (r *Runner) SetVRRP(cfg *config.Config) {
 	st.routers, st.order, st.skipped = next, order, skipped
 	heard := make(map[vrrpBudgetKey]time.Duration, len(order))
 	for _, rt := range order {
+		if rt.inst == nil {
+			continue // it hears nothing: what arrives is taken from the spare
+		}
 		d := rt.cfg.Interval
 		if rt.cfg.Version != 2 {
 			d = vrrpFastest // it follows the Active Router's, whatever its own
@@ -1314,9 +1540,11 @@ func (r *Runner) vrrpQuit(ifID uint16) {
 			keep = append(keep, rt)
 			continue
 		}
-		rt.inst.Shutdown(now)
-		for _, f := range rt.inst.Frames(rt.key.tag()) {
-			bye = append(bye, dataplane.RawFrame{Port: rt.port, Data: f})
+		if rt.inst != nil {
+			rt.inst.Shutdown(now)
+			for _, f := range rt.inst.Frames(rt.key.tag()) {
+				bye = append(bye, dataplane.RawFrame{Port: rt.port, Data: f})
+			}
 		}
 		if rt.reported && rt.seen != vrrp.Init {
 			r.vrrpNote(rt, "state", rt.seen.String(), "removed", "the gateway of its bridge domain changed")
@@ -1328,7 +1556,7 @@ func (r *Runner) vrrpQuit(ifID uint16) {
 		return
 	}
 	st.order = keep
-	r.vrrpFlush(bye)
+	r.vrrpFlush(now, bye)
 }
 
 // vrrpStopMonitor ends the monitor for good (Stop).
@@ -1360,9 +1588,11 @@ func (r *Runner) vrrpLeave() {
 	}
 	now := r.vrrpNow()
 	for _, rt := range st.order {
-		rt.inst.Shutdown(now)
+		if rt.inst != nil {
+			rt.inst.Shutdown(now)
+		}
 	}
-	r.vrrpFlush(nil)
+	r.vrrpFlush(now, nil)
 }
 
 // vrrpStalePorts reports whether a bridge domain still has a port in the
@@ -1418,21 +1648,46 @@ func (r *Runner) SetVRRPHook(fn func()) {
 // put on the interface. The owner's are not among them (they are the
 // interface's own, whatever VRRP does), nor are link-local ones (which are in
 // no table).
-func (r *Runner) VRRPActiveAddrs() map[config.LogicalIf][]netip.Addr {
+//
+// Each comes as a prefix: of the address's own length for an address inside a
+// subnet of the interface, and the address with its subnet for one that
+// brought the subnet with it (a following virtual router's `address a/len`),
+// which the workers then hold a connected route for as well.
+func (r *Runner) VRRPActiveAddrs() map[config.LogicalIf][]netip.Prefix {
+	now, _ := r.VRRPTakeAddrs()
+	return now
+}
+
+// vrrpHeld is one address the workers held on one interface.
+type vrrpHeld struct {
+	lif config.LogicalIf
+	p   netip.Prefix
+}
+
+// VRRPTakeAddrs is VRRPActiveAddrs and, beside it, every address the workers
+// held at some moment since the last call, whether they still do or not. A
+// reader that was kept waiting sees only the set as it is now, and a router
+// that took over and stood down in the meantime shows no difference there;
+// the workers wrote and removed its routes all the same, over whatever else
+// had a route in those slots.
+func (r *Runner) VRRPTakeAddrs() (now, since map[config.LogicalIf][]netip.Prefix) {
 	r.vrrpMu.Lock()
 	defer r.vrrpMu.Unlock()
-	out := map[config.LogicalIf][]netip.Addr{}
+	since = map[config.LogicalIf][]netip.Prefix{}
+	for h := range r.vrrp.pulsed {
+		since[h.lif] = append(since[h.lif], h.p)
+	}
+	clear(r.vrrp.pulsed)
+	out := map[config.LogicalIf][]netip.Prefix{}
 	for _, rt := range r.vrrp.order {
 		if !rt.active || rt.owner {
 			continue
 		}
-		for _, a := range rt.cfg.Addrs {
-			if !a.IsLinkLocalUnicast() {
-				out[rt.key.lif] = append(out[rt.key.lif], a)
-			}
+		if p := rt.prefixes(); len(p) > 0 {
+			out[rt.key.lif] = append(out[rt.key.lif], p...)
 		}
 	}
-	return out
+	return out, since
 }
 
 // ---- for `show vrrp` ----
@@ -1453,6 +1708,14 @@ type VRRPRouterStatus struct {
 	Configured uint8
 	// FixedForm: the checksum form is configured (`checksum`), not followed.
 	FixedForm bool
+	// Follows is the virtual router it takes its state from ("eth0 vrrp
+	// 10"), "" for one that runs the protocol itself. A follower sends and
+	// reads no advertisements: of Status only State, V6 and Since say
+	// anything.
+	Follows string
+	// Prefixes are the virtual addresses that are in a table, each with the
+	// subnet it brings to the interface (its own length when it brings none).
+	Prefixes []netip.Prefix
 	// Tracks are the interfaces it tracks, as they are now. HeldBy is the
 	// one that keeps it out of its group, "" for none.
 	Tracks []VRRPTrackStatus
@@ -1502,6 +1765,21 @@ func (r *Runner) VRRPStatus() VRRPStatus {
 	r.vrrpMu.Lock()
 	defer r.vrrpMu.Unlock()
 	for _, rt := range r.vrrp.order {
+		if rt.inst == nil {
+			var age time.Duration
+			if !rt.fsince.IsZero() {
+				age = now.Sub(rt.fsince)
+			}
+			out.Routers = append(out.Routers, VRRPRouterStatus{
+				If: rt.key.lif, VRID: rt.key.vrid,
+				Addrs:  append([]netip.Addr(nil), rt.cfg.Addrs...),
+				Accept: rt.accept, LinkUp: r.vrrpLinkUp(rt), Age: age,
+				Status: vrrp.Status{State: rt.fstate, V6: rt.key.v6, Since: rt.fsince,
+					Counters: vrrp.Counters{BecameActive: rt.ftook}},
+				Follows: rt.lead.name(), Prefixes: rt.prefixes(),
+			})
+			continue
+		}
 		st := rt.inst.Status()
 		var age time.Duration
 		if !st.Since.IsZero() { // zero: it never left Init
@@ -1518,7 +1796,7 @@ func (r *Runner) VRRPStatus() VRRPStatus {
 			Source: rt.cfg.Source, Owner: rt.owner, Accept: rt.accept,
 			LinkUp: r.vrrpLinkUp(rt), Age: age, Status: st,
 			Configured: rt.cfg.Priority, Tracks: tracks, HeldBy: heldBy,
-			FixedForm: rt.cfg.FixedForm,
+			FixedForm: rt.cfg.FixedForm, Prefixes: rt.prefixes(),
 		})
 	}
 	out.NotRunning = append(out.NotRunning, r.vrrp.skipped...)

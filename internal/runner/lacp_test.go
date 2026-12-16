@@ -744,6 +744,43 @@ func TestStopStaticBondSaysNothing(t *testing.T) {
 	}
 }
 
+// A bond that comes up while a commit is applied announces when the commit
+// has ended, and only if it is still up then: a commit that fails is undone,
+// and may take the bundle down with it.
+func TestBondAnnounceWaitsForTheCommit(t *testing.T) {
+	b := newBondRig(t, "lacp active;")
+	b.step()
+	b.r.HoldBondAnnounce()
+	b.run(5 * time.Second)
+	if b.r.bondAnnounced != 0 {
+		t.Fatalf("announced %d interfaces while a commit was being applied", b.r.bondAnnounced)
+	}
+	if got := b.r.ReleaseBondAnnounce(); len(got) != 1 || b.r.bondAnnounced != 1 {
+		t.Fatalf("at the end of the commit: bonds %v, %d interfaces announced, want one of each", got, b.r.bondAnnounced)
+	}
+	// Up and down again inside one commit: nothing.
+	b.link("eth0", false)
+	b.link("eth1", false)
+	b.run(5 * time.Second)
+	b.r.HoldBondAnnounce()
+	b.link("eth0", true)
+	b.run(5 * time.Second)
+	if !b.r.BondSends("bond0") {
+		t.Fatal("the bond did not come back")
+	}
+	b.link("eth0", false)
+	b.run(5 * time.Second)
+	if got := b.r.ReleaseBondAnnounce(); len(got) != 0 || b.r.bondAnnounced != 1 {
+		t.Fatalf("a bond that went down again before the commit ended: bonds %v, %d interfaces announced", got, b.r.bondAnnounced)
+	}
+	// And the hold is over.
+	b.link("eth0", true)
+	b.run(5 * time.Second)
+	if b.r.bondAnnounced != 2 {
+		t.Fatalf("after the commit the bond announced %d times in all, want 2", b.r.bondAnnounced)
+	}
+}
+
 // A bond announces its addresses each time it comes up, and only then: a
 // neighbor that holds an old MAC for them is corrected at once.
 func TestBondAnnouncesItselfWhenItComesUp(t *testing.T) {

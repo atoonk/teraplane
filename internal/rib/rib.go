@@ -746,6 +746,25 @@ func (r *RIB) InstalledVia(tunnels []string) []Op {
 	return ops
 }
 
+// InstalledAt returns install ops for what the RIB has selected at exactly the
+// given prefixes, in every table. It is what the engine asks for when the
+// workers wrote and removed a route at a prefix by themselves (a virtual
+// router that took a subnet and gave it up between two reads): the slot is
+// empty there, and the RIB, which was told of neither, has no delta to report.
+// Installing again a route that is there changes nothing.
+func (r *RIB) InstalledAt(prefixes []netip.Prefix) []Op {
+	var ops []Op
+	for tname, t := range r.tables {
+		for _, pfx := range prefixes {
+			if inst, ok := t.installed[pfx]; ok {
+				ops = append(ops, inst.op(tname, pfx))
+			}
+		}
+	}
+	sortOps(ops)
+	return ops
+}
+
 // --- selection ---------------------------------------------------------------
 
 // resolve finds how to reach a next hop within a table: the longest covering

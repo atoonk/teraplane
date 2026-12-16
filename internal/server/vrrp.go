@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 
 	"github.com/atoonk/teraplane/api"
@@ -22,7 +23,7 @@ func (s *Server) stateVRRP(w http.ResponseWriter, r *http.Request) {
 }
 
 func lifName(lif config.LogicalIf) string {
-	if lif.VLAN != 0 {
+	if lif.VLAN != 0 || lif.Device == config.IRBDevice { // irb.0 is a unit
 		return fmt.Sprintf("%s.%d", lif.Device, lif.VLAN)
 	}
 	return lif.Device
@@ -67,10 +68,20 @@ func vrrpInfo(st runner.VRRPStatus) api.VRRPState {
 		for _, a := range rt.Addrs {
 			vi.Addresses = append(vi.Addresses, a.String())
 		}
+		if vi.Follows = rt.Follows; rt.Follows != "" {
+			vi.Source = "" // it sends nothing
+			for _, p := range rt.Prefixes {
+				if sn := p.Masked().String(); p.Bits() < p.Addr().BitLen() && !slices.Contains(vi.Subnets, sn) {
+					vi.Subnets = append(vi.Subnets, sn)
+				}
+			}
+		}
 		for _, t := range rt.Tracks {
 			vi.Tracks = append(vi.Tracks, api.VRRPTrackInfo{Interface: t.Interface, Decrement: t.Decrement, LinkUp: t.Up})
 		}
 		switch {
+		case rt.Follows != "":
+			// It has no Active Router of its own to name: the one it follows has.
 		case rt.State == vrrp.Active:
 			vi.Active = &api.VRRPActive{Address: rt.Source.String(), Local: true, Priority: rt.Priority, AdvertiseInterval: rt.Interval.Seconds()}
 		case rt.State == vrrp.Backup && rt.ActiveAddr.IsValid():

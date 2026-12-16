@@ -402,7 +402,7 @@ func TestVRRPAttachToARunningRouter(t *testing.T) {
 	g.r.ApplyRoutes(g.e.syncRoutesFromConfig(g.e.active.Load().Effective))
 	held := g.e.vrrpAddrs[vrIfA]
 	g.e.mu.Unlock()
-	if want := []netip.Addr{vrVIP4.Addr(), vrVIP6.Addr()}; !slices.Equal(held, want) {
+	if want := hostPfx(vrVIP4.Addr(), vrVIP6.Addr()); !slices.Equal(held, want) {
 		t.Fatalf("attached and read %v, want %v", held, want)
 	}
 	if !vrHolds(g) {
@@ -417,10 +417,10 @@ func TestVRRPAttachToARunningRouter(t *testing.T) {
 // configuration: the ones it still has, in the table it has them in.
 func TestVRRPMirrors(t *testing.T) {
 	vlan := config.LogicalIf{Device: "a", VLAN: 100}
-	e := &Engine{vrrpAddrs: map[config.LogicalIf][]netip.Addr{
-		vrIfA:            {vrVIP4.Addr(), vrVIP6.Addr()},
-		vlan:             {netip.MustParseAddr("203.0.113.1")},
-		{Device: "gone"}: {netip.MustParseAddr("198.51.100.1")},
+	e := &Engine{vrrpAddrs: map[config.LogicalIf][]netip.Prefix{
+		vrIfA:            hostPfx(vrVIP4.Addr(), vrVIP6.Addr()),
+		vlan:             hostPfx(netip.MustParseAddr("203.0.113.1")),
+		{Device: "gone"}: hostPfx(netip.MustParseAddr("198.51.100.1")),
 	}}
 	const v100 = "address 203.0.113.2/24; vrrp 7 { address 203.0.113.1; }"
 	text := func(a, table, sub string) string {
@@ -475,20 +475,22 @@ routing { table main { } table blue { } table red { } }`
 func TestVRRPSameAddrs(t *testing.T) {
 	v4, v6 := vrVIP4.Addr(), vrVIP6.Addr()
 	b := config.LogicalIf{Device: "b"}
-	set := func(lif config.LogicalIf, addrs ...netip.Addr) map[config.LogicalIf][]netip.Addr {
-		return map[config.LogicalIf][]netip.Addr{lif: addrs}
+	set := func(lif config.LogicalIf, addrs ...netip.Addr) map[config.LogicalIf][]netip.Prefix {
+		return map[config.LogicalIf][]netip.Prefix{lif: hostPfx(addrs...)}
 	}
+	sub := map[config.LogicalIf][]netip.Prefix{vrIfA: {netip.PrefixFrom(v4, 24)}}
 	for _, tc := range []struct {
 		name string
-		a, b map[config.LogicalIf][]netip.Addr
+		a, b map[config.LogicalIf][]netip.Prefix
 		same bool
 	}{
-		{"nothing and nothing", nil, map[config.LogicalIf][]netip.Addr{}, true},
+		{"nothing and nothing", nil, map[config.LogicalIf][]netip.Prefix{}, true},
 		{"the same", set(vrIfA, v4, v6), set(vrIfA, v4, v6), true},
 		{"IPv6 gone, IPv4 held", set(vrIfA, v4, v6), set(vrIfA, v4), false},
 		{"another address", set(vrIfA, v4), set(vrIfA, v6), false},
 		{"another interface", set(vrIfA, v4), set(b, v4), false},
-		{"one more interface", set(vrIfA, v4), map[config.LogicalIf][]netip.Addr{vrIfA: {v4}, b: {v6}}, false},
+		{"one more interface", set(vrIfA, v4), map[config.LogicalIf][]netip.Prefix{vrIfA: hostPfx(v4), b: hostPfx(v6)}, false},
+		{"the address with its subnet", set(vrIfA, v4), sub, false},
 		{"none left", set(vrIfA, v4), nil, false},
 	} {
 		if got := sameVRRPAddrs(tc.a, tc.b); got != tc.same {
@@ -538,4 +540,12 @@ func TestVRRPAddressCommitReachesTheRouter(t *testing.T) {
 	if !vrHas(g.state(), "addr a 192.0.2.2") || vrHas(g.state(), "addr a 192.0.2.1/24") {
 		t.Errorf("the interface's addresses after the way back:\n%s", strings.Join(g.state(), "\n"))
 	}
+}
+
+func hostPfx(addrs ...netip.Addr) []netip.Prefix {
+	var out []netip.Prefix
+	for _, a := range addrs {
+		out = append(out, netip.PrefixFrom(a, a.BitLen()))
+	}
+	return out
 }

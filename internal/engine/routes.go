@@ -21,7 +21,11 @@ func mirrorsOf(c *config.Config) []rib.Entry {
 			table = "main"
 		}
 		for _, a := range addrs {
-			if a.Addr().IsLinkLocalUnicast() {
+			if a.Addr().Is6() && a.Addr().IsLinkLocalUnicast() {
+				// 169.254.0.0/16 is not meant here: a subnet of it on an
+				// interface is a connected route like any other (the inside
+				// of a cloud VPN tunnel is one), and next hops resolve in it.
+				//
 				// Link-local belongs to a link, not to a routing table. A
 				// connected fe80::/64 here is a prefix every interface would
 				// claim: it made a static route with a link-local next hop

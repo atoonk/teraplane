@@ -345,7 +345,7 @@ func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 					reported[t] = true
 				}
 			}
-			m.SetOriginated(redistributeRoutes(new, t, inst.listenNets))
+			m.SetOriginated(redistributeRoutes(new, t, inst.listenNets, e.vrrpSubnets(new, t)))
 		default: // global param changed (or no old to compare): restart this speaker
 			e.bgpStopSpeakerLocked(t)
 			e.clearBGPTableLocked(t)
@@ -452,7 +452,7 @@ func (e *Engine) startInstanceLocked(table string, inst bgpInstance, full *confi
 			}
 		}
 	}
-	m.SetOriginated(redistributeRoutes(full, table, inst.listenNets))
+	m.SetOriginated(redistributeRoutes(full, table, inst.listenNets, e.vrrpSubnets(full, table)))
 	if e.bgpLog != nil {
 		e.bgpLog.Info("bgp up", "table", table, "local-as", inst.cfg.LocalAS,
 			"router-id", inst.cfg.RouterID, "neighbors", len(inst.cfg.Neighbors))
@@ -508,8 +508,9 @@ func (e *Engine) clearBGPTableLocked(table string) {
 // redistributeRoutes computes the routes a table's speaker originates into BGP,
 // per `redistribute static|connected`, dual-stack. Static = that table's configured
 // routes with a next-hop, and its discard routes; connected = that table's
-// interface/VLAN subnets. A prefix whose family has no listen in this table is
-// skipped.
+// interface/VLAN subnets, and held, the subnets this router has for now because
+// a following virtual router of that table is Active (Engine.vrrpSubnets). A
+// prefix whose family has no listen in this table is skipped.
 //
 // Discard routes count because a null-routed aggregate is how an ISP
 // originates its address space (Junos `route ... discard` exported as static,
@@ -524,7 +525,7 @@ func (e *Engine) clearBGPTableLocked(table string) {
 // listen address advertised, over the backup session, a next-hop reachable only
 // across the primary link, so the "standby" path pointed at the link that had
 // just failed.
-func redistributeRoutes(full *config.Config, table string, listenNets []netip.Prefix) []bgp.Route {
+func redistributeRoutes(full *config.Config, table string, listenNets, held []netip.Prefix) []bgp.Route {
 	bg := full.Routing.BGP
 	if bg == nil || len(bg.Redistribute) == 0 {
 		return nil
@@ -551,7 +552,13 @@ func redistributeRoutes(full *config.Config, table string, listenNets []netip.Pr
 			return
 		}
 		if p.Addr().IsLinkLocalUnicast() {
-			return // fe80::/10 is scoped to a link: never advertise it
+			// fe80::/10 and 169.254.0.0/16 are scoped to a link: never
+			// advertised. 169.254.0.0/16 on an interface is a subnet like
+			// any other inside the router (a connected route, next hops in
+			// it resolve), and a route through it is advertised; the
+			// subnet itself means nothing beyond its link and every peer
+			// filters it.
+			return
 		}
 		listen, unspec := v4, netip.IPv4Unspecified()
 		if p.Addr().Is6() {
@@ -569,8 +576,12 @@ func redistributeRoutes(full *config.Config, table string, listenNets []netip.Pr
 	}
 	if kinds["static"] {
 		if t := full.Routing.Tables[table]; t != nil {
+			away := vrrpAway(full, table, held)
 			for pfx, rt := range t.Routes {
 				if rt.NextHop.IsValid() || len(rt.NextHops) > 0 || rt.Discard {
+					if !rt.Discard && away(rt) {
+						continue
+					}
 					add(pfx)
 				}
 			}
@@ -591,8 +602,74 @@ func redistributeRoutes(full *config.Config, table string, listenNets []netip.Pr
 				}
 			}
 		}
+		for _, p := range held {
+			add(p)
+		}
 	}
 	return out
+}
+
+// vrrpAway reports, for a static route of table, whether every next hop it
+// has lies in a subnet that a following virtual router brings and this router
+// does not hold now (held, Engine.vrrpSubnets): the route of a Backup, which
+// has no way to that next hop. Announced, it would draw the traffic to the
+// router that cannot forward it. The Active Router announces it, and the two
+// change places when the virtual router does (vrrpReoriginateLocked).
+func vrrpAway(full *config.Config, table string, held []netip.Prefix) func(config.Route) bool {
+	var brought []netip.Prefix
+	groups := func(tbl string, vr map[uint8]*config.VRRPGroup) {
+		if tableKey(tbl) != table {
+			return
+		}
+		for _, g := range vr {
+			if g.Follow == nil {
+				continue
+			}
+			for _, a := range g.Addrs {
+				if p, ok := g.Prefix(a); ok && p.Bits() < a.BitLen() && !slices.Contains(held, p.Masked()) {
+					brought = append(brought, p.Masked())
+				}
+			}
+		}
+	}
+	for _, ifc := range full.Interfaces {
+		if ifc.Inactive {
+			continue
+		}
+		groups(ifc.Table, ifc.VRRP)
+		for _, sub := range ifc.VLANs {
+			if !sub.Inactive {
+				groups(sub.Table, sub.VRRP)
+			}
+		}
+	}
+	in := func(nh netip.Addr) bool {
+		for _, p := range brought {
+			if p.Contains(nh) {
+				return true
+			}
+		}
+		return false
+	}
+	return func(rt config.Route) bool {
+		if len(brought) == 0 {
+			return false
+		}
+		n := 0
+		if rt.NextHop.IsValid() {
+			if !in(rt.NextHop) {
+				return false
+			}
+			n++
+		}
+		for _, nh := range rt.NextHops {
+			if !in(nh) {
+				return false
+			}
+			n++
+		}
+		return n > 0
+	}
 }
 
 // bgpOnBest is one table's best-path callback: it maps that table's learned routes

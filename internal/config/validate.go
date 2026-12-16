@@ -273,7 +273,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 			onLink := map[netip.Prefix]bool{}
 			for _, a := range addrs {
 				m := seen
-				if a.Addr().IsLinkLocalUnicast() {
+				if a.Addr().Is6() && a.Addr().IsLinkLocalUnicast() {
 					m = onLink
 				}
 				if m[a] {
@@ -2466,7 +2466,46 @@ func resolveOnLink(c *Config, ip netip.Addr, table string) (LogicalIf, error) {
 			}
 		}
 	}
+	// A subnet a following virtual router brings is connected while this
+	// router is the Active Router there. A next hop in it is taken: the route
+	// is in use for exactly that long.
+	for _, name := range sortedKeys(c.Interfaces) {
+		ifc := c.Interfaces[name]
+		if ifc.Inactive {
+			continue
+		}
+		if table == "" || tblOf(ifc.Table) == tblOf(table) {
+			if vrrpBrings(ifc.VRRP, ip) {
+				return LogicalIf{Device: name}, nil
+			}
+		}
+		for _, vid := range sortedVIDs(ifc.VLANs) {
+			sub := ifc.VLANs[vid]
+			if sub.Inactive || table != "" && tblOf(sub.Table) != tblOf(table) {
+				continue
+			}
+			if vrrpBrings(sub.VRRP, ip) {
+				return LogicalIf{Device: name, VLAN: vid}, nil
+			}
+		}
+	}
 	return LogicalIf{}, fmt.Errorf("%s is not on any connected subnet", ip)
+}
+
+// vrrpBrings reports whether ip is in a subnet one of groups brings (a
+// following virtual router's `address a/len`).
+func vrrpBrings(groups map[uint8]*VRRPGroup, ip netip.Addr) bool {
+	for _, g := range groups {
+		if g.Follow == nil {
+			continue
+		}
+		for _, a := range g.Addrs {
+			if p, ok := g.Prefix(a); ok && p.Bits() < a.BitLen() && p.Contains(ip) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // hasLocalAddr reports whether ip is one of the router's configured interface
@@ -2881,7 +2920,7 @@ func warnDuplicateConnected(c *Config, addf func(string, ...any)) {
 	note := func(name, table string, addrs []netip.Prefix) {
 		for _, a := range addrs {
 			k := key{tableOrMain(table), a.Masked()}
-			if k.net.IsSingleIP() || a.Addr().IsLinkLocalUnicast() {
+			if k.net.IsSingleIP() || (a.Addr().Is6() && a.Addr().IsLinkLocalUnicast()) {
 				continue // /32 and /128 are host routes, not a shared segment; fe80:: is per link, never a route
 			}
 			if prev, dup := first[k]; dup && prev != name {

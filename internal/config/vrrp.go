@@ -71,6 +71,10 @@ type VRRPGroup struct {
 	// NoPreempt keeps a higher-priority backup from taking over from a
 	// working lower-priority router.
 	NoPreempt bool `json:"noPreempt,omitempty"`
+	// PreemptOn records a written `preempt on`. It is the default and changes
+	// nothing in a router that runs an election; it is kept so that one that
+	// follows another can refuse the statement whichever way it is written.
+	PreemptOn bool `json:"preemptOn,omitempty"`
 	// NoAccept is the RFC's Accept_Mode false: the router forwards for the
 	// virtual addresses and answers nothing addressed to them.
 	NoAccept bool `json:"noAccept,omitempty"`
@@ -84,6 +88,116 @@ type VRRPGroup struct {
 	// Tracks are the other interfaces whose link the router follows, in
 	// configured order.
 	Tracks []VRRPTrack `json:"track,omitempty"`
+	// Follow names the virtual router this one takes its state from. A
+	// router that follows another runs no election of its own: it sends and
+	// reads no advertisements, and is the Active Router exactly while the
+	// one it follows is.
+	Follow *VRRPFollow `json:"follow,omitempty"`
+	// Bits is the prefix length of the addresses written with one
+	// (`address 192.0.2.1/24`), which only a router that follows another
+	// takes: such an address brings its subnet to the interface while the
+	// router is Active, so the interface needs no address of its own in it.
+	Bits map[netip.Addr]int `json:"prefixLengths,omitempty"`
+}
+
+// VRRPFollow is `follow <interface> vrrp <id>`: the virtual router another
+// one takes its state from. The interface is written as everywhere else: a
+// port or a bond, a VLAN as eth0.100, an irb unit as irb.1.
+type VRRPFollow struct {
+	Interface string `json:"interface"`
+	VRID      uint8  `json:"vrid"`
+}
+
+// Prefix returns the subnet an address of the group brings with it, if it
+// was written with a prefix length.
+func (g *VRRPGroup) Prefix(a netip.Addr) (netip.Prefix, bool) {
+	bits, ok := g.Bits[a]
+	if !ok {
+		return netip.Prefix{}, false
+	}
+	return netip.PrefixFrom(a, bits), true
+}
+
+// addrText is an address as the configuration writes it.
+func (g *VRRPGroup) addrText(a netip.Addr) string {
+	if p, ok := g.Prefix(a); ok {
+		return p.String()
+	}
+	return a.String()
+}
+
+// clone is a deep copy.
+func (g *VRRPGroup) clone() *VRRPGroup {
+	ng := *g
+	ng.Addrs = append([]netip.Addr(nil), g.Addrs...)
+	ng.Tracks = append([]VRRPTrack(nil), g.Tracks...)
+	if g.Follow != nil {
+		f := *g.Follow
+		ng.Follow = &f
+	}
+	if g.Bits != nil {
+		ng.Bits = make(map[netip.Addr]int, len(g.Bits))
+		for a, b := range g.Bits {
+			ng.Bits[a] = b
+		}
+	}
+	return &ng
+}
+
+// SplitIfRef splits an interface reference into its device and its VLAN or
+// irb unit: "eth0" is (eth0, 0, false), "eth0.100" is (eth0, 100, true).
+func SplitIfRef(ref string) (dev string, vid uint16, sub bool) {
+	i := strings.LastIndexByte(ref, '.')
+	if i <= 0 {
+		return ref, 0, false
+	}
+	n, err := strconv.Atoi(ref[i+1:])
+	if err != nil || n < 0 || n > 0xffff {
+		return ref, 0, false
+	}
+	return ref[:i], uint16(n), true
+}
+
+// VRRPAt finds a virtual router by the interface it is on and its id, and
+// the addresses of that interface. Nil if there is none, or its interface
+// is deactivated.
+func VRRPAt(c *Config, ref string, vrid uint8) (g *VRRPGroup, lif LogicalIf, ifAddrs []netip.Prefix) {
+	if ifc := c.Interfaces[ref]; ifc != nil { // a device whose name has a dot in it
+		if ifc.Inactive {
+			return nil, LogicalIf{}, nil
+		}
+		return ifc.VRRP[vrid], LogicalIf{Device: ref}, ifc.Addrs
+	}
+	dev, vid, isSub := SplitIfRef(ref)
+	ifc := c.Interfaces[dev]
+	if !isSub || ifc == nil || ifc.Inactive {
+		return nil, LogicalIf{}, nil
+	}
+	sub := ifc.VLANs[vid]
+	if sub == nil || sub.Inactive {
+		return nil, LogicalIf{}, nil
+	}
+	return sub.VRRP[vrid], LogicalIf{Device: dev, VLAN: vid}, sub.Addrs
+}
+
+// Leader resolves the virtual router a following one takes its state from,
+// for one address family: the leader's router of the same family, or its
+// only one when it has but one. ok is false when there is no such router.
+func (g *VRRPGroup) Leader(c *Config, v6 bool) (lif LogicalIf, vrid uint8, lv6 bool, ok bool) {
+	if g.Follow == nil {
+		return LogicalIf{}, 0, false, false
+	}
+	lg, lif, _ := VRRPAt(c, g.Follow.Interface, g.Follow.VRID)
+	if lg == nil || lg.Follow != nil {
+		return LogicalIf{}, 0, false, false
+	}
+	switch {
+	case len(lg.Family(v6)) > 0:
+		return lif, g.Follow.VRID, v6, true
+	case len(lg.Family(!v6)) > 0:
+		return lif, g.Follow.VRID, !v6, true
+	}
+	return LogicalIf{}, 0, false, false
 }
 
 // The values of VRRPGroup.Checksum.
@@ -161,10 +275,7 @@ func cloneVRRP(m map[uint8]*VRRPGroup) map[uint8]*VRRPGroup {
 	}
 	out := make(map[uint8]*VRRPGroup, len(m))
 	for vrid, g := range m {
-		ng := *g
-		ng.Addrs = append([]netip.Addr(nil), g.Addrs...)
-		ng.Tracks = append([]VRRPTrack(nil), g.Tracks...)
-		out[vrid] = &ng
+		out[vrid] = g.clone()
 	}
 	return out
 }
@@ -242,24 +353,40 @@ func parseOnOff(kw, v string) (bool, error) {
 // grammars cannot drift apart. An address already in the group is left where
 // it is.
 func setVRRPLeaf(g *VRRPGroup, w []string) error {
-	if w[0] == "track" {
+	switch w[0] {
+	case "track":
 		return setVRRPTrack(g, w[1:])
+	case "follow":
+		if len(w) != 4 || w[2] != "vrrp" {
+			return fmt.Errorf("vrrp: expected follow <interface> vrrp <id>")
+		}
+		vrid, err := parseVRID(w[3])
+		if err != nil {
+			return err
+		}
+		g.Follow = &VRRPFollow{Interface: w[1], VRID: vrid}
+		return nil
 	}
 	if len(w) != 2 {
 		return fmt.Errorf("vrrp: %q takes exactly one value", w[0])
 	}
 	switch w[0] {
 	case "address":
-		a, err := parseVRRPAddr(w[1])
+		a, bits, err := parseVRRPAddr(w[1])
 		if err != nil {
 			return err
 		}
 		for _, have := range g.Addrs {
 			if have == a {
+				// Written again with another prefix length, or without
+				// one: the length is replaced, the address stays where
+				// it is.
+				g.setBits(a, bits)
 				return nil
 			}
 		}
 		g.Addrs = append(g.Addrs, a)
+		g.setBits(a, bits)
 	case "priority":
 		n, err := strconv.Atoi(w[1])
 		if err != nil || n < 1 || n > VRRPOwnerPriority {
@@ -277,7 +404,7 @@ func setVRRPLeaf(g *VRRPGroup, w []string) error {
 		if err != nil {
 			return err
 		}
-		g.NoPreempt = !on
+		g.NoPreempt, g.PreemptOn = !on, on
 	case "accept":
 		on, err := parseOnOff("accept", w[1])
 		if err != nil {
@@ -340,15 +467,37 @@ func (g *VRRPGroup) track(name string) int {
 	return -1
 }
 
-func parseVRRPAddr(s string) (netip.Addr, error) {
+// setBits records (bits >= 0) or forgets the prefix length of an address.
+func (g *VRRPGroup) setBits(a netip.Addr, bits int) {
+	if bits < 0 {
+		delete(g.Bits, a)
+		if len(g.Bits) == 0 {
+			g.Bits = nil
+		}
+		return
+	}
+	if g.Bits == nil {
+		g.Bits = map[netip.Addr]int{}
+	}
+	g.Bits[a] = bits
+}
+
+// parseVRRPAddr reads a virtual address, and the prefix length it was
+// written with (-1 for none). Whether the group may have one is for
+// validation, which knows whether it follows another.
+func parseVRRPAddr(s string) (netip.Addr, int, error) {
 	if strings.Contains(s, "/") {
-		return netip.Addr{}, fmt.Errorf("vrrp address %q: a virtual address takes no prefix length", s)
+		p, err := netip.ParsePrefix(s)
+		if err != nil || p.Addr().Zone() != "" || p.Addr().Is4In6() {
+			return netip.Addr{}, 0, fmt.Errorf("bad vrrp address %q", s)
+		}
+		return p.Addr(), p.Bits(), nil
 	}
 	a, err := netip.ParseAddr(s)
 	if err != nil || a.Zone() != "" {
-		return netip.Addr{}, fmt.Errorf("bad vrrp address %q", s)
+		return netip.Addr{}, 0, fmt.Errorf("bad vrrp address %q", s)
 	}
-	return a.Unmap(), nil
+	return a.Unmap(), -1, nil
 }
 
 // vrrp reads one `vrrp <vrid> { ... }` block into groups. Shared by the
@@ -372,6 +521,9 @@ func (b *binder) vrrp(s *stmt, groups *map[uint8]*VRRPGroup) error {
 		n := len(g.Addrs)
 		if c.words[0] == "track" && len(c.words) > 1 && g.track(c.words[1]) >= 0 {
 			return b.errf(c, "duplicate vrrp track %s", c.words[1])
+		}
+		if c.words[0] == "follow" && g.Follow != nil {
+			return b.errf(c, "duplicate vrrp follow: a virtual router follows one other")
 		}
 		if err := setVRRPLeaf(g, c.words); err != nil {
 			return b.errf(c, "%v", err)
@@ -424,13 +576,14 @@ func pathVRRP(groups *map[uint8]*VRRPGroup, rest []string, o op) error {
 			if len(leaf) != 2 {
 				return fmt.Errorf("usage: ... vrrp %d address <address>", vrid)
 			}
-			a, err := parseVRRPAddr(leaf[1])
+			a, _, err := parseVRRPAddr(leaf[1])
 			if err != nil {
 				return err
 			}
 			for i, have := range g.Addrs {
 				if have == a {
-					g.Addrs = append(g.Addrs[:i], g.Addrs[i+1:]...)
+					g.Addrs = append(g.Addrs[:i:i], g.Addrs[i+1:]...)
+					g.setBits(a, -1)
 					return nil
 				}
 			}
@@ -448,12 +601,14 @@ func pathVRRP(groups *map[uint8]*VRRPGroup, rest []string, o op) error {
 			default:
 				return fmt.Errorf("usage: ... vrrp %d track [<interface>]", vrid)
 			}
+		case "follow":
+			g.Follow = nil
 		case "priority":
 			g.Priority = 0
 		case "advertise-interval":
 			g.Interval = 0
 		case "preempt":
-			g.NoPreempt = false
+			g.NoPreempt, g.PreemptOn = false, false
 		case "accept":
 			g.NoAccept = false
 		case "version":
@@ -470,9 +625,7 @@ func pathVRRP(groups *map[uint8]*VRRPGroup, rest []string, o op) error {
 	}
 	ng := VRRPGroup{}
 	if g != nil {
-		ng = *g
-		ng.Addrs = append([]netip.Addr(nil), g.Addrs...)
-		ng.Tracks = append([]VRRPTrack(nil), g.Tracks...)
+		ng = *g.clone()
 	}
 	if err := setVRRPLeaf(&ng, leaf); err != nil {
 		return err
@@ -493,7 +646,10 @@ func printVRRP(b *strings.Builder, indent string, groups map[uint8]*VRRPGroup) {
 		g := groups[vrid]
 		fmt.Fprintf(b, "%svrrp %d {\n", indent, vrid)
 		for _, a := range g.Addrs {
-			fmt.Fprintf(b, "%s    address %s;\n", indent, a)
+			fmt.Fprintf(b, "%s    address %s;\n", indent, g.addrText(a))
+		}
+		if f := g.Follow; f != nil {
+			fmt.Fprintf(b, "%s    follow %s vrrp %d;\n", indent, f.Interface, f.VRID)
 		}
 		if g.Priority != 0 {
 			fmt.Fprintf(b, "%s    priority %d;\n", indent, g.Priority)
@@ -546,6 +702,14 @@ func vrrpSummary(c *Config) string {
 			g := groups[vrid]
 			fmt.Fprintf(&b, "%s vrid %d %v prio=%d int=%d nopreempt=%t noaccept=%t v=%d sum=%s",
 				where, vrid, g.Addrs, g.Priority, g.Interval, g.NoPreempt, g.NoAccept, g.Version, g.Checksum)
+			if f := g.Follow; f != nil {
+				fmt.Fprintf(&b, " follow %s %d", f.Interface, f.VRID)
+			}
+			for _, a := range g.Addrs {
+				if p, ok := g.Prefix(a); ok {
+					fmt.Fprintf(&b, " %s", p)
+				}
+			}
 			// A tracked interface is part of the router with whatever decides
 			// where its link is read: the virtual routers are reconciled when
 			// that changes, too.
@@ -652,9 +816,22 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 			}
 		}
 	}
-	check := func(where, name string, unit bool, vid uint16, ifc *Interface, addrs []netip.Prefix, bridge string, groups map[uint8]*VRRPGroup) {
+	// The subnets the following routers bring with them, to hold against
+	// every other subnet of their table once all are known.
+	type broughtNet struct {
+		where string // the router, for the message
+		lif   LogicalIf
+		table string
+		pfx   netip.Prefix
+	}
+	var brought []broughtNet
+	check := func(where, name string, unit bool, vid uint16, ifc *Interface, addrs []netip.Prefix, table, bridge string, groups map[uint8]*VRRPGroup) {
 		if len(groups) == 0 {
 			return
+		}
+		self := LogicalIf{Device: name}
+		if unit {
+			self.VLAN = vid
 		}
 		switch {
 		case name == IRBDevice && !unit:
@@ -705,6 +882,40 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 			n4, n6 := len(g.Family(false)), len(g.Family(true))
 			if n4 > VRRPMaxAddrs || n6 > VRRPMaxAddrs {
 				addf("%s: more than %d addresses of one family", gw, VRRPMaxAddrs)
+			}
+			if f := g.Follow; f != nil {
+				fw := fmt.Sprintf("%s: follow %s vrrp %d", gw, f.Interface, f.VRID)
+				lg, llif, _ := VRRPAt(c, f.Interface, f.VRID)
+				switch {
+				case f.VRID == 0:
+					addf("%s: the id must be 1-255", fw)
+				case lg != nil && llif == self && f.VRID == vrid:
+					addf("%s: a virtual router cannot follow itself", fw)
+				case lg == nil:
+					addf("%s: there is no such virtual router, or its interface is deactivated", fw)
+				case lg.Follow != nil:
+					addf("%s: that virtual router follows another itself (%s vrrp %d); follow that one",
+						fw, lg.Follow.Interface, lg.Follow.VRID)
+				}
+				// Everything that decides an election is the leader's: a
+				// knob accepted here would be one that does nothing.
+				var has []string
+				for _, k := range []struct {
+					set  bool
+					name string
+				}{
+					{g.Priority != 0, "priority"}, {g.Interval != 0, "advertise-interval"},
+					{g.NoPreempt || g.PreemptOn, "preempt"}, {g.Version != 0, "version"},
+					{g.Checksum != "", "checksum"}, {len(g.Tracks) > 0, "track"},
+				} {
+					if k.set {
+						has = append(has, k.name)
+					}
+				}
+				if len(has) > 0 {
+					addf("%s: a virtual router that follows another has its state from that one, which is where these belong; remove %s",
+						gw, strings.Join(has, ", "))
+				}
 			}
 			switch g.Version {
 			case 0, 3:
@@ -788,6 +999,12 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 					addf("%s: address %s is already in vrrp %d", gw, a, other)
 				}
 				seen[a] = vrid
+				pfx, hasBits := g.Prefix(a)
+				if hasBits && g.Follow == nil {
+					addf("%s: address %s: a prefix length is for a virtual router that follows another (follow <interface> vrrp <id>); write the address alone, inside a subnet of the interface",
+						gw, pfx)
+					continue
+				}
 				switch {
 				case !a.IsValid() || a.Zone() != "" || a.Is4In6() || a.IsUnspecified() || a.IsMulticast() || a.IsLoopback():
 					addf("%s: %s cannot be a virtual address", gw, a)
@@ -795,13 +1012,49 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 				case hasIfAddr(addrs, a):
 					own++
 					ownLL = ownLL || a.IsLinkLocalUnicast()
+				case hasBits && a.Is6() && a.IsLinkLocalUnicast():
+					addf("%s: address %s: a link-local address takes no prefix length", gw, pfx)
+				case hasBits:
+					// The subnet comes and goes with the router's state. One
+					// the interface is in already by an address of its own
+					// stays whatever the state, and two owners of one
+					// connected route is one too many.
+					clash := false
+					for _, q := range addrs {
+						if q.Contains(a) {
+							addf("%s: address %s is inside %s, a subnet the interface has by an address of its own; write it without the prefix length",
+								gw, pfx, q.Masked())
+							clash = true
+						} else if q.Masked().Overlaps(pfx.Masked()) {
+							addf("%s: address %s: its subnet overlaps %s, a subnet of the interface", gw, pfx, q.Masked())
+							clash = true
+						}
+					}
+					switch {
+					case clash:
+					case pfx.Bits() == 0:
+						addf("%s: address %s: a subnet needs a prefix length of at least 1", gw, pfx)
+					case !vrrpOnLink([]netip.Prefix{pfx}, a):
+						addf("%s: address %s is the network or the broadcast address of its subnet", gw, pfx)
+					default:
+						brought = append(brought, broughtNet{gw, self, table, pfx.Masked()})
+					}
 				case a.Is6() && a.IsLinkLocalUnicast():
 					// on-link by definition
 				case !vrrpOnLink(addrs, a):
-					addf("%s: address %s is not inside a subnet configured on the interface", gw, a)
+					if g.Follow != nil {
+						addf("%s: address %s is not inside a subnet configured on the interface; give it a prefix length (%s/<length>) and it brings its subnet while the router is Active",
+							gw, a, a)
+					} else {
+						addf("%s: address %s is not inside a subnet configured on the interface", gw, a)
+					}
 				}
 			}
 			switch {
+			case g.Follow != nil:
+				if own > 0 {
+					addf("%s: its addresses are the interface's own, which makes this router the address owner, and the owner follows nobody; remove `follow`, or the addresses from the interface", gw)
+				}
 			case own == 0:
 				if g.Priority == VRRPOwnerPriority {
 					addf("%s: priority 255 is the address owner's, and none of the group's addresses is configured on the interface", gw)
@@ -826,14 +1079,49 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 	}
 	for _, name := range sortedKeys(c.Interfaces) {
 		ifc := c.Interfaces[name]
-		check("interface "+name, name, false, 0, ifc, ifc.Addrs, ifc.Bridge, ifc.VRRP)
+		check("interface "+name, name, false, 0, ifc, ifc.Addrs, tableOrMain(ifc.Table), ifc.Bridge, ifc.VRRP)
 		for _, vid := range sortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
 			kw := "vlan"
 			if name == IRBDevice {
 				kw = "unit"
 			}
-			check(fmt.Sprintf("interface %s %s %d", name, kw, vid), name, true, vid, ifc, sub.Addrs, sub.Bridge, sub.VRRP)
+			check(fmt.Sprintf("interface %s %s %d", name, kw, vid), name, true, vid, ifc, sub.Addrs, tableOrMain(sub.Table), sub.Bridge, sub.VRRP)
+		}
+	}
+	// A subnet a following router brings is on its interface only while the
+	// router is Active. The same subnet, or one that overlaps it, on another
+	// interface of the table would have the route change hands with the
+	// state.
+	if len(brought) > 0 {
+		type ifNet struct {
+			lif   LogicalIf
+			table string
+			pfx   netip.Prefix
+		}
+		var nets []ifNet
+		for _, name := range sortedKeys(c.Interfaces) {
+			ifc := c.Interfaces[name]
+			for _, p := range ifc.Addrs {
+				nets = append(nets, ifNet{LogicalIf{Device: name}, tableOrMain(ifc.Table), p.Masked()})
+			}
+			for _, vid := range sortedVIDs(ifc.VLANs) {
+				for _, p := range ifc.VLANs[vid].Addrs {
+					nets = append(nets, ifNet{LogicalIf{Device: name, VLAN: vid}, tableOrMain(ifc.VLANs[vid].Table), p.Masked()})
+				}
+			}
+		}
+		for i, b := range brought {
+			for _, n := range nets {
+				if n.lif != b.lif && n.table == b.table && n.pfx.Overlaps(b.pfx) {
+					addf("%s: the subnet %s it brings overlaps %s on %s", b.where, b.pfx, n.pfx, lifName(n.lif.Device, n.lif.VLAN))
+				}
+			}
+			for _, o := range brought[:i] {
+				if o.lif != b.lif && o.table == b.table && o.pfx.Overlaps(b.pfx) {
+					addf("%s: the subnet %s it brings overlaps %s, which %s brings", b.where, b.pfx, o.pfx, o.where)
+				}
+			}
 		}
 	}
 	if n := gatewayMACs(c); n > MaxGatewayMACs {
