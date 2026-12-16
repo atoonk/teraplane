@@ -68,7 +68,7 @@ b10_0=$(acl_hits "$SOCK" bogon-rfc1918); tel0=$(acl_hits "$SOCK" no-telnet)
 ( end=$((SECONDS+6)); while [ $SECONDS -lt $end ]; do innns $T-l bash -c "curl -s -o /dev/null --max-time 2 http://203.0.113.2/ 2>/dev/null"; done ) & BROWSE=$!
 ( end=$((SECONDS+6)); while [ $SECONDS -lt $end ]; do
 	innns $T-w python3 -c "from scapy.all import *
-M='$WMAC'
+M='$(cat /sys/class/net/${T}w/address)'  # the edge's WAN port
 sendp([Ether(dst=M)/IP(src='10.9.9.9',dst='10.0.0.10')/ICMP()]*2, iface='eth0', verbose=0)                       # bogon rfc1918 source
 sendp([Ether(dst=M)/IP(src='203.0.113.2',dst='10.0.0.10')/TCP(sport=1,dport=23,flags='S')]*2, iface='eth0', verbose=0)  # telnet
 p=IP(src='203.0.113.2',dst='10.0.0.10',proto=6)/TCP(sport=1,dport=22,flags='S',seq=1)/Raw(b'x'*8)

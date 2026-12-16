@@ -46,6 +46,7 @@ func (dp *Dataplane) AddEphemeralInterface(port uint16) uint16 {
 		it := &dp.ifs
 		it.ensurePort(port)
 		it.entries[id] = ifEntry{port: port, vlan: 0}
+		dp.forgetRxMACs()
 		dp.resetIfSlot(id)
 		it.untaggedIf[port] = id + 1
 		return id

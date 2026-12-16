@@ -40,6 +40,11 @@ func (dp *Dataplane) forwardOne(id BufferID, txf *Frame) {
 			dp.RxBytes += ln
 		}
 		dp.countRxPort(port, ln)
+		if !dp.rxMACHit(m, data) && !dp.rxMACOurs(m, data) { // parity with ethernet-input (rxmac.go)
+			dp.Drops[ErrNotOurMAC]++
+			p.FreeChain(id)
+			return
+		}
 		if dp.hasVRRP { // parity with ethernet-input (vrrp.go)
 			if e := dp.vrrpRx(m, data, EthNextIP4); e != ErrNone {
 				dp.Drops[e]++
@@ -55,6 +60,11 @@ func (dp *Dataplane) forwardOne(id BufferID, txf *Frame) {
 			dp.RxBytes += ln
 		}
 		dp.countRxPort(port, ln)
+		if next != EthNextDrop && next != EthNextL2 && !dp.rxMACHit(m, data) && !dp.rxMACOurs(m, data) {
+			dp.Drops[ErrNotOurMAC]++ // parity with ethernet-input (rxmac.go)
+			p.FreeChain(id)
+			return
+		}
 		if dp.hasVRRP && next != EthNextDrop && next != EthNextL2 { // parity with ethernet-input
 			if e := dp.vrrpRx(m, data, next); e != ErrNone {
 				dp.Drops[e]++

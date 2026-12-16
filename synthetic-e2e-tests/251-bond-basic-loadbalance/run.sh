@@ -64,6 +64,7 @@ for m in ${T}m0 ${T}m1; do
 	got=$(llof "$m")
 	[ -z "$got" ] && pass "member $m has no link-local of its own (the bond answers)" || fail "member $m lists link-local [$got]"
 done
+IMAC=$(cat /sys/class/net/${T}i/address) # the router port the host sends to
 sleep 1 # let the far-side bridge learn the bond MAC and the host finish its RS
 got=$(innns $T-h ping6 -c4 -i 0.3 -W1 "$BLL%eth0" 2>&1 | grep -c "bytes from $BLL")
 [ "$got" -ge 2 ] && pass "host pings the bond's link-local $BLL over a member ($got replies)" || fail "no echo replies from the bond's link-local $BLL ($got)"
@@ -77,7 +78,7 @@ sleep 0.4
 innns $T-g python3 -c "
 from scapy.all import *
 # 300 distinct flows (vary source port) to the one host so the 5-tuple hash spreads
-sendp([Ether(dst=get_if_hwaddr('eth0'))/IP(src='10.0.0.10',dst='10.0.9.10')/UDP(sport=20000+i,dport=9)/Raw(b'x') for i in range(300)], iface='eth0', inter=0.002, verbose=0)
+sendp([Ether(dst='$IMAC')/IP(src='10.0.0.10',dst='10.0.9.10')/UDP(sport=20000+i,dport=9)/Raw(b'x') for i in range(300)], iface='eth0', inter=0.002, verbose=0)
 " 2>/dev/null
 sleep 0.8; kill $Q0 $Q1 2>/dev/null; wait $Q0 $Q1 2>/dev/null
 n0=$(tcpdump -nr "$C0" 2>/dev/null | grep -c "10.0.9.10.9"); n1=$(tcpdump -nr "$C1" 2>/dev/null | grep -c "10.0.9.10.9")
@@ -90,7 +91,7 @@ section "a single flow pins to one member"
 CS="$RUNDIR/s.pcap"
 tcpdump -ln -i ${T}m0b --immediate-mode -w "$CS" "udp and dst 10.0.9.10 and src port 5555" >/dev/null 2>&1 & QS=$!
 sleep 0.3
-innns $T-g python3 -c "from scapy.all import *; sendp([Ether(dst=get_if_hwaddr('eth0'))/IP(src='10.0.0.10',dst='10.0.9.10')/UDP(sport=5555,dport=9)/Raw(b'y')]*20, iface='eth0', inter=0.01, verbose=0)" 2>/dev/null
+innns $T-g python3 -c "from scapy.all import *; sendp([Ether(dst='$IMAC')/IP(src='10.0.0.10',dst='10.0.9.10')/UDP(sport=5555,dport=9)/Raw(b'y')]*20, iface='eth0', inter=0.01, verbose=0)" 2>/dev/null
 sleep 0.5; kill $QS 2>/dev/null; wait $QS 2>/dev/null
 sm0=$(tcpdump -nr "$CS" 2>/dev/null | grep -c "10.0.9.10.9")
 # all-or-nothing on m0: the fixed flow hashes to exactly one member

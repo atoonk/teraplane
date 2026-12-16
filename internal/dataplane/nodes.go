@@ -135,6 +135,12 @@ func ethInputFn(dp *Dataplane, n *Node, in *Frame) {
 		} else {
 			nexts[i] = dp.classifyEthSlow(m, d)
 		}
+		if nexts[i] != EthNextDrop && nexts[i] != EthNextL2 && !dp.rxMACHit(m, d) && !dp.rxMACOurs(m, d) {
+			// For somebody else's MAC (rxmac.go). Counted on the interface
+			// like any other frame that arrived.
+			m.Error = ErrNotOurMAC
+			nexts[i] = EthNextDrop
+		}
 		if hasVRRP && nexts[i] != EthNextDrop && nexts[i] != EthNextL2 {
 			// An advertisement, or a frame to a virtual router MAC this
 			// router is not Active for (vrrp.go). Counted on the interface

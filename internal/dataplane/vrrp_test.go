@@ -43,6 +43,7 @@ var (
 // held when the test ends: every path VRRP adds either sends or frees.
 func vrrpRig(t *testing.T) *Dataplane {
 	t.Helper()
+	strictMAC(t)
 	dp := NewForwarder(Config{Routes: -1, Outputs: 2})
 	now := time.Unix(1000, 0)
 	dp.Clock = func() time.Time { return now }
@@ -150,9 +151,12 @@ func TestVRRPVirtualMACOnlyWhileActive(t *testing.T) {
 			dp := vrrpRig(t)
 			drops := func() uint64 { return dp.Drops[ErrVRRPNotActive] }
 
-			// No virtual router here: the frame is routed as it always was.
-			if out := path.send(t, dp, 0, vrFwd4(vrMAC4)); !vrForwarded(out) {
-				t.Fatalf("an interface without vrrp dropped a frame to a virtual MAC: %v", dropNames(dp))
+			// No virtual router here: a virtual MAC is somebody else's MAC.
+			if out := path.send(t, dp, 0, vrFwd4(vrMAC4)); out != nil || dp.Drops[ErrNotOurMAC] != 1 {
+				t.Fatalf("an interface without vrrp took a frame to a virtual MAC: %v", dropNames(dp))
+			}
+			if out := path.send(t, dp, 0, vrFwd4(vrIfMAC)); !vrForwarded(out) {
+				t.Fatalf("a frame to the interface MAC was not routed: %v", dropNames(dp))
 			}
 
 			// Backup in both families.
@@ -223,17 +227,24 @@ func TestVRRPVirtualMACOnlyWhileActive(t *testing.T) {
 				t.Fatal("Active for virtual router 200, and 136's MAC was taken too")
 			}
 
-			// The gate belongs to the interface: the uplink has no virtual
-			// router and still routes a frame to such a MAC.
-			back := mkIP4(vrMAC4, vrFarMAC, 0, vrFar, vrHost, protoUDP, make([]byte, 8))
-			if out := path.send(t, dp, 1, back); out == nil || [6]byte(out[0:6]) != vrHostMAC {
-				t.Fatalf("the interface without vrrp was gated: %v", dropNames(dp))
+			// A virtual router belongs to its interface: on the uplink, which
+			// has none, the same MAC is somebody else's.
+			back := func(dst [6]byte) []byte {
+				return mkIP4(dst, vrFarMAC, 0, vrFar, vrHost, protoUDP, make([]byte, 8))
+			}
+			notOurs := dp.Drops[ErrNotOurMAC]
+			if out := path.send(t, dp, 1, back(vrMAC4)); out != nil || dp.Drops[ErrNotOurMAC] != notOurs+1 {
+				t.Fatalf("the interface without vrrp took a virtual MAC: %v", dropNames(dp))
+			}
+			if out := path.send(t, dp, 1, back(vrUpMAC)); out == nil || [6]byte(out[0:6]) != vrHostMAC {
+				t.Fatalf("the interface without vrrp did not route a frame to its own MAC: %v", dropNames(dp))
 			}
 
-			// Gone again: no gate.
+			// Gone again: the MAC is nobody's here.
 			dp.SetVRRP(0, nil)
-			if out := path.send(t, dp, 0, vrFwd4(vrMAC4)); !vrForwarded(out) {
-				t.Fatal("the gate outlived the virtual router")
+			notOurs = dp.Drops[ErrNotOurMAC]
+			if out := path.send(t, dp, 0, vrFwd4(vrMAC4)); out != nil || dp.Drops[ErrNotOurMAC] != notOurs+1 {
+				t.Fatal("the virtual MAC outlived the virtual router")
 			}
 		})
 	}
@@ -1341,14 +1352,21 @@ func TestVRRPPuntGoesToTheTwinsMAC(t *testing.T) {
 	if got := dst("a frame for the interface MAC", 0, vrEcho4(vrIfMAC, vrUp)); got != vrIfMAC {
 		t.Errorf("a frame for the interface MAC was readdressed to %x", got)
 	}
+	// What is for nobody here never reaches the twin: a MAC outside the two
+	// VRRP ranges, and a virtual MAC on an interface with no virtual router.
 	almost := [6]byte{0x00, 0x00, 0x5e, 0x00, 0x03, vrVRID}
-	if got := dst("a frame for 00:00:5e:00:03", 0, vrEcho4(almost, vrUp)); got != almost {
-		t.Errorf("a MAC outside the two VRRP ranges was readdressed to %x", got)
-	}
-	// An interface with no virtual router has no virtual MAC to translate.
-	far := mkEchoReq(vrMAC4, vrFarMAC, 0, vrFar, vrUp)
-	if got := dst("the interface without VRRP", 1, far); got != vrMAC4 {
-		t.Errorf("an interface without a virtual router readdressed a frame to %x", got)
+	for name, c := range map[string]struct {
+		port uint16
+		pkt  []byte
+	}{
+		"a frame for 00:00:5e:00:03": {0, vrEcho4(almost, vrUp)},
+		"the interface without VRRP": {1, mkEchoReq(vrMAC4, vrFarMAC, 0, vrFar, vrUp)},
+	} {
+		rec.frames = nil
+		before := dp.Drops[ErrNotOurMAC]
+		if out, _ := inject(t, dp, c.port, c.pkt); out != nil || len(rec.frames) != 0 || dp.Drops[ErrNotOurMAC] != before+1 {
+			t.Errorf("%s: taken (answered %v, %d frames to the twin): %v", name, out != nil, len(rec.frames), dropNames(dp))
+		}
 	}
 	// The address owner: its addresses are the kernel's.
 	owner := VRRPGroup{VRID: vrVRID, Active: true, Owner: true, Addrs4: []uint32{vrOwn}}

@@ -498,6 +498,7 @@ func arcRig(t *testing.T, cfg *config.Config) (r *Runner, w *Worker, send func(d
 					t.Error("pool exhausted")
 					return
 				}
+				copy(pkt[0:6], []byte{0x02, 0, 0, 0, 0, 1}) // the lan port's MAC
 				copy(dp.Pool.Data(id)[dataplane.Headroom:], pkt)
 				dp.Pool.Meta(id).Reset(dataplane.Headroom, uint16(len(pkt)), 0)
 				f := dp.GetFrame()
@@ -733,6 +734,7 @@ func arcInject(t *testing.T, w *Worker, inIf uint16, pkt []byte) (out []arcSent)
 			t.Error("pool exhausted")
 			return
 		}
+		copy(pkt[0:6], []byte{0x02, 0, 0, 0, 0, byte(inIf) + 1}) // the MAC arcRig gave that port
 		copy(dp.Pool.Data(id)[dataplane.Headroom:], pkt)
 		dp.Pool.Meta(id).Reset(dataplane.Headroom, uint16(len(pkt)), inIf)
 		f := dp.GetFrame()

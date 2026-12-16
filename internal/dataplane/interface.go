@@ -297,6 +297,11 @@ type interfaces struct {
 	vlans []*vlanTable
 	// portMACs[port] = the port's own MAC (ARP replies, adjacency SrcMAC)
 	portMACs [][6]byte
+	// rxMACs[logical if] = the destination MAC a frame for the interface
+	// carries, as macKey reads it (rxmac.go). Only what the receive check
+	// has already worked out: rxMACUnknown, or an index past the end, sends
+	// it to ifMAC.
+	rxMACs []uint64
 }
 
 func (it *interfaces) ensurePort(port uint16) {
@@ -313,6 +318,7 @@ func (it *interfaces) ensurePort(port uint16) {
 func (dp *Dataplane) SetPortMAC(port uint16, mac [6]byte) {
 	dp.ifs.ensurePort(port)
 	dp.ifs.portMACs[port] = mac
+	dp.forgetRxMACs()
 }
 
 func (dp *Dataplane) portMAC(port uint16) [6]byte { return dp.ifs.portMACs[port] }

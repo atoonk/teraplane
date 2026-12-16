@@ -100,6 +100,11 @@ const (
 	// a MAC that is the gateway's own. A neighbor entry gave a host the
 	// gateway's MAC; there is no member to send such a frame out of.
 	ErrL2ToSelf
+	// ErrNotOurMAC: a unicast frame on a routed interface for a MAC that is
+	// not the interface's own, nor a virtual router's there. A switch floods
+	// a frame whose destination it has not learned to every port; routing
+	// such a copy delivers the packet a second time.
+	ErrNotOurMAC
 	NumErrors
 )
 
@@ -151,6 +156,7 @@ var ErrorNames = [NumErrors]string{
 	ErrVRRPNotActive:       "vrrp-not-active",
 	ErrVRRPAddress:         "vrrp-address",
 	ErrL2ToSelf:            "l2-to-self",
+	ErrNotOurMAC:           "not-our-mac",
 }
 
 // isSuperFrame reports whether this packet is a GSO super-frame carried as a
