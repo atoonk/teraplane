@@ -18,6 +18,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,6 +78,13 @@ type Engine struct {
 	hostDone chan struct{}  // closed to stop the egress pump, which owns the queue and the wire socket
 	// hostPumped is closed by the egress pump when it has sent its last packet.
 	hostPumped chan struct{}
+	// owed are the announcements of commits that a link has not had yet, or
+	// not as often as it is to have them (announce_owed.go). owedPolling
+	// says the goroutine that pays them runs. owedTune is a test's timing.
+	// Under mu.
+	owed        []owedAnnouncement
+	owedPolling bool
+	owedTune    *owedTiming
 	// hostStackLog logs host-stack egress problems (unreachable destinations).
 	// Set when the stack is enabled; hostLog() falls back to slog.Default().
 	hostStackLog *slog.Logger
@@ -153,7 +162,7 @@ type Engine struct {
 	// Active Router, by interface: local entries in the RIB too (vrrp.go).
 	// Under mu. vrrpPending is the runner's doorbell, rung without the lock;
 	// vrrpClosed stops a reader that arrives after Close. Under mu.
-	vrrpAddrs   map[config.LogicalIf][]netip.Addr
+	vrrpAddrs   map[config.LogicalIf][]netip.Prefix
 	vrrpPending atomic.Bool
 	vrrpClosed  bool
 	// wgNodes/wgFailed/wgLog are the static-wireguard twins of the tailscale
@@ -775,6 +784,10 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 		// forwarding with no control plane. Carried out to the commit result
 		// below rather than left as two WARN lines nobody is watching.
 		lcpFailed = e.takeLCPProblemsLocked()
+		// The live branch announces what the commit added at the end of
+		// applyAll. Here the ports were closed and opened again, and a NIC's
+		// link can be dark for seconds after that.
+		e.announce(announcements(changes, eff, old), eff, true)
 	} else {
 		// mirrors reflect the post-commit world BEFORE per-change apply:
 		// route ops then resolve immediately, and routes that lose their
@@ -1177,6 +1190,10 @@ func (e *Engine) restartRunner(old *config.Config) error {
 				back.SetLBServices(e.k8sSvcs)
 			}
 			e.reinstallRoutes(back, old)
+			// The restored runner holds no virtual address yet, and no BGP
+			// reconcile follows this return: the speakers stop announcing
+			// what the stopped one held.
+			e.vrrpReoriginateLocked(old)
 			e.replayTailscale(back)    // running tailnet nodes are runtime state too
 			e.replayWireguard(back)    // and wireguard nodes
 			e.replayLinuxCP(back, old) // the RESTORED runner ran `old`, not the candidate
@@ -1248,6 +1265,21 @@ func (e *Engine) reinstallRoutes(run *runner.Runner, eff *config.Config) {
 // applyAll executes the change-set live via the sequencer, reverting what
 // was applied on mid-set failure.
 func (e *Engine) applyAll(changes []config.Change, cfg, old *config.Config) error {
+	// A bond that comes up while the commit is applied waits with its
+	// announcement until the commit stands or has been undone.
+	var bonds []string
+	release := func() {}
+	if run := e.run.Load(); run != nil {
+		run.HoldBondAnnounce()
+		held := true
+		release = func() {
+			if held {
+				held = false
+				bonds = run.ReleaseBondAnnounce()
+			}
+		}
+	}
+	defer release()
 	for i := 0; i < len(changes); {
 		c := changes[i]
 		if c.Kind == config.KindRoute {
@@ -1270,6 +1302,20 @@ func (e *Engine) applyAll(changes []config.Change, cfg, old *config.Config) erro
 		}
 		i++
 	}
+	settleVRRPAddrs(e.run.Load(), changes, cfg, old)
+	// Every step stood, so the addresses this commit added are the router's
+	// from here on: tell the link. Not sooner, or a commit that is undone
+	// would have moved the hosts to an address the router does not keep.
+	// A bond the commit brought up has announced all it has by then. What a
+	// link that is down does not carry now is owed to it (announce_owed.go).
+	release()
+	var anns []announcement
+	for _, a := range announcements(changes, cfg, old) {
+		if !slices.Contains(bonds, a.lif.Device) {
+			anns = append(anns, a)
+		}
+	}
+	e.announce(anns, cfg, false)
 	// A static neighbor belongs to the interface that holds its subnet, and a
 	// gateway bound, unbound or removed above moved that without a neighbor
 	// change in the commit.
@@ -1277,6 +1323,33 @@ func (e *Engine) applyAll(changes []config.Change, cfg, old *config.Config) erro
 		run.SyncStaticNeighbors(cfg)
 	}
 	return nil
+}
+
+// settleVRRPAddrs ends a commit (or its undoing) for every logical interface
+// whose addresses it changed and that has virtual routers before or after:
+// the address steps and the VRRP step both write the addresses and connected
+// routes of such an interface, and an address that changes hands between the
+// two comes out wrong in either order (Dataplane.VRRPSettle). to is the
+// configuration arrived at, from the one left.
+func settleVRRPAddrs(run *runner.Runner, changes []config.Change, to, from *config.Config) {
+	if run == nil {
+		return
+	}
+	seen := map[config.LogicalIf]bool{}
+	for _, c := range changes {
+		if c.Kind != config.KindAddress || c.If == nil {
+			continue
+		}
+		lif := config.LogicalIf{Device: c.If.Device, VLAN: c.If.VID}
+		if seen[lif] {
+			continue
+		}
+		seen[lif] = true
+		if len(vrrpAt(to, lif.Device, lif.VLAN)) == 0 && len(vrrpAt(from, lif.Device, lif.VLAN)) == 0 {
+			continue
+		}
+		run.SettleAddrs(lif.Device, lif.VLAN, addrsOf(to, lif.Device, lif.VLAN))
+	}
 }
 
 // applyRouteChanges applies a run of static-route changes: one RIB batch and
@@ -1548,6 +1621,7 @@ func (e *Engine) revertFailed(c config.Change, err error) {
 func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 	run := e.run.Load()
 	var remade []string // GRE tunnels the revert created or recreated
+	vrrpMoved := false  // a step that was applied gave the runner the candidate's virtual routers
 	for i := len(applied) - 1; i >= 0; i-- {
 		c := applied[i]
 		switch c.Kind {
@@ -1562,8 +1636,10 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 				addrsOf(old, c.If.Device, c.If.VID))
 		case config.KindBridge:
 			run.SetBridge(c.If.Device, c.If.VID, bridgeAt(old, c.If.Device, c.If.VID))
+			vrrpMoved = true // applyOne follows it with SetVRRP(cfg)
 		case config.KindIRB:
 			run.SetBridgeIRB(old, c.IRB.Bridge) // re-push the old BVI binding
+			vrrpMoved = true
 		case config.KindAddress:
 			if c.Verb == config.Delete {
 				run.AddAddress(c.If.Device, c.If.VID, *c.If.Prefix)
@@ -1620,9 +1696,7 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 		case config.KindBond:
 			run.SetBond(old) // re-push the old member set (declarative)
 		case config.KindVRRP:
-			// A virtual router the commit took away comes back as a new one,
-			// which starts as Backup: nothing for the RIB yet.
-			run.SetVRRP(old)
+			vrrpMoved = true // put back below, once the interfaces are
 		case config.KindFlows:
 			if !c.PortRestart {
 				if err := run.SetFlows(old); err != nil { // re-push the old export plan
@@ -1646,6 +1720,19 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 			e.revertFailed(c, fmt.Errorf("no inverse defined for change kind %s", c.Kind))
 		}
 	}
+	if vrrpMoved {
+		// A virtual router the commit took away comes back as a new one. One
+		// that runs the protocol starts as Backup; one that follows another
+		// is Active at once if that one is. And the speakers were given what
+		// the rejected configuration originates. A bridge or IRB step gave
+		// the runner the candidate's virtual routers as well as a VRRP step
+		// does, and a commit that failed before its VRRP step has none in
+		// what was applied: undoing only that kind left them as the rejected
+		// configuration has them.
+		run.SetVRRP(old)
+		e.vrrpResyncLocked(old)
+	}
+	settleVRRPAddrs(run, applied, old, cfg)
 	// routes + mirrors revert declaratively: resync the RIB to the old
 	// config and apply the delta (self-inverting, no per-op bookkeeping)
 	ops := e.syncRoutesFromConfig(old)
@@ -1686,15 +1773,136 @@ func (e *Engine) rebindInterfacePrograms(run *runner.Runner, cfg *config.Config)
 	return nil
 }
 
+// announcement is the addresses of one interface a commit gives the link
+// news of.
+type announcement struct {
+	lif   config.LogicalIf
+	addrs []netip.Prefix
+}
+
+// announcements lists what a commit that stood tells the links: each address
+// that is the router's own on an interface now and was not before, once. That
+// is an address the commit added, every address of a unit it created or of a
+// port it opened, and an
+// address a virtual router held and the interface keeps as its own (the
+// hosts have it at the virtual MAC). Ordered as the commit and then the
+// configuration have them.
+func announcements(changes []config.Change, cfg, old *config.Config) []announcement {
+	var out []announcement
+	seen := map[config.LogicalIf]map[netip.Addr]bool{}
+	add := func(lif config.LogicalIf, addrs ...netip.Prefix) {
+		var fresh []netip.Prefix
+		for _, a := range addrs {
+			if seen[lif] == nil {
+				seen[lif] = map[netip.Addr]bool{}
+			}
+			if !seen[lif][a.Addr()] {
+				seen[lif][a.Addr()] = true
+				fresh = append(fresh, a)
+			}
+		}
+		if len(fresh) > 0 {
+			out = append(out, announcement{lif, fresh})
+		}
+	}
+	vrrp := false
+	for _, c := range changes {
+		switch {
+		case c.Kind == config.KindVRRP:
+			vrrp = true
+		case c.If == nil || c.Verb == config.Delete:
+		case c.Kind == config.KindPort:
+			// A new port, or one opened again with other attributes: the
+			// diff has no address or VLAN change for it, whatever the commit
+			// did to those. All it has is announced; its MAC may be new too.
+			ifc := cfg.Interfaces[c.If.Device]
+			if ifc == nil {
+				break
+			}
+			vids := []uint16{0}
+			for vid := range ifc.VLANs {
+				if vid != 0 {
+					vids = append(vids, vid)
+				}
+			}
+			slices.Sort(vids)
+			for _, vid := range vids {
+				add(config.LogicalIf{Device: c.If.Device, VLAN: vid}, addrsOf(cfg, c.If.Device, vid)...)
+			}
+		case c.Kind == config.KindAddress && c.If.Prefix != nil:
+			add(config.LogicalIf{Device: c.If.Device, VLAN: c.If.VID}, *c.If.Prefix)
+		case c.Kind == config.KindVLAN && c.Verb == config.Add:
+			add(config.LogicalIf{Device: c.If.Device, VLAN: c.If.VID}, addrsOf(cfg, c.If.Device, c.If.VID)...)
+		}
+	}
+	// A link an IRB unit did not have: a member that joined its bridge
+	// domain, one that is in it another way, a bond with other members. The
+	// hosts behind it may have the unit's addresses at another MAC, from
+	// before the unit's last change: nothing told them, they were not there.
+	if irb := cfg.Interfaces[config.IRBDevice]; irb != nil && old != nil {
+		units := make([]uint16, 0, len(irb.VLANs))
+		for unit := range irb.VLANs {
+			units = append(units, unit)
+		}
+		slices.Sort(units)
+		for _, unit := range units {
+			lif := config.LogicalIf{Device: config.IRBDevice, VLAN: unit}
+			had := linksOf(old, lif)
+			if slices.ContainsFunc(linksOf(cfg, lif), func(l linkRef) bool { return !slices.Contains(had, l) }) {
+				add(lif, addrsOf(cfg, config.IRBDevice, unit)...)
+			}
+		}
+	}
+	if !vrrp {
+		return out
+	}
+	names := make([]string, 0, len(old.Interfaces))
+	for name := range old.Interfaces {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		vids := []uint16{0}
+		for vid := range old.Interfaces[name].VLANs {
+			if vid != 0 {
+				vids = append(vids, vid)
+			}
+		}
+		slices.Sort(vids)
+		for _, vid := range vids {
+			held := map[netip.Addr]bool{}
+			for _, g := range vrrpAt(old, name, vid) {
+				for _, a := range g.Addrs {
+					held[a] = true
+				}
+			}
+			for _, g := range vrrpAt(cfg, name, vid) {
+				for _, a := range g.Addrs {
+					delete(held, a)
+				}
+			}
+			for _, a := range addrsOf(cfg, name, vid) {
+				if held[a.Addr()] {
+					add(config.LogicalIf{Device: name, VLAN: vid}, a)
+				}
+			}
+		}
+	}
+	return out
+}
+
 // addrsOf / tableAt / bridgeAt read a logical interface's fields from a
 // config snapshot (revert and rebind need pre-change values).
+// addrsOf is the addresses of a logical interface in c: of the unit when the
+// interface has that unit (irb.0 is a unit like irb.1, so the number alone
+// does not say), of the interface itself otherwise.
 func addrsOf(c *config.Config, dev string, vid uint16) []netip.Prefix {
 	if ifc := c.Interfaces[dev]; ifc != nil {
-		if vid == 0 {
-			return ifc.Addrs
-		}
 		if sub := ifc.VLANs[vid]; sub != nil {
 			return sub.Addrs
+		}
+		if vid == 0 {
+			return ifc.Addrs
 		}
 	}
 	return nil
@@ -1702,14 +1910,30 @@ func addrsOf(c *config.Config, dev string, vid uint16) []netip.Prefix {
 
 func tableAt(c *config.Config, dev string, vid uint16) string {
 	if ifc := c.Interfaces[dev]; ifc != nil {
-		if vid == 0 {
-			return ifc.Table
-		}
 		if sub := ifc.VLANs[vid]; sub != nil {
 			return sub.Table
 		}
+		if vid == 0 {
+			return ifc.Table
+		}
 	}
 	return "main"
+}
+
+// vrrpAt is the virtual routers of a logical interface in c.
+func vrrpAt(c *config.Config, dev string, vid uint16) map[uint8]*config.VRRPGroup {
+	if ifc := c.Interfaces[dev]; ifc != nil && !ifc.Inactive {
+		if sub := ifc.VLANs[vid]; sub != nil {
+			if sub.Inactive {
+				return nil
+			}
+			return sub.VRRP
+		}
+		if vid == 0 {
+			return ifc.VRRP
+		}
+	}
+	return nil
 }
 
 // mtuAt reports a logical interface's EFFECTIVE MTU in c: its own when set,
@@ -1721,13 +1945,13 @@ func mtuAt(c *config.Config, dev string, vid uint16) int {
 	if ifc == nil {
 		return 0
 	}
-	if vid == 0 {
-		return ifc.MTU
-	}
-	if sub := ifc.VLANs[vid]; sub != nil {
+	if sub := ifc.VLANs[vid]; sub != nil { // irb.0 is a unit too
 		if sub.MTU != 0 {
 			return sub.MTU
 		}
+		return ifc.MTU
+	}
+	if vid == 0 {
 		return ifc.MTU
 	}
 	return 0
@@ -1735,11 +1959,11 @@ func mtuAt(c *config.Config, dev string, vid uint16) int {
 
 func bridgeAt(c *config.Config, dev string, vid uint16) string {
 	if ifc := c.Interfaces[dev]; ifc != nil {
-		if vid == 0 {
-			return ifc.Bridge
-		}
 		if sub := ifc.VLANs[vid]; sub != nil {
 			return sub.Bridge
+		}
+		if vid == 0 {
+			return ifc.Bridge
 		}
 	}
 	return ""

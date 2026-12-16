@@ -194,3 +194,39 @@ func TestEventSummaryVRRP(t *testing.T) {
 		}
 	}
 }
+
+// A virtual router that follows another shows what it follows where the
+// others show their Active Router, dashes for what it has none of, and the
+// subnet its address brings.
+func TestPrintVRRPFollower(t *testing.T) {
+	var buf bytes.Buffer
+	printVRRP(&buf, api.VRRPState{Routers: []api.VRRPInfo{
+		{
+			Interface: "eth0", VRID: 10, Family: "ipv4", Version: 3, State: "active", StateSeconds: 60,
+			Addresses: []string{"192.0.2.1"}, VirtualMAC: "00:00:5e:00:01:0a", Source: "192.0.2.2",
+			Priority: 200, Preempt: true, LinkUp: true, AdvertiseInterval: 1, ActiveDownInterval: 3.2,
+			Active:   &api.VRRPActive{Address: "192.0.2.2", Local: true, Priority: 200, AdvertiseInterval: 1},
+			Counters: api.VRRPCounters{AdvertsTx: 60, BecameActive: 1},
+		},
+		{
+			Interface: "eth1", VRID: 20, Family: "ipv4", State: "active", StateSeconds: 60,
+			Addresses: []string{"198.51.100.1"}, VirtualMAC: "00:00:5e:00:01:14", Accept: true, LinkUp: true,
+			Follows: "eth0 vrrp 10", Subnets: []string{"198.51.100.0/24"}, Counters: api.VRRPCounters{BecameActive: 1},
+		},
+		{
+			Interface: "eth2", VRID: 30, Family: "ipv4", State: "init", Addresses: []string{"203.0.113.1"},
+			VirtualMAC: "00:00:5e:00:01:1e", Follows: "eth0 vrrp 10", Subnets: []string{"203.0.113.0/24"},
+		},
+	}})
+	out := buf.String()
+	for _, want := range []string{
+		"eth1       20    ipv4    active            1m0s  -         follows eth0 vrrp 10  198.51.100.1\n",
+		"eth2       30    ipv4    init (link down)  0s    -         follows eth0 vrrp 10  203.0.113.1\n",
+		"eth1       20    ipv4    -        -         -           -        on      00:00:5e:00:01:14  -       -       1              -         -\n",
+		"eth1 vrrp 20 ipv4: 198.51.100.0/24 connected to eth1 while this router is active\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+}

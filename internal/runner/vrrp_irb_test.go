@@ -585,4 +585,25 @@ func TestVRRPOnIRBWaitsForADepartingPort(t *testing.T) {
 	if got := v.routers()[vrrpIRB1]; got == nil || got.inst.State() != vrrp.Active {
 		t.Fatalf("a running router with a stale port in its domain: %+v, want active", got)
 	}
+
+	// A new router beside it is held all the same: the one that runs says
+	// nothing about where a new one would announce itself.
+	k11 := vrrpIRB1
+	k11.vrid = 11
+	both := cfg("", "vlan 40 { bridge-domain bd; }", "vrrp 10 { address 192.0.2.2; advertise-interval 2; } vrrp 11 { address 192.0.2.9; }")
+	v.r.SetVRRP(both)
+	v.run(5 * time.Second)
+	rs := v.routers()
+	if rs[k11] != nil {
+		t.Fatalf("a new router started beside a running one, with a port on its way out of the domain: %+v", rs[k11])
+	}
+	if got := rs[vrrpIRB1]; got == nil || got.inst.State() != vrrp.Active {
+		t.Fatalf("the running router beside it: %+v, want active", got)
+	}
+	v.r.RemoveVLAN(edited, "lan", 31)
+	v.r.SetVRRP(both)
+	v.run(5 * time.Second)
+	if got := v.routers()[k11]; got == nil || got.inst.State() != vrrp.Active {
+		t.Fatalf("after the port left: %+v, want active", got)
+	}
 }

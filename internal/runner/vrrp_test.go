@@ -363,7 +363,7 @@ func (v *vrrpRig) router(k vrrpKey) *vrrpRouter {
 	return rt
 }
 
-func (v *vrrpRig) state(k vrrpKey) vrrp.State { return v.router(k).inst.State() }
+func (v *vrrpRig) state(k vrrpKey) vrrp.State { return v.router(k).state() }
 
 // want checks a virtual router's state, that every worker agrees with it,
 // and that the interface carries the virtual addresses exactly when it is the
@@ -371,7 +371,7 @@ func (v *vrrpRig) state(k vrrpKey) vrrp.State { return v.router(k).inst.State() 
 func (v *vrrpRig) want(what string, k vrrpKey, st vrrp.State) {
 	v.t.Helper()
 	rt := v.router(k)
-	if got := rt.inst.State(); got != st {
+	if got := rt.state(); got != st {
 		v.t.Fatalf("%s: %v is %v, want %v", what, k, got, st)
 	}
 	wantActive := st == vrrp.Active
@@ -452,7 +452,7 @@ func TestVRRPAloneBecomesActive(t *testing.T) {
 		a.adv.VRID != 10 || a.adv.Interval != time.Second || !reflect.DeepEqual(a.adv.Addrs, []netip.Addr{vrrpVIP}) {
 		t.Fatalf("the advertisement: %+v", a)
 	}
-	if want := map[config.LogicalIf][]netip.Addr{vrrpEth0: {vrrpVIP}}; !reflect.DeepEqual(v.r.VRRPActiveAddrs(), want) {
+	if want := map[config.LogicalIf][]netip.Prefix{vrrpEth0: hostPfx(vrrpVIP)}; !reflect.DeepEqual(v.r.VRRPActiveAddrs(), want) {
 		t.Fatalf("active addresses %v, want %v", v.r.VRRPActiveAddrs(), want)
 	}
 	if v.hooks != 1 {
@@ -729,7 +729,7 @@ func TestVRRPCommit(t *testing.T) {
 		t.Fatalf("active addresses %v, hook %d", v.r.VRRPActiveAddrs(), v.hooks)
 	}
 	v.active(vrrpK4)
-	if want := map[config.LogicalIf][]netip.Addr{vrrpEth0: {netip.MustParseAddr("192.0.2.9")}}; !reflect.DeepEqual(v.r.VRRPActiveAddrs(), want) {
+	if want := map[config.LogicalIf][]netip.Prefix{vrrpEth0: hostPfx(netip.MustParseAddr("192.0.2.9"))}; !reflect.DeepEqual(v.r.VRRPActiveAddrs(), want) {
 		t.Fatalf("active addresses %v", v.r.VRRPActiveAddrs())
 	}
 
@@ -788,7 +788,7 @@ func TestVRRPTwoGroupsOneInterface(t *testing.T) {
 	v.run(8 * time.Second)
 	v.want("group 10, alone", vrrpK4, vrrp.Active)
 	v.want("group 20, with a better router", k20, vrrp.Backup)
-	if want := map[config.LogicalIf][]netip.Addr{vrrpEth0: {vrrpVIP}}; !reflect.DeepEqual(v.r.VRRPActiveAddrs(), want) {
+	if want := map[config.LogicalIf][]netip.Prefix{vrrpEth0: hostPfx(vrrpVIP)}; !reflect.DeepEqual(v.r.VRRPActiveAddrs(), want) {
 		t.Fatalf("active addresses %v", v.r.VRRPActiveAddrs())
 	}
 	for _, s := range v.take() {
@@ -833,7 +833,7 @@ func TestVRRPIPv6(t *testing.T) {
 		t.Fatalf("the IPv6 advertisement: from %s (%x), for %v", a.src, a.srcMAC, a.adv.Addrs)
 	}
 	// The link-local address is in no table: the engine is told of the global.
-	if want := map[config.LogicalIf][]netip.Addr{vrrpEth0: {vrrpVIP, vrrpVIP6}}; !reflect.DeepEqual(v.r.VRRPActiveAddrs(), want) {
+	if want := map[config.LogicalIf][]netip.Prefix{vrrpEth0: hostPfx(vrrpVIP, vrrpVIP6)}; !reflect.DeepEqual(v.r.VRRPActiveAddrs(), want) {
 		t.Fatalf("active addresses %v, want %v", v.r.VRRPActiveAddrs(), want)
 	}
 	if v.router(vrrpK6).key.String() != "eth0 vrrp 10 ipv6" || v.router(vrrpK4).key.String() != "eth0 vrrp 10 ipv4" {
@@ -849,7 +849,7 @@ func TestVRRPIPv6(t *testing.T) {
 	}
 	v.want("ipv4, an IPv6 peer on the segment", vrrpK4, vrrp.Active)
 	v.want("ipv6, a better IPv6 router on the segment", vrrpK6, vrrp.Backup)
-	if want := map[config.LogicalIf][]netip.Addr{vrrpEth0: {vrrpVIP}}; !reflect.DeepEqual(v.r.VRRPActiveAddrs(), want) {
+	if want := map[config.LogicalIf][]netip.Prefix{vrrpEth0: hostPfx(vrrpVIP)}; !reflect.DeepEqual(v.r.VRRPActiveAddrs(), want) {
 		t.Fatalf("active addresses %v, want %v", v.r.VRRPActiveAddrs(), want)
 	}
 }
@@ -874,7 +874,7 @@ func TestVRRPOnAVLAN(t *testing.T) {
 	if got[0].src != netip.MustParseAddr("203.0.113.2") {
 		t.Fatalf("sent from %s", got[0].src)
 	}
-	if want := map[config.LogicalIf][]netip.Addr{lif: {netip.MustParseAddr("203.0.113.1")}}; !reflect.DeepEqual(v.r.VRRPActiveAddrs(), want) {
+	if want := map[config.LogicalIf][]netip.Prefix{lif: hostPfx(netip.MustParseAddr("203.0.113.1"))}; !reflect.DeepEqual(v.r.VRRPActiveAddrs(), want) {
 		t.Fatalf("active addresses %v", v.r.VRRPActiveAddrs())
 	}
 	if k.String() != "eth0.100 vrrp 7 ipv4" {
@@ -1948,4 +1948,14 @@ func TestVRRPSlowLogDoesNotStallVRRP(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// hostPfx is addresses as VRRPActiveAddrs reports the ones that bring no
+// subnet: each a prefix of its own length.
+func hostPfx(addrs ...netip.Addr) []netip.Prefix {
+	var out []netip.Prefix
+	for _, a := range addrs {
+		out = append(out, netip.PrefixFrom(a, a.BitLen()))
+	}
+	return out
 }

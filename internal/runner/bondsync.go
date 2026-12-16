@@ -256,7 +256,16 @@ func (r *Runner) syncBond(name string, now time.Time, links, force bool, setMemb
 			r.bondUp = map[string]bool{}
 		}
 		r.bondUp[name] = up
-		if up {
+		switch {
+		case !up:
+		case r.annHold:
+			// A commit is being applied: it may be undone, and the bond
+			// with it. ReleaseBondAnnounce sends this when the commit ends.
+			if r.annHeld == nil {
+				r.annHeld = map[string]bool{}
+			}
+			r.annHeld[name] = true
+		default:
 			r.bondAnnounce(name)
 		}
 		if r.bondHook != nil {
@@ -290,6 +299,46 @@ func (r *Runner) bondAnnounce(name string) {
 			dp.SendUnsolicitedNA(id)
 		}
 	})
+}
+
+// BondSends reports whether a bond has a member to send on now.
+func (r *Runner) BondSends(name string) bool {
+	r.bondMu.Lock()
+	defer r.bondMu.Unlock()
+	return r.bondUp[name]
+}
+
+// HoldBondAnnounce keeps back the announcement of a bond that comes up, until
+// ReleaseBondAnnounce. The engine holds it while it applies a commit: a
+// commit can bring a bond up (min-links lowered, a member added) and then
+// fail at a later step, and the peers would have been told of addresses and
+// of a bundle the router does not keep.
+func (r *Runner) HoldBondAnnounce() {
+	r.bondMu.Lock()
+	r.annHold = true
+	r.bondMu.Unlock()
+}
+
+// ReleaseBondAnnounce ends the hold: every bond that came up during it and is
+// up now announces its addresses, as it would have then. It returns those
+// bonds, so that the caller does not announce an address on one a second
+// time.
+func (r *Runner) ReleaseBondAnnounce() []string {
+	r.bondMu.Lock()
+	defer r.bondMu.Unlock()
+	r.annHold = false
+	var out []string
+	for name := range r.annHeld {
+		if r.bondUp[name] {
+			out = append(out, name)
+		}
+	}
+	r.annHeld = nil
+	sort.Strings(out)
+	for _, name := range out {
+		r.bondAnnounce(name)
+	}
+	return out
 }
 
 // SetBond reconciles every bond with the configuration, live: its member

@@ -152,3 +152,30 @@ func TestVRRPCountersCopyIsComplete(t *testing.T) {
 		}
 	}
 }
+
+// A virtual router that follows another: what it follows, the subnets its
+// addresses bring, and no Active Router of its own.
+func TestVRRPInfoFollower(t *testing.T) {
+	addr, pfx := netip.MustParseAddr, netip.MustParsePrefix
+	got := vrrpInfo(runner.VRRPStatus{Routers: []runner.VRRPRouterStatus{
+		{
+			If: config.LogicalIf{Device: "eth1"}, VRID: 20, Addrs: []netip.Addr{addr("198.51.100.1"), addr("198.51.100.129")},
+			Accept: true, LinkUp: true, Age: 3 * time.Second, Follows: "eth0 vrrp 10",
+			Prefixes: []netip.Prefix{pfx("198.51.100.1/25"), pfx("198.51.100.129/32")},
+			Status:   vrrp.Status{State: vrrp.Active, Counters: vrrp.Counters{BecameActive: 2}},
+		},
+		{ // one that runs the protocol says nothing of subnets
+			If: config.LogicalIf{Device: "eth0"}, VRID: 10, Addrs: []netip.Addr{addr("192.0.2.1")}, Source: addr("192.0.2.2"),
+			LinkUp: true, Prefixes: []netip.Prefix{pfx("192.0.2.1/32")},
+			Status: vrrp.Status{State: vrrp.Active, Version: 3, Priority: 100, Interval: time.Second},
+		},
+	}})
+	f := got.Routers[0]
+	if f.Follows != "eth0 vrrp 10" || len(f.Subnets) != 1 || f.Subnets[0] != "198.51.100.0/25" || f.Active != nil ||
+		f.State != "active" || f.VirtualMAC != "00:00:5e:00:01:14" || f.Counters.BecameActive != 2 || !f.Accept {
+		t.Fatalf("the follower: %+v", f)
+	}
+	if l := got.Routers[1]; l.Follows != "" || l.Subnets != nil || l.Active == nil || !l.Active.Local {
+		t.Fatalf("the router it follows: %+v", l)
+	}
+}

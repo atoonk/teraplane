@@ -20,6 +20,7 @@ package dataplane
 
 import (
 	"encoding/binary"
+	"slices"
 	"time"
 )
 
@@ -473,48 +474,63 @@ type NdStats struct {
 }
 
 // SendUnsolicitedNA announces each of an interface's addresses (the v6
-// equivalent of gratuitous ARP), so peers learn us at startup.
+// equivalent of gratuitous ARP), so peers learn us without waiting.
 func (dp *Dataplane) SendUnsolicitedNA(ifID uint16) {
-	e := dp.ifs.entries[ifID]
-	for _, ip := range e.addrs6 {
-		if e.vrrp.group6(ip) != nil {
-			continue // a virtual router's address: VRRP announces it, with the virtual MAC
-		}
-		id, ok := dp.Pool.Alloc()
-		if !ok {
-			return
-		}
-		ourMAC := dp.ifMAC(ifID)
-		dstIP := IP6{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
-		dstMAC := [6]byte{0x33, 0x33, 0, 0, 0, 1}
-		na := make([]byte, 32)
-		na[0] = icmp6NeighAdv
-		na[4] = naFlagOverride
-		copy(na[8:24], ip[:])
-		na[24] = ndOptTargetLLA
-		na[25] = 1
-		copy(na[26:32], ourMAC[:])
-		buf := dp.Pool.Data(id)
-		off := Headroom
-		l2 := NewAdjacency(dstMAC, ourMAC, e.vlan, e.port)
-		l2.setL2EtherType(EtherTypeIPv6)
-		copy(buf[off:], l2.L2[:l2.L2Len])
-		l3 := off + int(l2.L2Len)
-		iph := buf[l3 : l3+IPv6HeaderLen]
-		iph[0], iph[1], iph[2], iph[3] = 0x60, 0, 0, 0
-		binary.BigEndian.PutUint16(iph[4:6], uint16(len(na)))
-		iph[6] = protoICMPv6
-		iph[7] = 255
-		copy(iph[8:24], ip[:])
-		copy(iph[24:40], dstIP[:])
-		copy(buf[l3+IPv6HeaderLen:], na)
-		putICMP6Checksum(iph, buf[l3+IPv6HeaderLen:l3+IPv6HeaderLen+len(na)])
-		m := dp.Pool.Meta(id)
-		m.Reset(uint16(off), uint16(int(l2.L2Len)+IPv6HeaderLen+len(na)), 0)
-		m.L3Off = uint16(l2.L2Len)
-		m.OutputIf = e.port
-		dp.injectToTx(id)
+	for _, ip := range dp.ifs.entries[ifID].addrs6 {
+		dp.AnnounceAddr6(ifID, ip)
 	}
+}
+
+// AnnounceAddr6 sends one unsolicited neighbor advertisement, with the
+// override flag, for an address of the interface's own. See AnnounceAddr4.
+func (dp *Dataplane) AnnounceAddr6(ifID uint16, ip IP6) {
+	e := dp.ifs.entries[ifID]
+	if e.vrrp.group6(ip) != nil || !slices.Contains(e.addrs6, ip) || !dp.hasLink(ifID) {
+		return
+	}
+	port, sends := dp.announcePort(ifID)
+	if !sends {
+		return
+	}
+	id, ok := dp.Pool.Alloc()
+	if !ok {
+		return
+	}
+	ourMAC := dp.ifMAC(ifID)
+	dstIP := IP6{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	dstMAC := [6]byte{0x33, 0x33, 0, 0, 0, 1}
+	na := make([]byte, 32)
+	na[0] = icmp6NeighAdv
+	na[4] = naFlagOverride
+	copy(na[8:24], ip[:])
+	na[24] = ndOptTargetLLA
+	na[25] = 1
+	copy(na[26:32], ourMAC[:])
+	buf := dp.Pool.Data(id)
+	off := Headroom
+	l2 := NewAdjacency(dstMAC, ourMAC, e.vlan, e.port)
+	l2.setL2EtherType(EtherTypeIPv6)
+	copy(buf[off:], l2.L2[:l2.L2Len])
+	l3 := off + int(l2.L2Len)
+	iph := buf[l3 : l3+IPv6HeaderLen]
+	iph[0], iph[1], iph[2], iph[3] = 0x60, 0, 0, 0
+	binary.BigEndian.PutUint16(iph[4:6], uint16(len(na)))
+	iph[6] = protoICMPv6
+	iph[7] = 255
+	copy(iph[8:24], ip[:])
+	copy(iph[24:40], dstIP[:])
+	copy(buf[l3+IPv6HeaderLen:], na)
+	putICMP6Checksum(iph, buf[l3+IPv6HeaderLen:l3+IPv6HeaderLen+len(na)])
+	m := dp.Pool.Meta(id)
+	m.Reset(uint16(off), uint16(int(l2.L2Len)+IPv6HeaderLen+len(na)), 0)
+	m.L3Off = uint16(l2.L2Len)
+	if dp.isBVI(ifID) { // from a BVI: flood into its bridge domain
+		m.OutputIf = ifID
+		dp.injectTo(dp.bviLocalNode, id)
+		return
+	}
+	m.OutputIf = port
+	dp.injectToTx(id)
 }
 
 var _ = time.Second // keep time import if trimmed elsewhere

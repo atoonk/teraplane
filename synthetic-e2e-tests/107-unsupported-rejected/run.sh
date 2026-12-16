@@ -22,10 +22,10 @@ reject "QinQ / double-tagging (a vlan inside a vlan) is unknown" \
 'system { hostname e107; }
 interfaces { e107a { driver afpacket; vlan 10 { vlan 20 { address 10.0.0.1/24; } } } }' \
 'unknown vlan statement'
-reject "VRRP / anycast-gateway on an IRB unit is unknown" \
+reject "VRRP on an IRB unit that no bridge domain uses is refused, with the reason" \
 'system { hostname e107; }
 interfaces { irb { unit 1 { address 10.0.0.1/24; vrrp 5 { priority 100; } } } }' \
-'unknown'
+'vrrp needs a bridge domain whose l3-interface is irb.1'
 
 section "typos and unknown blocks are rejected too"
 reject "a misspelled action keyword" \

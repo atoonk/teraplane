@@ -2485,8 +2485,15 @@ type VRRPInfo struct {
 	// StateSeconds is how long it has been in that state.
 	StateSeconds float64  `json:"stateSeconds"`
 	Addresses    []string `json:"addresses"` // the virtual addresses
-	VirtualMAC   string   `json:"virtualMac"`
-	Source       string   `json:"source"` // where this router's advertisements come from
+	// Follows is the virtual router this one takes its state from ("eth0
+	// vrrp 10"): it is Active exactly while that one is, and sends no
+	// advertisements of its own. Empty for a router that runs the protocol.
+	Follows string `json:"follows,omitempty"`
+	// Subnets are the subnets its addresses bring to the interface while it
+	// is Active (`address 192.168.0.1/24` in a following group).
+	Subnets    []string `json:"subnets,omitempty"`
+	VirtualMAC string   `json:"virtualMac"`
+	Source     string   `json:"source"` // where this router's advertisements come from
 	// Priority is what this router advertises. ConfiguredPriority is what
 	// the configuration gives it: higher than Priority while a tracked
 	// interface with a decrement is down.

@@ -421,7 +421,9 @@ type Runner struct {
 	lacpInit bool                 // lacp has been built from the bonds
 	// lacpBye holds, per bond, the leaving LACPDUs of a bundle that was given
 	// up (lacpDiscard) until the bond's next syncBond sends them.
-	bondAnnounced int // interfaces announced by bondAnnounce (tests read it)
+	bondAnnounced int             // interfaces announced by bondAnnounce (tests read it)
+	annHold       bool            // a commit is being applied: a bond that comes up waits (bondMu)
+	annHeld       map[string]bool // the bonds that came up meanwhile (bondMu)
 	lacpBye       map[string][]dataplane.RawFrame
 	// bondSeen is each bond's state as last reported (bondReport), so a
 	// change is logged once.
@@ -545,7 +547,7 @@ func (r *Runner) IfNames() map[uint16]string {
 	defer r.mapMu.RUnlock()
 	out := make(map[uint16]string, len(r.IfIDs))
 	for lif, id := range r.IfIDs {
-		if lif.VLAN != 0 {
+		if lif.VLAN != 0 || lif.Device == config.IRBDevice { // irb.0 is a unit
 			out[id] = fmt.Sprintf("%s.%d", lif.Device, lif.VLAN)
 		} else {
 			out[id] = lif.Device
@@ -2307,12 +2309,12 @@ func (r *Runner) delAddr(dp *dataplane.Dataplane, ifID uint16, a netip.Prefix, r
 // prefix in rest still reaches keep their host routes.
 func (r *Runner) delConnected(dp *dataplane.Dataplane, ifID uint16, a netip.Prefix, rest []netip.Prefix) {
 	host := a.Addr().BitLen()
-	if a.Bits() >= host || a.Addr().IsLinkLocalUnicast() {
+	if a.Bits() >= host || (a.Addr().Is6() && a.Addr().IsLinkLocalUnicast()) {
 		return // the address only: addAddr installed no connected route for it
 	}
 	covered := func(h netip.Addr) bool {
 		for _, o := range rest {
-			if o != a && o.Bits() < o.Addr().BitLen() && !o.Addr().IsLinkLocalUnicast() && o.Contains(h) {
+			if o != a && o.Bits() < o.Addr().BitLen() && !(o.Addr().Is6() && o.Addr().IsLinkLocalUnicast()) && o.Contains(h) {
 				return true
 			}
 		}
@@ -3720,6 +3722,29 @@ func (r *Runner) AddAddress(dev string, vid uint16, a netip.Prefix) {
 	}
 }
 
+// Announce tells the link that the interface has these addresses: one
+// gratuitous ARP or unsolicited neighbor advertisement each, from one worker.
+// A host that had the address at another MAC (a virtual router's, another
+// router's) would otherwise send there until its entry expired. The engine
+// calls it once a commit has applied in full, so a commit that is undone
+// announces nothing. Nothing for an interface without a link layer, or for
+// an address a virtual router holds (the dataplane leaves that to VRRP).
+func (r *Runner) Announce(dev string, vid uint16, addrs ...netip.Prefix) {
+	ifID, ok := r.IfID(config.LogicalIf{Device: dev, VLAN: vid})
+	if !ok || r.tunnelPorts[ifID] || len(addrs) == 0 {
+		return
+	}
+	r.ExecOne(func(dp *dataplane.Dataplane) {
+		for _, a := range addrs {
+			if a.Addr().Is4() {
+				dp.AnnounceAddr4(ifID, be32(a.Addr()))
+			} else {
+				dp.AnnounceAddr6(ifID, dataplane.IP6(a.Addr().As16()))
+			}
+		}
+	})
+}
+
 func (r *Runner) RemoveAddress(dev string, vid uint16, a netip.Prefix, rest []netip.Prefix) {
 	if ifID, ok := r.IfID(config.LogicalIf{Device: dev, VLAN: vid}); ok {
 		r.Exec(func(dp *dataplane.Dataplane) { r.delAddr(dp, ifID, a, rest) })
@@ -3727,6 +3752,32 @@ func (r *Runner) RemoveAddress(dev string, vid uint16, a netip.Prefix, rest []ne
 			r.noteBVIAddr(ifID, a, false)
 		}
 	}
+}
+
+// SettleAddrs is called at the end of a commit that changed the addresses of
+// a logical interface with virtual routers: own is what the interface has
+// itself from here on. See Dataplane.VRRPSettle for what went wrong without
+// it. Putting an address back that is there changes nothing.
+func (r *Runner) SettleAddrs(dev string, vid uint16, own []netip.Prefix) {
+	ifID, ok := r.IfID(config.LogicalIf{Device: dev, VLAN: vid})
+	if !ok {
+		return
+	}
+	var own4 []uint32
+	var own6 []dataplane.IP6
+	for _, a := range own {
+		if a.Addr().Is4() {
+			own4 = append(own4, be32(a.Addr()))
+		} else {
+			own6 = append(own6, dataplane.IP6(a.Addr().As16()))
+		}
+	}
+	r.Exec(func(dp *dataplane.Dataplane) {
+		dp.VRRPSettle(ifID, own4, own6)
+		for _, a := range own {
+			r.addAddr(dp, ifID, a)
+		}
+	})
 }
 
 // noteBVIAddr records an address change that reached a BVI through its irb
@@ -4383,6 +4434,24 @@ func (r *Runner) programGRE(dp *dataplane.Dataplane, cfg *config.Config) {
 // linkUp reports whether a kernel netdev is usable (administratively up with
 // carrier): operstate "up". A member whose link/carrier is down is excluded
 // from the bond's active set.
+// LinkUp reports whether a kernel network device has carrier.
+func LinkUp(ifname string) bool { return linkUp(ifname) }
+
+// LinkDown reports whether the kernel says a network device cannot carry a
+// frame now. It is false for a device whose state the kernel does not report
+// ("unknown", as some drivers have it) and for one that cannot be read.
+func LinkDown(ifname string) bool {
+	b, err := os.ReadFile("/sys/class/net/" + ifname + "/operstate")
+	if err != nil {
+		return false
+	}
+	switch strings.TrimSpace(string(b)) {
+	case "up", "unknown":
+		return false
+	}
+	return true
+}
+
 func linkUp(ifname string) bool {
 	b, err := os.ReadFile("/sys/class/net/" + ifname + "/operstate")
 	if err != nil {

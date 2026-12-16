@@ -29,7 +29,7 @@ routing {
 	}
 	listen := []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24"), netip.MustParsePrefix("2001:db8:1::1/64")}
 	var got []string
-	for _, r := range redistributeRoutes(c, "main", listen) {
+	for _, r := range redistributeRoutes(c, "main", listen, nil) {
 		got = append(got, r.Prefix.String())
 	}
 	slices.Sort(got)
