@@ -31,7 +31,7 @@ func TestHostPumpOwnsItsSocket(t *testing.T) {
 	}
 	exited := make(chan struct{})
 	go func() {
-		(&Engine{}).hostPump(out, done, gtx)
+		(&Engine{}).hostPump(out, done, make(chan struct{}), gtx)
 		close(exited)
 	}()
 	close(done)

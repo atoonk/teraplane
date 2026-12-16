@@ -90,7 +90,8 @@ func (e *Engine) enableHostStackLocked(addrs []netip.Prefix, mtu int, log *slog.
 		return err
 	}
 	e.host = s
-	go e.hostPump(out, done, gtx)
+	e.hostPumped = make(chan struct{})
+	go e.hostPump(out, done, e.hostPumped, gtx)
 	if envknob.Get("HOST_STACK_STATS") != "" {
 		go e.hostStatsLoop(log, done)
 	}
@@ -250,7 +251,7 @@ func (e *Engine) tableForDst(dst netip.Addr) string {
 // A stop used to close it and clear the Engine's pointer while the pump could
 // still be sending the session's closing packets, and the daemon then died on
 // a nil socket during shutdown.
-func (e *Engine) hostPump(out <-chan hostPkt, done <-chan struct{}, gtx *afpacket.VirtioTx) {
+func (e *Engine) hostPump(out <-chan hostPkt, done <-chan struct{}, pumped chan<- struct{}, gtx *afpacket.VirtioTx) {
 	defer gtx.Close()
 	st := &hostEgressState{
 		cache:  map[egressKey]egressL2{},
@@ -258,15 +259,43 @@ func (e *Engine) hostPump(out <-chan hostPkt, done <-chan struct{}, gtx *afpacke
 		frame:  make([]byte, 0, 1<<16),
 		gtx:    gtx,
 	}
+	pumpHostPkts(out, done, pumped, func(p hostPkt) { e.sendHostPkt(p, st) })
+}
+
+// pumpHostPkts sends what the stack queues until done is closed, and then
+// what the stack still has to say: the sessions were closed just before, and
+// their last packets (a BGP Cease, a FIN) are queued by the stack's own
+// goroutines, some of them after done. Stopping at once left a peer holding a
+// session, and the routes it learned on it, until its hold timer ran out. It
+// stops when nothing has come for hostDrainIdle, or after hostDrainMax, and
+// closes pumped.
+func pumpHostPkts(out <-chan hostPkt, done <-chan struct{}, pumped chan<- struct{}, send func(hostPkt)) {
+	defer close(pumped)
+	for stopping := false; !stopping; {
+		select {
+		case p := <-out:
+			send(p)
+		case <-done:
+			stopping = true
+		}
+	}
+	end := time.After(hostDrainMax)
 	for {
 		select {
 		case p := <-out:
-			e.sendHostPkt(p, st)
-		case <-done:
+			send(p)
+		case <-time.After(hostDrainIdle):
+			return
+		case <-end:
 			return
 		}
 	}
 }
+
+const (
+	hostDrainIdle = 50 * time.Millisecond
+	hostDrainMax  = time.Second
+)
 
 // hostEgressState is the pump goroutine's private working set: the resolved
 // header cache, the destinations whose permanent failure has already been

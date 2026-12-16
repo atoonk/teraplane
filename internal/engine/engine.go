@@ -74,6 +74,8 @@ type Engine struct {
 	host     *hoststack.Stack
 	hostLns  []net.Listener // demo listeners bound on the stack (echo, HTTP)
 	hostDone chan struct{}  // closed to stop the egress pump, which owns the queue and the wire socket
+	// hostPumped is closed by the egress pump when it has sent its last packet.
+	hostPumped chan struct{}
 	// hostStackLog logs host-stack egress problems (unreachable destinations).
 	// Set when the stack is enabled; hostLog() falls back to slog.Default().
 	hostStackLog *slog.Logger

@@ -504,7 +504,11 @@ func (e *Engine) Close() {
 		if r := e.run.Load(); r != nil {
 			r.SetLocalStack(nil) // stop workers punting into a closing stack
 		}
-		close(e.hostDone) // stop the egress pump; it closes its own wire socket
+		// Stop the egress pump, and wait for it: it sends the closing
+		// packets of the sessions stopped above first, and the process may
+		// exit as soon as this returns. It closes its own wire socket.
+		close(e.hostDone)
+		<-e.hostPumped
 		e.host.Close()
 		e.host = nil
 	}
