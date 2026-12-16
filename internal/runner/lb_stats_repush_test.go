@@ -44,6 +44,7 @@ loadbalancer { vip web { address `+repushVIP+`; protocol udp; port 9000; } }`)
 // udpToVIP builds one UDP packet from a client to the VIP.
 func udpToVIP(sport uint16) []byte {
 	p := make([]byte, dataplane.EthHeaderLen+dataplane.IPv4HeaderLen+8+10)
+	copy(p[0:6], []byte{0x02, 0, 0, 0, 0, 1}) // the port's MAC
 	binary.BigEndian.PutUint16(p[12:14], dataplane.EtherTypeIPv4)
 	h := p[dataplane.EthHeaderLen:]
 	h[0] = 0x45

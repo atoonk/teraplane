@@ -44,7 +44,7 @@ EOF
 start_teraplane "$RUNDIR/teraplane.conf" "$SOCK" || { fail "teraplane start"; finish; exit 1; }
 innns $T-g ping -c1 -W1 10.0.0.1 >/dev/null 2>&1; innns $T-h ping -c1 -W1 10.0.9.1 >/dev/null 2>&1
 innns $T-g ping -c1 -W1 10.0.9.10 >/dev/null 2>&1
-IMAC=$(innns $T-g cat /sys/class/net/eth0/address)
+IMAC=$(cat /sys/class/net/${T}i/address) # the router port the host sends to
 
 # capture the egress split of 300 UDP flows across the two members
 split() {

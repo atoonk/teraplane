@@ -53,7 +53,7 @@ mkconf "member ${T}m0; member ${T}m1;" >"$RUNDIR/teraplane2.conf"
 start_teraplane "$RUNDIR/teraplane.conf" "$SOCK" "$STATE" || { fail "teraplane start"; finish; exit 1; }
 innns $T-g ping -c1 -W1 10.0.0.1 >/dev/null 2>&1; innns $T-h ping -c1 -W1 10.0.9.1 >/dev/null 2>&1
 innns $T-g ping -c1 -W1 10.0.9.10 >/dev/null 2>&1   # resolve the host neighbor on the bond
-IMAC=$(innns $T-g cat /sys/class/net/eth0/address)
+IMAC=$(cat /sys/class/net/${T}i/address) # the router port the host sends to
 
 # map 240 flows to the member each egresses on (by capturing on all three member far ends)
 declare -A MAP

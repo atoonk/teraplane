@@ -33,6 +33,10 @@ func mkV6(vlan uint16, src, dst IP6, nextHdr byte, body []byte, hop byte) []byte
 	if nextHdr == protoICMPv6 {
 		putICMP6Checksum(h, p[l2+IPv6HeaderLen:])
 	}
+	if dst[0] == 0xff { // a group goes to the group's MAC, as a host sends it
+		p[0], p[1] = 0x33, 0x33
+		copy(p[2:6], dst[12:16])
+	}
 	return p
 }
 
