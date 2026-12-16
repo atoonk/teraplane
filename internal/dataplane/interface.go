@@ -226,17 +226,23 @@ func (e *ifEntry) srcAddr6For(target IP6) IP6 {
 	}
 	// A VRRP virtual address the router does not own is never a source: it
 	// is here only while this router is the Active Router, and the answer
-	// would go to whichever router is by then.
+	// would go to whichever router is by then. One that brought its subnet
+	// is the exception (vrrpIf.noSource6): the first choice for a target in
+	// that subnet, and for any other the last, after every global address the
+	// router has for good.
 	v := e.vrrp
+	virt := func(a IP6) bool { return v != nil && v.virtual6(a) }
 	if isLinkLocal6(target[:]) {
 		for _, a := range e.addrs6 {
-			if isLinkLocal6(a[:]) && !(v != nil && v.virtual6(a)) {
+			if isLinkLocal6(a[:]) && !virt(a) {
 				return a
 			}
 		}
+	} else if a, ok := v.brought6(target); ok && e.hasAddr6(a) {
+		return a
 	}
 	for _, a := range e.addrs6 {
-		if v != nil && v.virtual6(a) {
+		if virt(a) {
 			continue
 		}
 		if a[0] == target[0] && a[1] == target[1] { // crude same-region heuristic
@@ -249,12 +255,17 @@ func (e *ifEntry) srcAddr6For(target IP6) IP6 {
 		}
 	}
 	for _, a := range e.addrs6 {
-		if !isLinkLocal6(a[:]) && !(v != nil && v.virtual6(a)) {
+		if !isLinkLocal6(a[:]) && !virt(a) {
 			return a
 		}
 	}
 	for _, a := range e.addrs6 {
-		if !(v != nil && v.virtual6(a)) {
+		if !isLinkLocal6(a[:]) && !v.noSource6(a) {
+			return a
+		}
+	}
+	for _, a := range e.addrs6 {
+		if !virt(a) {
 			return a
 		}
 	}
@@ -363,19 +374,30 @@ func (e *ifEntry) hasAddr(ip uint32) bool {
 
 // srcAddrFor picks the interface address to use as the ARP sender when
 // talking to target: same /16 if available, else the first address. A VRRP
-// virtual address the router does not own is never picked (see srcAddr6For).
+// virtual address the router does not own is never picked, unless it brought
+// its subnet: then it is the first choice for a target in that subnet, and
+// the last for any other (see srcAddr6For).
 func (e *ifEntry) srcAddrFor(target uint32) uint32 {
 	if len(e.addrs) == 0 {
 		return 0
 	}
 	v := e.vrrp
+	if a, ok := v.brought4(target); ok && e.hasAddr(a) {
+		return a
+	}
+	virt := func(a uint32) bool { return v != nil && v.virtual4(a) }
 	for _, a := range e.addrs {
-		if a>>16 == target>>16 && !(v != nil && v.virtual4(a)) {
+		if a>>16 == target>>16 && !virt(a) {
 			return a
 		}
 	}
 	for _, a := range e.addrs {
-		if !(v != nil && v.virtual4(a)) {
+		if !virt(a) {
+			return a
+		}
+	}
+	for _, a := range e.addrs {
+		if !v.noSource4(a) {
 			return a
 		}
 	}

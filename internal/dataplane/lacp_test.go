@@ -367,11 +367,13 @@ func TestLACPBondSendsNothingOutsideTheBundle(t *testing.T) {
 		dp.TxRaw(1, ip)
 	}
 
-	// Static: the bond's own frames go out whatever the members' state.
+	// Static: the bond's own frames go out whatever the members' state, but
+	// for the announcement of its addresses: a bond with no member to send on
+	// has nobody to tell, and says it when it comes up.
 	dp.SetBondActive(bondIf, nil)
 	own()
-	if n := sent(); n != 4 {
-		t.Fatalf("static bond, no member up: %d of its own frames sent, want 4 (drops: %v)", n, dropNames(dp))
+	if n := sent(); n != 3 {
+		t.Fatalf("static bond, no member up: %d of its own frames sent, want 3 (drops: %v)", n, dropNames(dp))
 	}
 	if dp.Drops[ErrLACPNotDistributing] != 0 {
 		t.Fatalf("a static bond counted lacp-not-distributing: %v", dropNames(dp))
@@ -385,8 +387,8 @@ func TestLACPBondSendsNothingOutsideTheBundle(t *testing.T) {
 	if n := sent(); n != 0 {
 		t.Fatalf("LACP bond with no bundle: %d of its own frames reached the wire", n)
 	}
-	if got := dp.Drops[ErrLACPNotDistributing]; got != 4 {
-		t.Fatalf("lacp-not-distributing = %d, want 4 (drops: %v)", got, dropNames(dp))
+	if got := dp.Drops[ErrLACPNotDistributing]; got != 3 {
+		t.Fatalf("lacp-not-distributing = %d, want 3: the announcement is not made at all (drops: %v)", got, dropNames(dp))
 	}
 	if dp.Pool.NumFree() != free {
 		t.Fatalf("buffers leaked: %d free, was %d", dp.Pool.NumFree(), free)
@@ -398,8 +400,8 @@ func TestLACPBondSendsNothingOutsideTheBundle(t *testing.T) {
 		t.Fatal("a routed packet left an LACP bond with no bundle")
 	}
 	dp.Sink = sink
-	if got := dp.Drops[ErrLACPNotDistributing]; got != 5 || dp.Drops[ErrNoInterface] != noIf {
-		t.Fatalf("routed packet: lacp-not-distributing = %d, want 5; no-interface +%d, want +0", got, dp.Drops[ErrNoInterface]-noIf)
+	if got := dp.Drops[ErrLACPNotDistributing]; got != 4 || dp.Drops[ErrNoInterface] != noIf {
+		t.Fatalf("routed packet: lacp-not-distributing = %d, want 4; no-interface +%d, want +0", got, dp.Drops[ErrNoInterface]-noIf)
 	}
 	// LACP's own frames pass, on both members.
 	pdu := mkLACPDU([6]byte{2, 0, 0, 0, 0, 1})
@@ -447,8 +449,8 @@ func TestLACPBondSendsNothingOutsideTheBundle(t *testing.T) {
 	dp.SetBondLACP(bondIf, false, nil)
 	dp.SetBondActive(bondIf, nil)
 	own()
-	if n := sent(); n != 4 {
-		t.Fatalf("after LACP was turned off: %d frames sent, want 4", n)
+	if n := sent(); n != 3 {
+		t.Fatalf("after LACP was turned off: %d frames sent, want 3 (no announcement without a member to send on)", n)
 	}
 
 	// A member that leaves an LACP bond is an ordinary port again.

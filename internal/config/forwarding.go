@@ -417,11 +417,11 @@ func natRoleOf(c *Config, lif LogicalIf) string {
 	if ifc == nil {
 		return ""
 	}
+	if sub := ifc.VLANs[lif.VLAN]; sub != nil { // the unit first: irb unit 0 is one
+		return sub.NAT
+	}
 	if lif.VLAN == 0 {
 		return ifc.NAT
-	}
-	if sub := ifc.VLANs[lif.VLAN]; sub != nil {
-		return sub.NAT
 	}
 	return ""
 }

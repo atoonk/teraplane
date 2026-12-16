@@ -42,6 +42,8 @@ func printVRRP(w io.Writer, st api.VRRPState) {
 		}
 		active := "-"
 		switch a := r.Active; {
+		case r.Follows != "":
+			active = "follows " + r.Follows
 		case a == nil:
 		case a.Local:
 			active = "this router"
@@ -53,6 +55,9 @@ func printVRRP(w io.Writer, st api.VRRPState) {
 		prio := fmt.Sprint(r.Priority)
 		if r.ConfiguredPriority != 0 && r.ConfiguredPriority != r.Priority {
 			prio = fmt.Sprintf("%d (of %d)", r.Priority, r.ConfiguredPriority)
+		}
+		if r.Follows != "" {
+			prio = "-"
 		}
 		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Interface, r.VRID, r.Family, state,
 			time.Duration(r.StateSeconds*float64(time.Second)).Round(time.Second), prio, active, strings.Join(r.Addresses, " "))
@@ -70,6 +75,13 @@ func printVRRP(w io.Writer, st api.VRRPState) {
 	}
 	for _, r := range st.Routers {
 		c := r.Counters
+		if r.Follows != "" {
+			// It sends and reads no advertisements: what is left is what
+			// its addresses do.
+			fmt.Fprintf(tw, "%s\t%d\t%s\t-\t-\t-\t-\t%s\t%s\t-\t-\t%d\t-\t-\n", r.Interface, r.VRID, r.Family,
+				onOff(r.Accept), r.VirtualMAC, c.BecameActive)
+			continue
+		}
 		fmt.Fprintf(tw, "%s\t%d\t%s\t%d\t%gs\t%.2fs\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\n", r.Interface, r.VRID, r.Family, r.Version,
 			r.AdvertiseInterval, r.ActiveDownInterval, onOff(r.Preempt), onOff(r.Accept), r.VirtualMAC,
 			c.AdvertsRx, c.AdvertsTx, c.BecameActive, c.PriorityZeroRx, c.PriorityZeroTx)
@@ -102,6 +114,9 @@ func printVRRP(w io.Writer, st api.VRRPState) {
 	var notes []string
 	for _, r := range st.Routers {
 		who := fmt.Sprintf("%s vrrp %d %s", r.Interface, r.VRID, r.Family)
+		if len(r.Subnets) > 0 {
+			notes = append(notes, fmt.Sprintf("%s: %s connected to %s while this router is active", who, strings.Join(r.Subnets, ", "), r.Interface))
+		}
 		switch {
 		case r.ChecksumConfigured:
 			notes = append(notes, fmt.Sprintf("%s: checksum %s, as configured", who, r.Checksum))

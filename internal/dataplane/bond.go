@@ -261,9 +261,24 @@ func (dp *Dataplane) SetBondMembers(ifID uint16, members []uint16) bool {
 	}
 	bs.updateBuckets()
 	if int(ifID) < len(it.entries) && len(members) > 0 {
-		it.entries[ifID].port = members[0]
+		dp.setBondPort(ifID, members[0])
 	}
 	return true
+}
+
+// setBondPort names the member a bond's own frames leave on (an ARP or
+// neighbor request and its answer), for the bond and for every VLAN on it. A
+// VLAN used to keep the member the bond had when the VLAN was made: after
+// that member lost its link or left the bond, the VLAN went on asking and
+// answering through it.
+func (dp *Dataplane) setBondPort(ifID, port uint16) {
+	it := &dp.ifs
+	it.entries[ifID].port = port
+	for _, sub := range it.entries[ifID].bond.subs {
+		if int(sub.ifID) < len(it.entries) {
+			it.entries[sub.ifID].port = port
+		}
+	}
 }
 
 // inAnotherBond reports whether port is a member of a bond other than ifID.
@@ -325,9 +340,9 @@ func (dp *Dataplane) SetBondActive(ifID uint16, active []uint16) bool {
 		dp.applyLACP(bs) // a member that does not distribute sends nothing but LACP
 	}
 	if len(up) > 0 {
-		dp.ifs.entries[ifID].port = up[0] // control frames egress a live member
+		dp.setBondPort(ifID, up[0]) // control frames egress a live member
 	} else if len(bs.members) > 0 {
-		dp.ifs.entries[ifID].port = bs.members[0]
+		dp.setBondPort(ifID, bs.members[0])
 	}
 	return true
 }

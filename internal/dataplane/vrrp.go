@@ -21,11 +21,20 @@ package dataplane
 //     of its own, which does not move to another box on a failover.
 //   - The router never uses a virtual address it does not own as the source
 //     of a packet of its own (an ARP request, an ICMP error): the answer
-//     would go to whichever router is Active by then.
+//     would go to whichever router is Active by then. The exception is an
+//     address that brings its own subnet (below): there is no other.
+//   - A virtual address can bring its subnet with it (a prefix length in
+//     Bits4/Bits6): the interface has no address of its own there, and is in
+//     that subnet only while this router is the Active Router. The connected
+//     route comes and goes with the address, and the address is what the
+//     router asks its neighbors from, with the virtual MAC.
 //
 // Every worker holds its own copy, programmed by SetVRRP.
 
-import "math/bits"
+import (
+	"math/bits"
+	"slices"
+)
 
 // protoVRRP is the IP protocol number of VRRP.
 const protoVRRP = 112
@@ -42,6 +51,37 @@ type VRRPGroup struct {
 	Accept bool // answer pings to the virtual addresses while Active
 	Addrs4 []uint32
 	Addrs6 []IP6
+	// Bits4 and Bits6 run beside Addrs4 and Addrs6 (shorter, or nil, is all
+	// zero). A length other than zero says the address brings its subnet: a
+	// connected route for it is installed while the group is Active.
+	Bits4 []uint8
+	Bits6 []uint8
+}
+
+// bits4 is the prefix length address i brings, 0 for none.
+func (g *VRRPGroup) bits4(i int) uint8 {
+	if i < len(g.Bits4) {
+		return g.Bits4[i]
+	}
+	return 0
+}
+
+func (g *VRRPGroup) bits6(i int) uint8 {
+	if i < len(g.Bits6) {
+		return g.Bits6[i]
+	}
+	return 0
+}
+
+// vrrpConn4 is a connected prefix a virtual address brought.
+type vrrpConn4 struct {
+	pfx  uint32
+	plen uint8
+}
+
+type vrrpConn6 struct {
+	pfx  IP6
+	plen uint8
 }
 
 // vrrpIf is the VRRP state of one logical interface.
@@ -57,6 +97,10 @@ type vrrpIf struct {
 	// owner's) is never recorded here.
 	added4 []uint32
 	added6 []IP6
+	// conn4 and conn6 are the connected routes SetVRRP installed for the
+	// addresses that bring their subnet, which are the ones it removes.
+	conn4 []vrrpConn4
+	conn6 []vrrpConn6
 }
 
 // VRRPSink receives VRRP advertisements. It is called on a worker goroutine in
@@ -91,6 +135,8 @@ func (dp *Dataplane) SetVRRP(ifID uint16, groups []VRRPGroup) bool {
 		for i, g := range groups {
 			g.Addrs4 = append([]uint32(nil), g.Addrs4...)
 			g.Addrs6 = append([]IP6(nil), g.Addrs6...)
+			g.Bits4 = append([]uint8(nil), g.Bits4...)
+			g.Bits6 = append([]uint8(nil), g.Bits6...)
 			v.groups[i] = g
 			v.here[vrrpFam(g.V6)][g.VRID>>6] |= 1 << (g.VRID & 63)
 			if g.Active {
@@ -109,6 +155,8 @@ func (dp *Dataplane) SetVRRP(ifID uint16, groups []VRRPGroup) bool {
 	// The address is the interface's from here on and is not taken off.
 	var want4, own4 []uint32
 	var want6, own6 []IP6
+	var conn4 []vrrpConn4
+	var conn6 []vrrpConn6
 	if v != nil {
 		for i := range v.groups {
 			g := &v.groups[i]
@@ -122,15 +170,45 @@ func (dp *Dataplane) SetVRRP(ifID uint16, groups []VRRPGroup) bool {
 			}
 			want4 = append(want4, g.Addrs4...)
 			want6 = append(want6, g.Addrs6...)
+			for j, ip := range g.Addrs4 {
+				if b := g.bits4(j); b > 0 && b < 32 {
+					if c := (vrrpConn4{ip & plenMask(b), b}); !slices.Contains(conn4, c) {
+						conn4 = append(conn4, c)
+					}
+				}
+			}
+			for j, ip := range g.Addrs6 {
+				if b := g.bits6(j); b > 0 && b < 128 && !isLinkLocal6(ip[:]) {
+					if c := (vrrpConn6{mask6(ip, b), b}); !slices.Contains(conn6, c) {
+						conn6 = append(conn6, c)
+					}
+				}
+			}
 		}
 	}
 	var had4 []uint32
 	var had6 []IP6
+	var hadConn4 []vrrpConn4
+	var hadConn6 []vrrpConn6
 	if old != nil {
 		had4, had6 = old.added4, old.added6
+		hadConn4, hadConn6 = old.conn4, old.conn6
 	}
 	// Off first, with the old table still in place, then the new table, then
 	// on: a packet between two steps sees either the old state or the new.
+	// A subnet goes before its address and comes after it, as on an interface
+	// with an address of its own. The neighbors learned in it go with it: on
+	// the Backup they are reached through the Active Router, if at all.
+	for _, c := range hadConn4 {
+		if !slices.Contains(conn4, c) {
+			dp.RemoveConnected4(ifID, c.pfx, c.plen, nil)
+		}
+	}
+	for _, c := range hadConn6 {
+		if !slices.Contains(conn6, c) {
+			dp.RemoveConnected6(ifID, c.pfx, c.plen, nil)
+		}
+	}
 	for _, ip := range had4 {
 		if !has4(want4, ip) && !has4(own4, ip) {
 			dp.vrrpDelAddr4(ifID, ip)
@@ -162,6 +240,19 @@ func (dp *Dataplane) SetVRRP(ifID uint16, groups []VRRPGroup) bool {
 			v.added6 = append(v.added6, ip)
 		}
 	}
+	for _, c := range conn4 {
+		if !slices.Contains(hadConn4, c) {
+			dp.AddConnectedV4(c.pfx, c.plen, ifID)
+		}
+	}
+	for _, c := range conn6 {
+		if !slices.Contains(hadConn6, c) {
+			dp.AddConnected6(c.pfx, c.plen, ifID)
+		}
+	}
+	if v != nil {
+		v.conn4, v.conn6 = conn4, conn6
+	}
 	dp.hasVRRP = false
 	for i := range dp.ifs.entries {
 		if dp.ifs.entries[i].vrrp != nil {
@@ -170,6 +261,71 @@ func (dp *Dataplane) SetVRRP(ifID uint16, groups []VRRPGroup) bool {
 		}
 	}
 	return true
+}
+
+// VRRPSettle is called at the end of a commit that changed the addresses of
+// an interface with virtual routers, with own, the addresses the interface
+// has itself from here on.
+//
+// A commit that turns an address of the interface into a virtual address of
+// a group on it, or the other way round, changes both in separate steps, in
+// an order neither knows of, and each step writes the same address and the
+// same connected route. SetVRRP found the address there and left it to the
+// interface, and the address step then removed it with its subnet; or the
+// address step found it there, and SetVRRP then took away what it had put.
+// Either way the workers ended with less than the configuration says.
+//
+// What is settled here: an address in own is the interface's and no longer
+// one VRRP takes off, every virtual address of an Active group the router
+// does not own is on the interface and VRRP's to take off, and the subnets
+// those bring are installed. The caller puts back the interface's own.
+func (dp *Dataplane) VRRPSettle(ifID uint16, own4 []uint32, own6 []IP6) {
+	if int(ifID) >= len(dp.ifs.entries) {
+		return
+	}
+	e := &dp.ifs.entries[ifID]
+	v := e.vrrp
+	if v == nil {
+		return
+	}
+	v.added4 = slices.DeleteFunc(v.added4, func(ip uint32) bool { return has4(own4, ip) })
+	v.added6 = slices.DeleteFunc(v.added6, func(ip IP6) bool { return has6(own6, ip) })
+	for i := range v.groups {
+		g := &v.groups[i]
+		if g.Owner || !g.Active {
+			continue
+		}
+		for _, ip := range g.Addrs4 {
+			if has4(own4, ip) {
+				continue
+			}
+			// What the interface has decides, not the note of having added
+			// it: an address step undone since may have taken it off.
+			if !slices.Contains(e.addrs, ip) {
+				dp.SetInterfaceAddr(ifID, ip)
+			}
+			if !has4(v.added4, ip) {
+				v.added4 = append(v.added4, ip)
+			}
+		}
+		for _, ip := range g.Addrs6 {
+			if has6(own6, ip) {
+				continue
+			}
+			if !slices.Contains(e.addrs6, ip) {
+				dp.SetInterfaceAddr6(ifID, ip)
+			}
+			if !has6(v.added6, ip) {
+				v.added6 = append(v.added6, ip)
+			}
+		}
+	}
+	for _, c := range v.conn4 {
+		dp.AddConnectedV4(c.pfx, c.plen, ifID)
+	}
+	for _, c := range v.conn6 {
+		dp.AddConnected6(c.pfx, c.plen, ifID)
+	}
 }
 
 // vrrpBridgeMACs puts (on) or takes off the virtual router MACs of an IRB's
@@ -202,7 +358,8 @@ func (dp *Dataplane) vrrpBridgeMACs(ifID uint16, v *vrrpIf, on bool) {
 // vrrpDelAddr4 takes a virtual address off the interface. Unlike
 // RemoveInterfaceAddr there is no connected route to consider: a virtual
 // address lies inside a subnet the interface is in by an address of its own,
-// and brought no route but its /32.
+// and brought no route but its /32. The subnet of one that did bring it is
+// SetVRRP's to remove (vrrpIf.conn4).
 func (dp *Dataplane) vrrpDelAddr4(ifID uint16, ip uint32) {
 	e := &dp.ifs.entries[ifID]
 	for i, a := range e.addrs {
@@ -288,6 +445,86 @@ func (v *vrrpIf) virtual4(ip uint32) bool {
 func (v *vrrpIf) virtual6(ip IP6) bool {
 	g := v.group6(ip)
 	return g != nil && !g.Owner
+}
+
+// noSource4 reports whether ip is a virtual address nothing of the router's
+// own is sent from: one it does not own, in a subnet the interface is in by
+// an address of its own. One that brought its subnet is the only address the
+// interface has there, and the router asks from it.
+func (v *vrrpIf) noSource4(ip uint32) bool {
+	if v == nil {
+		return false
+	}
+	for i := range v.groups {
+		g := &v.groups[i]
+		if g.V6 {
+			continue
+		}
+		for j, a := range g.Addrs4 {
+			if a == ip {
+				return !g.Owner && g.bits4(j) == 0
+			}
+		}
+	}
+	return false
+}
+
+// noSource6 is the IPv6 twin of noSource4.
+func (v *vrrpIf) noSource6(ip IP6) bool {
+	if v == nil {
+		return false
+	}
+	for i := range v.groups {
+		g := &v.groups[i]
+		if !g.V6 {
+			continue
+		}
+		for j, a := range g.Addrs6 {
+			if a == ip {
+				return !g.Owner && g.bits6(j) == 0
+			}
+		}
+	}
+	return false
+}
+
+// brought4 returns the virtual address of the interface whose own subnet
+// holds target, if there is one and this router holds it now.
+func (v *vrrpIf) brought4(target uint32) (uint32, bool) {
+	if v == nil {
+		return 0, false
+	}
+	for i := range v.groups {
+		g := &v.groups[i]
+		if g.V6 || !g.Active || g.Owner {
+			continue
+		}
+		for j, a := range g.Addrs4 {
+			if b := g.bits4(j); b > 0 && (a^target)&plenMask(b) == 0 {
+				return a, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// brought6 is the IPv6 twin of brought4.
+func (v *vrrpIf) brought6(target IP6) (IP6, bool) {
+	if v == nil {
+		return IP6{}, false
+	}
+	for i := range v.groups {
+		g := &v.groups[i]
+		if !g.V6 || !g.Active || g.Owner {
+			continue
+		}
+		for j, a := range g.Addrs6 {
+			if b := g.bits6(j); b > 0 && mask6(a, b) == mask6(target, b) {
+				return a, true
+			}
+		}
+	}
+	return IP6{}, false
 }
 
 // vrrpMAC is the virtual router MAC address (RFC 9568 section 7.3).

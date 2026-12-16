@@ -18,6 +18,7 @@ package dataplane
 
 import (
 	"encoding/binary"
+	"slices"
 	"time"
 )
 
@@ -424,39 +425,73 @@ func (dp *Dataplane) sendArpRequest(ifID uint16, targetIP uint32) {
 }
 
 // SendGratuitousArp announces each of the interface's addresses to the
-// broadcast domain — typically once at startup so peers learn us without
-// waiting for traffic.
+// broadcast domain, so peers learn us without waiting for traffic.
 func (dp *Dataplane) SendGratuitousArp(ifID uint16) {
-	e := dp.ifs.entries[ifID]
-	ourMAC := dp.ifMAC(ifID)
-	for _, ip := range e.addrs {
-		if e.vrrp.group4(ip) != nil {
-			continue // a virtual router's address: VRRP announces it, with the virtual MAC
-		}
-		id, ok := dp.Pool.Alloc()
-		if !ok {
-			return
-		}
-		l2 := NewAdjacency(broadcastMAC, ourMAC, e.vlan, e.port)
-		setEtherType(&l2, etherTypeARP)
-		buf := dp.Pool.Data(id)
-		off := Headroom
-		copy(buf[off:], l2.L2[:l2.L2Len])
-		a := buf[off+int(l2.L2Len):]
-		binary.BigEndian.PutUint16(a[0:2], 1)
-		binary.BigEndian.PutUint16(a[2:4], EtherTypeIPv4)
-		a[4], a[5] = 6, 4
-		binary.BigEndian.PutUint16(a[6:8], arpOpRequest) // GARP-as-request form
-		copy(a[8:14], ourMAC[:])
-		binary.BigEndian.PutUint32(a[14:18], ip)
-		zeroSlice(a[18:24])
-		binary.BigEndian.PutUint32(a[24:28], ip) // target == sender: gratuitous
-		m := dp.Pool.Meta(id)
-		m.Reset(uint16(off), uint16(int(l2.L2Len)+arpPktLen), 0)
-		m.L3Off = uint16(l2.L2Len)
-		m.OutputIf = e.port
-		dp.injectToTx(id)
+	for _, ip := range dp.ifs.entries[ifID].addrs {
+		dp.AnnounceAddr4(ifID, ip)
 	}
+}
+
+// AnnounceAddr4 sends one gratuitous ARP for an address of the interface's
+// own: a host that had the address at another MAC (a virtual router's, or
+// another router's) learns the new one now and not when its entry expires.
+// An address a virtual router holds is not announced here: VRRP does, from
+// the virtual MAC.
+func (dp *Dataplane) AnnounceAddr4(ifID uint16, ip uint32) {
+	e := dp.ifs.entries[ifID]
+	if e.vrrp.group4(ip) != nil || !slices.Contains(e.addrs, ip) || !dp.hasLink(ifID) {
+		return
+	}
+	port, ok := dp.announcePort(ifID)
+	if !ok {
+		return
+	}
+	ourMAC := dp.ifMAC(ifID)
+	id, ok := dp.Pool.Alloc()
+	if !ok {
+		return
+	}
+	l2 := NewAdjacency(broadcastMAC, ourMAC, e.vlan, e.port)
+	setEtherType(&l2, etherTypeARP)
+	buf := dp.Pool.Data(id)
+	off := Headroom
+	copy(buf[off:], l2.L2[:l2.L2Len])
+	a := buf[off+int(l2.L2Len):]
+	binary.BigEndian.PutUint16(a[0:2], 1)
+	binary.BigEndian.PutUint16(a[2:4], EtherTypeIPv4)
+	a[4], a[5] = 6, 4
+	binary.BigEndian.PutUint16(a[6:8], arpOpRequest) // GARP-as-request form
+	copy(a[8:14], ourMAC[:])
+	binary.BigEndian.PutUint32(a[14:18], ip)
+	zeroSlice(a[18:24])
+	binary.BigEndian.PutUint32(a[24:28], ip) // target == sender: gratuitous
+	m := dp.Pool.Meta(id)
+	m.Reset(uint16(off), uint16(int(l2.L2Len)+arpPktLen), 0)
+	m.L3Off = uint16(l2.L2Len)
+	if dp.isBVI(ifID) { // from a BVI: flood into its bridge domain
+		m.OutputIf = ifID
+		dp.injectTo(dp.bviLocalNode, id)
+		return
+	}
+	m.OutputIf = port
+	dp.injectToTx(id)
+}
+
+// announcePort is the port an announcement of the interface leaves on, and
+// whether there is one. For a bond, or a VLAN on one, that is a member that
+// sends now. A bond with no such member (every link down, below min-links,
+// LACP not yet agreed) announces nothing: the frame would leave on a port
+// that is not in the bundle, and the runner announces every address of a bond
+// when it comes up.
+func (dp *Dataplane) announcePort(ifID uint16) (uint16, bool) {
+	e := &dp.ifs.entries[ifID]
+	if e.bond != nil {
+		if len(e.bond.buckets) == 0 {
+			return 0, false
+		}
+		return e.bond.buckets[0], true
+	}
+	return e.port, true
 }
 
 // injectToTx dispatches one locally generated packet to the tx node. Safe
@@ -469,4 +504,11 @@ func (dp *Dataplane) now() time.Time {
 		return dp.Clock()
 	}
 	return time.Now()
+}
+
+// hasLink reports whether a logical interface has a link layer to announce
+// an address on: a port of its own, or a bridge domain (a BVI). A GRE or
+// VXLAN interface has neither.
+func (dp *Dataplane) hasLink(ifID uint16) bool {
+	return dp.isBVI(ifID) || int(dp.ifs.entries[ifID].port) < len(dp.ifs.portMACs)
 }
