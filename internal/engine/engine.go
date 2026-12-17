@@ -1193,7 +1193,7 @@ func (e *Engine) restartRunner(old *config.Config) error {
 	// The DHCP clients the new config still has go to the new runner with
 	// their leases: a port restart is no reason to give an address back and
 	// ask for another. Before Stop, which releases whatever is left.
-	leases := cur.DHCPHandOver(want)
+	leases := cur.DHCPHandOver()
 	cur.Stop()
 	next, err := runner.StartCarrying(want, fs, leases)
 	if err != nil {
@@ -1483,9 +1483,12 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 		e.vrrpSyncLocked(cfg)
 	case config.KindDHCP:
 		// Declarative too: a client the commit left alone keeps its lease, and
-		// one that goes gives it back (rank 16: before the deletes of its
-		// address or VLAN). A lease that went is out of the RIB at once.
-		run.SetDHCP(cfg)
+		// one that goes is taken off its interface (rank 16: before the
+		// deletes of its address or VLAN) but keeps its lease: a later step
+		// may fail, and the configuration put back then wants it. The
+		// SetDHCP that ends applyAll gives the lease back. Its address and
+		// route are out of the RIB at once.
+		run.StageDHCP(cfg)
 		e.dhcpSyncLocked(cfg)
 	case config.KindAddress:
 		if c.Verb == config.Delete {
@@ -1727,9 +1730,11 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 		case config.KindVRRP:
 			vrrpMoved = true // put back below, once the interfaces are
 		case config.KindDHCP:
-			// A client the commit took away starts again from DISCOVER; one it
-			// added gives its lease back. The routes resync below.
-			run.SetDHCP(old)
+			// A client the commit took away goes on with the lease it had
+			// (StageDHCP parked it); one it added goes. Nothing is given
+			// back before the SetDHCP below, when the interfaces are all
+			// as old has them. The routes resync below.
+			run.StageDHCP(old)
 			e.dhcpSyncLocked(old)
 		case config.KindFlows:
 			if !c.PortRestart {

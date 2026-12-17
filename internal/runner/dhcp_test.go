@@ -115,6 +115,23 @@ func newDHCPRig(t *testing.T, src string) *dhcpRig {
 	return d
 }
 
+// toServer takes the frames the runner sent to the server's MAC out of
+// sent: a renewal or a RELEASE for the server alone, which the runner frames
+// itself for the next hop on the client's own port. What is left in sent is
+// the broadcasts.
+func (d *dhcpRig) toServer() []dataplane.RawFrame {
+	var out, rest []dataplane.RawFrame
+	for _, f := range d.sent {
+		if [6]byte(f.Data[:6]) == dhcpServerMAC {
+			out = append(out, f)
+		} else {
+			rest = append(rest, f)
+		}
+	}
+	d.sent = rest
+	return out
+}
+
 // dhcpSent is a frame the router sent, taken apart.
 type dhcpSent struct {
 	port, vlan uint16
@@ -365,14 +382,17 @@ func TestDHCPRunnerRenewRouted(t *testing.T) {
 	d.wire.take()
 	d.now = d.now.Add(1801 * time.Second) // past T1
 	d.r.dhcpTurn(nil)
+	fs := d.toServer()
 	if len(d.sent) != 0 {
 		t.Fatalf("the renewal went as %d broadcast frames, want it routed", len(d.sent))
 	}
-	fs := d.wire.toServer()
-	if len(fs) != 1 {
-		t.Fatalf("%d frames to the server's MAC, want the one renewal", len(fs))
+	if len(fs) != 1 || fs[0].Port != 0 {
+		t.Fatalf("%d frames to the server's MAC, want the one renewal, on eth0's port", len(fs))
 	}
-	renew := fs[0]
+	if n := len(d.wire.toServerWithin(50 * time.Millisecond)); n != 0 {
+		t.Fatalf("the workers sent %d more: the renewal is the runner's frame alone", n)
+	}
+	renew := fs[0].Data
 	if len(renew) < 14+28 || binary.BigEndian.Uint16(renew[12:]) != 0x0800 || renew[14+9] != 17 || binary.BigEndian.Uint16(renew[14+22:]) != 67 {
 		t.Fatalf("not a DHCP request: % x", renew)
 	}
@@ -421,10 +441,11 @@ func TestDHCPRunnerRenewHeldThenRouted(t *testing.T) {
 	d.knowServer()
 	d.now = d.now.Add(dhcpHoldRetry)
 	d.r.dhcpTurn(nil)
+	fs := d.toServer()
 	if len(d.sent) != 0 || d.r.dhcp.order[0].held != nil {
 		t.Fatalf("after ARP answered: %d broadcast frames, held %v", len(d.sent), d.r.dhcp.order[0].held != nil)
 	}
-	if len(d.wire.toServer()) != 1 {
+	if len(fs) != 1 {
 		t.Fatal("the held renewal did not reach the wire")
 	}
 }
@@ -552,7 +573,7 @@ func carryTo(t *testing.T, old *dhcpRig, src string, carry *DHCPCarry) *dhcpRig 
 // the new workers have the address.
 func TestDHCPRunnerHandOverKeepsLease(t *testing.T) {
 	a := bound(t, dhcpSrc("dhcp;"))
-	carry := a.r.DHCPHandOver(a.cfg)
+	carry := a.r.DHCPHandOver()
 	a.r.Stop()
 	if len(a.sent) != 0 {
 		t.Fatalf("the old runner sent %d frames handing over, want none", len(a.sent))
@@ -590,7 +611,7 @@ func TestDHCPRunnerHandOverChanged(t *testing.T) {
 		a := bound(t, dhcpSrc("dhcp;"))
 		a.knowServer()
 		next := dhcpSrc("dhcp { hostname other; }")
-		carry := a.r.DHCPHandOver(vrrpParse(t, next))
+		carry := a.r.DHCPHandOver()
 		a.r.Stop()
 		if len(a.sent) != 0 {
 			t.Fatalf("the old runner sent %+v before the new one started", a.take())
@@ -607,7 +628,7 @@ func TestDHCPRunnerHandOverChanged(t *testing.T) {
 	})
 	t.Run("MAC changed", func(t *testing.T) {
 		a := bound(t, dhcpSrc("dhcp;"))
-		carry := a.r.DHCPHandOver(a.cfg)
+		carry := a.r.DHCPHandOver()
 		a.r.Stop()
 		for _, c := range carry.clients {
 			c.id.mac = [6]byte{2, 0, 0, 0, 0, 0x77} // the port it ran on had this MAC
@@ -622,7 +643,7 @@ func TestDHCPRunnerHandOverChanged(t *testing.T) {
 		a := bound(t, dhcpSrc("dhcp;"))
 		a.knowServer()
 		next := dhcpSrc("address 198.18.0.1/24;")
-		carry := a.r.DHCPHandOver(vrrpParse(t, next))
+		carry := a.r.DHCPHandOver()
 		a.r.Stop()
 		if len(a.sent) != 0 {
 			t.Fatalf("the old runner sent %+v before the new one started", a.take())
@@ -637,24 +658,16 @@ func TestDHCPRunnerHandOverChanged(t *testing.T) {
 	})
 	t.Run("dhcp removed, restart failed", func(t *testing.T) {
 		a := bound(t, dhcpSrc("dhcp;"))
-		carry := a.r.DHCPHandOver(vrrpParse(t, dhcpSrc("address 198.18.0.1/24;")))
+		carry := a.r.DHCPHandOver()
 		a.r.Stop()
 		b := carryTo(t, a, dhcpSrc("dhcp;"), carry)
 		if len(b.sent) != 0 || !b.local("main", dhcpLeased.Addr()) {
 			t.Fatalf("restored: sent %d frames, local %v; want the lease as it was", len(b.sent), b.local("main", dhcpLeased.Addr()))
 		}
 	})
-	t.Run("interface removed", func(t *testing.T) {
-		a := bound(t, dhcpSrc("dhcp;"))
-		next := "interfaces {\n    eth1 { driver afpacket; address 198.51.100.2/24; }\n}\nrouting { table main { } table blue { } }\n"
-		carry := a.r.DHCPHandOver(vrrpParse(t, next))
-		if !hasMsg(a.take(), dhcpv4.MessageTypeRelease) || len(carry.clients) != 0 {
-			t.Fatal("a client whose interface goes was not released while it had a port")
-		}
-	})
 	t.Run("restart failed, old configuration restored", func(t *testing.T) {
 		a := bound(t, dhcpSrc("dhcp;"))
-		carry := a.r.DHCPHandOver(vrrpParse(t, dhcpSrc("dhcp { hostname other; }")))
+		carry := a.r.DHCPHandOver()
 		a.r.Stop()
 		// The candidate's runner never started; the old configuration's does.
 		b := carryTo(t, a, dhcpSrc("dhcp;"), carry)
@@ -676,7 +689,7 @@ func TestDHCPRunnerHandOverCarriesHeldRenewal(t *testing.T) {
 	if a.r.dhcp.order[0].held == nil {
 		t.Fatal("no renewal held")
 	}
-	carry := a.r.DHCPHandOver(a.cfg)
+	carry := a.r.DHCPHandOver()
 	a.r.Stop()
 	b := carryTo(t, a, dhcpSrc("dhcp;"), carry)
 	if b.r.dhcp.order[0].held == nil {
@@ -685,7 +698,7 @@ func TestDHCPRunnerHandOverCarriesHeldRenewal(t *testing.T) {
 	b.knowServer()
 	b.now = b.now.Add(dhcpHoldRetry)
 	b.r.dhcpTurn(nil)
-	if len(b.wire.toServer()) != 1 || len(b.sent) != 0 {
+	if len(b.toServer()) != 1 || len(b.sent) != 0 {
 		t.Fatalf("the carried renewal did not reach the server: %d broadcast frames", len(b.sent))
 	}
 }
@@ -709,7 +722,7 @@ func TestDHCPRunnerHeldRenewalGoesStale(t *testing.T) {
 	d.knowServer()
 	d.now = d.now.Add(dhcpHoldRetry)
 	d.r.dhcpTurn(nil)
-	if n := len(d.wire.toServerWithin(300 * time.Millisecond)); n != 0 {
+	if n := len(d.toServer()) + len(d.wire.toServerWithin(100*time.Millisecond)); n != 0 {
 		t.Fatalf("%d stale renewals reached the server after rebinding began", n)
 	}
 }
@@ -924,7 +937,7 @@ func TestDHCPRunnerCollisionOwnerKeepsItAcrossRestart(t *testing.T) {
 	if u := used(d.r); len(u) != 1 || u[0] != "eth1" {
 		t.Fatalf("before: in use %v, want eth1", u)
 	}
-	carry := d.r.DHCPHandOver(d.cfg)
+	carry := d.r.DHCPHandOver()
 	d.r.Stop()
 	b := carryTo(t, d, clashSrc("dhcp;"), carry)
 	if u := used(b.r); len(u) != 1 || u[0] != "eth1" {

@@ -134,12 +134,6 @@ func TestNextHopOn4OwnInterfaceOnly(t *testing.T) {
 	if _, st := dp.NextHopOn4(0, vrFar); st != EgressNoRoute {
 		t.Fatalf("toward a host on the other port: %v, want EgressNoRoute", st)
 	}
-	ip := make([]byte, 28)
-	ip[0] = 0x45
-	binary.BigEndian.PutUint32(ip[16:], vrFar)
-	if _, st := dp.OriginateFrom4(ip, 0); st != EgressNoRoute {
-		t.Fatalf("OriginateFrom4 out of another interface: %v", st)
-	}
 }
 
 // On a VLAN of a port the next hop is the VLAN's own: NextHopOn4 takes it
@@ -157,5 +151,23 @@ func TestNextHopOn4VLAN(t *testing.T) {
 	}
 	if _, st := dp.NextHopOn4(0, subNH); st != EgressNoRoute {
 		t.Fatalf("from the untagged interface of the same port: %v, want EgressNoRoute", st)
+	}
+}
+
+// Of a route with several next hops, NextHopOn4 answers with the one on the
+// interface asked about, for every destination: not with whichever the first
+// bucket holds, and not with none because that one is elsewhere.
+func TestNextHopOn4ECMP(t *testing.T) {
+	dp, macs, nh := ecmp3(t)
+	dp.AddRouteV4Multi(0xc6336400, 24, nh[:2], []uint16{0, 1})
+	for i := uint32(1); i < 255; i++ {
+		for ifID := uint16(0); ifID < 2; ifID++ {
+			if via, st := dp.NextHopOn4(ifID, 0xc6336400+i); st != EgressOK || via != macs[ifID] {
+				t.Fatalf("198.51.100.%d from interface %d: %x %v, want %x", i, ifID, via, st, macs[ifID])
+			}
+		}
+		if _, st := dp.NextHopOn4(2, 0xc6336400+i); st != EgressNoRoute {
+			t.Fatalf("198.51.100.%d from an interface with no path: %v", i, st)
+		}
 	}
 }
