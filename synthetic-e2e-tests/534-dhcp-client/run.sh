@@ -61,6 +61,7 @@ routing {
 EOF
 start_teraplane "$RUNDIR/teraplane.conf" "$SOCK" || { fail "teraplane start"; finish; exit 1; }
 
+DHCP_CAPDEV=eth0
 dhcp_lab "$SOCK" ${T}w $T-p interfaces ${T}w dhcp
 
 releases() { grep -c "DHCPRELEASE(" "$DNSMASQ_LOG"; }

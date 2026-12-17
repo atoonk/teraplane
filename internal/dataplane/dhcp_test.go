@@ -141,3 +141,21 @@ func TestNextHopOn4OwnInterfaceOnly(t *testing.T) {
 		t.Fatalf("OriginateFrom4 out of another interface: %v", st)
 	}
 }
+
+// On a VLAN of a port the next hop is the VLAN's own: NextHopOn4 takes it
+// there, and refuses it from the untagged interface of the same port.
+func TestNextHopOn4VLAN(t *testing.T) {
+	dp := vrrpRig(t)
+	sub := dp.AddInterface(0, 100)
+	const subNet, subNH = 0xcb007100, 0xcb007109 // 203.0.113.0/24, .9
+	dp.SetInterfaceAddr(sub, subNet+2)
+	dp.AddConnectedV4(subNet, 24, sub)
+	nhMAC := [6]byte{2, 0xcc, 0, 0, 0, 9}
+	dp.AddNeighborStatic(sub, subNH, nhMAC)
+	if mac, st := dp.NextHopOn4(sub, subNH); st != EgressOK || mac != nhMAC {
+		t.Fatalf("on the VLAN: %x %v", mac, st)
+	}
+	if _, st := dp.NextHopOn4(0, subNH); st != EgressNoRoute {
+		t.Fatalf("from the untagged interface of the same port: %v, want EgressNoRoute", st)
+	}
+}

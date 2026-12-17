@@ -59,5 +59,6 @@ n=$(tcpdump -e -n -r "$RUNDIR/wire.pcap" 2>/dev/null | wc -l)
 t=$(tcpdump -e -n -r "$RUNDIR/wire.pcap" 2>/dev/null | grep -c "vlan 100,")
 [ "$n" -ge 4 ] && [ "$t" = "$n" ] && pass "all $n DHCP frames on the port are tagged for VLAN 100" || fail "$t of $n DHCP frames tagged for VLAN 100"
 
+DHCP_CAPDEV=eth0.100
 dhcp_lab "$SOCK" ${T}w.100 $T-p interfaces ${T}w vlan 100 dhcp
 finish
