@@ -293,22 +293,201 @@ func TestDHCPRunnerStagedRemovalStands(t *testing.T) {
 	}
 }
 
-// Options changed in a commit that is undone: the client that started with
-// the new options goes, and the old one goes on with its lease.
-func TestDHCPRunnerStagedChangeUndone(t *testing.T) {
+// Options changed in a commit: the client with the new options asks for
+// nothing while the commit can still be undone. The server knows both clients
+// by one MAC and would give the new one the old one's address; the RELEASE
+// that ends the old one would then take the lease the new one holds.
+func TestDHCPRunnerStagedChangeAsksNothing(t *testing.T) {
+	changed := dhcpSrc("dhcp { hostname other; }")
+	t.Run("undone", func(t *testing.T) {
+		d := bound(t, dhcpSrc("dhcp;"))
+		before := d.r.dhcp.order[0]
+		d.r.StageDHCP(vrrpParse(t, changed))
+		d.now = d.now.Add(time.Minute)
+		d.r.dhcpTurn(nil)
+		if len(d.sent) != 0 {
+			t.Fatalf("the step sent %+v; the new client is to wait for the commit", d.take())
+		}
+		d.r.StageDHCP(d.cfg)
+		d.r.SetDHCP(d.cfg)
+		if len(d.sent) != 0 {
+			t.Fatalf("the undo sent %+v", d.take())
+		}
+		if d.r.dhcp.order[0] != before || !d.local("main", dhcpLeased.Addr()) || len(d.r.dhcp.parked) != 0 {
+			t.Fatal("the old client is not back with its lease")
+		}
+	})
+	t.Run("stands", func(t *testing.T) {
+		d := bound(t, dhcpSrc("dhcp;"))
+		next := vrrpParse(t, changed)
+		d.r.StageDHCP(next)
+		d.r.SetDHCP(next)
+		if len(d.sent) != 2 || dhcpDecode(t, d.sent[0]).m.MessageType() != dhcpv4.MessageTypeRelease ||
+			dhcpDecode(t, d.sent[1]).m.MessageType() != dhcpv4.MessageTypeDiscover {
+			t.Fatalf("sent %+v, want the old client's RELEASE and then the new one's DISCOVER", d.take())
+		}
+		d.serve()
+		if l, ok := d.r.DHCPLeases()[dhcpEth0]; !ok || l.Addr != dhcpLeased {
+			t.Fatalf("the new client is not bound: %+v", d.r.DHCPStatus())
+		}
+		d.now = d.now.Add(time.Minute)
+		d.r.dhcpTurn(nil)
+		if hasMsg(d.take(), dhcpv4.MessageTypeRelease) {
+			t.Fatal("the lease in use was given back")
+		}
+	})
+	t.Run("changed, removed and put back in one commit", func(t *testing.T) {
+		d := bound(t, dhcpSrc("dhcp;"))
+		before := d.r.dhcp.order[0]
+		d.r.StageDHCP(vrrpParse(t, changed))
+		d.r.StageDHCP(vrrpParse(t, dhcpSrc("")))
+		d.r.StageDHCP(d.cfg)
+		d.r.SetDHCP(d.cfg)
+		if len(d.sent) != 0 || d.r.dhcp.order[0] != before || !d.local("main", dhcpLeased.Addr()) {
+			t.Fatalf("sent %+v, same client %v", d.take(), d.r.dhcp.order[0] == before)
+		}
+	})
+	t.Run("added in a step, started when the commit stands", func(t *testing.T) {
+		d := newDHCPRig(t, dhcpSrc(""))
+		next := vrrpParse(t, dhcpSrc("dhcp;"))
+		d.r.StageDHCP(next)
+		if len(d.sent) != 0 {
+			t.Fatalf("the step sent %+v", d.take())
+		}
+		d.r.StageDHCP(vrrpParse(t, dhcpSrc(""))) // and taken away again, and put back
+		d.r.StageDHCP(next)
+		d.r.SetDHCP(next)
+		if sent := d.take(); len(sent) != 1 || sent[0].m.MessageType() != dhcpv4.MessageTypeDiscover {
+			t.Fatalf("sent %+v, want one DISCOVER", sent)
+		}
+	})
+}
+
+// A client parked by a step of a commit still keeps its network: another
+// client whose lease collides with it does not move in while the commit can
+// be undone, so the undo finds the lease that was in use free to use again.
+func TestDHCPRunnerParkedKeepsItsNetwork(t *testing.T) {
+	eth1 := config.LogicalIf{Device: "eth1"}
+	rig := func(t *testing.T) *dhcpRig {
+		d := newDHCPRig(t, clashSrcOnlyEth1())
+		d.serve()
+		d.cfg = vrrpParse(t, clashSrc("dhcp;"))
+		d.r.SetDHCP(d.cfg)
+		d.serve()
+		if l := d.r.DHCPLeases(); len(l) != 1 || !l[eth1].Addr.IsValid() {
+			t.Fatalf("before: in use %v, want eth1's alone", l)
+		}
+		return d
+	}
+	without := clashSrc("") // eth0 keeps its client, eth1's is gone
+	t.Run("undone", func(t *testing.T) {
+		d := rig(t)
+		d.r.StageDHCP(vrrpParse(t, without))
+		d.r.dhcpTurn(nil)
+		if l := d.r.DHCPLeases(); len(l) != 0 {
+			t.Fatalf("during the commit: in use %v, want none", l)
+		}
+		d.r.StageDHCP(d.cfg)
+		d.r.SetDHCP(d.cfg)
+		if l := d.r.DHCPLeases(); len(l) != 1 || !l[eth1].Addr.IsValid() {
+			t.Fatalf("after the undo: in use %v, want eth1's again; status %+v", l, d.r.DHCPStatus())
+		}
+		if hasMsg(d.take(), dhcpv4.MessageTypeRelease) {
+			t.Fatal("the undo gave a lease back")
+		}
+	})
+	t.Run("stands", func(t *testing.T) {
+		d := rig(t)
+		next := vrrpParse(t, without)
+		d.r.StageDHCP(next)
+		d.r.SetDHCP(next)
+		if l := d.r.DHCPLeases(); len(l) != 1 || !l[dhcpEth0].Addr.IsValid() {
+			t.Fatalf("after the commit: in use %v, want eth0's; status %+v", l, d.r.DHCPStatus())
+		}
+	})
+}
+
+// A RELEASE that waits for its link waits on in the runner that replaces
+// this one, until the time it was given: a second port restart does not send
+// it into a link that is down.
+func TestDHCPRunnerReleaseWaitsAcrossRestart(t *testing.T) {
+	up := false
+	waiting := func(t *testing.T) (*dhcpRig, *DHCPCarry) {
+		d := bound(t, dhcpSrc("dhcp;"))
+		d.knowServer()
+		d.r.linkState = func(string) bool { return up }
+		d.r.SetDHCP(vrrpParse(t, dhcpSrc("")))
+		carry := d.r.DHCPHandOver()
+		d.r.Stop()
+		if len(d.sent) != 0 || len(carry.pending) != 1 {
+			t.Fatalf("the old runner sent %d frames and handed over %d waiting releases; want 0 and 1", len(d.sent), len(carry.pending))
+		}
+		return d, carry
+	}
+	t.Run("link comes up", func(t *testing.T) {
+		d, carry := waiting(t)
+		b := carryTo(t, d, dhcpSrc(""), carry)
+		b.r.linkState = func(string) bool { return up }
+		b.now = b.now.Add(time.Second)
+		b.r.dhcpTurn(nil)
+		if len(b.sent) != 0 {
+			t.Fatal("sent before the link came up")
+		}
+		if w := b.r.dhcpWait(b.now); w > dhcpHoldRetry {
+			t.Fatalf("the monitor would sleep %v with a RELEASE waiting", w)
+		}
+		up = true
+		defer func() { up = false }()
+		b.r.dhcpTurn(nil)
+		if sent := b.take(); len(sent) != 1 || sent[0].m.MessageType() != dhcpv4.MessageTypeRelease || sent[0].port != 0 {
+			t.Fatalf("link up: sent %+v, want the one RELEASE on port 0", sent)
+		}
+		b.now = b.now.Add(time.Minute)
+		b.r.dhcpTurn(nil)
+		if len(b.sent) != 0 || len(b.r.dhcp.pending) != 0 {
+			t.Fatal("sent twice, or still waiting")
+		}
+	})
+	t.Run("the wait ends when it was to", func(t *testing.T) {
+		d, carry := waiting(t)
+		b := carryTo(t, d, dhcpSrc(""), carry)
+		b.r.linkState = func(string) bool { return false }
+		b.now = d.now.Add(dhcpReleaseFor - time.Millisecond)
+		b.r.dhcpTurn(nil)
+		if len(b.sent) != 0 {
+			t.Fatal("sent before the wait was over")
+		}
+		b.now = b.now.Add(2 * time.Millisecond)
+		b.r.dhcpTurn(nil)
+		if !hasMsg(b.take(), dhcpv4.MessageTypeRelease) {
+			t.Fatal("the RELEASE was dropped when the wait ended")
+		}
+	})
+}
+
+// A RELEASE that waits is not sent once the same MAC holds the same address
+// again: it would take the lease from the client that has it now.
+func TestDHCPRunnerWaitingReleaseYieldsToNewLease(t *testing.T) {
 	d := bound(t, dhcpSrc("dhcp;"))
-	before := d.r.dhcp.order[0]
-	d.r.StageDHCP(vrrpParse(t, dhcpSrc("dhcp { hostname other; }")))
-	if sent := d.take(); len(sent) != 1 || sent[0].m.MessageType() != dhcpv4.MessageTypeDiscover {
-		t.Fatalf("the step sent %+v, want the new client's DISCOVER alone", sent)
+	up := false
+	d.r.linkState = func(string) bool { return up }
+	d.r.SetDHCP(vrrpParse(t, dhcpSrc("")))
+	if len(d.r.dhcp.pending) != 1 {
+		t.Fatalf("%d releases waiting, want 1", len(d.r.dhcp.pending))
 	}
-	d.r.StageDHCP(d.cfg)
 	d.r.SetDHCP(d.cfg)
-	if hasMsg(d.take(), dhcpv4.MessageTypeRelease) {
-		t.Fatal("the undo gave a lease back")
+	d.serve()
+	if _, ok := d.r.DHCPLeases()[dhcpEth0]; !ok {
+		t.Fatalf("the new client is not bound: %+v", d.r.DHCPStatus())
 	}
-	if d.r.dhcp.order[0] != before || !d.local("main", dhcpLeased.Addr()) || len(d.r.dhcp.parked) != 0 {
-		t.Fatal("the old client is not back with its lease")
+	up = true
+	d.now = d.now.Add(time.Second)
+	d.r.dhcpTurn(nil)
+	if hasMsg(d.take(), dhcpv4.MessageTypeRelease) {
+		t.Fatal("the RELEASE that waited took the lease the new client holds")
+	}
+	if len(d.r.dhcp.pending) != 0 {
+		t.Fatal("it still waits")
 	}
 }
 

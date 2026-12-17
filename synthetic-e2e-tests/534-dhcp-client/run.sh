@@ -107,6 +107,23 @@ sleep 2
 [ "$(releases)" = "$n" ] && pass "no DHCPRELEASE" || fail "dnsmasq logged $(( $(releases) - n )) DHCPRELEASE"
 [ "$(discovers)" = "$k" ] && pass "no DHCPDISCOVER" || fail "dnsmasq logged $(( $(discovers) - k )) DHCPDISCOVER"
 
+section "a dhcp option changed by a live commit: the old lease is given back first, the new one stays"
+n=$(releases) k=$(discovers)
+expect_ok "set interfaces ${T}w dhcp hostname other; commit" set_commit "$SOCK" set interfaces ${T}w dhcp hostname other
+expect_eventually "${T}w is bound, with the default route" 30 bound_with_default
+sleep 3
+[ "$(releases)" = "$((n + 1))" ] && pass "one DHCPRELEASE" || fail "dnsmasq logged $(( $(releases) - n )) DHCPRELEASE, want 1"
+ORDER=$(grep -E 'DHCP(RELEASE|DISCOVER|ACK)\(' "$DNSMASQ_LOG" | sed 's/.*\(DHCP[A-Z]*\)(.*/\1/' | tail -4 | paste -sd, -)
+case "$ORDER" in
+*DHCPRELEASE,DHCPDISCOVER,DHCPACK) pass "the release came before the new client asked: $ORDER" ;;
+*DHCPRELEASE,DHCPACK) pass "the release came before the new lease: $ORDER" ;;
+*) fail "the server saw $ORDER; want the DHCPRELEASE, then the DHCPDISCOVER, then the DHCPACK" ;;
+esac
+b=$(dhcp_field "$SOCK" ${T}w address)
+grep -q " ${b%/*} " "$RUNDIR/dnsmasq.leases" && pass "the server still has the lease of ${b%/*}" || fail "the server has no lease of ${b%/*}: $(cat "$RUNDIR/dnsmasq.leases")"
+expect_ok "delete interfaces ${T}w dhcp hostname; commit" set_commit "$SOCK" delete interfaces ${T}w dhcp hostname
+expect_eventually "${T}w is bound, with the default route" 30 bound_with_default
+
 section "a port restart that fails, with dhcp deleted in it: the lease stays"
 a=$(dhcp_field "$SOCK" ${T}w address)
 n=$(releases) k=$(discovers)

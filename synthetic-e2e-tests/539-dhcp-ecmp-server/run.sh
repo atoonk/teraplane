@@ -108,9 +108,17 @@ addr=$(dhcp_field "$SOCK" $C address); a=${addr%/*}
 [ "$(dhcp_field "$SOCK" $C server)" = $DSRV ] && pass "its server is $DSRV, behind the relay" || fail "its server is [$(dhcp_field "$SOCK" $C server)], want $DSRV"
 PMAC=$(ip -n $T-p -br link show eth0 | awk '{print $3}')
 [ "$a" = "$LEASE" ] && pass "its address is the one the server has, $LEASE" || fail "its address is [$a], want $LEASE"
-both() { local o; o=$(rc "$SOCK" show routes | grep -A1 "^198\.51\.100\.0/24"); grep -q "10\.9\.0\.2" <<<"$o" && grep -q "192\.0\.2\.1" <<<"$o"; }
+# The route's own row, and no other: a neighbor row of 192.0.2.1 under it is
+# not a next hop.
+row() { rc "$SOCK" show routes | grep "^198\.51\.100\.0/24 "; }
+up() { rc "$SOCK" show bgp | grep -Eq "^$1 +$2 .*ESTABLISHED"; }
+both() {
+	local o; o=$(row)
+	up 10.9.0.2 65020 && up "$DHCP_GW" 65010 && [ "$(wc -l <<<"$o")" = 1 ] \
+		&& grep -Eq "[ ,]10\.9\.0\.2[ ,]" <<<"$o" && grep -Eq "[ ,]192\.0\.2\.1[ ,]" <<<"$o" && grep -q "(ecmp)" <<<"$o"
+}
 expect_eventually "both BGP sessions are up and 198.51.100.0/24 has two next hops" 45 both
-routes=$(rc "$SOCK" show routes | grep -A1 "^198\.51\.100\.0/24")
+routes=$(row)
 info "show routes: $(tr -s ' ' <<<"$routes" | paste -sd';' -)"
 
 section "the renewal at T1 leaves by $C, to the relay's MAC"

@@ -564,7 +564,7 @@ func carryTo(t *testing.T, old *dhcpRig, src string, carry *DHCPCarry) *dhcpRig 
 	d.r.clock = func() time.Time { return d.now }
 	d.r.slowTx = func(f []dataplane.RawFrame) { d.sent = append(d.sent, f...) }
 	d.r.SetDHCPHook(func() { d.hooks++ })
-	d.r.dhcp.carry = carry.clients
+	d.r.dhcp.carry, d.r.dhcp.late = carry.clients, carry.pending
 	d.r.SetDHCP(d.cfg)
 	return d
 }

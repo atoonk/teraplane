@@ -146,6 +146,17 @@ type dhcpIf struct {
 	bare bool
 	// until: its RELEASE waits for the link, this long at most (dhcpState.pending).
 	until time.Time
+	// gave is the address that RELEASE gives back.
+	gave netip.Addr
+	// unstarted: made by a step of a commit that is not decided yet. It asks
+	// for nothing until the commit stands: the client it replaces still has
+	// its lease, and a server that knows both by one MAC would hand the new
+	// one the same address, which the RELEASE of the old one then takes.
+	unstarted bool
+	// used: parked while its lease was in use. Until the commit is decided
+	// the lease still keeps other clients off its network (dhcpConflict): an
+	// undo finds it free.
+	used bool
 	// addr and router are the lease as last written to the workers and
 	// reported; addr is invalid while none is (no lease, or one not used).
 	addr   netip.Prefix
@@ -187,6 +198,9 @@ type dhcpState struct {
 	parked map[config.LogicalIf]*dhcpIf
 	// pending is the clients whose RELEASE waits for a link to leave by.
 	pending []*dhcpIf
+	// late is what the runner before this one had waiting so (StartCarrying),
+	// until the first SetDHCP has taken it.
+	late []*dhcpIf
 	// static is the IPv4 addresses the configuration has, as of the last
 	// SetDHCP: what a lease must not collide with.
 	static []dhcpAddrOf
@@ -318,6 +332,9 @@ func (r *Runner) programDHCP(dp *dataplane.Dataplane) {
 // sends it and withdraws the address. keep is what the interface keeps
 // configured. Under dhcpMu.
 func (d *dhcpIf) release(now time.Time, keep []netip.Prefix) {
+	if l, ok := d.c.Lease(); ok {
+		d.gave = l.Addr.Addr()
+	}
 	d.c.Release(now)
 	d.leaving = true
 	d.held = nil
@@ -377,7 +394,10 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 			// the workers, so it takes the interface as it is numbered now
 			// (the undo may have made a VLAN again).
 			delete(st.parked, w.lif)
-			p.parked, p.direct, p.keep, p.table = false, false, nil, w.table
+			// A lease that was in use is used again, ahead of another's
+			// that collides with it.
+			p.claim = p.used
+			p.parked, p.used, p.direct, p.keep, p.table = false, false, false, nil, w.table
 			p.ifID, p.bond, p.netdev = w.ifID, w.bond, w.netdev
 			order = append(order, p)
 			continue
@@ -393,7 +413,7 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 			// written to these workers by the flush below, which finds none
 			// there (addr is unset).
 			w.c, w.seen, w.held, w.heldUntil = c.c, c.seen, c.held, c.heldUntil
-			w.claim, w.via = c.used, c.via
+			w.claim, w.via, w.unstarted = c.used, c.via, c.unstarted
 			if l, ok := w.c.Lease(); ok {
 				w.viaTo = l.Server // what the old runner noted (dhcpViaNow)
 				slog.Info("dhcp: lease kept across the port restart", "interface", dhcpName(w.lif), "address", l.Addr)
@@ -430,6 +450,21 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 		gone = append(gone, g)
 	}
 	st.carry = nil
+	for _, p := range st.late {
+		// A RELEASE the runner before this one could not send: it waits on
+		// here, for the same link, until the time it was given. A second
+		// port restart is no reason to lose it.
+		port, ok := r.TxPort(p.lif.Device)
+		if !ok {
+			slog.Warn("dhcp: the interface went with the port restart; the release that waited for its link is not sent",
+				"interface", dhcpName(p.lif))
+			continue
+		}
+		p.port, p.bare = port, true
+		p.bond, p.netdev = config.LinkOf(cfg, p.lif.Device)
+		st.pending = append(st.pending, p)
+	}
+	st.late = nil
 	for _, d := range st.order {
 		if old[d.lif] != d {
 			continue
@@ -438,6 +473,7 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 			// The next hop toward its server is noted while its routes are
 			// still in: the lease may be given back after they went.
 			d.via, d.parked, d.held, d.keep = r.dhcpViaNow(d), true, nil, dhcpStatic(static, d.lif)
+			d.used = d.addr.IsValid()
 			if l, ok := d.c.Lease(); ok {
 				d.viaTo = l.Server
 			}
@@ -448,7 +484,7 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 				// Two changes of one interface in one commit: the first one
 				// parked is what the configuration before the commit had,
 				// and this one never stood.
-				d.parked, d.direct = false, true
+				d.parked, d.used, d.direct = false, false, true
 				d.release(now, d.keep)
 			} else {
 				st.parked[d.lif] = d
@@ -464,7 +500,7 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 		// given back, as a frame from its port (its interface, its address
 		// and its routes may all be gone).
 		for _, p := range st.parked {
-			p.parked, p.direct, p.bare = false, true, true
+			p.parked, p.used, p.direct, p.bare = false, false, true, true
 			p.release(now, nil)
 			gone = append(gone, p)
 		}
@@ -484,8 +520,18 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 			}
 		})
 	}
+	// A client starts when the commit that made it stands, and after what
+	// it replaces was given back (gone is flushed first, below).
 	for _, d := range fresh {
-		d.c.Start(now)
+		d.unstarted = true
+	}
+	if !stage {
+		for _, d := range order {
+			if d.unstarted {
+				d.unstarted = false
+				d.c.Start(now)
+			}
+		}
 	}
 	st.order = order
 	r.dhcpFlush(append(gone, order...))
@@ -527,6 +573,19 @@ func (r *Runner) dhcpConflict(d *dhcpIf, l dhcp.Lease) string {
 		}
 		if p.IsValid() {
 			if why := dhcpCollides(l, dhcpName(o.lif)+" (leased)", p); why != "" {
+				return why
+			}
+		}
+	}
+	for _, o := range r.dhcp.parked {
+		// A commit that is not decided yet took this one away. If it is
+		// undone the client goes on with its lease, so nothing takes the
+		// lease's place before then.
+		if !o.used || o.lif == d.lif || o.table != d.table {
+			continue
+		}
+		if ol, ok := o.c.Lease(); ok {
+			if why := dhcpCollides(l, dhcpName(o.lif)+" (leased)", ol.Addr); why != "" {
 				return why
 			}
 		}
@@ -729,6 +788,19 @@ func (r *Runner) dhcpPending(now time.Time) {
 		}
 	}
 	st.pending = wait
+	ready = slices.DeleteFunc(ready, func(d *dhcpIf) bool {
+		// The server knows a client by its MAC. One that started on the same
+		// interface since, and was given the same address, holds the lease
+		// this RELEASE would take from it.
+		for _, o := range st.order {
+			if l, ok := o.c.Lease(); ok && o.lif == d.lif && o.id.mac == d.id.mac && l.Addr.Addr() == d.gave {
+				slog.Info("dhcp: the release that waited is not sent; the address is leased again",
+					"interface", dhcpName(d.lif), "address", d.gave)
+				return true
+			}
+		}
+		return false
+	})
 	r.dhcpSend(ready, true)
 }
 
@@ -870,11 +942,11 @@ func (r *Runner) dhcpWait(now time.Time) time.Duration {
 }
 
 // dhcpEnd ends the monitor for good: nothing starts again. It returns the
-// clients, and the caller sends what they queued before unlocking. A RELEASE
-// that waited for its link leaves now, link or none: there is no later.
-// Under dhcpMu; the returned function, called after the unlock, waits for
-// the monitor to go.
-func (r *Runner) dhcpEnd() (clients []*dhcpIf, wait func()) {
+// clients, and the caller sends what they queued before unlocking; and the
+// RELEASEs that wait for their link, which are the caller's too. Under
+// dhcpMu; the returned function, called after the unlock, waits for the
+// monitor to go.
+func (r *Runner) dhcpEnd() (clients, pending []*dhcpIf, wait func()) {
 	st := &r.dhcp
 	stop := st.stop
 	st.stop, st.stopped = nil, true
@@ -884,10 +956,9 @@ func (r *Runner) dhcpEnd() (clients []*dhcpIf, wait func()) {
 		clients = append(clients, p)
 	}
 	st.parked = nil
-	pending := st.pending
-	st.pending = nil
-	r.dhcpSend(pending, true)
-	return clients, func() {
+	pending, st.pending = st.pending, nil
+	pending, st.late = append(st.late, pending...), nil // late: a runner stopped before its first SetDHCP
+	return clients, pending, func() {
 		if stop != nil {
 			close(stop)
 			r.dhcpWG.Wait()
@@ -900,7 +971,10 @@ func (r *Runner) dhcpEnd() (clients []*dhcpIf, wait func()) {
 func (r *Runner) dhcpStop() {
 	r.dhcpMu.Lock()
 	now := r.vrrpNow()
-	clients, wait := r.dhcpEnd()
+	clients, pending, wait := r.dhcpEnd()
+	// A RELEASE that waited for its link leaves now, link or none: there is
+	// no later.
+	r.dhcpSend(pending, true)
 	for _, d := range clients {
 		d.release(now, nil)
 	}
@@ -919,6 +993,7 @@ type dhcpCarried struct {
 	heldUntil time.Time
 	used      bool    // its lease was in use
 	via       [6]byte // the next hop toward its server, as the old runner had it
+	unstarted bool    // it has asked for nothing yet: the next runner starts it
 }
 
 // DHCPCarry is the DHCP clients of a runner that is stopping for a port
@@ -926,6 +1001,9 @@ type dhcpCarried struct {
 // starts with it takes the clients; it is not to be used twice.
 type DHCPCarry struct {
 	clients map[config.LogicalIf]*dhcpCarried
+	// pending is the RELEASEs that wait for their link: the next runner
+	// sends them, on the port it has for the device.
+	pending []*dhcpIf
 }
 
 // DHCPHandOver ends this runner's part in DHCP ahead of a port restart, and
@@ -948,11 +1026,11 @@ type DHCPCarry struct {
 // the next runner writes it to its own when it takes the client.
 func (r *Runner) DHCPHandOver() *DHCPCarry {
 	r.dhcpMu.Lock()
-	clients, wait := r.dhcpEnd()
-	carry := &DHCPCarry{clients: map[config.LogicalIf]*dhcpCarried{}}
+	clients, pending, wait := r.dhcpEnd()
+	carry := &DHCPCarry{clients: map[config.LogicalIf]*dhcpCarried{}, pending: pending}
 	for _, d := range clients {
 		carry.clients[d.lif] = &dhcpCarried{c: d.c, seen: d.seen, id: d.id, held: d.held, heldUntil: d.heldUntil,
-			used: d.addr.IsValid(), via: r.dhcpViaNow(d)}
+			used: d.addr.IsValid(), via: r.dhcpViaNow(d), unstarted: d.unstarted}
 	}
 	r.dhcpMu.Unlock()
 	wait()

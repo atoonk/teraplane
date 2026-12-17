@@ -15,6 +15,9 @@
 #     the second client's lease is used: its network, its default route, and
 #     the LAN host reaches the server behind it. The claim the first client
 #     carried across the restart does not stand in the second one's way;
+#   - a live commit that deletes the first client's dhcp and is rejected
+#     leaves the first client using its lease: the second did not take the
+#     network while the commit ran;
 #   - with the static address gone again, by a live commit, one of the two is
 #     used and the other held: never both, never neither.
 SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-120}
@@ -70,6 +73,20 @@ b=$(dhcp_field "$SOCK" $A address); b=${b%/*}
 ip -n $T-b route replace 10.0.1.0/24 via "$b"
 expect_eventually "$A's lease is held: the network is $W's" 5 unused $A "192.0.2.0/24 is the network of $W"
 expect_ok "$W's lease is used" used $W
+
+section "a live commit that deletes $W's dhcp and fails: $W uses its lease again, $A does not move in"
+rc "$SOCK" show config | sed -e "/hostname $T;/a geoip { country-database /nonexistent/$T.mmdb; }" -e "/$W {/,/}/s|dhcp;||" >"$RUNDIR/bad.conf"
+grep -q nonexistent "$RUNDIR/bad.conf" && [ "$(grep -c "dhcp;" "$RUNDIR/bad.conf")" = 1 ] || fail "the bad config was not built: $(cat "$RUNDIR/bad.conf")"
+rc "$SOCK" config load "$RUNDIR/bad.conf" >/dev/null || fail "config load: rejected"
+OUT=$(rc "$SOCK" commit 2>&1) && fail "the commit with a missing GeoIP database succeeded" || pass "the commit failed: $(head -1 <<<"$OUT" | cut -c1-90)"
+rc "$SOCK" discard >/dev/null 2>&1
+sleep 1
+used $W && pass "$W's lease is used" || fail "$W's lease is not used: $(rc "$SOCK" show dhcp | paste -sd';' -)"
+unused $A "192.0.2.0/24 is the network of $W" && pass "$A's lease is held: the network is $W's" || fail "$A: $(rc "$SOCK" show dhcp | grep "^$A" | paste -sd';' -)"
+expect_show "192.0.2.0/24 is connected on $W" "$SOCK" "^192\.0\.2\.0/24 .*connected +$W" -- show routes
+expect_show "0.0.0.0/0 from dhcp is by $W" "$SOCK" "^0\.0\.0\.0/0 +$DHCP_GW +dhcp +$W" -- show routes
+expect_ping "the LAN host reaches $SRV behind the first peer" $T-h $SRV
+[ "$(cat "$FIRSTLOG" "$RUNDIR/other/dnsmasq.log" | grep -c "DHCPRELEASE(")" = 0 ] && pass "no DHCPRELEASE at either server" || fail "a lease was given back"
 
 section "one commit: a port added (all ports restart), and $a/32 a static address of the LAN"
 rc "$SOCK" set interfaces ${T}x driver afpacket >/dev/null

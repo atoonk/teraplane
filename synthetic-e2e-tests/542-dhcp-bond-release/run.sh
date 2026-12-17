@@ -12,6 +12,8 @@
 # What it holds Teraplane to:
 #   - `delete interfaces bond0 dhcp` in the commit that adds a port: the
 #     server logs the DHCPRELEASE of the address, once the bundle is back;
+#   - a second port restart, committed while the release still waits, does
+#     not lose it;
 #   - the client, its address and its route are gone at the commit, not when
 #     the release leaves.
 SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-120}
@@ -69,6 +71,21 @@ expect_eventually "the server logged the DHCPRELEASE of $a" 20 grep -q "DHCPRELE
 info "the release was logged $(( ($(date +%s%N) - t0) / 1000000 )) ms after the commit began"
 expect_eventually "the bundle is back, both members" 15 bundled
 [ "$(grep -c "DHCPRELEASE(" "$DNSMASQ_LOG")" = 1 ] && pass "one DHCPRELEASE, no more" || fail "$(grep -c "DHCPRELEASE(" "$DNSMASQ_LOG") DHCPRELEASEs"
+
+section "a second port restart while the release waits: it still reaches the server"
+expect_ok "set interfaces bond0 dhcp; commit" set_commit "$SOCK" set interfaces bond0 dhcp
+expect_eventually "bond0 is bound again" 30 dhcp_is "$SOCK" bond0 bound
+a=$(dhcp_field "$SOCK" bond0 address); a=${a%/*}
+n=$(grep -c "DHCPRELEASE(.*) $a " "$DNSMASQ_LOG")
+rc "$SOCK" delete interfaces ${T}x >/dev/null
+rc "$SOCK" delete interfaces bond0 dhcp >/dev/null
+expect_ok "commit: dhcp deleted, a port removed" rc "$SOCK" commit
+expect_ok "set interfaces ${T}x driver afpacket; commit, at once" set_commit "$SOCK" set interfaces ${T}x driver afpacket
+expect_eventually "the bundle is back, both members" 15 bundled
+more_releases() { [ "$(grep -c "DHCPRELEASE(.*) $a " "$DNSMASQ_LOG")" -gt "$n" ]; }
+expect_eventually "the server logged the DHCPRELEASE of $a" 20 more_releases
+sleep 1
+[ "$(grep -c "DHCPRELEASE(" "$DNSMASQ_LOG")" = 2 ] && pass "one DHCPRELEASE more, no more" || fail "$(grep -c "DHCPRELEASE(" "$DNSMASQ_LOG") DHCPRELEASEs in all, want 2"
 
 section "stopped with SIGTERM while a release waits: the daemon does not wait for it"
 expect_ok "set interfaces bond0 dhcp; commit" set_commit "$SOCK" set interfaces bond0 dhcp
