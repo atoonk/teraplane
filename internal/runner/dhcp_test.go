@@ -136,7 +136,12 @@ func (d *dhcpRig) step() []dhcpSent {
 		var ifID uint16
 		found := false
 		for lif, id := range d.r.IfIDs {
-			if p, ok := d.r.TxPort(lif.Device); ok && p == s.port && lif.VLAN == s.vlan {
+			p, ok := d.r.TxPort(lif.Device)
+			vlan := lif.VLAN
+			if lif.Device == config.IRBDevice { // its frames name the gateway, untagged
+				p, ok, vlan = id, true, 0
+			}
+			if ok && p == s.port && vlan == s.vlan {
 				ifID, found = id, true
 			}
 		}
@@ -287,6 +292,17 @@ func TestDHCPRunnerRebindMovesLease(t *testing.T) {
 	}
 }
 
+// A bound client on an irb unit follows a change of the unit's table too.
+func TestDHCPIRBRebindMovesLease(t *testing.T) {
+	d := newDHCPIRBRig(t, dhcpIRBCfg(t, "l3-interface irb.10;", ""))
+	d.r.SetBridgeIRB(d.cfg, "bd")
+	d.serve()
+	d.r.Rebind("irb", 10, "blue", nil)
+	if !d.local("blue", dhcpLeased.Addr()) || d.local("main", dhcpLeased.Addr()) {
+		t.Fatalf("after the move: in blue %v, in main %v", d.local("blue", dhcpLeased.Addr()), d.local("main", dhcpLeased.Addr()))
+	}
+}
+
 func TestDHCPRunnerNakWithdraws(t *testing.T) {
 	d := bound(t, dhcpSrc("dhcp;"))
 	d.nak = true
@@ -385,4 +401,121 @@ func TestDHCPRunnerMonitor(t *testing.T) {
 	}
 	r.Stop()
 	next(dhcpv4.MessageTypeRelease)
+}
+
+// A client on an irb unit is a client on the gateway of its bridge domain:
+// its frames name the gateway, come from the gateway's MAC and go into the
+// domain untagged. Two domains, bd and cc, and the unit on one of them.
+func newDHCPIRBRig(t *testing.T, cfg *config.Config) *dhcpRig {
+	t.Helper()
+	d := &dhcpRig{t: t, now: time.Unix(9000, 0), cfg: cfg, r: irbRunner(t)}
+	d.r.BdIDs["cc"] = 2
+	d.r.ExecEach(func(_ int, dp *dataplane.Dataplane) { dp.BdIndex(2) })
+	d.r.clock = func() time.Time { return d.now }
+	d.r.slowTx = func(f []dataplane.RawFrame) { d.sent = append(d.sent, f...) }
+	d.r.SetDHCPHook(func() { d.hooks++ })
+	return d
+}
+
+func dhcpIRBCfg(t *testing.T, bd, cc string) *config.Config {
+	t.Helper()
+	return vrrpIRBParse(t, `interfaces {
+		lan { driver afpacket; bridge-domain bd; }
+		wan { driver afpacket; bridge-domain cc; }
+		irb { unit 10 { dhcp; } }
+	}
+	bridge-domains { bd { `+bd+` mac `+irbMAC1+`; } cc { `+cc+` mac `+irbMAC2+`; } }`)
+}
+
+var dhcpIRB10 = config.LogicalIf{Device: config.IRBDevice, VLAN: 10}
+
+func (d *dhcpRig) gateway(bd dataplane.BdID) (at uint16, ok bool) {
+	d.r.execWorker0(func(dp *dataplane.Dataplane) { at, ok = dp.BVIFor(bd) })
+	return at, ok
+}
+
+func TestDHCPIRBClient(t *testing.T) {
+	d := newDHCPIRBRig(t, dhcpIRBCfg(t, "l3-interface irb.10;", ""))
+	d.r.SetBridgeIRB(d.cfg, "bd")
+	gw, _ := d.gateway(1)
+	mac, _ := d.r.BVIMAC(d.cfg, "irb.10")
+	sent := d.take()
+	if len(sent) != 1 || sent[0].m.MessageType() != dhcpv4.MessageTypeDiscover || sent[0].port != gw ||
+		sent[0].vlan != 0 || sent[0].src != mac {
+		t.Fatalf("bound: %+v, want one untagged DISCOVER on the gateway (%d) from %x", sent, gw, mac)
+	}
+	if st := d.r.DHCPStatus(); len(st) != 1 || st[0].If != dhcpIRB10 || dhcpName(st[0].If) != "irb.10" {
+		t.Fatalf("status %+v", st)
+	}
+	d.sent = nil
+	d.r.SetDHCP(d.cfg) // the commit's own reconcile, after the domain's
+	if len(d.sent) != 0 {
+		t.Fatalf("an unchanged configuration sent %d frames", len(d.sent))
+	}
+	d.r.dhcpRx.DHCPPacket(gw, dhcpReply(sent[0].m, dhcpv4.MessageTypeOffer, dhcpLeased))
+	d.r.dhcpTurn([]dhcpPkt{<-d.r.dhcpRx})
+	d.serve()
+	if _, ok := d.r.DHCPLeases()[dhcpIRB10]; !ok || !d.local("main", dhcpLeased.Addr()) {
+		t.Fatalf("not bound: %+v", d.r.DHCPStatus())
+	}
+}
+
+// Until the unit is the gateway of the domain the configuration gives it,
+// it has no client: started there it would ask on no LAN. The domain's own
+// change starts it.
+func TestDHCPIRBWaitsForDomain(t *testing.T) {
+	d := newDHCPIRBRig(t, dhcpIRBCfg(t, "l3-interface irb.10;", ""))
+	d.r.SetDHCP(d.cfg)
+	if st := d.r.DHCPStatus(); len(st) != 0 || len(d.sent) != 0 {
+		t.Fatalf("before its domain: status %+v, %d frames", st, len(d.sent))
+	}
+	d.r.SetBridgeIRB(d.cfg, "bd")
+	if st := d.r.DHCPStatus(); len(st) != 1 || st[0].If != dhcpIRB10 || !hasMsg(d.take(), dhcpv4.MessageTypeDiscover) {
+		t.Fatalf("on its domain: status %+v", st)
+	}
+}
+
+// A commit that moves the unit to another domain changes nothing in the
+// unit's own configuration: the client follows the move all the same. Its
+// lease goes back into the domain it leaves, while the gateway is still
+// there to send it, and it asks again on the one it goes to.
+func TestDHCPIRBMovesDomain(t *testing.T) {
+	d := newDHCPIRBRig(t, dhcpIRBCfg(t, "l3-interface irb.10;", ""))
+	d.r.SetBridgeIRB(d.cfg, "bd")
+	d.serve()
+	if len(d.r.DHCPLeases()) != 1 {
+		t.Fatalf("not bound: %+v", d.r.DHCPStatus())
+	}
+	old, _ := d.gateway(1)
+	var into []bool // whether the gateway a frame names was in its domain
+	d.r.slowTx = func(f []dataplane.RawFrame) {
+		for _, x := range f {
+			b1, ok1 := d.gateway(1)
+			b2, ok2 := d.gateway(2)
+			into = append(into, (ok1 && b1 == x.Port) || (ok2 && b2 == x.Port))
+		}
+		d.sent = append(d.sent, f...)
+	}
+	d.cfg = dhcpIRBCfg(t, "", "l3-interface irb.10;")
+	d.r.SetBridgeIRB(d.cfg, "bd")
+	d.r.SetBridgeIRB(d.cfg, "cc")
+	now, _ := d.gateway(2)
+	sent := d.take()
+	if len(sent) != 2 || sent[0].m.MessageType() != dhcpv4.MessageTypeRelease || sent[0].port != old ||
+		sent[1].m.MessageType() != dhcpv4.MessageTypeDiscover || sent[1].port != now || now == old {
+		t.Fatalf("moved: %+v, want a RELEASE on %d then a DISCOVER on %d", sent, old, now)
+	}
+	if !into[0] || !into[1] {
+		t.Fatalf("a frame named a gateway out of its domain: %v", into)
+	}
+	if d.local("main", dhcpLeased.Addr()) {
+		t.Fatal("the old lease stayed")
+	}
+	d.sent = d.sent[:0]
+	d.r.dhcpRx.DHCPPacket(now, dhcpReply(sent[1].m, dhcpv4.MessageTypeOffer, dhcpLeased))
+	d.r.dhcpTurn([]dhcpPkt{<-d.r.dhcpRx})
+	d.serve()
+	if _, ok := d.r.DHCPLeases()[dhcpIRB10]; !ok || !d.local("main", dhcpLeased.Addr()) {
+		t.Fatalf("not bound on cc: %+v", d.r.DHCPStatus())
+	}
 }

@@ -1452,6 +1452,7 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 		// addresses that moves is read here, as for a VRRP change.
 		run.SetBridgeIRB(cfg, c.IRB.Bridge)
 		e.vrrpSyncLocked(cfg)
+		e.dhcpSyncLocked(cfg) // a move gave the lease back
 	case config.KindVXLAN:
 		run.SetBridgeVXLAN(cfg, c.VXLAN.Bridge)
 	case config.KindTunnel:
@@ -1659,6 +1660,7 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 			vrrpMoved = true // applyOne follows it with SetVRRP(cfg)
 		case config.KindIRB:
 			run.SetBridgeIRB(old, c.IRB.Bridge) // re-push the old BVI binding
+			e.dhcpSyncLocked(old)
 			vrrpMoved = true
 		case config.KindAddress:
 			if c.Verb == config.Delete {

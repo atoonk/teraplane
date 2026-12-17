@@ -2490,6 +2490,10 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 		// The virtual routers on the gateway leave first, while it is still
 		// in the domain to say so from.
 		r.vrrpQuit(old)
+		// So does a DHCP client the change takes off it: its RELEASE goes
+		// out of the gateway, which the detach below takes out of the
+		// domain (a frame named for a detached gateway is dropped).
+		r.SetDHCP(cfg)
 	}
 	var applied []netip.Prefix
 	if hadBVI { // no BVI yet: nothing was ever programmed on it
@@ -2588,6 +2592,9 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 	if cfg.HasVRRP() {
 		r.SetVRRP(cfg)
 	}
+	// And the DHCP client of the unit that is the gateway now, which had
+	// none until the gateway was its.
+	r.SetDHCP(cfg)
 	// The filters of an irb unit are attached to the number of its gateway,
 	// and that has just changed hands: a unit that moved to another domain
 	// has another number, and a domain that got another unit keeps its own.

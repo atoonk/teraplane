@@ -294,6 +294,24 @@ func (dp *Dataplane) bviVRRP(m *PacketBuffer, data []byte) ErrorCode {
 	return dp.vrrpRx(m, data, next)
 }
 
+// bviDHCP runs the DHCP client's receive hook (dhcpRx) on a frame the bridge
+// hands up to its BVI, as ethernet-input does on a routed port. m.InputIf is
+// the BVI already.
+func (dp *Dataplane) bviDHCP(m *PacketBuffer, data []byte) ErrorCode {
+	if !dp.hasDHCP || binary.BigEndian.Uint16(data[int(m.L3Off)-2:int(m.L3Off)]) != EtherTypeIPv4 {
+		return ErrNone
+	}
+	return dp.dhcpRx(m, data, EthNextIP4)
+}
+
+// bviHook offers a frame handed up to the BVI to VRRP, then to DHCP.
+func (dp *Dataplane) bviHook(m *PacketBuffer, data []byte) ErrorCode {
+	if e := dp.bviVRRP(m, data); e != ErrNone {
+		return e
+	}
+	return dp.bviDHCP(m, data)
+}
+
 // injectTo dispatches one locally generated buffer to a node.
 func (dp *Dataplane) injectTo(to NodeID, id BufferID) {
 	f := dp.GetFrame()

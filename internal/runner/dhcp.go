@@ -50,7 +50,7 @@ type dhcpIf struct {
 	lif  config.LogicalIf
 	ifID uint16
 	port uint16 // what its frames name (TxPort): the device's, the bond's
-	sig  string // ifID, port and options: a change makes another client
+	sig  string // ifID, port, domain and options: a change makes another client
 	c    *dhcp.Client
 	// addr and router are the lease as last written to the workers and
 	// reported; addr is invalid while there is none.
@@ -81,8 +81,36 @@ func (r *Runner) dhcpWanted(cfg *config.Config) []*dhcpIf {
 	var out []*dhcpIf
 	add := func(lif config.LogicalIf, d *config.DHCPConfig) {
 		ifID, ok1 := r.IfID(lif)
-		port, ok2 := r.TxPort(lif.Device)
-		mac, ok3 := r.MACBytes(lif.Device)
+		vlan := lif.VLAN
+		var bd dataplane.BdID
+		var port uint16
+		var mac [6]byte
+		var ok2, ok3 bool
+		if lif.Device == config.IRBDevice {
+			// An irb unit asks on its bridge domain: its frames name the
+			// gateway (the dataplane bridges them in), come from the
+			// gateway's MAC and are untagged, its number being no VLAN.
+			// Until it is the gateway of the domain the configuration gives
+			// it, it waits for that domain's change (SetBridgeIRB), as its
+			// virtual routers do: started now it would ask on no LAN, or on
+			// the one it is leaving. Nothing to warn about.
+			name, bdc := config.IRBBridge(cfg, lif.VLAN)
+			if !ok1 || bdc == nil {
+				return
+			}
+			bd = r.BdIDs[name]
+			var at uint16
+			var on bool
+			r.ExecOne(func(dp *dataplane.Dataplane) { at, on = dp.BVIFor(bd) })
+			if !on || at != ifID {
+				return
+			}
+			port, ok2 = ifID, true
+			mac, ok3, vlan = r.bviMAC(name, bdc), true, 0
+		} else {
+			port, ok2 = r.TxPort(lif.Device)
+			mac, ok3 = r.MACBytes(lif.Device)
+		}
 		if !ok1 || !ok2 || !ok3 {
 			slog.Warn("dhcp: interface not there, no client", "interface", dhcpName(lif))
 			return
@@ -92,9 +120,10 @@ func (r *Runner) dhcpWanted(cfg *config.Config) []*dhcpIf {
 		if host == "" {
 			host = cfg.System.Hostname
 		}
-		o := dhcp.Options{MAC: mac, VLAN: lif.VLAN, ClientID: cid, Hostname: host, VendorClass: d.VendorClass}
+		o := dhcp.Options{MAC: mac, VLAN: vlan, ClientID: cid, Hostname: host, VendorClass: d.VendorClass}
+		// The domain too: a unit that moves to another one asks again there.
 		out = append(out, &dhcpIf{lif: lif, ifID: ifID, port: port, seen: dhcp.Init,
-			sig: fmt.Sprintf("%d %d %x %d %x %q %q", ifID, port, o.MAC, o.VLAN, o.ClientID, o.Hostname, o.VendorClass),
+			sig: fmt.Sprintf("%d %d %d %x %d %x %q %q", ifID, port, bd, o.MAC, o.VLAN, o.ClientID, o.Hostname, o.VendorClass),
 			c:   dhcp.New(o)})
 	}
 	for name, ifc := range cfg.Interfaces {

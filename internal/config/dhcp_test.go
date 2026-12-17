@@ -89,7 +89,6 @@ func TestDHCPValidate(t *testing.T) {
 		"ipv4 address": {`wan0 { driver afpacket; address 192.0.2.1/24; dhcp; }`, "exclusive"},
 		"bridge":       {`wan0 { driver afpacket; bridge-domain b; dhcp; } } bridge-domains { b { }`, "bridged"},
 		"linux-cp":     {`wan0 { driver afpacket; linux-cp on; dhcp; }`, "linux-cp"},
-		"irb unit":     {`irb { unit 10 { dhcp; } }`, "dhcp on an irb unit is not supported yet"},
 		"bond member":  {`a { driver afpacket; dhcp; } b { driver afpacket; } bond0 { bond { member a; member b; } }`, "member of"},
 	}
 	for name, tc := range bad {
@@ -201,6 +200,53 @@ func TestDHCPDiffIgnoresTable(t *testing.T) {
 	for _, c := range Diff(a, b) {
 		if c.Kind == KindDHCP {
 			t.Fatalf("table move gave a dhcp change: %+v", c)
+		}
+	}
+}
+
+// irbDHCPCfg is a bridge domain whose gateway is irb.10, with the given irb
+// unit body and extra bridge domain body.
+func irbDHCPCfg(t *testing.T, unit, bd string) *Config {
+	t.Helper()
+	c, err := Parse("t", "system { hostname t; }\ninterfaces {\neth0 { driver afpacket; address 10.1.0.1/24; }\neth1 { driver afpacket; bridge-domain bd1; }\neth2 { driver afpacket; bridge-domain bd1; }\nirb { unit 10 { "+unit+" } }\n}\n"+
+		"bridge-domains { bd1 { l3-interface irb.10; "+bd+" } }\nrouting { table main { } }")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestDHCPOnIRBUnit(t *testing.T) {
+	c := irbDHCPCfg(t, "dhcp;", "")
+	if err := Validate(c); err != nil {
+		t.Fatal(err)
+	}
+	if c.Interfaces["irb"].VLANs[10].DHCP == nil {
+		t.Fatal("dhcp not parsed on the irb unit")
+	}
+	if out := Print(c); !strings.Contains(out, "dhcp;") {
+		t.Fatalf("not printed:\n%s", out)
+	}
+}
+
+func TestDHCPOnIRBRefusedUnbound(t *testing.T) {
+	for name, tc := range map[string]struct{ ifaces, want string }{
+		"device":  {`irb { dhcp; }`, "dhcp belongs on an irb unit"},
+		"unbound": {`irb { unit 10 { dhcp; } }`, "dhcp needs a bridge domain whose l3-interface is irb.10"},
+	} {
+		if err := Validate(dhcpCfg(t, tc.ifaces)); !strings.Contains(problems(err), tc.want) {
+			t.Errorf("%s: want %q, got %v", name, tc.want, err)
+		}
+	}
+}
+
+func TestDHCPOnIRBUnitRefused(t *testing.T) {
+	for name, tc := range map[string]struct{ unit, bd, want string }{
+		"address": {"dhcp; address 192.0.2.1/24;", "", "dhcp and the IPv4 address"},
+		"vxlan":   {"dhcp;", "vxlan { vni 5000; local 10.1.0.1; remote 10.1.0.2; }", "irb vlan 10: dhcp is not supported on the gateway of a VXLAN bridge domain (bd1)"},
+	} {
+		if err := Validate(irbDHCPCfg(t, tc.unit, tc.bd)); !strings.Contains(problems(err), tc.want) {
+			t.Errorf("%s: want %q, got %v", name, tc.want, err)
 		}
 	}
 }
