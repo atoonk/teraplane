@@ -123,3 +123,21 @@ func TestDHCPRx(t *testing.T) {
 		})
 	}
 }
+
+// What a DHCP client sends for its server leaves by its own interface or not
+// at all: a route out of another one is no route for it.
+func TestNextHopOn4OwnInterfaceOnly(t *testing.T) {
+	dp := vrrpRig(t)
+	if mac, st := dp.NextHopOn4(1, vrFar); st != EgressOK || mac != vrFarMAC {
+		t.Fatalf("on its own link: %x %v", mac, st)
+	}
+	if _, st := dp.NextHopOn4(0, vrFar); st != EgressNoRoute {
+		t.Fatalf("toward a host on the other port: %v, want EgressNoRoute", st)
+	}
+	ip := make([]byte, 28)
+	ip[0] = 0x45
+	binary.BigEndian.PutUint32(ip[16:], vrFar)
+	if _, st := dp.OriginateFrom4(ip, 0); st != EgressNoRoute {
+		t.Fatalf("OriginateFrom4 out of another interface: %v", st)
+	}
+}

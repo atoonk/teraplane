@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
+
+	"github.com/atoonk/teraplane/internal/vrrp"
 )
 
 // State is where the client is in RFC 2131 figure 5.
@@ -116,6 +118,12 @@ func (c *Client) Unicast() [][]byte {
 // Broadcast is ip in a frame to the broadcast MAC, from this client: what a
 // server on the link takes whatever the packet's destination.
 func (c *Client) Broadcast(ip []byte) []byte { return ethFrame(c.o.MAC, c.o.VLAN, ip) }
+
+// FrameTo is ip in a frame to dst, from this client: for a next hop whose MAC
+// the caller already knows.
+func (c *Client) FrameTo(dst [6]byte, ip []byte) []byte {
+	return vrrp.Frame(dst, c.o.MAC, c.o.VLAN, 0x0800, ip)
+}
 
 // Wake is the next instant Advance has work; zero is none.
 func (c *Client) Wake() time.Time {

@@ -25,8 +25,13 @@
 #     DHCPRELEASE, no DISCOVER, the same address on the new workers (it
 #     answers a ping), and the default route back;
 #   - a port restart that fails (a port that does not exist), with the dhcp
-#     hostname changed in the same commit: the previous config is restored,
-#     and with it the lease, untouched: no RELEASE, no DISCOVER;
+#     hostname changed, or dhcp deleted, in the same commit: the previous
+#     config is restored, and with it the lease, untouched: no RELEASE, no
+#     DISCOVER;
+#   - a live commit that fails (a GeoIP database that is not there) after it
+#     put an address in the leased network on the LAN, or the leased address
+#     itself: after the undo the leased address answers and show routes has
+#     its network and address on the WAN;
 #   - stopped with SIGTERM, the daemon gives its lease back: a DHCPRELEASE.
 SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-200}
 source "$(dirname "$0")/../lib/common.sh"
@@ -100,6 +105,37 @@ expect_eventually "the restored workers answer on ${a%/*}" 15 ip netns exec $T-p
 sleep 2
 [ "$(releases)" = "$n" ] && pass "no DHCPRELEASE" || fail "dnsmasq logged $(( $(releases) - n )) DHCPRELEASE"
 [ "$(discovers)" = "$k" ] && pass "no DHCPDISCOVER" || fail "dnsmasq logged $(( $(discovers) - k )) DHCPDISCOVER"
+
+section "a port restart that fails, with dhcp deleted in it: the lease stays"
+a=$(dhcp_field "$SOCK" ${T}w address)
+n=$(releases) k=$(discovers)
+rc "$SOCK" delete interfaces ${T}w dhcp >/dev/null
+rc "$SOCK" set interfaces ${T}nope driver afpacket >/dev/null
+OUT=$(rc "$SOCK" commit 2>&1)
+grep -q "previous config restored" <<<"$OUT" && pass "the commit failed and the previous config was restored" || fail "commit: $OUT"
+rc "$SOCK" discard >/dev/null 2>&1
+same_lease() { bound_with_default && [ "$(dhcp_field "$SOCK" ${T}w address)" = "$a" ]; }
+expect_eventually "${T}w is bound to $a, with the default route" 30 same_lease
+expect_eventually "the restored workers answer on ${a%/*}" 15 ip netns exec $T-p ping -c1 -W1 "${a%/*}"
+sleep 2
+[ "$(releases)" = "$n" ] && pass "no DHCPRELEASE" || fail "dnsmasq logged $(( $(releases) - n )) DHCPRELEASE"
+[ "$(discovers)" = "$k" ] && pass "no DHCPDISCOVER" || fail "dnsmasq logged $(( $(discovers) - k )) DHCPDISCOVER"
+
+section "a commit that fails after an address step in the leased network: the lease is whole again"
+for step in "192.0.2.253/24" "$a"; do
+	# The running configuration, with the address on the LAN and a GeoIP
+	# database that is not there: the GeoIP step fails after the address step.
+	rc "$SOCK" show config | sed -e "/hostname $T;/a geoip { country-database /nonexistent/e534.mmdb; }" \
+		-e "/${T}l {/,/}/s|address 10.0.1.1/24;|address 10.0.1.1/24; address $step;|" >"$RUNDIR/bad.conf"
+	grep -q "address $step" "$RUNDIR/bad.conf" && grep -q nonexistent "$RUNDIR/bad.conf" || fail "the bad config was not built: $(cat "$RUNDIR/bad.conf")"
+	rc "$SOCK" config load "$RUNDIR/bad.conf" >/dev/null || fail "config load: rejected"
+	OUT=$(rc "$SOCK" commit 2>&1) && fail "the commit with $step and a missing GeoIP database succeeded" || pass "the commit with $step on the LAN failed: $(head -1 <<<"$OUT" | cut -c1-90)"
+	rc "$SOCK" discard >/dev/null 2>&1
+	ip -n $T-p neigh flush dev eth0
+	expect_eventually "the peer pings ${a%/*} with its neighbor cache flushed" 10 ip netns exec $T-p ping -c1 -W1 "${a%/*}"
+	expect_show "show routes has 192.0.2.0/24 on ${T}w" "$SOCK" "^192\.0\.2\.0/24 .*${T}w" -- show routes
+	expect_show "and ${a%/*}/32 on ${T}w" "$SOCK" "^${a%/*}/32 .*${T}w" -- show routes
+done
 
 section "stopped with SIGTERM: the lease is given back"
 a=$(dhcp_field "$SOCK" ${T}w address); a=${a%/*}

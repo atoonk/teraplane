@@ -24,7 +24,9 @@ package runner
 // What a client sends to everyone (DISCOVER, the first REQUEST, a rebinding
 // REQUEST) leaves as a broadcast frame on its port. What it sends to its
 // server alone (a renewal, a RELEASE) is routed like any packet the router
-// originates, so it reaches a server behind a relay; see dhcpRoute.
+// originates, so it reaches a server behind a relay, but only out of its own
+// interface (dataplane.NextHopOn4); see dhcpRoute. A lease not in use is not
+// routed at all: the table's route to its server is somebody else's.
 
 import (
 	"cmp"
@@ -106,6 +108,15 @@ type dhcpIf struct {
 	keep []netip.Prefix
 	// conflict says why the lease is not used (dhcpConflict); empty when it is.
 	conflict string
+	// claim: the client used its lease in the runner before a port restart,
+	// and keeps it against another that did not (dhcpConflict), until its
+	// first flush here has decided.
+	claim bool
+	// via is the MAC of the next hop its last routed message left by; direct
+	// sends its RELEASE there without routing (a lease given back by a runner
+	// that never had its routes).
+	via    [6]byte
+	direct bool
 	// addr and router are the lease as last written to the workers and
 	// reported; addr is invalid while none is (no lease, or one not used).
 	addr   netip.Prefix
@@ -318,6 +329,7 @@ func (r *Runner) SetDHCP(cfg *config.Config) {
 			// written to these workers by the flush below, which finds none
 			// there (addr is unset).
 			w.c, w.seen, w.held, w.heldUntil = c.c, c.seen, c.held, c.heldUntil
+			w.claim, w.via = c.used, c.via
 			if l, ok := w.c.Lease(); ok {
 				slog.Info("dhcp: lease kept across the port restart", "interface", dhcpName(w.lif), "address", l.Addr)
 			}
@@ -325,17 +337,26 @@ func (r *Runner) SetDHCP(cfg *config.Config) {
 		case c != nil:
 			// Its MAC or options changed with the restart: the old lease is
 			// given back, from this runner's port, and a new client starts.
-			g := &dhcpIf{lif: w.lif, ifID: w.ifID, port: w.port, id: c.id, table: w.table, c: c.c, seen: c.seen}
+			g := &dhcpIf{lif: w.lif, ifID: w.ifID, port: w.port, id: c.id, table: w.table, c: c.c, seen: c.seen,
+				via: c.via, direct: true}
 			g.release(now, nil)
 			gone = append(gone, g)
 		}
 		fresh = append(fresh, w)
 	}
-	for lif := range st.carry {
-		// No port here to send its RELEASE from: the server keeps the lease
-		// until it expires.
-		slog.Warn("dhcp: the interface is not there after the port restart; its lease is not given back",
-			"interface", dhcpName(lif))
+	for lif, c := range st.carry {
+		// `dhcp` went with the restart, the interface stayed: the lease is
+		// given back from it, to the next hop the old runner sent by.
+		ifID, ok1 := r.IfID(lif)
+		port, ok2 := r.TxPort(lif.Device)
+		if !ok1 || !ok2 {
+			slog.Warn("dhcp: the interface is not there after the port restart; its lease is not given back",
+				"interface", dhcpName(lif))
+			continue
+		}
+		g := &dhcpIf{lif: lif, ifID: ifID, port: port, id: c.id, c: c.c, seen: c.seen, via: c.via, direct: true}
+		g.release(now, nil)
+		gone = append(gone, g)
 	}
 	st.carry = nil
 	for _, d := range st.order {
@@ -402,8 +423,17 @@ func (r *Runner) dhcpConflict(d *dhcpIf, l dhcp.Lease) string {
 		}
 	}
 	for _, o := range r.dhcp.order {
-		if o != d && o.table == d.table && o.addr.IsValid() {
-			if why := check(dhcpName(o.lif)+" (leased)", o.addr); why != "" {
+		if o == d || o.table != d.table {
+			continue
+		}
+		p := o.addr
+		if !p.IsValid() && o.claim {
+			if ol, ok := o.c.Lease(); ok {
+				p = ol.Addr
+			}
+		}
+		if p.IsValid() {
+			if why := check(dhcpName(o.lif)+" (leased)", p); why != "" {
 				return why
 			}
 		}
@@ -417,7 +447,11 @@ func (r *Runner) dhcpConflict(d *dhcpIf, l dhcp.Lease) string {
 // ARP request for it is out.
 func (r *Runner) dhcpRoute(d *dhcpIf, ip []byte) dataplane.EgressStatus {
 	st := dataplane.EgressStopped
-	r.execWorker0(func(dp *dataplane.Dataplane) { st = dp.OriginateFrom4(ip, d.ifID) })
+	var via [6]byte
+	r.execWorker0(func(dp *dataplane.Dataplane) { via, st = dp.OriginateFrom4(ip, d.ifID) })
+	if st == dataplane.EgressOK {
+		d.via = via
+	}
 	return st
 }
 
@@ -430,6 +464,14 @@ func (r *Runner) dhcpUnicast(d *dhcpIf, now time.Time) []dataplane.RawFrame {
 	var frames []dataplane.RawFrame
 	for _, ip := range d.c.Unicast() {
 		d.held = nil // a newer message: the one waiting is stale
+		switch {
+		case d.direct && d.via != [6]byte{}:
+			frames = append(frames, dataplane.RawFrame{Port: d.port, Data: d.c.FrameTo(d.via, ip)})
+			continue
+		case d.direct || !d.addr.IsValid():
+			frames = append(frames, dataplane.RawFrame{Port: d.port, Data: d.c.Broadcast(ip)})
+			continue
+		}
 		switch st := r.dhcpRoute(d, ip); {
 		case st == dataplane.EgressOK:
 		case st == dataplane.EgressPending && !d.leaving:
@@ -457,6 +499,11 @@ func (r *Runner) dhcpHeld(now time.Time) {
 			continue
 		}
 		if d.heldStale() {
+			d.held = nil
+			continue
+		}
+		if !d.addr.IsValid() { // not in use: not routed (dhcpUnicast)
+			frames = append(frames, dataplane.RawFrame{Port: d.port, Data: d.c.Broadcast(d.held)})
 			d.held = nil
 			continue
 		}
@@ -497,6 +544,7 @@ func (r *Runner) dhcpFlush(clients []*dhcpIf) {
 				addr, router = l.Addr, l.Router
 			}
 		}
+		d.claim = false
 		if conflict != d.conflict {
 			if conflict != "" {
 				slog.Warn("dhcp: the lease collides with what this router has in its table; it is kept, and not used",
@@ -645,6 +693,8 @@ type dhcpCarried struct {
 	id        dhcpID
 	held      []byte
 	heldUntil time.Time
+	used      bool    // its lease was in use
+	via       [6]byte // the next hop toward its server, as the old runner had it
 }
 
 // DHCPCarry is the DHCP clients of a runner that is stopping for a port
@@ -658,32 +708,74 @@ type DHCPCarry struct {
 // returns its clients for the runner that will run next. Nothing is given
 // back here: the restart may fail, and the configuration restored then still
 // wants them as they are. The next runner decides (SetDHCP): a client with
-// the same MAC and options goes on, lease and all; one with others gives its
-// lease back and starts again. Only a client next has no `dhcp` for at all
-// releases here, while it still has a port. Its timers run on while the ports
-// are down. Stop, which follows, finds nothing left to release.
+// the same MAC and options goes on, lease and all, ahead of another that
+// was not using its lease; one with others, or whose `dhcp` went, gives its
+// lease back and the first starts again. Only a client whose interface next
+// does not have releases here, while it still has a port. Their timers run on
+// while the ports are down. Stop, which follows, finds nothing left to release.
+//
+// The next hop toward each server is noted while this runner still has it:
+// the next runner gives a lease back before its routes are in.
 //
 // The address a lease put on the interface goes with this runner's workers;
 // the next runner writes it to its own when it takes the client.
 func (r *Runner) DHCPHandOver(next *config.Config) *DHCPCarry {
-	want := dhcpConfigured(next)
 	r.dhcpMu.Lock()
 	now := r.vrrpNow()
 	clients, wait := r.dhcpEnd()
 	carry := &DHCPCarry{clients: map[config.LogicalIf]*dhcpCarried{}}
 	var gone []*dhcpIf
 	for _, d := range clients {
-		if want[d.lif] != nil {
-			carry.clients[d.lif] = &dhcpCarried{c: d.c, seen: d.seen, id: d.id, held: d.held, heldUntil: d.heldUntil}
+		if !dhcpIfPresent(next, d.lif) {
+			d.release(now, nil)
+			gone = append(gone, d)
 			continue
 		}
-		d.release(now, nil)
-		gone = append(gone, d)
+		via := d.via
+		if l, ok := d.c.Lease(); ok && d.addr.IsValid() {
+			r.execWorker0(func(dp *dataplane.Dataplane) {
+				if mac, st := dp.NextHopOn4(d.ifID, be32(l.Server)); st == dataplane.EgressOK {
+					via = mac
+				}
+			})
+		}
+		carry.clients[d.lif] = &dhcpCarried{c: d.c, seen: d.seen, id: d.id, held: d.held, heldUntil: d.heldUntil,
+			used: d.addr.IsValid(), via: via}
 	}
 	r.dhcpFlush(gone)
 	r.dhcpMu.Unlock()
 	wait()
 	return carry
+}
+
+// dhcpIfPresent reports whether cfg has lif as an active interface.
+func dhcpIfPresent(cfg *config.Config, lif config.LogicalIf) bool {
+	ifc := cfg.Interfaces[lif.Device]
+	if ifc == nil || ifc.Inactive {
+		return false
+	}
+	if lif.VLAN == 0 {
+		return true
+	}
+	sub := ifc.VLANs[lif.VLAN]
+	return sub != nil && !sub.Inactive
+}
+
+// DHCPReassert writes every lease in use to the workers again. For the undo
+// of a failed commit: an address step that it undid may have held, and then
+// taken away, the FIB slot of a lease's address or network, and the lease
+// itself never changed for a flush to notice.
+func (r *Runner) DHCPReassert() {
+	r.dhcpMu.Lock()
+	defer r.dhcpMu.Unlock()
+	for _, d := range r.dhcp.order {
+		if a := d.addr; a.IsValid() {
+			r.Exec(func(dp *dataplane.Dataplane) {
+				r.delAddr(dp, d.ifID, a, nil)
+				r.addAddr(dp, d.ifID, a)
+			})
+		}
+	}
 }
 
 // dhcpForget is Rebind's: the lease on ifID was taken off with the

@@ -70,18 +70,36 @@ func (dp *Dataplane) dhcpRx(m *PacketBuffer, d []byte, next uint8) ErrorCode {
 	return ErrLocalConsumed
 }
 
-// OriginateFrom4 sends an IPv4 packet this router originates, routed in the
-// table of ifID, when the next hop's MAC is known: the graph does the lookup,
-// the rewrite and the transmit (InjectLocalFrom). Any other status says why
-// it was not sent. On EgressPending the ARP request has left, and the caller
-// may try again. Runs on a worker goroutine.
-func (dp *Dataplane) OriginateFrom4(ip []byte, ifID uint16) EgressStatus {
+// NextHopOn4 is the MAC of the next hop toward dst from ifID, routed in
+// ifID's table, when that next hop is on ifID itself. A route that leaves by
+// another interface is EgressNoRoute: what a DHCP client sends for its server
+// belongs on its own link, whatever else the table holds (another client's
+// network, a LAN with the server's address). On EgressPending the ARP request
+// has left on ifID. Runs on a worker goroutine.
+func (dp *Dataplane) NextHopOn4(ifID uint16, dst uint32) ([6]byte, EgressStatus) {
+	adj, _, st := dp.egressAdj4(dp.v4FibIdx(ifID), dst)
+	if adj != nil && adj.IfID != ifID {
+		return [6]byte{}, EgressNoRoute
+	}
+	if st != EgressOK {
+		return [6]byte{}, st
+	}
+	return [6]byte(adj.L2[:6]), EgressOK
+}
+
+// OriginateFrom4 sends an IPv4 packet this router originates on ifID, routed
+// in ifID's table, when the next hop is on ifID and its MAC is known
+// (NextHopOn4): the graph does the rewrite and the transmit
+// (InjectLocalFrom). It returns that MAC; any other status says why nothing
+// was sent. On EgressPending the ARP request has left, and the caller may try
+// again. Runs on a worker goroutine.
+func (dp *Dataplane) OriginateFrom4(ip []byte, ifID uint16) ([6]byte, EgressStatus) {
 	if len(ip) < 20 || ip[0]>>4 != 4 {
-		return EgressNoRoute
+		return [6]byte{}, EgressNoRoute
 	}
-	_, _, st := dp.egressAdj4(dp.v4FibIdx(ifID), binary.BigEndian.Uint32(ip[16:20]))
+	mac, st := dp.NextHopOn4(ifID, binary.BigEndian.Uint32(ip[16:20]))
 	if st == EgressOK && !dp.InjectLocalFrom(ip, ifID) {
-		return EgressNoRoute // no buffer, counted under Drops
+		return [6]byte{}, EgressNoRoute // no buffer, counted under Drops
 	}
-	return st
+	return mac, st
 }

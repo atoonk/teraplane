@@ -1768,6 +1768,7 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 	}
 	settleVRRPAddrs(run, applied, old, cfg)
 	run.SetDHCP(old) // as at the end of applyAll: the leases against old's addresses
+	run.DHCPReassert()
 	e.dhcpSyncLocked(old)
 	// routes + mirrors revert declaratively: resync the RIB to the old
 	// config and apply the delta (self-inverting, no per-op bookkeeping)
