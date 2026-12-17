@@ -18,12 +18,21 @@ func (s *dhcpSinkT) DHCPPacket(ifID uint16, l3 []byte) {
 
 var bcastMAC = [6]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 
-// dhcpReply is a server (192.0.2.254) reply, UDP 67 -> 68.
+// dhcpReply is a server (192.0.2.254) reply for the client of the rig's
+// interface (chaddr vrIfMAC), UDP 67 -> 68.
 func dhcpReply(dstMAC [6]byte, vlan uint16, dstIP uint32) []byte {
-	u := make([]byte, 8+16)
+	return dhcpReplyFor(vrIfMAC, dstMAC, vlan, dstIP)
+}
+
+// dhcpReplyFor is a BOOTREPLY for the client whose hardware address is chaddr.
+func dhcpReplyFor(chaddr, dstMAC [6]byte, vlan uint16, dstIP uint32) []byte {
+	u := make([]byte, 8+240)
 	binary.BigEndian.PutUint16(u[0:], 67)
 	binary.BigEndian.PutUint16(u[2:], 68)
 	binary.BigEndian.PutUint16(u[4:], uint16(len(u)))
+	b := u[8:]
+	b[0], b[1], b[2] = 2, 1, 6 // BOOTREPLY, Ethernet, 6-byte address
+	copy(b[28:], chaddr[:])
 	return mkIP4(dstMAC, vrFarMAC, vlan, 0xc00002fe, dstIP, protoUDP, u)
 }
 
@@ -34,8 +43,8 @@ func TestDHCPRx(t *testing.T) {
 			sub := dp.AddInterface(0, 100)
 			sink := &dhcpSinkT{}
 			dp.SetDHCPSink(sink)
-			dp.SetDHCP(0, true)
-			dp.SetDHCP(sub, true)
+			dp.SetDHCP(0, true, vrIfMAC)
+			dp.SetDHCP(sub, true, vrIfMAC)
 			consumed := dp.Drops[ErrLocalConsumed]
 
 			cases := []struct {
@@ -68,8 +77,18 @@ func TestDHCPRx(t *testing.T) {
 			req := dhcpReply(bcastMAC, 0, 0xffffffff)
 			req[EthHeaderLen+IPv4HeaderLen+1], req[EthHeaderLen+IPv4HeaderLen+3] = 68, 67
 			short := dhcpReply(bcastMAC, 0, 0xffffffff)[:EthHeaderLen+IPv4HeaderLen+3]
-			for _, p := range [][]byte{frag, req, short} {
+			// Nor this client's: a reply for another hardware address (a relay
+			// answering a client behind this router), a BOOTREQUEST from port
+			// 67 (a relay forwarding one), a UDP payload too short to say.
+			other := dhcpReplyFor([6]byte{2, 0, 0, 0, 0, 0x99}, vrIfMAC, 0, vrOwn)
+			bootreq := dhcpReply(vrIfMAC, 0, vrOwn)
+			bootreq[EthHeaderLen+IPv4HeaderLen+8] = 1
+			stub := dhcpReply(vrIfMAC, 0, vrOwn)[:EthHeaderLen+IPv4HeaderLen+8+20]
+			for _, p := range [][]byte{frag, req, short, other, bootreq, stub} {
 				path.send(t, dp, 0, p)
+			}
+			if got := dp.Drops[ErrLocalConsumed] - consumed; got != uint64(len(cases)) {
+				t.Fatalf("local-consumed grew to %d on packets that are not this client's, want %d", got, len(cases))
 			}
 			// An interface that runs no client.
 			path.send(t, dp, 1, dhcpReply(bcastMAC, 0, 0xffffffff))
@@ -79,8 +98,8 @@ func TestDHCPRx(t *testing.T) {
 			}
 
 			// Off again, and the check is gone; no sink still consumes.
-			dp.SetDHCP(0, false)
-			dp.SetDHCP(sub, false)
+			dp.SetDHCP(0, false, [6]byte{})
+			dp.SetDHCP(sub, false, [6]byte{})
 			if dp.hasDHCP {
 				t.Fatal("hasDHCP still set")
 			}
@@ -89,7 +108,7 @@ func TestDHCPRx(t *testing.T) {
 				t.Fatal("reply taken after SetDHCP(false)")
 			}
 			dp.SetDHCPSink(nil)
-			dp.SetDHCP(0, true)
+			dp.SetDHCP(0, true, vrIfMAC)
 			consumed = dp.Drops[ErrLocalConsumed]
 			path.send(t, dp, 0, dhcpReply(bcastMAC, 0, 0xffffffff))
 			if dp.Drops[ErrLocalConsumed] != consumed+1 {

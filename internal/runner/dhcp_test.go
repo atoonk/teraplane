@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,8 +24,53 @@ type dhcpRig struct {
 	cfg   *config.Config
 	now   time.Time
 	sent  []dataplane.RawFrame
+	wire  *txRecord // what the workers transmitted: routed packets
 	hooks int
 	nak   bool // the server refuses every REQUEST
+}
+
+// txRecord keeps a copy of every frame the workers transmit (their TxHook).
+type txRecord struct {
+	mu     sync.Mutex
+	frames [][]byte
+}
+
+func (x *txRecord) hook(_ dataplane.BufferID, _ *dataplane.PacketBuffer, b []byte) {
+	x.mu.Lock()
+	x.frames = append(x.frames, append([]byte(nil), b...))
+	x.mu.Unlock()
+}
+
+// toServer waits (a worker sends an injected packet on its next loop) for
+// the frames sent to the server's MAC, and takes everything recorded.
+func (x *txRecord) toServer() [][]byte {
+	var out [][]byte
+	for deadline := time.Now().Add(2 * time.Second); len(out) == 0 && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		for _, f := range x.take() {
+			if len(f) >= 6 && [6]byte(f[:6]) == dhcpServerMAC {
+				out = append(out, f)
+			}
+		}
+	}
+	return out
+}
+
+func (x *txRecord) take() [][]byte {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	f := x.frames
+	x.frames = nil
+	return f
+}
+
+// dhcpServerMAC is the server's MAC, when the rig gives the workers it
+// (knowServer): what the routed renewal goes to.
+var dhcpServerMAC = [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0xfe}
+
+// knowServer gives every worker the server's MAC, as an answered ARP would.
+func (d *dhcpRig) knowServer() {
+	ifID := d.r.IfIDs[dhcpEth0]
+	d.r.Exec(func(dp *dataplane.Dataplane) { dp.AddNeighborStatic(ifID, be32(dhcpServer), dhcpServerMAC) })
 }
 
 var (
@@ -44,7 +90,9 @@ func newDHCPRig(t *testing.T, src string) *dhcpRig {
 	t.Helper()
 	d := &dhcpRig{t: t, now: time.Unix(9000, 0)}
 	d.cfg = vrrpParse(t, src)
+	d.wire = &txRecord{}
 	d.r = vrrpRunner(t, d.cfg)
+	d.r.Exec(func(dp *dataplane.Dataplane) { dp.TxHook = d.wire.hook })
 	d.r.clock = func() time.Time { return d.now }
 	d.r.slowTx = func(f []dataplane.RawFrame) { d.sent = append(d.sent, f...) }
 	d.r.SetDHCPHook(func() { d.hooks++ })
@@ -287,10 +335,84 @@ func TestDHCPRunnerRebindMovesLease(t *testing.T) {
 	}
 }
 
+// The renewal at T1 is for the server alone: routed, to the server's MAC,
+// when the workers know it. Not a broadcast frame.
+func TestDHCPRunnerRenewRouted(t *testing.T) {
+	d := bound(t, dhcpSrc("dhcp;"))
+	d.knowServer()
+	d.wire.take()
+	d.now = d.now.Add(1801 * time.Second) // past T1
+	d.r.dhcpTurn(nil)
+	if len(d.sent) != 0 {
+		t.Fatalf("the renewal went as %d broadcast frames, want it routed", len(d.sent))
+	}
+	fs := d.wire.toServer()
+	if len(fs) != 1 {
+		t.Fatalf("%d frames to the server's MAC, want the one renewal", len(fs))
+	}
+	renew := fs[0]
+	if len(renew) < 14+28 || binary.BigEndian.Uint16(renew[12:]) != 0x0800 || renew[14+9] != 17 || binary.BigEndian.Uint16(renew[14+22:]) != 67 {
+		t.Fatalf("not a DHCP request: % x", renew)
+	}
+	if [6]byte(renew[6:12]) != vrrpPortMAC["eth0"] {
+		t.Fatalf("renewal frame %x > %x, want port MAC > server MAC", renew[6:12], renew[:6])
+	}
+	if src, dst := netip.AddrFrom4([4]byte(renew[14+12:])), netip.AddrFrom4([4]byte(renew[14+16:])); src != dhcpLeased.Addr() || dst != dhcpServer {
+		t.Fatalf("renewal %s > %s, want %s > %s", src, dst, dhcpLeased.Addr(), dhcpServer)
+	}
+	m, err := dhcpv4.FromBytes(renew[14+28:])
+	if err != nil || m.MessageType() != dhcpv4.MessageTypeRequest {
+		t.Fatalf("routed renewal: %v %v", m, err)
+	}
+}
+
+// With no MAC for the server yet, the renewal waits for ARP, then goes as a
+// broadcast frame (which a server on the link takes) after dhcpHoldFor.
+func TestDHCPRunnerRenewFallsBackToBroadcast(t *testing.T) {
+	d := bound(t, dhcpSrc("dhcp;"))
+	d.now = d.now.Add(1801 * time.Second) // past T1
+	d.r.dhcpTurn(nil)
+	if len(d.sent) != 0 || d.r.dhcp.order[0].held == nil {
+		t.Fatalf("with ARP pending: %d broadcast frames, held %v; want the renewal held", len(d.sent), d.r.dhcp.order[0].held != nil)
+	}
+	if w := d.r.dhcpWait(d.now); w > dhcpHoldRetry {
+		t.Fatalf("the monitor would sleep %v with a renewal held, want at most %v", w, dhcpHoldRetry)
+	}
+	d.now = d.now.Add(dhcpHoldFor - time.Millisecond)
+	d.r.dhcpTurn(nil)
+	if len(d.sent) != 0 {
+		t.Fatal("the renewal fell back before dhcpHoldFor")
+	}
+	d.now = d.now.Add(2 * time.Millisecond)
+	d.r.dhcpTurn(nil)
+	if sent := d.take(); len(sent) != 1 || sent[0].m.MessageType() != dhcpv4.MessageTypeRequest || d.r.dhcp.order[0].held != nil {
+		t.Fatalf("after dhcpHoldFor: %+v, want the renewal as one broadcast frame", sent)
+	}
+}
+
+// A renewal held for ARP that the server's MAC then answers is routed.
+func TestDHCPRunnerRenewHeldThenRouted(t *testing.T) {
+	d := bound(t, dhcpSrc("dhcp;"))
+	d.now = d.now.Add(1801 * time.Second)
+	d.r.dhcpTurn(nil)
+	d.wire.take()
+	d.knowServer()
+	d.now = d.now.Add(dhcpHoldRetry)
+	d.r.dhcpTurn(nil)
+	if len(d.sent) != 0 || d.r.dhcp.order[0].held != nil {
+		t.Fatalf("after ARP answered: %d broadcast frames, held %v", len(d.sent), d.r.dhcp.order[0].held != nil)
+	}
+	if len(d.wire.toServer()) != 1 {
+		t.Fatal("the held renewal did not reach the wire")
+	}
+}
+
 func TestDHCPRunnerNakWithdraws(t *testing.T) {
 	d := bound(t, dhcpSrc("dhcp;"))
 	d.nak = true
 	d.now = d.now.Add(1801 * time.Second) // past T1
+	d.r.dhcpTurn(nil)
+	d.now = d.now.Add(dhcpHoldFor) // no ARP answer: the renewal goes broadcast
 	d.r.dhcpTurn(nil)
 	if !d.local("main", dhcpLeased.Addr()) {
 		t.Fatalf("renewing dropped the address")
@@ -310,6 +432,7 @@ func TestDHCPRunnerNakWithdraws(t *testing.T) {
 func TestDHCPRunnerStopReleases(t *testing.T) {
 	d := bound(t, dhcpSrc("dhcp;"))
 	d.r.Stop()
+	// No MAC for the server: a release does not wait, it goes broadcast.
 	if sent := d.take(); !hasMsg(sent, dhcpv4.MessageTypeRelease) {
 		t.Fatalf("on stop: %+v, want a RELEASE", sent)
 	}
@@ -385,4 +508,169 @@ func TestDHCPRunnerMonitor(t *testing.T) {
 	}
 	r.Stop()
 	next(dhcpv4.MessageTypeRelease)
+}
+
+// carryTo is the second half of a port restart in the rig: a fresh runner
+// for cfg that takes what the old one handed over, as StartCarrying does.
+func carryTo(t *testing.T, old *dhcpRig, src string, carry *DHCPCarry) *dhcpRig {
+	t.Helper()
+	d := &dhcpRig{t: t, now: old.now, wire: &txRecord{}}
+	d.cfg = vrrpParse(t, src)
+	d.r = vrrpRunner(t, d.cfg)
+	d.r.clock = func() time.Time { return d.now }
+	d.r.slowTx = func(f []dataplane.RawFrame) { d.sent = append(d.sent, f...) }
+	d.r.SetDHCPHook(func() { d.hooks++ })
+	d.r.dhcp.carry = carry.clients
+	d.r.SetDHCP(d.cfg)
+	return d
+}
+
+// A port restart keeps the lease: nothing is given back or asked for, and
+// the new workers have the address.
+func TestDHCPRunnerHandOverKeepsLease(t *testing.T) {
+	a := bound(t, dhcpSrc("dhcp;"))
+	carry := a.r.DHCPHandOver(a.cfg)
+	a.r.Stop()
+	if len(a.sent) != 0 {
+		t.Fatalf("the old runner sent %d frames handing over, want none", len(a.sent))
+	}
+	b := carryTo(t, a, dhcpSrc("dhcp;"), carry)
+	if len(b.sent) != 0 {
+		t.Fatalf("the new runner sent %+v, want nothing: the lease is kept", b.take())
+	}
+	if l, ok := b.r.DHCPLeases()[dhcpEth0]; !ok || l.Addr != dhcpLeased {
+		t.Fatalf("new runner's leases %v, want %s", b.r.DHCPLeases(), dhcpLeased)
+	}
+	if !b.local("main", dhcpLeased.Addr()) || b.hooks != 1 {
+		t.Fatalf("on the new workers: local %v, hooks %d", b.local("main", dhcpLeased.Addr()), b.hooks)
+	}
+	// It goes on: renews at T1 from the new runner.
+	b.now = b.now.Add(1801 * time.Second)
+	b.r.dhcpTurn(nil)
+	b.now = b.now.Add(dhcpHoldFor)
+	b.r.dhcpTurn(nil)
+	if !hasMsg(b.take(), dhcpv4.MessageTypeRequest) {
+		t.Fatal("the carried client did not renew")
+	}
+	// A later commit on the new runner does not see the carry again.
+	if b.r.dhcp.carry != nil {
+		t.Fatal("carry kept after the first SetDHCP")
+	}
+}
+
+// A client the restart changes or removes gives its lease back; one with
+// other options starts again.
+func TestDHCPRunnerHandOverChanged(t *testing.T) {
+	t.Run("options changed", func(t *testing.T) {
+		a := bound(t, dhcpSrc("dhcp;"))
+		next := dhcpSrc("dhcp { hostname other; }")
+		carry := a.r.DHCPHandOver(vrrpParse(t, next))
+		if !hasMsg(a.take(), dhcpv4.MessageTypeRelease) {
+			t.Fatal("no RELEASE for a client whose options change")
+		}
+		a.r.Stop()
+		b := carryTo(t, a, next, carry)
+		if sent := b.take(); len(sent) != 1 || sent[0].m.MessageType() != dhcpv4.MessageTypeDiscover {
+			t.Fatalf("new runner sent %+v, want a DISCOVER", sent)
+		}
+	})
+	t.Run("removed", func(t *testing.T) {
+		a := bound(t, dhcpSrc("dhcp;"))
+		next := dhcpSrc("address 192.0.2.7/24;")
+		carry := a.r.DHCPHandOver(vrrpParse(t, next))
+		if !hasMsg(a.take(), dhcpv4.MessageTypeRelease) || len(carry.clients) != 0 {
+			t.Fatal("a removed client was not released")
+		}
+	})
+	t.Run("MAC changed", func(t *testing.T) {
+		a := bound(t, dhcpSrc("dhcp;"))
+		carry := a.r.DHCPHandOver(a.cfg)
+		a.r.Stop()
+		for _, c := range carry.clients {
+			c.ident = "another MAC " + c.opts // as a new runner with another port MAC computes it
+		}
+		b := carryTo(t, a, dhcpSrc("dhcp;"), carry)
+		if sent := b.take(); len(sent) != 1 || sent[0].m.MessageType() != dhcpv4.MessageTypeDiscover {
+			t.Fatalf("new runner sent %+v, want a DISCOVER: the old lease belongs to another MAC", sent)
+		}
+	})
+}
+
+// One commit turns the lease into the same address configured statically:
+// the address is applied first (it is on the interface already, so nothing
+// changes), then the client goes. The address must stay, with the
+// connected prefix the configuration gives it.
+func TestDHCPRunnerLeaseToStaticSameAddress(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		static netip.Prefix
+	}{
+		{"same prefix", dhcpLeased},
+		{"longer prefix", netip.MustParsePrefix("192.0.2.10/25")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := bound(t, dhcpSrc("dhcp;"))
+			ifID := d.r.IfIDs[dhcpEth0]
+			d.r.Exec(func(dp *dataplane.Dataplane) { d.r.addAddr(dp, ifID, c.static) }) // the address step of the commit
+			d.r.SetDHCP(vrrpParse(t, dhcpSrc("address "+c.static.String()+";")))        // then the DHCP step
+			if !hasMsg(d.take(), dhcpv4.MessageTypeRelease) {
+				t.Fatal("no RELEASE")
+			}
+			if !d.local("main", dhcpLeased.Addr()) {
+				t.Fatal("the static address went with the lease")
+			}
+			var conn [2]bool
+			fib := d.r.FibIDs["main"]
+			host := be32(netip.MustParseAddr("192.0.2.20")) // in both /24 and /25
+			far := be32(netip.MustParseAddr("192.0.2.200")) // in the /24 only
+			d.r.ExecEach(func(i int, dp *dataplane.Dataplane) {
+				e := dp.ExplainLookup4(dp.V4FibIndex(fib), host)
+				conn[i] = e.Matched && e.Plen == uint8(c.static.Bits())
+				if c.static.Bits() == 25 {
+					if f := dp.ExplainLookup4(dp.V4FibIndex(fib), far); f.Matched {
+						t.Errorf("worker %d: the lease's /24 is still there (/%d)", i, f.Plen)
+					}
+				}
+			})
+			if !conn[0] || !conn[1] {
+				t.Fatalf("the configured connected %s is not on every worker: %v", c.static.Masked(), conn)
+			}
+		})
+	}
+}
+
+// A lease for the network another interface already has connected in the
+// same table: that interface keeps it while the lease is held, and after.
+func TestDHCPRunnerLeaseClashKeepsLANNetwork(t *testing.T) {
+	src := "interfaces {\n" +
+		"    eth0 { driver afpacket; dhcp; }\n" +
+		"    eth1 { driver afpacket; address 192.0.2.254/24; }\n}\n" +
+		"routing { table main { } table blue { } }\n"
+	d := newDHCPRig(t, src)
+	d.serve()
+	if _, ok := d.r.DHCPLeases()[dhcpEth0]; !ok {
+		t.Fatal("no lease")
+	}
+	lan := d.r.IfIDs[config.LogicalIf{Device: "eth1"}]
+	host := be32(netip.MustParseAddr("192.0.2.77"))
+	onLAN := func(when string) {
+		t.Helper()
+		fib := d.r.FibIDs["main"]
+		d.r.ExecEach(func(i int, dp *dataplane.Dataplane) {
+			e := dp.ExplainLookup4(dp.V4FibIndex(fib), host)
+			if !e.Matched || e.Plen != 24 || e.IfID != lan {
+				t.Errorf("%s, worker %d: 192.0.2.77 goes to if %d /%d, want the LAN (if %d) /24", when, i, e.IfID, e.Plen, lan)
+			}
+		})
+	}
+	onLAN("with the lease")
+	if !d.local("main", dhcpLeased.Addr()) {
+		t.Fatal("the leased address is not local")
+	}
+	d.r.SetDHCP(vrrpParse(t, "interfaces {\n    eth0 { driver afpacket; }\n"+
+		"    eth1 { driver afpacket; address 192.0.2.254/24; }\n}\nrouting { table main { } table blue { } }\n"))
+	onLAN("after the lease went")
+	if d.local("main", dhcpLeased.Addr()) {
+		t.Fatal("the leased address stayed")
+	}
 }

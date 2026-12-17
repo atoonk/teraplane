@@ -59,6 +59,9 @@ type Client struct {
 	state  State
 	xid    dhcpv4.TransactionID
 	frames [][]byte
+	// unicast is the messages for the server alone (a renewal, a release),
+	// as bare IPv4 packets: which frame carries one is routing's answer.
+	unicast [][]byte
 
 	offerAddr, offerServer netip.Addr
 	lease                  Lease
@@ -93,6 +96,20 @@ func (c *Client) Frames() [][]byte {
 	c.frames = nil
 	return f
 }
+
+// Unicast drains the packets queued for the server alone: a renewal at T1, a
+// release. Each is an IPv4 packet from the leased address to the server, to
+// be routed like any packet this router originates. One that cannot be (no
+// neighbor yet, no route) may go the way everything else does: Broadcast.
+func (c *Client) Unicast() [][]byte {
+	u := c.unicast
+	c.unicast = nil
+	return u
+}
+
+// Broadcast is ip in a frame to the broadcast MAC, from this client: what a
+// server on the link takes whatever the packet's destination.
+func (c *Client) Broadcast(ip []byte) []byte { return ethFrame(c.o.MAC, c.o.VLAN, ip) }
 
 // Wake is the next instant Advance has work; zero is none.
 func (c *Client) Wake() time.Time {
@@ -156,8 +173,15 @@ func (c *Client) base(t dhcpv4.MessageType, mods ...dhcpv4.Modifier) *dhcpv4.DHC
 	return m
 }
 
+// send queues a message: one for a server's own address for routing
+// (Unicast), any other in a broadcast frame.
 func (c *Client) send(m *dhcpv4.DHCPv4, src, dst netip.Addr) {
-	c.frames = append(c.frames, ethFrame(c.o.MAC, c.o.VLAN, ipUDP(src, dst, m.ToBytes())))
+	ip := ipUDP(src, dst, m.ToBytes())
+	if dst != allOnes {
+		c.unicast = append(c.unicast, ip)
+		return
+	}
+	c.frames = append(c.frames, ethFrame(c.o.MAC, c.o.VLAN, ip))
 }
 
 var (
@@ -189,9 +213,9 @@ func (c *Client) sendRequest(now time.Time) {
 		m = c.base(dhcpv4.MessageTypeRequest, dhcpv4.WithBroadcast(true),
 			dhcpv4.WithClientIP(ipv4Bytes(a)), dhcpv4.WithRequestedOptions(wantOpts...))
 		src = a
-		// shortcut: the renew goes in an L2 broadcast frame, not to the
-		// server's MAC (no ARP here); servers accept it. Upgrade if one is
-		// found that does not.
+		// Renewing asks the server that gave the lease, at its own address
+		// (RFC 2131 4.4.5): the request is routed, so it reaches a server
+		// behind a relay. Rebinding asks anyone, by broadcast.
 		target := c.t2
 		if c.state == Renewing {
 			dst = c.lease.Server
@@ -275,7 +299,15 @@ func (c *Client) ack(m *dhcpv4.DHCPv4, now time.Time) {
 			l.Router = a
 		}
 	}
-	l.Duration = max(m.IPAddressLeaseTime(0), time.Minute) // a zero lease would re-discover at once
+	// The lease is used for as long as the server gave it, never longer: past
+	// it the server may hand the address to another client (RFC 2131 4.4.5).
+	// Only a lease of zero, or none at all, which no server means, is taken
+	// as a minute, so that it does not send the client straight back to
+	// DISCOVER.
+	l.Duration = m.IPAddressLeaseTime(0)
+	if l.Duration <= 0 {
+		l.Duration = time.Minute
+	}
 	c.t1, c.t2, c.exp = time.Time{}, time.Time{}, time.Time{}
 	if l.Duration != infinite {
 		l.T1, l.T2 = m.IPAddressRenewalTime(0), m.IPAddressRebindingTime(0)

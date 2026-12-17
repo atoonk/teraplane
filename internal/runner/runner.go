@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -1089,6 +1090,13 @@ func (r *Runner) MACBytes(dev string) ([6]byte, bool) {
 // Start opens backends and launches workers programmed with cfg. The
 // config must already be validated.
 func Start(cfg *config.Config, frameSize int) (*Runner, error) {
+	return StartCarrying(cfg, frameSize, nil)
+}
+
+// StartCarrying is Start for the runner that replaces another on a port
+// restart: carry is what the one that stopped handed over (DHCPHandOver), and
+// nil is none. A Start that fails has taken nothing from it.
+func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner, error) {
 	if frameSize <= 0 {
 		frameSize = 256
 	}
@@ -1549,6 +1557,11 @@ func Start(cfg *config.Config, frameSize int) (*Runner, error) {
 	// member state to all of them.
 	r.startBondMonitor()
 	r.startVRRP(cfg)
+	if carry != nil {
+		// A copy: this runner takes from its own, and a restore after a
+		// failure later in the restart still finds every client.
+		r.dhcp.carry = maps.Clone(carry.clients)
+	}
 	r.SetDHCP(cfg) // after the workers: it writes to them
 	return r, nil
 }

@@ -1185,15 +1185,19 @@ func (e *Engine) CommitAt(n int) (CommitRecord, error) { return e.ring.nth(n) }
 func (e *Engine) restartRunner(old *config.Config) error {
 	cur := e.run.Load()
 	fs := cur.FrameSize()
-	cur.Stop()
 	// One snapshot of the config the NEW runner is built from, so every replay
 	// below is handed the config its runner actually ran. Re-reading the
 	// candidate per call is how the linux-cp replay ended up comparing the
 	// failed candidate against a runner restored from `old`.
 	want := e.candidate.Effective()
-	next, err := runner.Start(want, fs)
+	// The DHCP clients the new config still has go to the new runner with
+	// their leases: a port restart is no reason to give an address back and
+	// ask for another. Before Stop, which releases whatever is left.
+	leases := cur.DHCPHandOver(want)
+	cur.Stop()
+	next, err := runner.StartCarrying(want, fs, leases)
 	if err != nil {
-		back, err2 := runner.Start(old, fs)
+		back, err2 := runner.StartCarrying(old, fs, leases)
 		if err2 == nil {
 			e.run.Store(back)
 			e.vrrpAttachLocked(back) // before the routes: the mirrors follow this runner now

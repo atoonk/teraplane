@@ -21,9 +21,9 @@
 #     address;
 #   - `delete interfaces e534w dhcp` and a commit send a DHCPRELEASE for the
 #     address, and the address, its network and the client are gone;
-#   - a commit that restarts the ports (a port added) gives the lease back
-#     with a DHCPRELEASE, and the new workers take a lease and the default
-#     route again;
+#   - a commit that restarts the ports (a port added) keeps the lease: no
+#     DHCPRELEASE, no DISCOVER, the same address on the new workers (it
+#     answers a ping), and the default route back;
 #   - stopped with SIGTERM, the daemon gives its lease back: a DHCPRELEASE.
 SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-200}
 source "$(dirname "$0")/../lib/common.sh"
@@ -59,7 +59,9 @@ releases() { grep -c "DHCPRELEASE(" "$DNSMASQ_LOG"; }
 more_releases() { [ "$(releases)" -gt "$1" ]; }
 bound_with_default() { dhcp_is "$SOCK" ${T}w bound && rc "$SOCK" show rib | grep -qE "^0\.0\.0\.0/0 +dhcp +254 .*$DHCP_GW +${T}w"; }
 
-section "a commit that restarts the ports: the lease is given back and taken again"
+discovers() { grep -c "DHCPDISCOVER(" "$DNSMASQ_LOG"; }
+
+section "a commit that restarts the ports: the lease is kept"
 expect_ok "set interfaces ${T}w dhcp; commit" set_commit "$SOCK" set interfaces ${T}w dhcp
 expect_eventually "${T}w is bound, with the default route" 30 bound_with_default
 nsadd $T-x
@@ -68,12 +70,17 @@ rc "$SOCK" set interfaces ${T}x driver afpacket >/dev/null 2>&1
 PLAN=$(rc "$SOCK" show diff 2>&1)
 grep -q "port restart" <<<"$PLAN" && pass "the plan says so: $(grep -m1 'port restart' <<<"$PLAN" | sed 's/  */ /g')" \
 	|| { fail "the plan names no port restart"; sed 's/^/    /' <<<"$PLAN"; }
-n=$(releases) k=$(acks)
+a=$(dhcp_field "$SOCK" ${T}w address)
+n=$(releases) k=$(discovers)
 expect_ok "commit" rc "$SOCK" commit
-expect_eventually "dnsmasq logged a DHCPRELEASE" 10 more_releases "$n"
-expect_eventually "and a new DHCPACK: the new workers took a lease" 30 more_acks "$k"
-info "dnsmasq: $(grep -E 'DHCP(RELEASE|DISCOVER|ACK)\(' "$DNSMASQ_LOG" | tail -4 | sed 's/.*\(DHCP[A-Z]*\)(\([^)]*\)) \([0-9.]*\).*/\1 \3/' | paste -sd, -)"
-expect_eventually "${T}w is bound again, and 0.0.0.0/0 from dhcp is back" 30 bound_with_default
+expect_eventually "${T}w is bound, and 0.0.0.0/0 from dhcp is there" 30 bound_with_default
+b=$(dhcp_field "$SOCK" ${T}w address)
+[ "$b" = "$a" ] && pass "the address is the one it had: $a" || fail "the address was $a, now $b"
+expect_eventually "the new workers answer on ${a%/*}" 15 ip netns exec $T-p ping -c1 -W1 "${a%/*}"
+sleep 2
+[ "$(releases)" = "$n" ] && pass "no DHCPRELEASE" || fail "dnsmasq logged $(( $(releases) - n )) DHCPRELEASE"
+[ "$(discovers)" = "$k" ] && pass "no DHCPDISCOVER" || fail "dnsmasq logged $(( $(discovers) - k )) DHCPDISCOVER"
+info "dnsmasq: $(grep -E 'DHCP(RELEASE|DISCOVER|ACK)\(' "$DNSMASQ_LOG" | tail -3 | sed 's/.*\(DHCP[A-Z]*\)(\([^)]*\)) \([0-9.]*\).*/\1 \3/' | paste -sd, -)"
 
 section "stopped with SIGTERM: the lease is given back"
 a=$(dhcp_field "$SOCK" ${T}w address); a=${a%/*}
