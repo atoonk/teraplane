@@ -52,6 +52,13 @@ func (dp *Dataplane) forwardOne(id BufferID, txf *Frame) {
 				return
 			}
 		}
+		if dp.hasDHCP { // parity with ethernet-input (dhcp.go)
+			if e := dp.dhcpRx(m, data, EthNextIP4); e != ErrNone {
+				dp.Drops[e]++
+				p.FreeChain(id)
+				return
+			}
+		}
 	} else {
 		next := dp.classifyEthSlow(m, data)
 		if int(m.InputIf) < len(dp.RxPerIf) {
@@ -67,6 +74,13 @@ func (dp *Dataplane) forwardOne(id BufferID, txf *Frame) {
 		}
 		if dp.hasVRRP && next != EthNextDrop && next != EthNextL2 { // parity with ethernet-input
 			if e := dp.vrrpRx(m, data, next); e != ErrNone {
+				dp.Drops[e]++
+				p.FreeChain(id)
+				return
+			}
+		}
+		if dp.hasDHCP && next == EthNextIP4 { // parity with ethernet-input
+			if e := dp.dhcpRx(m, data, next); e != ErrNone {
 				dp.Drops[e]++
 				p.FreeChain(id)
 				return

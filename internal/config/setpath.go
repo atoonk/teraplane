@@ -376,7 +376,7 @@ func pathInterfaces(cfg *Config, p []string, o op) error {
 	}
 	return setLogicalLeaf(logicalLeaf{Addrs: &ifc.Addrs, Table: &ifc.Table, Bridge: &ifc.Bridge,
 		NAT: &ifc.NAT, MTU: &ifc.MTU, IngressACL: &ifc.IngressACL, EgressACL: &ifc.EgressACL,
-		FwdPolicy: &ifc.ForwardingPolicy, LinuxCP: &ifc.LinuxCP, VRRP: &ifc.VRRP}, rest, o)
+		FwdPolicy: &ifc.ForwardingPolicy, LinuxCP: &ifc.LinuxCP, VRRP: &ifc.VRRP, DHCP: &ifc.DHCP}, rest, o)
 }
 
 func setPortAttr(ifc *Interface, rest []string, o op) error {
@@ -749,7 +749,7 @@ func pathVLAN(ifc *Interface, dev, kw string, p []string, o op) error {
 	}
 	return setLogicalLeaf(logicalLeaf{Addrs: &sub.Addrs, Table: &sub.Table, Bridge: &sub.Bridge,
 		NAT: &sub.NAT, MTU: &sub.MTU, IngressACL: &sub.IngressACL, EgressACL: &sub.EgressACL,
-		FwdPolicy: &sub.ForwardingPolicy, LinuxCP: &sub.LinuxCP, VRRP: &sub.VRRP}, rest, o)
+		FwdPolicy: &sub.ForwardingPolicy, LinuxCP: &sub.LinuxCP, VRRP: &sub.VRRP, DHCP: &sub.DHCP}, rest, o)
 }
 
 // setLogicalLeaf handles address/table/bridge-domain on either logical
@@ -764,6 +764,7 @@ type logicalLeaf struct {
 	IngressACL, EgressACL *[]string
 	LinuxCP               **LinuxCPConfig
 	VRRP                  *map[uint8]*VRRPGroup
+	DHCP                  **DHCPConfig
 }
 
 func setLogicalLeaf(l logicalLeaf, rest []string, o op) error {
@@ -772,6 +773,8 @@ func setLogicalLeaf(l logicalLeaf, rest []string, o op) error {
 	switch rest[0] {
 	case "vrrp":
 		return pathVRRP(l.VRRP, rest, o)
+	case "dhcp":
+		return pathDHCP(l.DHCP, rest, o)
 	case "linux-cp":
 		// The three spellings of the braces grammar: `linux-cp on`,
 		// `linux-cp off` and `linux-cp host-if <name>` (the block form,

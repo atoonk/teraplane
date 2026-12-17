@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# 534 - A port takes its address, and the default route, from a DHCP server.
+#
+#   LAN host 10.0.1.10 -- e534l 10.0.1.1/24 [Teraplane] e534w (dhcp) -- eth0 192.0.2.1/24 [peer]
+#                                                                       dnsmasq, 192.0.2.50 to .60, 2 min
+#                                                                       server 198.51.100.10 (a dummy)
+#
+# The peer is a namespace running dnsmasq; the server's address is on a dummy
+# behind it, so only the default route the lease brings reaches it.
+#
+# What it holds Teraplane to:
+#   - `dhcp;` on a port gets a lease: `show dhcp` says bound, with an address
+#     of the server's range and mask, the server's router and the server
+#     itself, for 120 s;
+#   - the router becomes 0.0.0.0/0 in the RIB, from source dhcp at distance
+#     254, and the leased network is connected: the peer pings the leased
+#     address, and a host on the LAN reaches the server through the route;
+#   - the lease is renewed at T1, a minute in, with a request for the same
+#     address, and runs from there;
+#   - `no-default-route`, set by commit, takes the route away and keeps the
+#     address;
+#   - `delete interfaces e534w dhcp` and a commit send a DHCPRELEASE for the
+#     address, and the address, its network and the client are gone;
+#   - a commit that restarts the ports (a port added) gives the lease back
+#     with a DHCPRELEASE, and the new workers take a lease and the default
+#     route again;
+#   - stopped with SIGTERM, the daemon gives its lease back: a DHCPRELEASE.
+SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-200}
+source "$(dirname "$0")/../lib/common.sh"
+source "$(dirname "$0")/../lib/dhcp.sh"
+[ -x /usr/sbin/dnsmasq ] || { echo "SKIP: dnsmasq is not installed"; exit $E2E_SKIP; }
+T=e534
+SOCK="$RUNDIR/$T.sock"
+
+section "Topology"
+lan_up $T-h ${T}l
+nsadd $T-p
+vlink ${T}w $T-p eth0
+peer_up $T-p eth0
+dnsmasq_start $T-p eth0 || { finish; exit 1; }
+cat >"$RUNDIR/teraplane.conf" <<EOF
+system {
+    hostname $T;
+}
+interfaces {
+    ${T}l { driver afpacket; address 10.0.1.1/24; }
+    ${T}w { driver afpacket; dhcp; }
+}
+routing {
+    table main {
+    }
+}
+EOF
+start_teraplane "$RUNDIR/teraplane.conf" "$SOCK" || { fail "teraplane start"; finish; exit 1; }
+
+dhcp_lab "$SOCK" ${T}w $T-p interfaces ${T}w dhcp
+
+releases() { grep -c "DHCPRELEASE(" "$DNSMASQ_LOG"; }
+more_releases() { [ "$(releases)" -gt "$1" ]; }
+bound_with_default() { dhcp_is "$SOCK" ${T}w bound && rc "$SOCK" show rib | grep -qE "^0\.0\.0\.0/0 +dhcp +254 .*$DHCP_GW +${T}w"; }
+
+section "a commit that restarts the ports: the lease is given back and taken again"
+expect_ok "set interfaces ${T}w dhcp; commit" set_commit "$SOCK" set interfaces ${T}w dhcp
+expect_eventually "${T}w is bound, with the default route" 30 bound_with_default
+nsadd $T-x
+vlink ${T}x $T-x eth0
+rc "$SOCK" set interfaces ${T}x driver afpacket >/dev/null 2>&1
+PLAN=$(rc "$SOCK" show diff 2>&1)
+grep -q "port restart" <<<"$PLAN" && pass "the plan says so: $(grep -m1 'port restart' <<<"$PLAN" | sed 's/  */ /g')" \
+	|| { fail "the plan names no port restart"; sed 's/^/    /' <<<"$PLAN"; }
+n=$(releases) k=$(acks)
+expect_ok "commit" rc "$SOCK" commit
+expect_eventually "dnsmasq logged a DHCPRELEASE" 10 more_releases "$n"
+expect_eventually "and a new DHCPACK: the new workers took a lease" 30 more_acks "$k"
+info "dnsmasq: $(grep -E 'DHCP(RELEASE|DISCOVER|ACK)\(' "$DNSMASQ_LOG" | tail -4 | sed 's/.*\(DHCP[A-Z]*\)(\([^)]*\)) \([0-9.]*\).*/\1 \3/' | paste -sd, -)"
+expect_eventually "${T}w is bound again, and 0.0.0.0/0 from dhcp is back" 30 bound_with_default
+
+section "stopped with SIGTERM: the lease is given back"
+a=$(dhcp_field "$SOCK" ${T}w address); a=${a%/*}
+n=$(releases)
+PID=$LASTPID
+kill -TERM "$PID" 2>/dev/null
+wait_for 10 bash -c "! kill -0 $PID 2>/dev/null" && pass "teraplane exited" || fail "teraplane did not exit"
+expect_eventually "dnsmasq logged a DHCPRELEASE of $a" 5 more_releases "$n"
+grep "DHCPRELEASE(" "$DNSMASQ_LOG" | tail -1 | grep -q " $a " && pass "the release is for $a" || fail "the last release was: $(grep "DHCPRELEASE(" "$DNSMASQ_LOG" | tail -1)"
+finish

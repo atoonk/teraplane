@@ -1,0 +1,157 @@
+package engine
+
+import (
+	"cmp"
+	"log/slog"
+	"maps"
+	"net/netip"
+	"slices"
+
+	"github.com/atoonk/teraplane/internal/config"
+	"github.com/atoonk/teraplane/internal/dhcp"
+	"github.com/atoonk/teraplane/internal/rib"
+	"github.com/atoonk/teraplane/internal/runner"
+)
+
+// DHCP leases and the RIB.
+//
+// The runner runs the clients (runner/dhcp.go) and puts a leased address on
+// its interface, as a commit puts a configured one there. The RIB learns of it
+// here, the way it learns of the addresses a VRRP router holds (vrrp.go): the
+// runner rings a bell when a lease changes and the engine reads them all.
+// Each lease is the connected and local entries of its address
+// (mirrorsLocked), and, unless `no-default-route`, a default route through
+// the router it names: the source `dhcp`.
+
+const (
+	// sourceDHCP is the RIB source of the default routes leases give.
+	// Reserved: no ephemeral source may take the name.
+	sourceDHCP = "dhcp"
+	// distanceDHCP puts a leased default route below every other route for
+	// 0.0.0.0/0: one the operator configured or a protocol learned is the
+	// better word on where the default goes.
+	distanceDHCP = 254
+)
+
+// dhcpAttachLocked makes run the runner whose leases the RIB follows: at boot
+// and after every port restart. Caller holds e.mu.
+func (e *Engine) dhcpAttachLocked(run *runner.Runner) {
+	// The bell first, as for VRRP: a lease that arrives between the two lines
+	// is then either read here or rung for.
+	run.SetDHCPHook(e.dhcpBell)
+	e.dhcpLeases = run.DHCPLeases()
+}
+
+// dhcpBell is the runner's doorbell. It runs with the runner's DHCP lock held,
+// which a commit takes (SetDHCP) while it holds e.mu, so it takes no lock and
+// starts at most one reader.
+func (e *Engine) dhcpBell() {
+	if e.dhcpPending.CompareAndSwap(false, true) {
+		go e.dhcpSync()
+	}
+}
+
+func (e *Engine) dhcpSync() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	// Cleared before the read below: a ring from here on starts a new reader.
+	e.dhcpPending.Store(false)
+	if e.vrrpClosed {
+		return
+	}
+	e.dhcpSyncLocked(e.active.Load().Effective)
+}
+
+// dhcpSyncLocked reads the leases the runner holds and makes the RIB agree.
+// eff is the configuration the entries are derived from: the active one, or
+// inside a commit the one being applied. Caller holds e.mu.
+func (e *Engine) dhcpSyncLocked(eff *config.Config) {
+	run := e.run.Load()
+	if run == nil {
+		return
+	}
+	now := run.DHCPLeases()
+	if maps.Equal(now, e.dhcpLeases) {
+		return
+	}
+	e.dhcpLeases = now
+	ops := e.rib.SyncConnected(e.mirrorsLocked(eff))
+	run.ApplyRoutes(ops)
+	e.publishRouteEvent(rib.SourceLocal, ops)
+	ops = e.syncDHCPRoutesLocked(eff)
+	run.ApplyRoutes(ops)
+	e.publishRouteEvent(sourceDHCP, ops)
+}
+
+// dhcpConfigured is the dhcp statement of lif in eff, and its table, when the
+// interface is there, active and still has one.
+func dhcpConfigured(eff *config.Config, lif config.LogicalIf) (*config.DHCPConfig, string) {
+	ifc := eff.Interfaces[lif.Device]
+	if ifc == nil || ifc.Inactive {
+		return nil, ""
+	}
+	d, table := ifc.DHCP, ifc.Table
+	if lif.VLAN != 0 {
+		sub := ifc.VLANs[lif.VLAN]
+		if sub == nil || sub.Inactive {
+			return nil, ""
+		}
+		d, table = sub.DHCP, sub.Table
+	}
+	if table == "" {
+		table = "main"
+	}
+	return d, table
+}
+
+// dhcpMirrors is the connected and local entries of the leased addresses, as
+// far as eff still asks for the client: a commit that removes `dhcp` or its
+// interface takes them out of the RIB before the runner releases the lease.
+// Caller holds e.mu.
+func (e *Engine) dhcpMirrors(eff *config.Config) []rib.Entry {
+	var out []rib.Entry
+	for lif, l := range e.dhcpLeases {
+		if d, table := dhcpConfigured(eff, lif); d != nil {
+			out = append(out,
+				rib.Entry{Table: table, Prefix: l.Addr.Masked(), Source: rib.SourceConnected, If: lif},
+				rib.Entry{Table: table, Prefix: netip.PrefixFrom(l.Addr.Addr(), 32), Source: rib.SourceLocal, If: lif})
+		}
+	}
+	return out
+}
+
+// dhcpEntries is the dhcp source for an effective config and the leases: a
+// default route through each lease's router, in its interface's table, except
+// with no-default-route. A table holds one route per prefix, so where two
+// leases claim one the first interface has it, and the next has it once that
+// lease goes. First is by device name, then by VLAN ID as a number, the order
+// the configuration lists VLANs in: eth0, eth0.2, eth0.100, eth1.
+func dhcpEntries(eff *config.Config, leases map[config.LogicalIf]dhcp.Lease) []rib.Entry {
+	lifs := slices.SortedFunc(maps.Keys(leases), func(a, b config.LogicalIf) int {
+		return cmp.Or(cmp.Compare(a.Device, b.Device), cmp.Compare(a.VLAN, b.VLAN))
+	})
+	seen := map[string]bool{}
+	var out []rib.Entry
+	for _, lif := range lifs {
+		l := leases[lif]
+		d, table := dhcpConfigured(eff, lif)
+		if d == nil || d.NoDefaultRoute || !l.Router.IsValid() || seen[table] {
+			continue
+		}
+		seen[table] = true
+		out = append(out, rib.Entry{Table: table, Prefix: netip.PrefixFrom(netip.IPv4Unspecified(), 0),
+			NextHop: l.Router, Source: sourceDHCP})
+	}
+	return out
+}
+
+// syncDHCPRoutesLocked aligns the dhcp source with an effective config and the
+// leases, and returns the FIB delta. Caller holds e.mu.
+func (e *Engine) syncDHCPRoutesLocked(eff *config.Config) []rib.Op {
+	ops, err := e.rib.SyncSource(sourceDHCP, dhcpEntries(eff, e.dhcpLeases))
+	if err != nil {
+		// Not reachable with the entries built above; logged rather than lost.
+		slog.Error("dhcp: routes not accepted by the RIB", "err", err)
+	}
+	return ops
+}

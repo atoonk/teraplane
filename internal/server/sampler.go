@@ -283,6 +283,15 @@ func (sm *sampler) notices(run *runner.Runner) {
 		case runner.VRRPChange:
 			sm.s.engine.Publish(api.EventVRRP, api.VRRPEvent{Interface: lifName(n.If), VRID: n.VRID, Family: vrrpFamily(n.V6),
 				What: n.What, From: n.From, To: n.To, Detail: n.Detail})
+		case runner.DHCPChange:
+			ev := api.DHCPEvent{Interface: lifName(n.If), From: string(n.From), To: string(n.To)}
+			if n.Addr.IsValid() {
+				ev.Address = n.Addr.String()
+			}
+			if n.Router.IsValid() {
+				ev.Router = n.Router.String()
+			}
+			sm.s.engine.Publish(api.EventDHCP, ev)
 		}
 	}
 }

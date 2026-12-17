@@ -753,7 +753,9 @@ type Interface struct {
 	ForwardingPolicy string `json:"forwardingPolicy,omitempty"`
 	// VRRP holds the interface's virtual routers by VRID (vrrp.go). A change
 	// here is applied live: it is not a port attribute.
-	VRRP     map[uint8]*VRRPGroup     `json:"vrrp,omitempty"`
+	VRRP map[uint8]*VRRPGroup `json:"vrrp,omitempty"`
+	// DHCP asks a DHCPv4 server for the interface's address (dhcp.go).
+	DHCP     *DHCPConfig              `json:"dhcp,omitempty"`
 	VLANs    map[uint16]*Subinterface `json:"vlans,omitempty"`
 	Inactive bool                     `json:"inactive,omitempty"` // deactivated: kept in config, invisible to the dataplane
 	Comment  string                   `json:"comment,omitempty"`  // preserved '#' comment lines
@@ -1048,9 +1050,11 @@ type Subinterface struct {
 	// TAP to stack on. See LinuxCPConfig.
 	LinuxCP *LinuxCPConfig `json:"linuxCp,omitempty"`
 	// VRRP holds this VLAN's virtual routers by VRID (vrrp.go).
-	VRRP     map[uint8]*VRRPGroup `json:"vrrp,omitempty"`
-	Inactive bool                 `json:"inactive,omitempty"`
-	Comment  string               `json:"comment,omitempty"`
+	VRRP map[uint8]*VRRPGroup `json:"vrrp,omitempty"`
+	// DHCP asks a DHCPv4 server for this VLAN's address (dhcp.go).
+	DHCP     *DHCPConfig `json:"dhcp,omitempty"`
+	Inactive bool        `json:"inactive,omitempty"`
+	Comment  string      `json:"comment,omitempty"`
 }
 
 // Routing holds the L3 configuration.
@@ -1697,6 +1701,7 @@ func (c *Config) Clone() *Config {
 		ni.IngressACL = append([]string(nil), ifc.IngressACL...)
 		ni.EgressACL = append([]string(nil), ifc.EgressACL...)
 		ni.VRRP = cloneVRRP(ifc.VRRP)
+		ni.DHCP = cloneDHCP(ifc.DHCP)
 		ni.VLANs = map[uint16]*Subinterface{}
 		for vid, sub := range ifc.VLANs {
 			ns := *sub
@@ -1708,6 +1713,7 @@ func (c *Config) Clone() *Config {
 				ns.LinuxCP = &l
 			}
 			ns.VRRP = cloneVRRP(sub.VRRP)
+			ns.DHCP = cloneDHCP(sub.DHCP)
 			ni.VLANs[vid] = &ns
 		}
 		out.Interfaces[name] = &ni
