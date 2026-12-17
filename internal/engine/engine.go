@@ -172,6 +172,14 @@ type Engine struct {
 	// a reader after Close stops at vrrpClosed.
 	dhcpLeases  map[config.LogicalIf]dhcp.Lease
 	dhcpPending atomic.Bool
+	// bfdStatus is the sessions as last read, per peer and table, one per
+	// session the config asks for (zero for one not running): what the
+	// static routes with bfd follow (bfd.go). bfdClients names what asks for
+	// each. Under mu. bfdPending is the runner's doorbell, rung without the
+	// lock; a reader after Close stops at vrrpClosed.
+	bfdStatus  map[bfdKey]runner.BFDStatus
+	bfdClients map[bfdKey][]string
+	bfdPending atomic.Bool
 	// wgNodes/wgFailed/wgLog are the static-wireguard twins of the tailscale
 	// trio above: one running node per `driver wireguard` interface, why a
 	// configured one could not start, and the logger captured at
@@ -302,6 +310,7 @@ func New(boot *config.Config, run *runner.Runner, confPath, stateDir string) *En
 	e.mu.Lock()
 	e.vrrpAttachLocked(run)
 	e.dhcpAttachLocked(run)
+	e.bfdAttachLocked(run, a.Effective)
 	run.ApplyRoutes(e.syncRoutesFromConfig(a.Effective))
 	e.mu.Unlock()
 	// Temp files of a daemon that was killed between creating one and
@@ -822,6 +831,10 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 		// bound to, and no-default-route, change them with the lease kept.
 		e.run.Load().ApplyRoutes(e.syncDHCPRoutesLocked(eff))
 	}
+	// The BFD sessions and the routes that follow them, on every commit: a
+	// client's own change (a next-hop, a table, an address that resolves a
+	// peer) is not a KindBFD.
+	e.bfdSyncLocked(eff)
 
 	// Reconcile the embedded BGP speaker (add/remove/change neighbors, or
 	// enable/disable the block). Runs unconditionally after the port/apply
@@ -1185,6 +1198,9 @@ func (e *Engine) CommitAt(n int) (CommitRecord, error) { return e.ring.nth(n) }
 func (e *Engine) restartRunner(old *config.Config) error {
 	cur := e.run.Load()
 	fs := cur.FrameSize()
+	// The new runner's BFD sessions start over: the peers must hear AdminDown
+	// first, not a Down they would act on. A daemon exit (Stop alone) is silent.
+	cur.BFDAdminDown()
 	cur.Stop()
 	// One snapshot of the config the NEW runner is built from, so every replay
 	// below is handed the config its runner actually ran. Re-reading the
@@ -1198,6 +1214,7 @@ func (e *Engine) restartRunner(old *config.Config) error {
 			e.run.Store(back)
 			e.vrrpAttachLocked(back) // before the routes: the mirrors follow this runner now
 			e.dhcpAttachLocked(back)
+			e.bfdAttachLocked(back, old)
 			e.replayEphemeralPorts(back)
 			if len(e.k8sSvcs) > 0 {
 				back.SetLBServices(e.k8sSvcs)
@@ -1223,6 +1240,7 @@ func (e *Engine) restartRunner(old *config.Config) error {
 	e.run.Store(next)
 	e.vrrpAttachLocked(next) // before the routes: the mirrors follow this runner now
 	e.dhcpAttachLocked(next)
+	e.bfdAttachLocked(next, want)
 	e.replayEphemeralPorts(next) // hot-plugged ports first: routes may point at them
 	if len(e.k8sSvcs) > 0 {
 		next.SetLBServices(e.k8sSvcs) // K8s service overlay is runtime state, replay it
@@ -1389,7 +1407,12 @@ func (e *Engine) applyRouteChanges(batch []config.Change, cfg, old *config.Confi
 		rt, have := routeIn(cfg, table, pfx)
 		switch {
 		case have:
-			edits = append(edits, rib.Change{Entry: staticEntry(table, pfx, rt)})
+			if en, ok := staticEntry(table, pfx, rt, e.bfdUsable); ok {
+				edits = append(edits, rib.Change{Entry: en})
+			} else { // bfd, and no next-hop usable yet: not in the RIB
+				edits = append(edits, rib.Change{Delete: true,
+					Entry: rib.Entry{Table: table, Prefix: pfx, Source: rib.SourceStatic}})
+			}
 		case !have && c.Verb != config.Delete:
 			// Not reachable from a diff of two configs; kept so a next-hop
 			// change applied by hand still means what it says. A RouteChange
@@ -1478,6 +1501,9 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 		// address or VLAN). A lease that went is out of the RIB at once.
 		run.SetDHCP(cfg)
 		e.dhcpSyncLocked(cfg)
+	case config.KindBFD:
+		// Nothing here: commitLocked syncs the sessions at its end, as any
+		// change to a client or to the connected networks needs.
 	case config.KindAddress:
 		if c.Verb == config.Delete {
 			run.RemoveAddress(c.If.Device, c.If.VID, *c.If.Prefix, addrsOf(cfg, c.If.Device, c.If.VID))
@@ -1733,7 +1759,7 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 				run.SetNAT(old)
 			}
 		case config.KindBGP, config.KindBMP, config.KindWeb, config.KindMetrics,
-			config.KindWireguard, config.KindDPDK:
+			config.KindWireguard, config.KindDPDK, config.KindBFD:
 			// No inverse: applyOne is a no-op for these. BGP, BMP, the
 			// listeners and wireguard are reconciled centrally in commitLocked
 			// (after applyAll, so they are never mid-set).
@@ -1766,6 +1792,9 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 	// asking again for one the delta already holds installs it twice, which
 	// is one install.
 	run.ApplyRoutes(append(ops, e.rib.InstalledVia(remade)...))
+	// And the BFD sessions: a DHCP step may have handed the runner the
+	// rejected configuration's (dhcpSyncLocked).
+	e.bfdSyncLocked(old)
 	run.SetMPLS(old) // MPLS state reverts declaratively too
 	run.SyncStaticNeighbors(old)
 	if len(remade) > 0 {

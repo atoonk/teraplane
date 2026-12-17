@@ -283,6 +283,9 @@ func (sm *sampler) notices(run *runner.Runner) {
 		case runner.VRRPChange:
 			sm.s.engine.Publish(api.EventVRRP, api.VRRPEvent{Interface: lifName(n.If), VRID: n.VRID, Family: vrrpFamily(n.V6),
 				What: n.What, From: n.From, To: n.To, Detail: n.Detail})
+		case runner.BFDChange:
+			sm.s.engine.Publish(api.EventBFD, api.BFDEvent{Interface: lifName(n.If), Peer: n.Peer.String(),
+				From: n.From.String(), To: n.To.String(), Diag: n.Diag.String()})
 		case runner.DHCPChange:
 			ev := api.DHCPEvent{Interface: lifName(n.If), From: string(n.From), To: string(n.To)}
 			if n.Addr.IsValid() {

@@ -73,6 +73,9 @@ func loopbackOutputFn(dp *Dataplane, n *Node, in *Frame) {
 		if p.steeredLive != 0 {
 			p.unsteer(id) // it arrives afresh: whatever NAT steered on the first pass is history
 		}
+		if p.localLive != 0 {
+			p.unmarkLocal(id) // and it is now a received packet: the next hop decrements its TTL
+		}
 		if out == nil {
 			out = dp.GetFrame()
 		}

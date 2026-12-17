@@ -521,14 +521,16 @@ func (dp *Dataplane) rewriteIPv4(id BufferID, m *PacketBuffer, buf []byte) bool 
 		m.Error = ErrTTLExpired
 		return false
 	}
-	buf[l3+8] = ttl - 1
-	// TTL is the high byte of the word at offset 8, so the word decreased by
-	// 0x0100 and the one's-complement checksum increases by 0x0100.
-	c := uint32(binary.BigEndian.Uint16(buf[l3+10:l3+12])) + 0x0100
-	if c >= 0xffff {
-		c++ // end-around carry; uint16 truncation below completes the fold
+	if !dp.Pool.IsLocal(id) { // router-originated: keeps the TTL it was given
+		buf[l3+8] = ttl - 1
+		// TTL is the high byte of the word at offset 8, so the word decreased by
+		// 0x0100 and the one's-complement checksum increases by 0x0100.
+		c := uint32(binary.BigEndian.Uint16(buf[l3+10:l3+12])) + 0x0100
+		if c >= 0xffff {
+			c++ // end-around carry; uint16 truncation below completes the fold
+		}
+		binary.BigEndian.PutUint16(buf[l3+10:l3+12], uint16(c))
 	}
-	binary.BigEndian.PutUint16(buf[l3+10:l3+12], uint16(c))
 
 	adj := &dp.Adj[m.NextHop]
 	rw := adj.rw()

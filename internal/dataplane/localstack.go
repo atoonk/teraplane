@@ -90,6 +90,8 @@ func (dp *Dataplane) puntLocalToTap(id BufferID, m *PacketBuffer) bool {
 // path. The lookup table is chosen by the interface that owns the packet's source
 // address (so a reply routes in the same VRF it was received on). Runs on the
 // worker-0 goroutine, funneled from the stack's egress goroutine by the runner.
+// The packet is marked local: the rewrite does not decrement its TTL / hop
+// limit (a TTL of 1 or 0 is still refused), so it leaves as the originator set it.
 func (dp *Dataplane) InjectLocal(ip []byte) {
 	dp.injectLocal(ip, 0, false)
 }
@@ -149,6 +151,7 @@ func (dp *Dataplane) injectLocal(ip []byte, inputIf uint16, explicit bool) bool 
 	m := dp.Pool.Meta(id)
 	m.Reset(uint16(off), uint16(n), inputIf)
 	m.L3Off = 0 // bare IP sits at DataOff
+	dp.Pool.MarkLocal(id)
 	dp.injectTo(to, id)
 	return true
 }
@@ -156,8 +159,8 @@ func (dp *Dataplane) injectLocal(ip []byte, inputIf uint16, explicit bool) bool 
 // InjectLocalBurst injects locally-originated IP packets (IPv4 or IPv6) as
 // FULL frames, so the graph runs its normal wide vector instead of one frame
 // per packet. Same entry and semantics as InjectLocal (ip4-lookup/ip6-lookup,
-// no TTL decrement: trusted, locally originated); the bytes are copied, so
-// the caller may reuse them.
+// the packet is marked local, so the rewrite keeps its TTL / hop limit as
+// given); the bytes are copied, so the caller may reuse them.
 //
 // This is the TX twin of TunnelRxBatch, and exists for the same reason: a
 // userspace tunnel's OUTER transport emits a datagram per encrypted packet, and
@@ -201,6 +204,7 @@ func (dp *Dataplane) InjectLocalBurst(pkts [][]byte) {
 			m.Reset(uint16(off), uint16(n), dp.ifForAddr4(binary.BigEndian.Uint32(ip[12:16])))
 		}
 		m.L3Off = 0
+		dp.Pool.MarkLocal(id)
 		f := &f4
 		to := dp.ip4LookupNode
 		if v6 {

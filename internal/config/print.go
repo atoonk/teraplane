@@ -140,6 +140,13 @@ func Print(c *Config) string {
 			printComment(&b, "        ", rt.Comment)
 			hops := rt.Hops()
 			switch {
+			case rt.BFD != nil:
+				// bfd is one more statement, so the route takes the block form
+				// whatever its action is.
+				fmt.Fprintf(&b, "        %sroute %s {\n", inactivePrefix(rt.Inactive), pfx)
+				printRouteBody(&b, rt)
+				printBFD(&b, "            ", rt.BFD)
+				b.WriteString("        }\n")
 			case rt.Tunnel != "":
 				fmt.Fprintf(&b, "        %sroute %s { tunnel %s; }\n",
 					inactivePrefix(rt.Inactive), pfx, rt.Tunnel)
@@ -154,14 +161,7 @@ func Print(c *Config) string {
 					inactivePrefix(rt.Inactive), pfx, rt.NextHop, labelsSuffix(rt.Labels, 0))
 			default: // multipath (ECMP): one next-hop per line, with weight if unequal
 				fmt.Fprintf(&b, "        %sroute %s {\n", inactivePrefix(rt.Inactive), pfx)
-				weights := rt.HopWeights()
-				for i, nh := range hops {
-					if weights != nil {
-						fmt.Fprintf(&b, "            next-hop %s weight %d%s;\n", nh, weights[i], labelsSuffix(rt.Labels, i))
-					} else {
-						fmt.Fprintf(&b, "            next-hop %s%s;\n", nh, labelsSuffix(rt.Labels, i))
-					}
-				}
+				printRouteBody(&b, rt)
 				b.WriteString("        }\n")
 			}
 		}
@@ -211,7 +211,7 @@ func Print(c *Config) string {
 		for _, ip := range sortedBGPNeighbors(bg.Neighbors) {
 			n := bg.Neighbors[ip]
 			hasTable := n.Table != "" && n.Table != "main"
-			if !hasTable && n.Name == "" && !n.LocalAddress.IsValid() && n.RemovePrivateAS == "" &&
+			if n.BFD == nil && !hasTable && n.Name == "" && !n.LocalAddress.IsValid() && n.RemovePrivateAS == "" &&
 				len(n.Import) == 0 && len(n.Export) == 0 {
 				fmt.Fprintf(&b, "        neighbor %s { peer-as %d; }\n", ip, n.PeerAS)
 				continue
@@ -242,6 +242,7 @@ func Print(c *Config) string {
 				}
 				fmt.Fprintf(&b, "%s;\n", line)
 			}
+			printBFD(&b, "            ", n.BFD)
 			b.WriteString("        }\n")
 		}
 		b.WriteString("    }\n")
@@ -832,6 +833,27 @@ func printComment(b *strings.Builder, indent, comment string) {
 	}
 	for _, line := range strings.Split(comment, "\n") {
 		fmt.Fprintf(b, "%s# %s\n", indent, line)
+	}
+}
+
+// printRouteBody writes a route's action, one statement per line.
+func printRouteBody(b *strings.Builder, rt Route) {
+	switch {
+	case rt.Tunnel != "":
+		fmt.Fprintf(b, "            tunnel %s;\n", rt.Tunnel)
+	case rt.NextTable != "":
+		fmt.Fprintf(b, "            next-table %s;\n", rt.NextTable)
+	case rt.Discard:
+		b.WriteString("            discard;\n")
+	default:
+		weights := rt.HopWeights()
+		for i, nh := range rt.Hops() {
+			if weights != nil {
+				fmt.Fprintf(b, "            next-hop %s weight %d%s;\n", nh, weights[i], labelsSuffix(rt.Labels, i))
+			} else {
+				fmt.Fprintf(b, "            next-hop %s%s;\n", nh, labelsSuffix(rt.Labels, i))
+			}
+		}
 	}
 }
 

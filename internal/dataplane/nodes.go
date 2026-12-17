@@ -387,12 +387,15 @@ func ip4RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 		}
 		// TTL-- with the RFC 1624 incremental checksum update (the TTL word
 		// dropped by 0x0100, so the one's-complement sum rises by 0x0100).
-		buf[l3+8] = ttl - 1
-		c := uint32(binary.BigEndian.Uint16(buf[l3+10:l3+12])) + 0x0100
-		if c >= 0xffff {
-			c++ // end-around carry; uint16 truncation completes the fold
+		// A router-originated packet keeps the TTL it was given (BFD: 255).
+		if !p.IsLocal(id) {
+			buf[l3+8] = ttl - 1
+			c := uint32(binary.BigEndian.Uint16(buf[l3+10:l3+12])) + 0x0100
+			if c >= 0xffff {
+				c++ // end-around carry; uint16 truncation completes the fold
+			}
+			binary.BigEndian.PutUint16(buf[l3+10:l3+12], uint16(c))
 		}
-		binary.BigEndian.PutUint16(buf[l3+10:l3+12], uint16(c))
 		// prepend the pre-formed egress L2 header (into headroom).
 		rw := adj.rw()
 		l2len := len(rw)

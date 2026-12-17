@@ -145,6 +145,11 @@ func (dp *Dataplane) forwardOne(id BufferID, txf *Frame) {
 					return
 				}
 			}
+			if dp.hasBFD && dp.bfdRx(m, data, false) { // parity with ip4-local (bfd.go)
+				dp.Drops[ErrLocalConsumed]++
+				p.FreeChain(id)
+				return
+			}
 			if dp.icmpLocal4(id, m) {
 				goto transmit // buffer now holds an echo reply
 			}

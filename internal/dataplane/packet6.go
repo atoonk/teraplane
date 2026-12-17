@@ -326,7 +326,9 @@ func (dp *Dataplane) rewriteIPv6(id BufferID, m *PacketBuffer, buf []byte) bool 
 		m.Error = ErrTTLExpired
 		return false
 	}
-	buf[l3+7] = hop - 1
+	if !dp.Pool.IsLocal(id) { // router-originated: keeps its hop limit
+		buf[l3+7] = hop - 1
+	}
 
 	adj := &dp.Adj[m.NextHop]
 	rw := adj.rw()
@@ -435,7 +437,9 @@ func ip6RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 			nexts[i] = RewriteNextDrop
 			continue
 		}
-		buf[l3+7] = hop - 1
+		if !p.IsLocal(id) { // router-originated: keeps its hop limit
+			buf[l3+7] = hop - 1
+		}
 		rw := adj.rw()
 		l2len := len(rw)
 		newOff := l3 - l2len
@@ -556,6 +560,11 @@ func (dp *Dataplane) forwardOne6(id BufferID, m *PacketBuffer, data []byte) bool
 					p.FreeChain(id)
 					return false
 				}
+			}
+			if dp.hasBFD && dp.bfdRx(m, data, true) { // parity with ip6-local (bfd.go)
+				dp.Drops[ErrLocalConsumed]++
+				p.FreeChain(id)
+				return false
 			}
 			if dp.icmpLocal6(id, m) {
 				return true // buffer now holds an echo reply

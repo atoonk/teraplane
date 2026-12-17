@@ -71,6 +71,8 @@ type ifEntry struct {
 	vrrp *vrrpIf
 	// dhcp marks an interface that runs a DHCP client (dhcp.go).
 	dhcp bool
+	// bfd marks an interface that runs BFD (bfd.go).
+	bfd bool
 }
 
 // DefaultMTU is the L3 MTU assumed for an interface with no explicit mtu set.
