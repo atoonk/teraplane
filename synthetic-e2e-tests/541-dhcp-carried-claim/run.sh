@@ -18,6 +18,8 @@
 #   - a live commit that deletes the first client's dhcp and is rejected
 #     leaves the first client using its lease: the second did not take the
 #     network while the commit ran;
+#   - the same when the rejected commit also moves the first client's
+#     interface to another routing table, or moves it and keeps its dhcp;
 #   - with the static address gone again, by a live commit, one of the two is
 #     used and the other held: never both, never neither.
 SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-120}
@@ -54,6 +56,8 @@ interfaces {
 routing {
     table main {
     }
+    table blue {
+    }
 }
 EOF2
 start_teraplane "$RUNDIR/teraplane.conf" "$SOCK" || { fail "teraplane start"; finish; exit 1; }
@@ -74,19 +78,35 @@ ip -n $T-b route replace 10.0.1.0/24 via "$b"
 expect_eventually "$A's lease is held: the network is $W's" 5 unused $A "192.0.2.0/24 is the network of $W"
 expect_ok "$W's lease is used" used $W
 
+# rejected EDIT WANT: the running config with a missing GeoIP database (which
+# fails the commit after the interface steps ran) and the sed EDIT applied to
+# $W's block, is committed and rejected. WANT is what $W's block must then
+# say, so that an edit which matched nothing is not a test of nothing. After
+# it $W uses its lease as before.
+rejected() {
+    rc "$SOCK" show config | sed -e "/hostname $T;/a geoip { country-database /nonexistent/$T.mmdb; }" -e "/$W {/,/}/$1" >"$RUNDIR/bad.conf"
+    grep -q nonexistent "$RUNDIR/bad.conf" && sed -n "/$W {/,/}/p" "$RUNDIR/bad.conf" | tr -s ' \n' ' ' | grep -q "$2" ||
+        fail "the bad config was not built: $(sed -n "/$W {/,/}/p" "$RUNDIR/bad.conf" | paste -sd' ' -)"
+    rc "$SOCK" config load "$RUNDIR/bad.conf" >/dev/null || fail "config load: rejected"
+    OUT=$(rc "$SOCK" commit 2>&1) && fail "the commit with a missing GeoIP database succeeded" || pass "the commit failed: $(head -1 <<<"$OUT" | cut -c1-90)"
+    rc "$SOCK" discard >/dev/null 2>&1
+    sleep 1
+    used $W && pass "$W's lease is used" || fail "$W's lease is not used: $(rc "$SOCK" show dhcp | paste -sd';' -)"
+    unused $A "192.0.2.0/24 is the network of $W" && pass "$A's lease is held: the network is $W's" || fail "$A: $(rc "$SOCK" show dhcp | grep "^$A" | paste -sd';' -)"
+    expect_show "192.0.2.0/24 is connected on $W" "$SOCK" "^192\.0\.2\.0/24 .*connected +$W" -- show routes
+    expect_show "0.0.0.0/0 from dhcp is by $W" "$SOCK" "^0\.0\.0\.0/0 +$DHCP_GW +dhcp +$W" -- show routes
+    expect_ping "the LAN host reaches $SRV behind the first peer" $T-h $SRV
+    [ "$(cat "$FIRSTLOG" "$RUNDIR/other/dnsmasq.log" | grep -c "DHCPRELEASE(")" = 0 ] && pass "no DHCPRELEASE at either server" || fail "a lease was given back"
+}
+
 section "a live commit that deletes $W's dhcp and fails: $W uses its lease again, $A does not move in"
-rc "$SOCK" show config | sed -e "/hostname $T;/a geoip { country-database /nonexistent/$T.mmdb; }" -e "/$W {/,/}/s|dhcp;||" >"$RUNDIR/bad.conf"
-grep -q nonexistent "$RUNDIR/bad.conf" && [ "$(grep -c "dhcp;" "$RUNDIR/bad.conf")" = 1 ] || fail "the bad config was not built: $(cat "$RUNDIR/bad.conf")"
-rc "$SOCK" config load "$RUNDIR/bad.conf" >/dev/null || fail "config load: rejected"
-OUT=$(rc "$SOCK" commit 2>&1) && fail "the commit with a missing GeoIP database succeeded" || pass "the commit failed: $(head -1 <<<"$OUT" | cut -c1-90)"
-rc "$SOCK" discard >/dev/null 2>&1
-sleep 1
-used $W && pass "$W's lease is used" || fail "$W's lease is not used: $(rc "$SOCK" show dhcp | paste -sd';' -)"
-unused $A "192.0.2.0/24 is the network of $W" && pass "$A's lease is held: the network is $W's" || fail "$A: $(rc "$SOCK" show dhcp | grep "^$A" | paste -sd';' -)"
-expect_show "192.0.2.0/24 is connected on $W" "$SOCK" "^192\.0\.2\.0/24 .*connected +$W" -- show routes
-expect_show "0.0.0.0/0 from dhcp is by $W" "$SOCK" "^0\.0\.0\.0/0 +$DHCP_GW +dhcp +$W" -- show routes
-expect_ping "the LAN host reaches $SRV behind the first peer" $T-h $SRV
-[ "$(cat "$FIRSTLOG" "$RUNDIR/other/dnsmasq.log" | grep -c "DHCPRELEASE(")" = 0 ] && pass "no DHCPRELEASE at either server" || fail "a lease was given back"
+rejected 's|dhcp;||' "$W { driver afpacket; }"
+
+section "a live commit that moves $W to table blue, deletes its dhcp, and fails"
+rejected 's|dhcp;|table blue;|' "$W { driver afpacket; table blue; }"
+
+section "a live commit that moves $W to table blue, keeps its dhcp, and fails"
+rejected 's|dhcp;|dhcp; table blue;|' "$W { driver afpacket; dhcp; table blue; }"
 
 section "one commit: a port added (all ports restart), and $a/32 a static address of the LAN"
 rc "$SOCK" set interfaces ${T}x driver afpacket >/dev/null
