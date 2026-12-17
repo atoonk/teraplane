@@ -28,7 +28,7 @@ type ephemeralSource struct {
 
 var reservedSources = map[string]bool{
 	rib.SourceStatic: true, rib.SourceConnected: true, rib.SourceLocal: true,
-	sourceTailscale: true,
+	sourceTailscale: true, sourceDHCP: true,
 }
 
 // RegisterEphemeral creates or updates a dynamic source. Re-registering

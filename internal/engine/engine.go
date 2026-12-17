@@ -29,6 +29,7 @@ import (
 	"github.com/atoonk/teraplane/internal/bgp"
 	"github.com/atoonk/teraplane/internal/bmp"
 	"github.com/atoonk/teraplane/internal/config"
+	"github.com/atoonk/teraplane/internal/dhcp"
 	"github.com/atoonk/teraplane/internal/envknob"
 	"github.com/atoonk/teraplane/internal/hoststack"
 	"github.com/atoonk/teraplane/internal/rib"
@@ -165,6 +166,12 @@ type Engine struct {
 	vrrpAddrs   map[config.LogicalIf][]netip.Prefix
 	vrrpPending atomic.Bool
 	vrrpClosed  bool
+	// dhcpLeases is the leases the runner's DHCP clients last said they hold,
+	// by interface: mirrors and the dhcp source's default routes (dhcp.go).
+	// Under mu. dhcpPending is the runner's doorbell, rung without the lock;
+	// a reader after Close stops at vrrpClosed.
+	dhcpLeases  map[config.LogicalIf]dhcp.Lease
+	dhcpPending atomic.Bool
 	// wgNodes/wgFailed/wgLog are the static-wireguard twins of the tailscale
 	// trio above: one running node per `driver wireguard` interface, why a
 	// configured one could not start, and the logger captured at
@@ -276,6 +283,7 @@ func New(boot *config.Config, run *runner.Runner, confPath, stateDir string) *En
 		e.rib.SetVerify(ribVerifier(v))
 	}
 	e.rib.RegisterSource(sourceTailscale, distanceTailscale) // no candidates yet: no ops
+	e.rib.RegisterSource(sourceDHCP, distanceDHCP)
 	e.run.Store(run)
 	a := &Active{Config: boot, Effective: boot.Effective(),
 		Text: config.Print(boot), Generation: 1}
@@ -293,6 +301,7 @@ func New(boot *config.Config, run *runner.Runner, confPath, stateDir string) *En
 	// running, and one that takes over rings for a reader that syncs the RIB.
 	e.mu.Lock()
 	e.vrrpAttachLocked(run)
+	e.dhcpAttachLocked(run)
 	run.ApplyRoutes(e.syncRoutesFromConfig(a.Effective))
 	e.mu.Unlock()
 	// Temp files of a daemon that was killed between creating one and
@@ -809,6 +818,9 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 		// inside a `tailscale` block, accept-routes included, restarts the
 		// ports and takes the branch above, which rebuilds every source.)
 		e.run.Load().ApplyRoutes(e.syncTailscaleRoutesLocked(eff))
+		// And the default routes of the leases: the table an interface is
+		// bound to, and no-default-route, change them with the lease kept.
+		e.run.Load().ApplyRoutes(e.syncDHCPRoutesLocked(eff))
 	}
 
 	// Reconcile the embedded BGP speaker (add/remove/change neighbors, or
@@ -1185,6 +1197,7 @@ func (e *Engine) restartRunner(old *config.Config) error {
 		if err2 == nil {
 			e.run.Store(back)
 			e.vrrpAttachLocked(back) // before the routes: the mirrors follow this runner now
+			e.dhcpAttachLocked(back)
 			e.replayEphemeralPorts(back)
 			if len(e.k8sSvcs) > 0 {
 				back.SetLBServices(e.k8sSvcs)
@@ -1208,7 +1221,8 @@ func (e *Engine) restartRunner(old *config.Config) error {
 		return fmt.Errorf("port restart failed AND restore failed, dataplane down: %w", err)
 	}
 	e.run.Store(next)
-	e.vrrpAttachLocked(next)     // before the routes: the mirrors follow this runner now
+	e.vrrpAttachLocked(next) // before the routes: the mirrors follow this runner now
+	e.dhcpAttachLocked(next)
 	e.replayEphemeralPorts(next) // hot-plugged ports first: routes may point at them
 	if len(e.k8sSvcs) > 0 {
 		next.SetLBServices(e.k8sSvcs) // K8s service overlay is runtime state, replay it
@@ -1458,6 +1472,12 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 		// is read straight away, not when the bell's reader gets the lock.
 		run.SetVRRP(cfg)
 		e.vrrpSyncLocked(cfg)
+	case config.KindDHCP:
+		// Declarative too: a client the commit left alone keeps its lease, and
+		// one that goes gives it back (rank 16: before the deletes of its
+		// address or VLAN). A lease that went is out of the RIB at once.
+		run.SetDHCP(cfg)
+		e.dhcpSyncLocked(cfg)
 	case config.KindAddress:
 		if c.Verb == config.Delete {
 			run.RemoveAddress(c.If.Device, c.If.VID, *c.If.Prefix, addrsOf(cfg, c.If.Device, c.If.VID))
@@ -1697,6 +1717,11 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 			run.SetBond(old) // re-push the old member set (declarative)
 		case config.KindVRRP:
 			vrrpMoved = true // put back below, once the interfaces are
+		case config.KindDHCP:
+			// A client the commit took away starts again from DISCOVER; one it
+			// added gives its lease back. The routes resync below.
+			run.SetDHCP(old)
+			e.dhcpSyncLocked(old)
 		case config.KindFlows:
 			if !c.PortRestart {
 				if err := run.SetFlows(old); err != nil { // re-push the old export plan

@@ -271,6 +271,13 @@ func (c *Client) VRRP(ctx context.Context) (api.VRRPState, error) {
 	return out, err
 }
 
+// DHCP returns the DHCP clients and their leases.
+func (c *Client) DHCP(ctx context.Context) (api.DHCPState, error) {
+	var out api.DHCPState
+	err := c.do(ctx, "GET", "/v1/state/dhcp", nil, &out, nil)
+	return out, err
+}
+
 // Policers lists all policers with their conform/exceed counters.
 func (c *Client) Policers(ctx context.Context) ([]api.PolicerInfo, error) {
 	var out []api.PolicerInfo

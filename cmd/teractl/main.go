@@ -114,6 +114,7 @@ const usageText = ` [-socket PATH] [-json] <command>
   show bridge-domains|tunnels|policers  L2 domains + MAC table, GRE, policers
   show bonds                            bond members: port, link, counters, LACP state
   show vrrp                             virtual routers: state, the Active Router, timers, counters
+  show dhcp                             DHCP clients: state, leased address, router, server, time left
   show kubernetes                       the cluster connection and the pods this node routes to
   show wireguard|tailscale              encrypted tunnel interfaces: peers, handshakes, counters
   show nat [sessions]|acl|trace         feature state / packet paths
@@ -219,7 +220,7 @@ func run(ctx context.Context, c *client.Client, args []string, asJSON bool) erro
 	case "show":
 		if len(args) < 2 {
 			return fmt.Errorf("show what? config|candidate|diff|commits|rib|route|routes|tables|interfaces|neighbors|workers|graph|trace|counters|" +
-				"nat|acl|loadbalancer|forwarding|bgp|bmp|bridge-domains|tunnels|bonds|vrrp|policers|flows|applications|dpi|geoip|traffic|" +
+				"nat|acl|loadbalancer|forwarding|bgp|bmp|bridge-domains|tunnels|bonds|vrrp|dhcp|policers|flows|applications|dpi|geoip|traffic|" +
 				"web|rates|kubernetes|wireguard|tailscale|mpls|linux-cp (teractl -h lists them with their arguments)")
 		}
 		return show(ctx, c, args[1], args[2:], asJSON)
@@ -1817,6 +1818,16 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 			return printJSON(st)
 		}
 		printVRRP(os.Stdout, st)
+		return nil
+	case "dhcp":
+		st, err := c.DHCP(ctx)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return printJSON(st)
+		}
+		printDHCP(os.Stdout, st)
 		return nil
 	case "policers", "policer":
 		ps, err := c.Policers(ctx)
@@ -4175,6 +4186,19 @@ func eventSummary(ev api.Event) string {
 			line := fmt.Sprintf("  %s vrrp %d %s: %s%s -> %s", e.Interface, e.VRID, e.Family, what, e.From, e.To)
 			if e.Detail != "" {
 				line += " (" + e.Detail + ")"
+			}
+			return line
+		}
+	case api.EventDHCP:
+		var e api.DHCPEvent
+		if json.Unmarshal(ev.Data, &e) == nil {
+			line := fmt.Sprintf("  %s dhcp: %s -> %s", e.Interface, e.From, e.To)
+			if e.Address != "" {
+				line += " (" + e.Address
+				if e.Router != "" {
+					line += " via " + e.Router
+				}
+				line += ")"
 			}
 			return line
 		}

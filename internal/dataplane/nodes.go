@@ -108,6 +108,7 @@ func ethInputFn(dp *Dataplane, n *Node, in *Frame) {
 	rxb := dp.RxBytesPerIf
 	hasBond := dp.hasBond
 	hasVRRP := dp.hasVRRP
+	hasDHCP := dp.hasDHCP
 	rxp := dp.RxPerPort
 	rxpb := dp.RxBytesPerPort
 	for i := 0; i < in.N; i++ {
@@ -146,6 +147,12 @@ func ethInputFn(dp *Dataplane, n *Node, in *Frame) {
 			// router is not Active for (vrrp.go). Counted on the interface
 			// like any other frame that arrived.
 			if e := dp.vrrpRx(m, d, nexts[i]); e != ErrNone {
+				m.Error = e
+				nexts[i] = EthNextDrop
+			}
+		}
+		if hasDHCP && nexts[i] == EthNextIP4 { // a reply for the DHCP client (dhcp.go)
+			if e := dp.dhcpRx(m, d, nexts[i]); e != ErrNone {
 				m.Error = e
 				nexts[i] = EthNextDrop
 			}
