@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -1558,9 +1557,9 @@ func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner
 	r.startBondMonitor()
 	r.startVRRP(cfg)
 	if carry != nil {
-		// A copy: this runner takes from its own, and a restore after a
-		// failure later in the restart still finds every client.
-		r.dhcp.carry = maps.Clone(carry.clients)
+		// SetDHCP, the last step, takes them: a Start that failed before it
+		// left the carry whole for the restore.
+		r.dhcp.carry = carry.clients
 	}
 	r.SetDHCP(cfg) // after the workers: it writes to them
 	return r, nil
@@ -3866,14 +3865,12 @@ func (r *Runner) Rebind(dev string, vid uint16, table string, addrs []netip.Pref
 	r.mapMu.RLock()
 	assigned := append([]netip.Prefix(nil), r.tsAddrs[ifID]...)
 	r.mapMu.RUnlock()
-	// So is a leased address, and the lock holds the DHCP monitor off until
-	// it is back, in the new table.
+	// A leased address leaves the old table too, and is not put back here:
+	// whether it is used in the new one is the collision rule's to say
+	// (runner/dhcp.go), and the SetDHCP at the end of the commit says it.
 	r.dhcpMu.Lock()
 	defer r.dhcpMu.Unlock()
-	leased := r.dhcpAddr(ifID)
-	if leased.IsValid() {
-		addrs = append(append([]netip.Prefix(nil), addrs...), leased)
-	}
+	leased := r.dhcpForget(ifID)
 	r.Exec(func(dp *dataplane.Dataplane) {
 		// The virtual addresses this router is the Active Router for are in
 		// the same position as the tailnet's: local routes no configured
@@ -3885,6 +3882,9 @@ func (r *Runner) Rebind(dev string, vid uint16, table string, addrs []netip.Pref
 		}
 		for _, a := range addrs {
 			r.delAddr(dp, ifID, a, nil)
+		}
+		if leased.IsValid() {
+			r.delAddr(dp, ifID, leased, nil)
 		}
 		applyTailscaleAddrs(dp, ifID, assigned, nil)
 		dp.ClearInterfaceLinkLocal6(ifID) // its /128 moves tables too

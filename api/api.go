@@ -2598,4 +2598,8 @@ type DHCPInfo struct {
 	// ExpiresIn is the seconds until the lease runs out, never below 0, and
 	// -1 for an infinite lease.
 	ExpiresIn int64 `json:"expiresIn"`
+	// Unused says why a lease is held but not used: it collides with an
+	// address or network the router already has in the interface's table.
+	// Empty when the lease is used, or there is none.
+	Unused string `json:"unused,omitempty"`
 }

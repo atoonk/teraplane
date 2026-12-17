@@ -427,3 +427,53 @@ func TestZeroLeaseIsAMinute(t *testing.T) {
 		t.Fatalf("zero lease: %v", l.Duration)
 	}
 }
+
+// A server that refuses every request is not asked again at the rate it
+// answers: the first NAK restarts at once, the next ones back off, and a
+// lease ends the backoff.
+func TestNakBacksOff(t *testing.T) {
+	c := newClient(0)
+	bind(t, c, 3600)
+	now := t0.Add(30 * time.Minute)
+	c.Advance(now)
+	req := one(t, c)
+	c.Receive(swapPorts(reply(req, dhcpv4.MessageTypeNak, "", 0)), now)
+	if w := c.Wake(); w.After(now) {
+		t.Fatalf("first NAK: restart at %v, want at once", w.Sub(now))
+	}
+	var gaps []time.Duration
+	for i := 0; i < 6; i++ {
+		c.Advance(now)
+		d := one(t, c) // DISCOVER
+		c.Receive(swapPorts(reply(d, dhcpv4.MessageTypeOffer, "192.0.2.10", 3600)), now)
+		r := one(t, c) // REQUEST
+		c.Receive(swapPorts(reply(r, dhcpv4.MessageTypeNak, "", 0)), now)
+		if c.State() != Init {
+			t.Fatal(c.State())
+		}
+		c.Advance(now)
+		if n := len(all(c)); n != 0 {
+			t.Fatalf("NAK %d: %d frames at once, want a wait", i+2, n)
+		}
+		gaps = append(gaps, c.Wake().Sub(now))
+		now = c.Wake()
+	}
+	for i, want := range []time.Duration{4, 8, 16, 32, 64, 64} {
+		if d := gaps[i] - want*time.Second; d < -time.Second || d > time.Second {
+			t.Fatalf("waits after NAKs %v, want 4 8 16 32 64 64 s", gaps)
+		}
+	}
+	// A lease, and the next NAK goes straight back to DISCOVER again.
+	c.Advance(now)
+	d := one(t, c)
+	c.Receive(swapPorts(reply(d, dhcpv4.MessageTypeOffer, "192.0.2.10", 3600)), now)
+	r := one(t, c)
+	c.Receive(swapPorts(reply(r, dhcpv4.MessageTypeAck, "192.0.2.10", 3600)), now)
+	now = now.Add(31 * time.Minute)
+	c.Advance(now)
+	r = one(t, c)
+	c.Receive(swapPorts(reply(r, dhcpv4.MessageTypeNak, "", 0)), now)
+	if w := c.Wake(); w.After(now) {
+		t.Fatalf("NAK after a lease: restart at %v, want at once", w.Sub(now))
+	}
+}

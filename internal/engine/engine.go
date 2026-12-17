@@ -1339,6 +1339,11 @@ func (e *Engine) applyAll(changes []config.Change, cfg, old *config.Config) erro
 	// change in the commit.
 	if run := e.run.Load(); run != nil {
 		run.SyncStaticNeighbors(cfg)
+		// Whether each lease is used depends on the addresses and tables the
+		// commit left (runner/dhcp.go): an address added, removed or moved to
+		// another table can bring a lease into use or take it out.
+		run.SetDHCP(cfg)
+		e.dhcpSyncLocked(cfg)
 	}
 	return nil
 }
@@ -1762,6 +1767,8 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 		e.vrrpResyncLocked(old)
 	}
 	settleVRRPAddrs(run, applied, old, cfg)
+	run.SetDHCP(old) // as at the end of applyAll: the leases against old's addresses
+	e.dhcpSyncLocked(old)
 	// routes + mirrors revert declaratively: resync the RIB to the old
 	// config and apply the delta (self-inverting, no per-op bookkeeping)
 	ops := e.syncRoutesFromConfig(old)

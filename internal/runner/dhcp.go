@@ -13,6 +13,14 @@ package runner
 // runner that stops hands its clients to the one that replaces it
 // (DHCPHandOver, StartCarrying).
 //
+// A lease is used only where it collides with nothing the router already has
+// in its table (dhcpConflict): its address is no other interface's, its
+// network is not inside another interface's, its router is not reached
+// through another interface. One that collides is held, bound, and not used:
+// no address, no network, no default route. The rule is checked again
+// whenever the lease or the configuration changes, so a lease comes into use
+// once what it collided with is gone.
+//
 // What a client sends to everyone (DISCOVER, the first REQUEST, a rebinding
 // REQUEST) leaves as a broadcast frame on its port. What it sends to its
 // server alone (a renewal, a RELEASE) is routed like any packet the router
@@ -60,18 +68,32 @@ func (s dhcpSink) DHCPPacket(ifID uint16, l3 []byte) {
 	}
 }
 
+// dhcpOpts is who a client is, as its `dhcp` statement says: every field of
+// dhcp.Options but the MAC (which the port gives) and Rand. A field added to
+// dhcp.Options belongs here too (TestDHCPOptsCoversOptions): one left out
+// would let a change of it pass as the same client.
+type dhcpOpts struct {
+	vlan        uint16
+	clientID    string
+	hostname    string
+	vendorClass string
+}
+
+// dhcpID is a client's identity across commits and port restarts: its
+// options and the MAC it sends from.
+type dhcpID struct {
+	mac  [6]byte
+	opts dhcpOpts
+}
+
 // dhcpIf is the client of one logical interface.
 type dhcpIf struct {
-	lif  config.LogicalIf
-	ifID uint16
-	port uint16 // what its frames name (TxPort): the device's, the bond's
-	sig  string // ifID, port and options: a change makes another client
-	// ident is the sig without the ifID and the port, which a port restart
-	// may renumber: what a client carried across one is matched by. opts is
-	// the part of it the configuration alone decides.
-	ident, opts string
-	mac         [6]byte // the client's hardware address (chaddr)
-	c           *dhcp.Client
+	lif   config.LogicalIf
+	ifID  uint16
+	port  uint16 // what its frames name (TxPort): the device's, the bond's
+	id    dhcpID
+	table string // the table the interface is bound to
+	c     *dhcp.Client
 	// held is a renewal waiting for its next hop's MAC, until heldUntil.
 	held      []byte
 	heldUntil time.Time
@@ -82,11 +104,25 @@ type dhcpIf struct {
 	// the client: a static address that replaces the lease in the same
 	// commit is already on the interface, and must stay when the lease goes.
 	keep []netip.Prefix
+	// conflict says why the lease is not used (dhcpConflict); empty when it is.
+	conflict string
 	// addr and router are the lease as last written to the workers and
-	// reported; addr is invalid while there is none.
+	// reported; addr is invalid while none is (no lease, or one not used).
 	addr   netip.Prefix
 	router netip.Addr
 	seen   dhcp.State
+}
+
+// same reports whether w is d unchanged: the same interface, port and
+// identity. Anything else is another client.
+func (d *dhcpIf) same(w *dhcpIf) bool { return d.ifID == w.ifID && d.port == w.port && d.id == w.id }
+
+// dhcpAddrOf is one address the configuration puts in a table: the other
+// side of the collision rule.
+type dhcpAddrOf struct {
+	lif   config.LogicalIf
+	table string
+	addr  netip.Prefix
 }
 
 type dhcpState struct {
@@ -96,8 +132,11 @@ type dhcpState struct {
 	wake    chan struct{}
 	stopped bool // Stop ran: nothing starts again
 	// carry is the clients of the runner this one replaced (StartCarrying),
-	// until the first SetDHCP has taken the ones it wants.
-	carry  map[config.LogicalIf]*dhcpIf
+	// until the first SetDHCP has taken them.
+	carry map[config.LogicalIf]*dhcpCarried
+	// static is the IPv4 addresses the configuration has, as of the last
+	// SetDHCP: what a lease must not collide with.
+	static []dhcpAddrOf
 	sinkOn bool // the workers have the sink
 }
 
@@ -127,31 +166,65 @@ func dhcpConfigured(cfg *config.Config) map[config.LogicalIf]*config.DHCPConfig 
 	return out
 }
 
-// dhcpStatic is the addresses cfg configures on lif.
-func dhcpStatic(cfg *config.Config, lif config.LogicalIf) []netip.Prefix {
+// dhcpAddrs is every IPv4 address cfg configures, with its interface and
+// table.
+func dhcpAddrs(cfg *config.Config) []dhcpAddrOf {
+	var out []dhcpAddrOf
+	add := func(lif config.LogicalIf, table string, addrs []netip.Prefix) {
+		for _, a := range addrs {
+			if a.Addr().Is4() {
+				out = append(out, dhcpAddrOf{lif, tableOr(table), a})
+			}
+		}
+	}
+	for name, ifc := range cfg.Interfaces {
+		if ifc.Inactive {
+			continue
+		}
+		add(config.LogicalIf{Device: name}, ifc.Table, ifc.Addrs)
+		for vid, sub := range ifc.VLANs {
+			if !sub.Inactive {
+				add(config.LogicalIf{Device: name, VLAN: vid}, sub.Table, sub.Addrs)
+			}
+		}
+	}
+	return out
+}
+
+// dhcpTable is the table cfg binds lif to.
+func dhcpTable(cfg *config.Config, lif config.LogicalIf) string {
 	ifc := cfg.Interfaces[lif.Device]
-	if ifc == nil || ifc.Inactive {
-		return nil
+	if ifc == nil {
+		return tableOr("")
 	}
-	if lif.VLAN == 0 {
-		return ifc.Addrs
+	if lif.VLAN != 0 {
+		if sub := ifc.VLANs[lif.VLAN]; sub != nil {
+			return tableOr(sub.Table)
+		}
 	}
-	if sub := ifc.VLANs[lif.VLAN]; sub != nil && !sub.Inactive {
-		return sub.Addrs
+	return tableOr(ifc.Table)
+}
+
+// dhcpStatic is the addresses cfg configures on lif.
+func dhcpStatic(all []dhcpAddrOf, lif config.LogicalIf) []netip.Prefix {
+	var out []netip.Prefix
+	for _, a := range all {
+		if a.lif == lif {
+			out = append(out, a.addr)
+		}
 	}
-	return nil
+	return out
 }
 
 // dhcpOptions is the options a `dhcp` statement gives its client (the MAC
-// is the runner's to add), and their signature: what the configuration alone
-// says of who the client is.
-func dhcpOptions(cfg *config.Config, lif config.LogicalIf, d *config.DHCPConfig) (dhcp.Options, string) {
+// is the runner's to add), and who they say the client is.
+func dhcpOptions(cfg *config.Config, lif config.LogicalIf, d *config.DHCPConfig) (dhcp.Options, dhcpOpts) {
 	host := d.Hostname
 	if host == "" {
 		host = cfg.System.Hostname
 	}
 	o := dhcp.Options{VLAN: lif.VLAN, ClientID: config.ParseClientID(d.ClientID), Hostname: host, VendorClass: d.VendorClass}
-	return o, fmt.Sprintf("%d %x %q %q", o.VLAN, o.ClientID, o.Hostname, o.VendorClass)
+	return o, dhcpOpts{vlan: o.VLAN, clientID: string(o.ClientID), hostname: o.Hostname, vendorClass: o.VendorClass}
 }
 
 // dhcpWanted is the clients the configuration asks for, each with its
@@ -168,10 +241,8 @@ func (r *Runner) dhcpWanted(cfg *config.Config) []*dhcpIf {
 		}
 		o, opts := dhcpOptions(cfg, lif, d)
 		o.MAC = mac
-		ident := fmt.Sprintf("%x %s", mac, opts)
-		out = append(out, &dhcpIf{lif: lif, ifID: ifID, port: port, seen: dhcp.Init, mac: mac,
-			sig: fmt.Sprintf("%d %d %s", ifID, port, ident), ident: ident, opts: opts,
-			c: dhcp.New(o)})
+		out = append(out, &dhcpIf{lif: lif, ifID: ifID, port: port, seen: dhcp.Init,
+			id: dhcpID{mac, opts}, table: dhcpTable(cfg, lif), c: dhcp.New(o)})
 	}
 	slices.SortFunc(out, func(a, b *dhcpIf) int {
 		return cmp.Or(cmp.Compare(a.lif.Device, b.lif.Device), cmp.Compare(a.lif.VLAN, b.lif.VLAN))
@@ -189,13 +260,26 @@ func (r *Runner) programDHCP(dp *dataplane.Dataplane) {
 	r.dhcp.sinkOn = true
 }
 
+// dhcpRelease gives d's lease back: the RELEASE is queued, and the next flush
+// sends it and withdraws the address. keep is what the interface keeps
+// configured. Under dhcpMu.
+func (d *dhcpIf) release(now time.Time, keep []netip.Prefix) {
+	d.c.Release(now)
+	d.leaving = true
+	d.held = nil
+	d.keep = keep
+}
+
 // SetDHCP reconciles the clients with cfg. A client whose interface, MAC and
 // options are unchanged keeps going, lease and all. One that is gone or
 // changed gives its lease back (RELEASE) and its address is withdrawn; a
-// changed one starts again from DISCOVER.
+// changed one starts again from DISCOVER. Every lease is checked against
+// cfg's addresses again (dhcpConflict): the engine calls this at the end of
+// every commit, whatever it changed.
 func (r *Runner) SetDHCP(cfg *config.Config) {
 	now := r.vrrpNow()
 	wanted := r.dhcpWanted(cfg)
+	static := dhcpAddrs(cfg)
 	r.dhcpMu.Lock()
 	defer r.dhcpMu.Unlock()
 	st := &r.dhcp
@@ -210,59 +294,68 @@ func (r *Runner) SetDHCP(cfg *config.Config) {
 		r.Exec(func(dp *dataplane.Dataplane) { dp.SetDHCPSink(sink) })
 		st.sinkOn = true
 	}
+	st.static = static
 	old := map[config.LogicalIf]*dhcpIf{}
 	for _, d := range st.order {
 		old[d.lif] = d
 	}
 	var order, gone, fresh []*dhcpIf
-	kept := 0
 	for _, w := range wanted {
-		if d := old[w.lif]; d != nil && d.sig == w.sig {
+		if d := old[w.lif]; d != nil && d.same(w) {
+			d.table = w.table // a commit may have moved the interface (Rebind)
 			order = append(order, d)
 			delete(old, w.lif)
 			continue
 		}
 		order = append(order, w)
-		// The client the runner before this one ran here, same MAC and
-		// options: it goes on where it was, on the interface as it is
-		// numbered now. Its lease is written to these workers by the flush
-		// below, which finds none there (addr is unset).
-		if c := st.carry[w.lif]; c != nil && c.ident == w.ident {
-			w.c, w.seen = c.c, c.seen
-			delete(st.carry, w.lif)
-			kept++
+		c := st.carry[w.lif]
+		delete(st.carry, w.lif)
+		switch {
+		case c != nil && c.id == w.id:
+			// The client the runner before this one ran here, same MAC and
+			// options: it goes on where it was, on the interface as it is
+			// numbered now, with a renewal it had waiting. Its lease is
+			// written to these workers by the flush below, which finds none
+			// there (addr is unset).
+			w.c, w.seen, w.held, w.heldUntil = c.c, c.seen, c.held, c.heldUntil
 			if l, ok := w.c.Lease(); ok {
 				slog.Info("dhcp: lease kept across the port restart", "interface", dhcpName(w.lif), "address", l.Addr)
 			}
 			continue
+		case c != nil:
+			// Its MAC or options changed with the restart: the old lease is
+			// given back, from this runner's port, and a new client starts.
+			g := &dhcpIf{lif: w.lif, ifID: w.ifID, port: w.port, id: c.id, table: w.table, c: c.c, seen: c.seen}
+			g.release(now, nil)
+			gone = append(gone, g)
 		}
 		fresh = append(fresh, w)
 	}
-	for lif := range st.carry { // its MAC changed, or its interface did not come back
-		slog.Warn("dhcp: the client's lease did not survive the port restart", "interface", dhcpName(lif))
+	for lif := range st.carry {
+		// No port here to send its RELEASE from: the server keeps the lease
+		// until it expires.
+		slog.Warn("dhcp: the interface is not there after the port restart; its lease is not given back",
+			"interface", dhcpName(lif))
 	}
-	st.carry = nil // taken or not: a later commit starts its clients fresh
+	st.carry = nil
 	for _, d := range st.order {
 		if old[d.lif] == d {
-			d.c.Release(now)
-			d.leaving = true
-			d.keep = dhcpStatic(cfg, d.lif)
+			d.release(now, dhcpStatic(static, d.lif))
 			gone = append(gone, d)
 		}
 	}
-	if len(gone) == 0 && len(fresh) == 0 && kept == 0 {
-		return
-	}
 	// The interfaces that stop taking replies first: one that is replaced
 	// may come back with the same ifID.
-	r.Exec(func(dp *dataplane.Dataplane) {
-		for _, d := range gone {
-			dp.SetDHCP(d.ifID, false, [6]byte{})
-		}
-		for _, d := range order {
-			dp.SetDHCP(d.ifID, true, d.mac)
-		}
-	})
+	if len(gone) > 0 || len(fresh) > 0 || !slices.Equal(order, st.order) {
+		r.Exec(func(dp *dataplane.Dataplane) {
+			for _, d := range gone {
+				dp.SetDHCP(d.ifID, false, [6]byte{})
+			}
+			for _, d := range order {
+				dp.SetDHCP(d.ifID, true, d.id.mac)
+			}
+		})
+	}
 	for _, d := range fresh {
 		d.c.Start(now)
 	}
@@ -278,6 +371,44 @@ func (r *Runner) SetDHCP(cfg *config.Config) {
 	case st.wake <- struct{}{}:
 	default:
 	}
+}
+
+// dhcpConflict is why lease l of d cannot be used, or "": its address is
+// another interface's; its network is another interface's or inside one; or
+// its router is inside another interface's network, so the default route it
+// gives would leave by that interface. Another interface is one the
+// configuration addresses in d's table, or another client whose lease is in
+// use there. A lease WIDER than another interface's network is used: that
+// network stays more specific, and keeps its traffic. Under dhcpMu.
+func (r *Runner) dhcpConflict(d *dhcpIf, l dhcp.Lease) string {
+	check := func(other string, p netip.Prefix) string {
+		switch {
+		case p.Addr() == l.Addr.Addr():
+			return fmt.Sprintf("%s is an address of %s", l.Addr.Addr(), other)
+		case p.Masked() == l.Addr.Masked():
+			return fmt.Sprintf("%s is the network of %s", p.Masked(), other)
+		case p.Bits() <= l.Addr.Bits() && p.Masked().Contains(l.Addr.Addr()):
+			return fmt.Sprintf("%s is inside %s on %s", l.Addr.Masked(), p.Masked(), other)
+		case l.Router.IsValid() && p.Masked().Contains(l.Router) && p.Bits() > l.Addr.Bits():
+			return fmt.Sprintf("its router %s is inside %s on %s", l.Router, p.Masked(), other)
+		}
+		return ""
+	}
+	for _, a := range r.dhcp.static {
+		if a.table == d.table && a.lif != d.lif {
+			if why := check(dhcpName(a.lif), a.addr); why != "" {
+				return why
+			}
+		}
+	}
+	for _, o := range r.dhcp.order {
+		if o != d && o.table == d.table && o.addr.IsValid() {
+			if why := check(dhcpName(o.lif)+" (leased)", o.addr); why != "" {
+				return why
+			}
+		}
+	}
+	return ""
 }
 
 // dhcpRoute sends one packet a client has for its server alone, routed in
@@ -310,6 +441,14 @@ func (r *Runner) dhcpUnicast(d *dhcpIf, now time.Time) []dataplane.RawFrame {
 	return frames
 }
 
+// heldStale reports whether the renewal d holds is no longer the client's
+// to send: it left Renewing (rebinding, a new lease, none), or the address
+// the renewal speaks for is not the lease's any more.
+func (d *dhcpIf) heldStale() bool {
+	l, ok := d.c.Lease()
+	return !ok || d.c.State() != dhcp.Renewing || netip.AddrFrom4([4]byte(d.held[12:16])) != l.Addr.Addr()
+}
+
 // dhcpHeld tries the renewals that wait for a neighbor again. Under dhcpMu.
 func (r *Runner) dhcpHeld(now time.Time) {
 	var frames []dataplane.RawFrame
@@ -317,7 +456,7 @@ func (r *Runner) dhcpHeld(now time.Time) {
 		if d.held == nil {
 			continue
 		}
-		if _, ok := d.c.Lease(); !ok { // the lease went while it waited
+		if d.heldStale() {
 			d.held = nil
 			continue
 		}
@@ -334,9 +473,9 @@ func (r *Runner) dhcpHeld(now time.Time) {
 }
 
 // dhcpFlush sends what the clients queued, writes each one's lease to the
-// workers when it changed, reports it, and rings the hook once if any did.
-// The sending comes first: a RELEASE is routed from the address the second
-// step takes away. Under dhcpMu.
+// workers when what is used of it changed, reports it, and rings the hook
+// once if any did. The sending comes first: a RELEASE is routed from the
+// address the second step takes away. Under dhcpMu.
 func (r *Runner) dhcpFlush(clients []*dhcpIf) {
 	var frames []dataplane.RawFrame
 	now := r.vrrpNow()
@@ -351,12 +490,33 @@ func (r *Runner) dhcpFlush(clients []*dhcpIf) {
 	for _, d := range clients {
 		var addr netip.Prefix
 		var router netip.Addr
-		if l, ok := d.c.Lease(); ok {
-			addr, router = l.Addr, l.Router
+		conflict := ""
+		l, ok := d.c.Lease()
+		if ok && !d.leaving {
+			if conflict = r.dhcpConflict(d, l); conflict == "" {
+				addr, router = l.Addr, l.Router
+			}
+		}
+		if conflict != d.conflict {
+			if conflict != "" {
+				slog.Warn("dhcp: the lease collides with what this router has in its table; it is kept, and not used",
+					"interface", dhcpName(d.lif), "address", l.Addr, "because", conflict)
+			} else if d.conflict != "" {
+				slog.Info("dhcp: the lease no longer collides, and is used", "interface", dhcpName(d.lif), "address", l.Addr)
+			}
+			d.conflict = conflict
 		}
 		state := d.c.State()
 		if state == d.seen && addr == d.addr && router == d.router {
 			continue
+		}
+		if state != d.seen {
+			switch {
+			case state == dhcp.Init && d.seen == dhcp.Rebinding:
+				slog.Warn("dhcp: the lease expired; its address is withdrawn", "interface", dhcpName(d.lif), "address", d.addr)
+			case state == dhcp.Init && !d.leaving && d.seen != dhcp.Selecting:
+				slog.Warn("dhcp: the server refused (DHCPNAK); asking again", "interface", dhcpName(d.lif), "from", d.seen)
+			}
 		}
 		slog.Info("dhcp", "interface", dhcpName(d.lif), "from", d.seen, "to", state, "address", addr, "router", router)
 		r.note(DHCPChange{If: d.lif, From: d.seen, To: state, Addr: addr, Router: router})
@@ -365,33 +525,12 @@ func (r *Runner) dhcpFlush(clients []*dhcpIf) {
 			continue
 		}
 		if was := d.addr; addr != was {
-			// The leased network may already be another interface's
-			// connected network in this table (a modem handing out the LAN's
-			// range). The lease must not take it from that interface:
-			// installed over it, and later withdrawn, it would leave the
-			// network with neither. The address is used, the network stays.
-			clash := false
-			if addr.IsValid() {
-				var owner uint16
-				r.execWorker0(func(dp *dataplane.Dataplane) {
-					owner, clash = dp.ConnectedOwner4(d.ifID, be32(addr.Addr()), uint8(addr.Bits()))
-				})
-				if clash {
-					slog.Warn("dhcp: the leased network is already connected on another interface in the same table; "+
-						"it stays there, and only the address is used", "interface", dhcpName(d.lif), "address", addr,
-						"connected-on", r.IfNames()[owner])
-				}
-			}
 			r.Exec(func(dp *dataplane.Dataplane) {
 				// The very prefix configured in its place stays as it is.
 				if was.IsValid() && !slices.Contains(d.keep, was) {
 					r.delAddr(dp, d.ifID, was, d.keep)
 				}
-				switch {
-				case !addr.IsValid():
-				case clash:
-					dp.SetInterfaceAddr(d.ifID, be32(addr.Addr()))
-				default:
+				if addr.IsValid() {
 					r.addAddr(dp, d.ifID, addr)
 				}
 			})
@@ -412,7 +551,6 @@ func (r *Runner) dhcpTurn(pkts []dhcpPkt) {
 	if r.dhcp.stopped {
 		return
 	}
-	r.dhcpHeld(now)
 	for _, p := range pkts {
 		for _, d := range r.dhcp.order {
 			if d.ifID == p.ifID {
@@ -426,6 +564,8 @@ func (r *Runner) dhcpTurn(pkts []dhcpPkt) {
 			d.c.Advance(now)
 		}
 	}
+	// After the replies and the timers: a renewal they made stale is not sent.
+	r.dhcpHeld(now)
 	r.dhcpFlush(r.dhcp.order)
 }
 
@@ -467,79 +607,97 @@ func (r *Runner) dhcpWait(now time.Time) time.Duration {
 	return wait
 }
 
+// dhcpEnd ends the monitor for good: nothing starts again. It returns the
+// clients, and the caller sends what they queued (dhcpFlush) before
+// unlocking. Under dhcpMu; the returned function, called after the unlock,
+// waits for the monitor to go.
+func (r *Runner) dhcpEnd() (clients []*dhcpIf, wait func()) {
+	st := &r.dhcp
+	stop := st.stop
+	st.stop, st.stopped = nil, true
+	clients, st.order = st.order, nil
+	return clients, func() {
+		if stop != nil {
+			close(stop)
+			r.dhcpWG.Wait()
+		}
+	}
+}
+
 // dhcpStop gives every lease back and ends the monitor for good (Stop).
 // Before the workers stop: the RELEASEs need one to leave by.
 func (r *Runner) dhcpStop() {
 	r.dhcpMu.Lock()
-	st := &r.dhcp
-	stop := st.stop
-	st.stop, st.stopped = nil, true
 	now := r.vrrpNow()
-	for _, d := range st.order {
-		d.c.Release(now)
-		d.leaving = true
+	clients, wait := r.dhcpEnd()
+	for _, d := range clients {
+		d.release(now, nil)
 	}
-	r.dhcpFlush(st.order)
-	st.order = nil
+	r.dhcpFlush(clients)
 	r.dhcpMu.Unlock()
-	if stop != nil {
-		close(stop)
-		r.dhcpWG.Wait()
-	}
+	wait()
+}
+
+// dhcpCarried is what of a client crosses a port restart.
+type dhcpCarried struct {
+	c         *dhcp.Client
+	seen      dhcp.State
+	id        dhcpID
+	held      []byte
+	heldUntil time.Time
 }
 
 // DHCPCarry is the DHCP clients of a runner that is stopping for a port
-// restart, for the runner that replaces it: StartCarrying.
+// restart, for the runner that replaces it: StartCarrying. The runner that
+// starts with it takes the clients; it is not to be used twice.
 type DHCPCarry struct {
-	clients map[config.LogicalIf]*dhcpIf
+	clients map[config.LogicalIf]*dhcpCarried
 }
 
 // DHCPHandOver ends this runner's part in DHCP ahead of a port restart, and
-// returns its clients for the runner that will run next. A client next still
-// asks for, with the same options, is handed over as it is: its lease is not
-// given back, and its timers run on while the ports are down. The others
-// release theirs here, as Stop would. Stop, which follows, finds nothing
-// left to release.
+// returns its clients for the runner that will run next. Nothing is given
+// back here: the restart may fail, and the configuration restored then still
+// wants them as they are. The next runner decides (SetDHCP): a client with
+// the same MAC and options goes on, lease and all; one with others gives its
+// lease back and starts again. Only a client next has no `dhcp` for at all
+// releases here, while it still has a port. Its timers run on while the ports
+// are down. Stop, which follows, finds nothing left to release.
 //
 // The address a lease put on the interface goes with this runner's workers;
 // the next runner writes it to its own when it takes the client.
 func (r *Runner) DHCPHandOver(next *config.Config) *DHCPCarry {
 	want := dhcpConfigured(next)
 	r.dhcpMu.Lock()
-	st := &r.dhcp
-	stop := st.stop
-	st.stop, st.stopped = nil, true
 	now := r.vrrpNow()
-	carry := &DHCPCarry{clients: map[config.LogicalIf]*dhcpIf{}}
+	clients, wait := r.dhcpEnd()
+	carry := &DHCPCarry{clients: map[config.LogicalIf]*dhcpCarried{}}
 	var gone []*dhcpIf
-	for _, d := range st.order {
-		if w := want[d.lif]; w != nil {
-			if _, opts := dhcpOptions(next, d.lif, w); opts == d.opts {
-				d.held = nil
-				carry.clients[d.lif] = d
-				continue
-			}
+	for _, d := range clients {
+		if want[d.lif] != nil {
+			carry.clients[d.lif] = &dhcpCarried{c: d.c, seen: d.seen, id: d.id, held: d.held, heldUntil: d.heldUntil}
+			continue
 		}
-		d.c.Release(now)
-		d.leaving = true
+		d.release(now, nil)
 		gone = append(gone, d)
 	}
 	r.dhcpFlush(gone)
-	st.order = nil
 	r.dhcpMu.Unlock()
-	if stop != nil {
-		close(stop)
-		r.dhcpWG.Wait()
-	}
+	wait()
 	return carry
 }
 
-// dhcpAddr is the leased address on an interface, written to the workers.
-// Under dhcpMu.
-func (r *Runner) dhcpAddr(ifID uint16) netip.Prefix {
+// dhcpForget is Rebind's: the lease on ifID was taken off with the
+// interface's other addresses, and the next SetDHCP, at the end of the commit,
+// decides whether it is used in the new table. Under dhcpMu.
+func (r *Runner) dhcpForget(ifID uint16) netip.Prefix {
 	for _, d := range r.dhcp.order {
-		if d.ifID == ifID {
-			return d.addr
+		if d.ifID == ifID && d.addr.IsValid() {
+			was := d.addr
+			d.addr, d.router = netip.Prefix{}, netip.Addr{}
+			if r.dhcp.hook != nil {
+				r.dhcp.hook()
+			}
+			return was
 		}
 	}
 	return netip.Prefix{}
@@ -554,13 +712,14 @@ func (r *Runner) SetDHCPHook(fn func()) {
 	r.dhcpMu.Unlock()
 }
 
-// DHCPLeases returns the leases the clients hold, per interface.
+// DHCPLeases returns the leases in use, per interface: what the workers have
+// (a lease held but not used is not one).
 func (r *Runner) DHCPLeases() map[config.LogicalIf]dhcp.Lease {
 	r.dhcpMu.Lock()
 	defer r.dhcpMu.Unlock()
 	out := map[config.LogicalIf]dhcp.Lease{}
 	for _, d := range r.dhcp.order {
-		if l, ok := d.c.Lease(); ok {
+		if l, ok := d.c.Lease(); ok && d.addr.IsValid() {
 			out[d.lif] = l
 		}
 	}
@@ -568,11 +727,11 @@ func (r *Runner) DHCPLeases() map[config.LogicalIf]dhcp.Lease {
 }
 
 // DHCPChange is one reported change of a client: of its state, or of the
-// address or router it holds.
+// address or router it uses.
 type DHCPChange struct {
 	If       config.LogicalIf
 	From, To dhcp.State
-	Addr     netip.Prefix // invalid: none
+	Addr     netip.Prefix // invalid: none in use
 	Router   netip.Addr
 }
 
@@ -582,6 +741,8 @@ type DHCPStatus struct {
 	State dhcp.State
 	Lease dhcp.Lease
 	Bound bool // Lease is valid
+	// Unused says why a valid lease is not used; empty when it is.
+	Unused string
 }
 
 // DHCPStatus returns every client, sorted by interface.
@@ -591,7 +752,7 @@ func (r *Runner) DHCPStatus() []DHCPStatus {
 	out := make([]DHCPStatus, 0, len(r.dhcp.order))
 	for _, d := range r.dhcp.order {
 		l, ok := d.c.Lease()
-		out = append(out, DHCPStatus{If: d.lif, State: d.c.State(), Lease: l, Bound: ok})
+		out = append(out, DHCPStatus{If: d.lif, State: d.c.State(), Lease: l, Bound: ok, Unused: d.conflict})
 	}
 	return out
 }

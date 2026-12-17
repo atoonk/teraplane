@@ -90,6 +90,12 @@ func TestDHCPRx(t *testing.T) {
 			if got := dp.Drops[ErrLocalConsumed] - consumed; got != uint64(len(cases)) {
 				t.Fatalf("local-consumed grew to %d on packets that are not this client's, want %d", got, len(cases))
 			}
+			// And one in transit, a relay's reply for a host past the router:
+			// routed out of port 1 to the next router, as any packet.
+			transit := dhcpReplyFor([6]byte{2, 0, 0, 0, 0, 0x98}, vrIfMAC, 0, vrFar)
+			if out := path.send(t, dp, 0, transit); out == nil || [6]byte(out[0:6]) != vrFarMAC {
+				t.Fatalf("a reply for another client, in transit, was not forwarded: %v", dropNames(dp))
+			}
 			// An interface that runs no client.
 			path.send(t, dp, 1, dhcpReply(bcastMAC, 0, 0xffffffff))
 			path.send(t, dp, 1, dhcpReply(vrUpMAC, 0, vrUp))

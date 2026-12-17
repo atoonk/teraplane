@@ -24,6 +24,9 @@
 #   - a commit that restarts the ports (a port added) keeps the lease: no
 #     DHCPRELEASE, no DISCOVER, the same address on the new workers (it
 #     answers a ping), and the default route back;
+#   - a port restart that fails (a port that does not exist), with the dhcp
+#     hostname changed in the same commit: the previous config is restored,
+#     and with it the lease, untouched: no RELEASE, no DISCOVER;
 #   - stopped with SIGTERM, the daemon gives its lease back: a DHCPRELEASE.
 SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-200}
 source "$(dirname "$0")/../lib/common.sh"
@@ -81,6 +84,22 @@ sleep 2
 [ "$(releases)" = "$n" ] && pass "no DHCPRELEASE" || fail "dnsmasq logged $(( $(releases) - n )) DHCPRELEASE"
 [ "$(discovers)" = "$k" ] && pass "no DHCPDISCOVER" || fail "dnsmasq logged $(( $(discovers) - k )) DHCPDISCOVER"
 info "dnsmasq: $(grep -E 'DHCP(RELEASE|DISCOVER|ACK)\(' "$DNSMASQ_LOG" | tail -3 | sed 's/.*\(DHCP[A-Z]*\)(\([^)]*\)) \([0-9.]*\).*/\1 \3/' | paste -sd, -)"
+
+section "a port restart that fails, with a dhcp option changed in it: the old configuration comes back with its lease"
+a=$(dhcp_field "$SOCK" ${T}w address)
+n=$(releases) k=$(discovers)
+rc "$SOCK" set interfaces ${T}w dhcp hostname other >/dev/null
+rc "$SOCK" set interfaces ${T}nope driver afpacket >/dev/null
+OUT=$(rc "$SOCK" commit 2>&1)
+grep -q "previous config restored" <<<"$OUT" && pass "the commit failed and the previous config was restored" || fail "commit: $OUT"
+rc "$SOCK" discard >/dev/null 2>&1
+expect_eventually "${T}w is bound, with the default route" 30 bound_with_default
+b=$(dhcp_field "$SOCK" ${T}w address)
+[ "$b" = "$a" ] && pass "the address is the one it had: $a" || fail "the address was $a, now $b"
+expect_eventually "the restored workers answer on ${a%/*}" 15 ip netns exec $T-p ping -c1 -W1 "${a%/*}"
+sleep 2
+[ "$(releases)" = "$n" ] && pass "no DHCPRELEASE" || fail "dnsmasq logged $(( $(releases) - n )) DHCPRELEASE"
+[ "$(discovers)" = "$k" ] && pass "no DHCPDISCOVER" || fail "dnsmasq logged $(( $(discovers) - k )) DHCPDISCOVER"
 
 section "stopped with SIGTERM: the lease is given back"
 a=$(dhcp_field "$SOCK" ${T}w address); a=${a%/*}

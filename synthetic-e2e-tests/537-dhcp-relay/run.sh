@@ -19,7 +19,8 @@
 #   - a packet from UDP port 67 to port 68 that is not an answer to this
 #     client is forwarded like any other: one from behind the relay reaches a
 #     host on the LAN;
-#   - stopped with SIGTERM, the DHCPRELEASE reaches the server.
+#   - `delete dhcp` by commit, and stopped with SIGTERM: the DHCPRELEASE
+#     reaches the server, through the relay, both times.
 SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-200}
 source "$(dirname "$0")/../lib/common.sh"
 source "$(dirname "$0")/../lib/dhcp.sh"
@@ -127,6 +128,14 @@ info "renewals on the wire: $(sed 's/, ethertype.*: \([0-9.]* > [0-9.]*\).*/ \1/
 [ -n "$REN" ] && ! grep -qi "ff:ff:ff:ff:ff:ff" <<<"$REN" && grep -qi "> $PMAC" <<<"$REN" \
 	&& pass "the renewal went to the router's MAC, $PMAC, as a unicast frame" \
 	|| fail "the renewal from $a to $DSRV was not a unicast frame to $PMAC"
+
+section "dhcp deleted by commit: the release reaches the server through the relay"
+n=$(grep -c "DHCPRELEASE(" "$DNSMASQ_LOG")
+expect_ok "delete interfaces $C dhcp; commit" set_commit "$SOCK" delete interfaces $C dhcp
+expect_eventually "the server logged a DHCPRELEASE of $a" 5 bash -c "[ \$(grep -c 'DHCPRELEASE(.*) $a ' '$DNSMASQ_LOG') -gt 0 ] && [ \$(grep -c 'DHCPRELEASE(' '$DNSMASQ_LOG') -gt $n ]"
+expect_ok "set interfaces $C dhcp; commit" set_commit "$SOCK" set interfaces $C dhcp
+expect_eventually "$C is bound again" 30 dhcp_is "$SOCK" $C bound
+a=$(dhcp_field "$SOCK" $C address); a=${a%/*}
 
 section "stopped with SIGTERM: the release reaches the server"
 PID=$LASTPID

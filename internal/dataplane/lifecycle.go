@@ -486,22 +486,3 @@ func (dp *Dataplane) RemoveInterface(ifID uint16) {
 func (dp *Dataplane) AdjInUse() (used, free int) {
 	return len(dp.Adj) - len(dp.adjFree), len(dp.adjFree)
 }
-
-// ConnectedOwner4 reports which interface, other than ifID, has prefix/plen
-// as its connected route in ifID's table. A connected route installed in its
-// place would take the prefix from that interface (AddConnectedV4 replaces),
-// and removing it later would leave the prefix with neither.
-func (dp *Dataplane) ConnectedOwner4(ifID uint16, prefix uint32, plen uint8) (uint16, bool) {
-	if int(ifID) >= len(dp.ifs.entries) || plen >= 32 {
-		return 0, false
-	}
-	old, had := dp.ifFib(ifID).routes[v4key{prefix & plenMask(plen), plen}]
-	if !had {
-		return 0, false
-	}
-	a, ok := dp.lifecycleRoute(old.adj)
-	if !ok || a.Kind == AdjLocal || a.IfID == ifID {
-		return 0, false
-	}
-	return a.IfID, true
-}

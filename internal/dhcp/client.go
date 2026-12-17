@@ -69,6 +69,12 @@ type Client struct {
 	nextTx                 time.Time // next retransmit
 	tries                  int
 	restart                bool // go back to discovering on the next Advance
+	// restartAt is when, after a NAK: the first goes straight back to
+	// DISCOVER, the ones after it wait (naks counts them, a lease resets it).
+	// A server that refuses whatever it offers would otherwise be asked again
+	// as fast as it answers.
+	restartAt time.Time
+	naks      int
 }
 
 // New returns a client in INIT.
@@ -120,7 +126,10 @@ func (c *Client) Wake() time.Time {
 		return c.t1 // zero for an infinite lease
 	}
 	if c.restart {
-		return time.Unix(1, 0) // already due
+		if c.restartAt.IsZero() {
+			return time.Unix(1, 0) // already due
+		}
+		return c.restartAt
 	}
 	return time.Time{}
 }
@@ -273,6 +282,10 @@ func (c *Client) Receive(l3 []byte, now time.Time) {
 	case dhcpv4.MessageTypeNak:
 		if c.state != Selecting {
 			c.drop()
+			c.naks++
+			if c.naks > 1 {
+				c.restartAt = now.Add(c.backoff(c.naks - 2)) // 4 s, 8 s ... 64 s
+			}
 		}
 	}
 }
@@ -319,6 +332,7 @@ func (c *Client) ack(m *dhcpv4.DHCPv4, now time.Time) {
 	c.lease = l
 	c.state = Bound
 	c.tries = 0
+	c.naks = 0
 }
 
 // drop is a NAK, or an expired lease: the address is gone, discover again.
@@ -326,13 +340,14 @@ func (c *Client) drop() {
 	c.state = Init
 	c.lease = Lease{}
 	c.restart = true
+	c.restartAt = time.Time{}
 }
 
 // Advance runs what is due at now: retransmits, T1, T2 and expiry.
 func (c *Client) Advance(now time.Time) {
 	switch c.state {
 	case Init:
-		if c.restart {
+		if c.restart && !now.Before(c.restartAt) {
 			c.discover(now)
 		}
 	case Selecting:

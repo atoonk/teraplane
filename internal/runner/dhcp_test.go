@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -50,6 +52,19 @@ func (x *txRecord) toServer() [][]byte {
 			if len(f) >= 6 && [6]byte(f[:6]) == dhcpServerMAC {
 				out = append(out, f)
 			}
+		}
+	}
+	return out
+}
+
+// toServerWithin is what reached the server's MAC within d, waiting all of
+// it: for a test that wants none.
+func (x *txRecord) toServerWithin(d time.Duration) [][]byte {
+	time.Sleep(d)
+	var out [][]byte
+	for _, f := range x.take() {
+		if len(f) >= 6 && [6]byte(f[:6]) == dhcpServerMAC {
+			out = append(out, f)
 		}
 	}
 	return out
@@ -324,14 +339,21 @@ func TestDHCPRunnerKeepsClientOnUnrelatedCommit(t *testing.T) {
 	}
 }
 
+// A table move takes the lease out of the old table with the interface's
+// other addresses, and the SetDHCP at the end of the commit puts it in the
+// new one: the rule that says whether it is used is the new table's.
 func TestDHCPRunnerRebindMovesLease(t *testing.T) {
 	d := bound(t, dhcpSrc("dhcp;"))
 	d.r.Rebind("eth0", 0, "blue", nil)
+	if d.local("main", dhcpLeased.Addr()) {
+		t.Fatal("the lease stayed in main")
+	}
+	d.r.SetDHCP(vrrpParse(t, dhcpSrc("table blue; dhcp;")))
 	if !d.local("blue", dhcpLeased.Addr()) || d.local("main", dhcpLeased.Addr()) {
 		t.Fatalf("after the move: in blue %v, in main %v", d.local("blue", dhcpLeased.Addr()), d.local("main", dhcpLeased.Addr()))
 	}
 	if len(d.r.DHCPLeases()) != 1 || len(d.sent) != 0 {
-		t.Fatalf("the move touched the lease")
+		t.Fatalf("the move touched the lease: %d leases, %d frames", len(d.r.DHCPLeases()), len(d.sent))
 	}
 }
 
@@ -511,12 +533,13 @@ func TestDHCPRunnerMonitor(t *testing.T) {
 }
 
 // carryTo is the second half of a port restart in the rig: a fresh runner
-// for cfg that takes what the old one handed over, as StartCarrying does.
+// for src that takes what the old one handed over, as StartCarrying does.
 func carryTo(t *testing.T, old *dhcpRig, src string, carry *DHCPCarry) *dhcpRig {
 	t.Helper()
 	d := &dhcpRig{t: t, now: old.now, wire: &txRecord{}}
 	d.cfg = vrrpParse(t, src)
 	d.r = vrrpRunner(t, d.cfg)
+	d.r.Exec(func(dp *dataplane.Dataplane) { dp.TxHook = d.wire.hook })
 	d.r.clock = func() time.Time { return d.now }
 	d.r.slowTx = func(f []dataplane.RawFrame) { d.sent = append(d.sent, f...) }
 	d.r.SetDHCPHook(func() { d.hooks++ })
@@ -552,34 +575,30 @@ func TestDHCPRunnerHandOverKeepsLease(t *testing.T) {
 	if !hasMsg(b.take(), dhcpv4.MessageTypeRequest) {
 		t.Fatal("the carried client did not renew")
 	}
-	// A later commit on the new runner does not see the carry again.
 	if b.r.dhcp.carry != nil {
 		t.Fatal("carry kept after the first SetDHCP")
 	}
 }
 
-// A client the restart changes or removes gives its lease back; one with
-// other options starts again.
+// What a restart changes about a client is decided by the runner that starts:
+// nothing is given back before it has. Then a client whose options or MAC
+// changed gives its lease back, from the new runner's port, and starts again;
+// and if the restart fails, the runner restored with the old configuration
+// takes every client back as it was.
 func TestDHCPRunnerHandOverChanged(t *testing.T) {
 	t.Run("options changed", func(t *testing.T) {
 		a := bound(t, dhcpSrc("dhcp;"))
 		next := dhcpSrc("dhcp { hostname other; }")
 		carry := a.r.DHCPHandOver(vrrpParse(t, next))
-		if !hasMsg(a.take(), dhcpv4.MessageTypeRelease) {
-			t.Fatal("no RELEASE for a client whose options change")
-		}
 		a.r.Stop()
-		b := carryTo(t, a, next, carry)
-		if sent := b.take(); len(sent) != 1 || sent[0].m.MessageType() != dhcpv4.MessageTypeDiscover {
-			t.Fatalf("new runner sent %+v, want a DISCOVER", sent)
+		if len(a.sent) != 0 {
+			t.Fatalf("the old runner sent %+v before the new one started", a.take())
 		}
-	})
-	t.Run("removed", func(t *testing.T) {
-		a := bound(t, dhcpSrc("dhcp;"))
-		next := dhcpSrc("address 192.0.2.7/24;")
-		carry := a.r.DHCPHandOver(vrrpParse(t, next))
-		if !hasMsg(a.take(), dhcpv4.MessageTypeRelease) || len(carry.clients) != 0 {
-			t.Fatal("a removed client was not released")
+		b := carryTo(t, a, next, carry)
+		sent := b.take()
+		if len(sent) != 2 || sent[0].m.MessageType() != dhcpv4.MessageTypeRelease || sent[1].m.MessageType() != dhcpv4.MessageTypeDiscover ||
+			sent[1].m.HostName() != "other" {
+			t.Fatalf("new runner sent %+v, want the old lease's RELEASE and a DISCOVER with the new hostname", sent)
 		}
 	})
 	t.Run("MAC changed", func(t *testing.T) {
@@ -587,13 +606,82 @@ func TestDHCPRunnerHandOverChanged(t *testing.T) {
 		carry := a.r.DHCPHandOver(a.cfg)
 		a.r.Stop()
 		for _, c := range carry.clients {
-			c.ident = "another MAC " + c.opts // as a new runner with another port MAC computes it
+			c.id.mac = [6]byte{2, 0, 0, 0, 0, 0x77} // the port it ran on had this MAC
 		}
 		b := carryTo(t, a, dhcpSrc("dhcp;"), carry)
-		if sent := b.take(); len(sent) != 1 || sent[0].m.MessageType() != dhcpv4.MessageTypeDiscover {
-			t.Fatalf("new runner sent %+v, want a DISCOVER: the old lease belongs to another MAC", sent)
+		sent := b.take()
+		if len(sent) != 2 || sent[0].m.MessageType() != dhcpv4.MessageTypeRelease || sent[1].m.MessageType() != dhcpv4.MessageTypeDiscover {
+			t.Fatalf("new runner sent %+v, want the old lease's RELEASE and a DISCOVER", sent)
 		}
 	})
+	t.Run("removed", func(t *testing.T) {
+		a := bound(t, dhcpSrc("dhcp;"))
+		next := dhcpSrc("address 192.0.2.7/24;")
+		carry := a.r.DHCPHandOver(vrrpParse(t, next))
+		if !hasMsg(a.take(), dhcpv4.MessageTypeRelease) || len(carry.clients) != 0 {
+			t.Fatal("a client the next configuration has no dhcp for was not released")
+		}
+	})
+	t.Run("restart failed, old configuration restored", func(t *testing.T) {
+		a := bound(t, dhcpSrc("dhcp;"))
+		carry := a.r.DHCPHandOver(vrrpParse(t, dhcpSrc("dhcp { hostname other; }")))
+		a.r.Stop()
+		// The candidate's runner never started; the old configuration's does.
+		b := carryTo(t, a, dhcpSrc("dhcp;"), carry)
+		if len(b.sent) != 0 {
+			t.Fatalf("the restored runner sent %+v, want nothing", b.take())
+		}
+		if l, ok := b.r.DHCPLeases()[dhcpEth0]; !ok || l.Addr != dhcpLeased || !b.local("main", dhcpLeased.Addr()) {
+			t.Fatalf("restored: leases %v local %v", b.r.DHCPLeases(), b.local("main", dhcpLeased.Addr()))
+		}
+	})
+}
+
+// A renewal that waits for ARP when the ports restart is carried, and sent
+// by the new runner once its next hop answers.
+func TestDHCPRunnerHandOverCarriesHeldRenewal(t *testing.T) {
+	a := bound(t, dhcpSrc("dhcp;"))
+	a.now = a.now.Add(1801 * time.Second)
+	a.r.dhcpTurn(nil)
+	if a.r.dhcp.order[0].held == nil {
+		t.Fatal("no renewal held")
+	}
+	carry := a.r.DHCPHandOver(a.cfg)
+	a.r.Stop()
+	b := carryTo(t, a, dhcpSrc("dhcp;"), carry)
+	if b.r.dhcp.order[0].held == nil {
+		t.Fatal("the held renewal was not carried")
+	}
+	b.knowServer()
+	b.now = b.now.Add(dhcpHoldRetry)
+	b.r.dhcpTurn(nil)
+	if len(b.wire.toServer()) != 1 || len(b.sent) != 0 {
+		t.Fatalf("the carried renewal did not reach the server: %d broadcast frames", len(b.sent))
+	}
+}
+
+// A held renewal is the client's only while it renews the lease it speaks
+// for: rebinding makes it stale, and it is not sent after that.
+func TestDHCPRunnerHeldRenewalGoesStale(t *testing.T) {
+	d := bound(t, dhcpSrc("dhcp;"))
+	d.now = d.now.Add(1801 * time.Second)
+	d.r.dhcpTurn(nil)
+	if d.r.dhcp.order[0].held == nil {
+		t.Fatal("no renewal held")
+	}
+	d.now = d.now.Add(1350 * time.Second) // past T2 (52.5 min)
+	d.r.dhcpTurn(nil)
+	sent := d.take()
+	if d.r.dhcp.order[0].held != nil || len(sent) != 1 || sent[0].m.MessageType() != dhcpv4.MessageTypeRequest {
+		t.Fatalf("at T2: held %v, sent %+v; want the held renewal dropped and one rebinding REQUEST",
+			d.r.dhcp.order[0].held != nil, sent)
+	}
+	d.knowServer()
+	d.now = d.now.Add(dhcpHoldRetry)
+	d.r.dhcpTurn(nil)
+	if n := len(d.wire.toServerWithin(300 * time.Millisecond)); n != 0 {
+		t.Fatalf("%d stale renewals reached the server after rebinding began", n)
+	}
 }
 
 // One commit turns the lease into the same address configured statically:
@@ -639,38 +727,133 @@ func TestDHCPRunnerLeaseToStaticSameAddress(t *testing.T) {
 	}
 }
 
-// A lease for the network another interface already has connected in the
-// same table: that interface keeps it while the lease is held, and after.
-func TestDHCPRunnerLeaseClashKeepsLANNetwork(t *testing.T) {
-	src := "interfaces {\n" +
+// clashSrc is the rig with eth1 configured: eth0 leases 192.0.2.10/24 with
+// router 192.0.2.1 from the rig's server.
+func clashSrc(eth1 string) string {
+	return "interfaces {\n" +
 		"    eth0 { driver afpacket; dhcp; }\n" +
-		"    eth1 { driver afpacket; address 192.0.2.254/24; }\n}\n" +
+		"    eth1 { driver afpacket; " + eth1 + " }\n}\n" +
 		"routing { table main { } table blue { } }\n"
-	d := newDHCPRig(t, src)
-	d.serve()
-	if _, ok := d.r.DHCPLeases()[dhcpEth0]; !ok {
-		t.Fatal("no lease")
+}
+
+// lookup is where each worker sends dst in table main: the interface and the
+// prefix length of the route. It fails when the workers disagree.
+func (d *dhcpRig) lookup(dst string) (uint16, uint8) {
+	d.t.Helper()
+	var ifs [2]uint16
+	var plens [2]uint8
+	fib := d.r.FibIDs["main"]
+	d.r.ExecEach(func(i int, dp *dataplane.Dataplane) {
+		e := dp.ExplainLookup4(dp.V4FibIndex(fib), be32(netip.MustParseAddr(dst)))
+		ifs[i], plens[i] = e.IfID, e.Plen
+	})
+	if ifs[0] != ifs[1] || plens[0] != plens[1] {
+		d.t.Fatalf("the workers disagree about %s: %v %v", dst, ifs, plens)
 	}
-	lan := d.r.IfIDs[config.LogicalIf{Device: "eth1"}]
-	host := be32(netip.MustParseAddr("192.0.2.77"))
-	onLAN := func(when string) {
-		t.Helper()
-		fib := d.r.FibIDs["main"]
-		d.r.ExecEach(func(i int, dp *dataplane.Dataplane) {
-			e := dp.ExplainLookup4(dp.V4FibIndex(fib), host)
-			if !e.Matched || e.Plen != 24 || e.IfID != lan {
-				t.Errorf("%s, worker %d: 192.0.2.77 goes to if %d /%d, want the LAN (if %d) /24", when, i, e.IfID, e.Plen, lan)
+	return ifs[0], plens[0]
+}
+
+// A lease that collides with what the router has in its table is held and
+// not used: no address, no network, no default route; the other interface
+// keeps what is its own while the lease is held and after. A lease wider than
+// another interface's network is used, and that network stays more specific.
+func TestDHCPRunnerLeaseCollision(t *testing.T) {
+	for _, c := range []struct {
+		name, eth1 string
+		used       bool
+		why        string
+	}{
+		{"same network", "address 192.0.2.253/24;", false, "192.0.2.0/24 is the network of eth1"},
+		{"the LAN's own address", "address 192.0.2.10/24;", false, "is an address of eth1"},
+		{"inside a wider LAN", "address 192.0.0.1/22;", false, "inside 192.0.0.0/22 on eth1"},
+		{"router inside a narrower LAN", "address 192.0.2.2/30;", false, "router 192.0.2.1 is inside 192.0.2.0/30"},
+		{"wider than a LAN", "address 192.0.2.193/26;", true, ""},
+		{"another table", "table blue; address 192.0.2.253/24;", true, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := newDHCPRig(t, clashSrc(c.eth1))
+			d.serve()
+			st := d.r.DHCPStatus()
+			if len(st) != 1 || !st[0].Bound {
+				t.Fatalf("not bound: %+v", st)
+			}
+			lan := d.r.IfIDs[config.LogicalIf{Device: "eth1"}]
+			_, used := d.r.DHCPLeases()[dhcpEth0]
+			if used != c.used || (st[0].Unused == "") != c.used || !strings.Contains(st[0].Unused, c.why) {
+				t.Fatalf("used %v, unused %q; want used %v, a reason with %q", used, st[0].Unused, c.used, c.why)
+			}
+			if !c.used {
+				if d.local("main", dhcpLeased.Addr()) && c.eth1 != "address 192.0.2.10/24;" {
+					t.Fatal("the leased address is local although the lease is not used")
+				}
+				if ifID, _ := d.lookup("192.0.2.3"); ifID == d.r.IfIDs[dhcpEth0] {
+					t.Fatal("the leased network was installed on eth0")
+				}
+			}
+			if c.name == "wider than a LAN" {
+				if ifID, plen := d.lookup("192.0.2.200"); ifID != lan || plen != 26 {
+					t.Fatalf("192.0.2.200 goes to if %d /%d, want the LAN's /26", ifID, plen)
+				}
+				if ifID, plen := d.lookup("192.0.2.100"); ifID != d.r.IfIDs[dhcpEth0] || plen != 24 {
+					t.Fatalf("192.0.2.100 goes to if %d /%d, want the lease's /24", ifID, plen)
+				}
+			}
+			if c.name == "the LAN's own address" {
+				// The address stays the LAN's: local, and owned by eth1.
+				if !d.local("main", dhcpLeased.Addr()) {
+					t.Fatal("the LAN's own address is gone")
+				}
+				if ifID, _ := d.lookup("192.0.2.10"); ifID != lan {
+					t.Fatalf("192.0.2.10 is local on if %d, want the LAN's (if %d)", ifID, lan)
+				}
 			}
 		})
 	}
-	onLAN("with the lease")
-	if !d.local("main", dhcpLeased.Addr()) {
-		t.Fatal("the leased address is not local")
+}
+
+// The rule is checked again when the configuration changes: a lease held for
+// a LAN that moves off its range comes into use, and goes out of use when a
+// LAN takes the range back, without the server being asked anything.
+func TestDHCPRunnerLeaseCollisionFollowsConfig(t *testing.T) {
+	d := newDHCPRig(t, clashSrc("address 192.0.2.253/24;"))
+	d.serve()
+	if len(d.r.DHCPLeases()) != 0 {
+		t.Fatal("the colliding lease is used")
 	}
-	d.r.SetDHCP(vrrpParse(t, "interfaces {\n    eth0 { driver afpacket; }\n"+
-		"    eth1 { driver afpacket; address 192.0.2.254/24; }\n}\nrouting { table main { } table blue { } }\n"))
-	onLAN("after the lease went")
-	if d.local("main", dhcpLeased.Addr()) {
-		t.Fatal("the leased address stayed")
+	lan := d.r.IfIDs[config.LogicalIf{Device: "eth1"}]
+	wan := d.r.IfIDs[dhcpEth0]
+	// The commit moves the LAN: its address step, then the SetDHCP at the end.
+	d.r.Exec(func(dp *dataplane.Dataplane) {
+		d.r.delAddr(dp, lan, netip.MustParsePrefix("192.0.2.253/24"), nil)
+		d.r.addAddr(dp, lan, netip.MustParsePrefix("10.9.0.1/24"))
+	})
+	d.r.SetDHCP(vrrpParse(t, clashSrc("address 10.9.0.1/24;")))
+	if l, ok := d.r.DHCPLeases()[dhcpEth0]; !ok || l.Addr != dhcpLeased || !d.local("main", dhcpLeased.Addr()) {
+		t.Fatalf("after the LAN moved off: leases %v", d.r.DHCPLeases())
+	}
+	if ifID, plen := d.lookup("192.0.2.3"); ifID != wan || plen != 24 {
+		t.Fatalf("192.0.2.3 goes to if %d /%d, want the lease's /24 on eth0", ifID, plen)
+	}
+	// And back: the LAN takes the range again.
+	d.r.Exec(func(dp *dataplane.Dataplane) { d.r.addAddr(dp, lan, netip.MustParsePrefix("192.0.2.253/24")) })
+	d.r.SetDHCP(vrrpParse(t, clashSrc("address 10.9.0.1/24; address 192.0.2.253/24;")))
+	if len(d.r.DHCPLeases()) != 0 || d.local("main", dhcpLeased.Addr()) {
+		t.Fatal("the lease is still used with the LAN back on its range")
+	}
+	if ifID, plen := d.lookup("192.0.2.3"); ifID != lan || plen != 24 {
+		t.Fatalf("192.0.2.3 goes to if %d /%d, want the LAN's /24", ifID, plen)
+	}
+	if len(d.sent) != 0 {
+		t.Fatalf("the server was asked %d times", len(d.sent))
+	}
+}
+
+// Every field of dhcp.Options but the MAC and Rand says who a client is, so
+// each must be in dhcpOpts: one left out would let a change of it pass as the
+// same client across a commit or a port restart.
+func TestDHCPOptsCoversOptions(t *testing.T) {
+	opts := reflect.TypeOf(dhcp.Options{}).NumField() - 2 // MAC, Rand
+	if got := reflect.TypeOf(dhcpOpts{}).NumField(); got != opts {
+		t.Fatalf("dhcp.Options has %d identity fields, dhcpOpts %d: add the new option to dhcpOpts and dhcpOptions", opts, got)
 	}
 }
