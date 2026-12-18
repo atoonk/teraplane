@@ -180,6 +180,10 @@ type Engine struct {
 	bfdStatus  map[bfdKey]runner.BFDStatus
 	bfdClients map[bfdKey][]string
 	bfdPending atomic.Bool
+	// applying: applyAll is running its steps. What a step changes may
+	// still be undone, so nothing that follows the connected networks ends a
+	// BFD session then (bfdFollowLocked). Under mu.
+	applying bool
 	// wgNodes/wgFailed/wgLog are the static-wireguard twins of the tailscale
 	// trio above: one running node per `driver wireguard` interface, why a
 	// configured one could not start, and the logger captured at
@@ -1301,6 +1305,8 @@ func (e *Engine) reinstallRoutes(run *runner.Runner, eff *config.Config) {
 // applyAll executes the change-set live via the sequencer, reverting what
 // was applied on mid-set failure.
 func (e *Engine) applyAll(changes []config.Change, cfg, old *config.Config) error {
+	e.applying = true
+	defer func() { e.applying = false }()
 	// A bond that comes up while the commit is applied waits with its
 	// announcement until the commit stands or has been undone.
 	var bonds []string

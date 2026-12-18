@@ -260,6 +260,20 @@ func (e *Engine) bfdSyncLocked(eff *config.Config) {
 	e.vrrpReoriginateLocked(eff)
 }
 
+// bfdFollowLocked syncs the sessions after the connected networks moved (a
+// DHCP lease came or went, a following virtual router took or gave up its
+// subnet). Not while a commit is applied (applying): a step works on a
+// configuration that may still be rejected, and a session it ended would stay
+// ended, its routes withdrawn, after an undo; the commit syncs at its end
+// (commitLocked), and an undone one with the configuration it goes back to
+// (revert). Caller holds e.mu.
+func (e *Engine) bfdFollowLocked(eff *config.Config) {
+	if e.applying {
+		return
+	}
+	e.bfdSyncLocked(eff)
+}
+
 // bfdLost is the sessions that failed between two reads: Downs went up and the
 // last down was a failure (detection, or the peer saying Down), not the peer's
 // AdminDown. Several downs between two reads count once; a session gone from

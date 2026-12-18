@@ -117,6 +117,9 @@ func (e *Engine) vrrpSync1Locked(eff *config.Config, force bool) {
 	run.ApplyRoutes(append(ops, e.rib.InstalledAt(lost)...))
 	e.publishRouteEvent(rib.SourceLocal, ops)
 	e.vrrpReoriginateLocked(eff)
+	// The subnet a following virtual router brings is a connected network:
+	// BFD peers in it resolve, or no longer.
+	e.bfdFollowLocked(eff)
 }
 
 // vrrpSubnets is the subnets this router has in table because a following

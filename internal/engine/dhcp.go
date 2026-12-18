@@ -82,7 +82,7 @@ func (e *Engine) dhcpSyncLocked(eff *config.Config) {
 	run.ApplyRoutes(ops)
 	e.publishRouteEvent(sourceDHCP, ops)
 	// A lease is a connected network: BFD peers in it resolve, or no longer.
-	e.bfdSyncLocked(eff)
+	e.bfdFollowLocked(eff)
 }
 
 // dhcpConfigured is the dhcp statement of lif in eff, and its table, when the
