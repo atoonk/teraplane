@@ -10,6 +10,7 @@ import (
 
 	"github.com/osrg/gobgp/v3/pkg/apiutil"
 	"github.com/osrg/gobgp/v3/pkg/packet/bgp"
+	"github.com/osrg/gobgp/v3/pkg/server"
 )
 
 // Operational state: what `show bgp` and its per-neighbor views report.
@@ -178,28 +179,36 @@ func (m *Manager) receivedFrom(peer string) uint64 {
 // continuously. Only the binary encoding is asked for, which skips building a
 // protobuf message per path attribute; NeighborIp is set either way.
 func (m *Manager) acceptedByPeer() map[string]uint64 {
-	n := map[string]uint64{}
-	count := func(d *api.Destination) {
-		var seen [8]string // a prefix counts once per peer; few paths per prefix
+	// Read off the speaker's own table: an API message per path, only to
+	// count them, was gigabytes of garbage per call with full feeds.
+	byAddr := map[netip.Addr]uint64{}
+	count := func(_ bgp.AddrPrefixInterface, paths []server.PathView) {
+		var seen [8]netip.Addr // a prefix counts once per peer; few paths per prefix
 		k := 0
 	paths:
-		for _, p := range d.Paths {
+		for i := range paths {
+			from, ok := netip.AddrFromSlice(paths[i].Neighbor)
+			if !ok {
+				continue // a path this router originated: no peer to count it for
+			}
 			for _, s := range seen[:k] {
-				if s == p.NeighborIp {
+				if s == from {
 					continue paths
 				}
 			}
-			n[p.NeighborIp]++
+			byAddr[from]++
 			if k < len(seen) {
-				seen[k] = p.NeighborIp
+				seen[k] = from
 				k++
 			}
 		}
 	}
-	for _, fam := range bgpFamilies {
-		_ = m.s.ListPath(m.ctx, &api.ListPathRequest{
-			TableType: api.TableType_GLOBAL, Family: fam, EnableOnlyBinary: true,
-		}, count)
+	for _, fam := range []bgp.RouteFamily{bgp.RF_IPv4_UC, bgp.RF_IPv6_UC} {
+		_ = m.s.WalkGlobalRib(m.ctx, fam, count)
+	}
+	n := make(map[string]uint64, len(byAddr))
+	for a, c := range byAddr {
+		n[a.Unmap().String()] = c
 	}
 	return n
 }

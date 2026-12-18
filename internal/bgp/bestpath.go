@@ -1,12 +1,15 @@
 package bgp
 
 import (
+	"errors"
+	"maps"
 	"net/netip"
 
 	api "github.com/osrg/gobgp/v3/api"
 
 	"github.com/osrg/gobgp/v3/pkg/apiutil"
 	"github.com/osrg/gobgp/v3/pkg/packet/bgp"
+	"github.com/osrg/gobgp/v3/pkg/server"
 )
 
 // Best-path collection: reading gobgp's table and turning it into the routes the
@@ -74,6 +77,44 @@ func (m *Manager) collectDest(d *api.Destination, multipath bool, routes []Route
 	if err != nil {
 		return routes
 	}
+	paths := make([]pathIn, 0, len(d.Paths))
+	for _, p := range d.Paths {
+		paths = append(paths, pathFromAPI(p, multipath))
+	}
+	return m.collectPaths(pfx, paths, multipath, routes, m)
+}
+
+// pathFromAPI reads a path off its API message.
+func pathFromAPI(p *api.Path, multipath bool) pathIn {
+	in := pathIn{}
+	in.from, in.fromErr = netip.ParseAddr(p.NeighborIp)
+	in.nh, in.nhOK = nextHop(p)
+	if multipath {
+		in.cmp = attrsOf(p)
+	}
+	return in
+}
+
+// pathIn is one path of a destination as collectPaths reads it: who sent it,
+// its next hop, and (with multipath on) the attributes that decide a tie.
+type pathIn struct {
+	from    netip.Addr
+	fromErr error // set on a path this router originated: it has no peer
+	nh      netip.Addr
+	nhOK    bool
+	cmp     pathCompare // without the ibgp bit, which collectPaths fills in
+}
+
+// neighborLookup answers the two per-neighbor questions collectPaths asks. The
+// Manager answers them under its lock; a push answers them from a snapshot
+// taken once, so the whole push sees one neighbor configuration.
+type neighborLookup interface {
+	tableForNeighbor(netip.Addr) string
+	isIBGP(netip.Addr) bool
+}
+
+// collectPaths is collectDest after the paths are read off their encoding.
+func (m *Manager) collectPaths(pfx netip.Prefix, paths []pathIn, multipath bool, routes []Route, look neighborLookup) []Route {
 	// The RIB is per-table (VRF), so we select the best path PER TABLE, not
 	// just gobgp's single global best. gobgp returns a destination's paths in
 	// best-first preference order (Destination.sort runs the full decision
@@ -90,7 +131,7 @@ func (m *Manager) collectDest(d *api.Destination, multipath bool, routes []Route
 	// The comparable attributes of each table's best path, so a tying sibling
 	// can be appended to it under multipath.
 	bestAttr := map[string]pathCompare{}
-	for _, p := range d.Paths {
+	for _, p := range paths {
 		// LEARNED paths only. NeighborIp is the peer that sent the path; on a
 		// path this router originated itself there is no peer, and gobgp
 		// renders the absent address as "" or "<nil>" — neither of which
@@ -104,11 +145,11 @@ func (m *Manager) collectDest(d *api.Destination, multipath bool, routes []Route
 		// stopped every genuinely learned route in the same push from
 		// installing. A router with `redistribute connected` learned nothing
 		// at all.
-		from, fromErr := netip.ParseAddr(p.NeighborIp)
-		if fromErr != nil {
+		from := p.from
+		if p.fromErr != nil {
 			continue
 		}
-		nh, ok := nextHop(p)
+		nh, ok := p.nh, p.nhOK
 		if !ok || !nh.IsValid() || nh.IsUnspecified() || nh.Is4() != pfx.Addr().Is4() {
 			// A next-hop that is missing, unspecified, or of the other family
 			// cannot be forwarded through, and the RIB refuses it (ephEntry).
@@ -122,8 +163,8 @@ func (m *Manager) collectDest(d *api.Destination, multipath bool, routes []Route
 		}
 		// The peer's configured table is where the route belongs, and whether
 		// it is iBGP sets the admin distance.
-		table := m.tableForNeighbor(from)
-		ibgp := m.isIBGP(from)
+		table := look.tableForNeighbor(from)
+		ibgp := look.isIBGP(from)
 		// Forwarding eligibility, accumulated over EVERY accepted path for
 		// this prefix in this table — including the ones that lose best-path
 		// selection below, because a path that loses is still a path.
@@ -138,7 +179,7 @@ func (m *Manager) collectDest(d *api.Destination, multipath bool, routes []Route
 			if !multipath {
 				continue
 			}
-			cmp := attrsOf(p)
+			cmp := p.cmp
 			cmp.ibgp = ibgp
 			if pathTies(bestAttr[table], cmp) {
 				r := &routes[best]
@@ -160,7 +201,7 @@ func (m *Manager) collectDest(d *api.Destination, multipath bool, routes []Route
 		}
 		idxByTable[table] = len(routes)
 		if multipath {
-			best := attrsOf(p)
+			best := p.cmp
 			best.ibgp = ibgp
 			bestAttr[table] = best
 		}
@@ -180,15 +221,29 @@ func (m *Manager) collectDest(d *api.Destination, multipath bool, routes []Route
 func (m *Manager) pushBest() {
 	var routes []Route
 	multipath := m.multipath
-	collect := func(d *api.Destination) { routes = m.collectDest(d, multipath, routes) }
-	for _, fam := range bgpFamilies { // IPv4 + IPv6 unicast
-		if err := m.s.ListPath(m.ctx, &api.ListPathRequest{TableType: api.TableType_GLOBAL, Family: fam}, collect); err != nil {
+	// The per-neighbor answers come from one snapshot, so a neighbor change
+	// during the walk cannot split a push between two configurations.
+	look := m.neighborSnapshot()
+	var paths []pathIn
+	collect := func(nlri bgp.AddrPrefixInterface, views []server.PathView) {
+		pfx, ok := nlriPrefix(nlri)
+		if !ok {
+			return
+		}
+		paths = paths[:0]
+		for i := range views {
+			paths = append(paths, pathFromView(&views[i], multipath))
+		}
+		routes = m.collectPaths(pfx, paths, multipath, routes, look)
+	}
+	for _, fam := range []bgp.RouteFamily{bgp.RF_IPv4_UC, bgp.RF_IPv6_UC} {
+		if err := m.s.WalkGlobalRib(m.ctx, fam, collect); err != nil {
 			// Publishing what we did read would withdraw every route we did
 			// not -- an entire address family, on one failed read. The table
 			// stays as it was until the next change re-pushes it, which is the
 			// only safe answer to "I could not see the table".
 			m.log.Warn("bgp: could not read the best-path table; not pushing a partial one",
-				"family", fam.Afi, "err", err)
+				"family", fam.String(), "err", err)
 			return
 		}
 	}
@@ -234,6 +289,76 @@ func pathTies(a, b pathCompare) bool {
 		a.origin == b.origin && a.hasMED == b.hasMED && (!a.hasMED || a.med == b.med)
 }
 
+// neighborSnap is the per-neighbor state a push reads, copied once per push.
+type neighborSnap struct {
+	table map[netip.Addr]string
+	ibgp  map[netip.Addr]bool
+}
+
+func (n neighborSnap) tableForNeighbor(ip netip.Addr) string { return n.table[ip] }
+func (n neighborSnap) isIBGP(ip netip.Addr) bool             { return n.ibgp[ip] }
+
+func (m *Manager) neighborSnapshot() neighborSnap {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return neighborSnap{table: maps.Clone(m.neighborTable), ibgp: maps.Clone(m.neighborIBGP)}
+}
+
+// nlriPrefix is the prefix of a unicast NLRI, equal to parsing its String().
+func nlriPrefix(nlri bgp.AddrPrefixInterface) (netip.Prefix, bool) {
+	switch v := nlri.(type) {
+	case *bgp.IPAddrPrefix:
+		if ip4 := v.Prefix.To4(); ip4 != nil && v.Length <= 32 {
+			return netip.PrefixFrom(netip.AddrFrom4([4]byte(ip4)), int(v.Length)), true
+		}
+	case *bgp.IPv6AddrPrefix:
+		if len(v.Prefix) == 16 && v.Prefix.To4() == nil {
+			return netip.PrefixFrom(netip.AddrFrom16([16]byte(v.Prefix)), int(v.Length)), true
+		}
+	}
+	pfx, err := netip.ParsePrefix(nlri.String())
+	return pfx, err == nil
+}
+
+// pathFromView reads a path off the speaker's own table (no API message), to
+// the same answers collectDest reads off an API path.
+func pathFromView(v *server.PathView, multipath bool) pathIn {
+	in := pathIn{}
+	// The API renders the peer address with net.IP.String and collectDest
+	// parses that back: an IPv4 peer is an IPv4 address either way.
+	if from, ok := netip.AddrFromSlice(v.Neighbor); ok {
+		in.from = from.Unmap()
+	} else {
+		in.fromErr = errNoPeer
+	}
+	if nh, ok := netip.AddrFromSlice(v.NextHop); ok {
+		in.nh, in.nhOK = nh.Unmap(), true
+	}
+	if multipath {
+		in.cmp = pathCompare{localPref: v.LocalPref, origin: v.Origin, med: v.MED, hasMED: v.HasMED}
+		if v.ASPath != nil {
+			in.cmp.asPathLen = asPathLen(v.ASPath)
+		}
+	}
+	return in
+}
+
+var errNoPeer = errors.New("path has no peer")
+
+// asPathLen counts the hops of an AS path as the tie rule does.
+func asPathLen(v *bgp.PathAttributeAsPath) int {
+	n := 0
+	for _, seg := range v.Value {
+		switch seg.GetType() {
+		case bgp.BGP_ASPATH_ATTR_TYPE_SET:
+			n++ // an AS_SET counts as one hop, per RFC 4271
+		default:
+			n += len(seg.GetAS())
+		}
+	}
+	return n
+}
+
 // attrsOf reads the comparable attributes off a path.
 func attrsOf(p *api.Path) pathCompare {
 	out := pathCompare{localPref: 100} // the default when the attribute is absent
@@ -249,16 +374,7 @@ func attrsOf(p *api.Path) pathCompare {
 		case *bgp.PathAttributeLocalPref:
 			out.localPref = v.Value
 		case *bgp.PathAttributeAsPath:
-			n := 0
-			for _, seg := range v.Value {
-				switch seg.GetType() {
-				case bgp.BGP_ASPATH_ATTR_TYPE_SET:
-					n++ // an AS_SET counts as one hop, per RFC 4271
-				default:
-					n += len(seg.GetAS())
-				}
-			}
-			out.asPathLen = n
+			out.asPathLen = asPathLen(v)
 		case *bgp.PathAttributeOrigin:
 			out.origin = v.Value
 		case *bgp.PathAttributeMultiExitDisc:
