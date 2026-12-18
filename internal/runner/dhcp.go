@@ -106,7 +106,10 @@ type dhcpID struct {
 type dhcpIf struct {
 	lif  config.LogicalIf
 	ifID uint16
-	port uint16 // what its frames name (TxPort): the device's, the bond's
+	port uint16 // what its frames name (TxPort): the device's, the bond's; an irb unit's own
+	// bd is the bridge domain an irb unit asks on, whose gateway it is; zero
+	// for any other interface.
+	bd dataplane.BdID
 	// bond and netdev are where the link under the interface is read
 	// (config.LinkOf): whether a RELEASE can leave now.
 	bond, netdev string
@@ -176,7 +179,9 @@ type dhcpIf struct {
 
 // same reports whether w is d unchanged: the same interface, port and
 // identity. Anything else is another client.
-func (d *dhcpIf) same(w *dhcpIf) bool { return d.ifID == w.ifID && d.port == w.port && d.id == w.id }
+func (d *dhcpIf) same(w *dhcpIf) bool {
+	return d.ifID == w.ifID && d.port == w.port && d.bd == w.bd && d.id == w.id
+}
 
 // viaFor is the next hop d last sent by, when that was toward server.
 func (d *dhcpIf) viaFor(server netip.Addr) [6]byte {
@@ -310,16 +315,47 @@ func (r *Runner) dhcpWanted(cfg *config.Config) []*dhcpIf {
 	var out []*dhcpIf
 	for lif, d := range dhcpConfigured(cfg) {
 		ifID, ok1 := r.IfID(lif)
-		port, ok2 := r.TxPort(lif.Device)
-		mac, ok3 := r.MACBytes(lif.Device)
+		var bd dataplane.BdID
+		var port uint16
+		var mac [6]byte
+		var ok2, ok3 bool
+		if lif.Device == config.IRBDevice {
+			// An irb unit asks on its bridge domain: its frames name the
+			// gateway (the dataplane bridges them in), come from the
+			// gateway's MAC and are untagged, its number being no VLAN.
+			// Until it is the gateway of the domain the configuration gives
+			// it, it waits for that domain's change (SetBridgeIRB), as its
+			// virtual routers do: started now it would ask on no LAN, or on
+			// the one it is leaving. Nothing to warn about.
+			name, bdc := config.IRBBridge(cfg, lif.VLAN)
+			if !ok1 || bdc == nil {
+				continue
+			}
+			bd = r.BdIDs[name]
+			var at uint16
+			var on bool
+			r.ExecOne(func(dp *dataplane.Dataplane) { at, on = dp.BVIFor(bd) })
+			if !on || at != ifID {
+				continue
+			}
+			port, ok2 = ifID, true
+			mac, ok3 = r.bviMAC(name, bdc), true
+		} else {
+			port, ok2 = r.TxPort(lif.Device)
+			mac, ok3 = r.MACBytes(lif.Device)
+		}
 		if !ok1 || !ok2 || !ok3 {
 			slog.Warn("dhcp: interface not there, no client", "interface", dhcpName(lif))
 			continue
 		}
 		o, opts := dhcpOptions(cfg, lif, d)
 		o.MAC = mac
+		if lif.Device == config.IRBDevice {
+			o.VLAN, opts.vlan = 0, 0
+		}
 		bond, netdev := config.LinkOf(cfg, lif.Device)
-		out = append(out, &dhcpIf{lif: lif, ifID: ifID, port: port, bond: bond, netdev: netdev, seen: dhcp.Init,
+		// The domain too: a unit that moves to another one asks again there.
+		out = append(out, &dhcpIf{lif: lif, ifID: ifID, port: port, bd: bd, bond: bond, netdev: netdev, seen: dhcp.Init,
 			id: dhcpID{mac, opts}, table: dhcpTable(cfg, lif), c: dhcp.New(o)})
 	}
 	slices.SortFunc(out, func(a, b *dhcpIf) int {

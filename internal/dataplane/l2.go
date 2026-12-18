@@ -73,7 +73,7 @@ func l2InputFn(dp *Dataplane, n *Node, in *Frame) {
 			nexts[i], _, _ = bviL3Arc(dp, m, data)
 			if nexts[i] == L2NextDrop {
 				m.Error = ErrNotIPv4
-			} else if e := dp.bviVRRP(m, data); e != ErrNone {
+			} else if e := dp.bviHook(m, data); e != ErrNone {
 				m.Error = e
 				nexts[i] = L2NextDrop
 			}
@@ -138,10 +138,10 @@ func l2FloodFn(dp *Dataplane, n *Node, in *Frame) {
 				if pid, ok := dp.cloneBuffer(id, m); ok {
 					pm := p.Meta(pid)
 					pm.InputIf = bd.bvi - 1
-					if e := dp.bviVRRP(pm, p.Bytes(pid, pm)); e != ErrNone {
-						// A VRRP advertisement: VRRP has it now. The
-						// original goes on to the other members, which
-						// may be routers of the same group.
+					if e := dp.bviHook(pm, p.Bytes(pid, pm)); e != ErrNone {
+						// A VRRP advertisement or a DHCP reply: its consumer has it now.
+						// The original goes on to the other members: routers of the same
+						// group, or hosts waiting for their own reply.
 						if dp.capturing { // it arrived on the BVI all the same
 							dp.captureBviIn(bd.bvi-1, p.Bytes(pid, pm))
 						}

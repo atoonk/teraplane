@@ -171,3 +171,49 @@ func TestNextHopOn4ECMP(t *testing.T) {
 		}
 	}
 }
+
+// The bridge hands the gateway of a domain (its irb unit) the replies the
+// DHCP client is waiting for, as it does on a routed port. A broadcast reply
+// is also flooded on: other members of the domain may be waiting for it.
+func TestDHCPOnBVIUnicast(t *testing.T) {
+	dp, bvi := irbHome(t, 0)
+	sink := &dhcpSinkT{}
+	dp.SetDHCPSink(sink)
+	dp.SetDHCP(bvi, true, bviMAC)
+	pkt := dhcpReplyFor(bviMAC, bviMAC, 0, hostIP)
+	outs, _ := injectAll(t, dp, 0, pkt)
+	if len(outs) != 0 {
+		t.Fatalf("the reply was forwarded %d times", len(outs))
+	}
+	if len(sink.pkts) != 1 || sink.ifs[0] != bvi || !bytes.Equal(sink.pkts[0], pkt[EthHeaderLen:]) {
+		t.Fatalf("not handed over right (%d pkts, ifs %v)", len(sink.pkts), sink.ifs)
+	}
+}
+
+func TestDHCPOnBVIFlooded(t *testing.T) {
+	dp, bvi := irbHome(t, 0)
+	sink := &dhcpSinkT{}
+	dp.SetDHCPSink(sink)
+	dp.SetDHCP(bvi, true, bviMAC)
+	pkt := dhcpReplyFor(bviMAC, bcastMAC, 0, 0xffffffff)
+	outs, metas := injectAll(t, dp, 0, pkt)
+	if len(sink.pkts) != 1 || sink.ifs[0] != bvi || !bytes.Equal(sink.pkts[0], pkt[EthHeaderLen:]) {
+		t.Fatalf("not handed over right (%d pkts, ifs %v)", len(sink.pkts), sink.ifs)
+	}
+	if len(outs) != 1 || metas[0].OutputIf != 1 {
+		t.Fatalf("the reply went to %d members, want the one other member", len(outs))
+	}
+}
+
+func TestDHCPOnBVIOff(t *testing.T) {
+	dp, bvi := irbHome(t, 0)
+	sink := &dhcpSinkT{}
+	dp.SetDHCPSink(sink)
+	dp.SetDHCP(bvi, true, bviMAC)
+	dp.SetDHCP(bvi, false, bviMAC)
+	injectAll(t, dp, 0, dhcpReplyFor(bviMAC, bcastMAC, 0, 0xffffffff))
+	injectAll(t, dp, 0, dhcpReplyFor(bviMAC, bviMAC, 0, hostIP))
+	if len(sink.pkts) != 0 {
+		t.Fatalf("a reply was taken on an irb unit without dhcp")
+	}
+}
