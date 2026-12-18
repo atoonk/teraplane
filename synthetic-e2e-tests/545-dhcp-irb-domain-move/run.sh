@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # 545 - An irb unit with a lease moves between bridge domains, each with its
-# own DHCP server, and nothing is given back before a commit stands.
+# own DHCP server. Nothing is given back before a commit stands, a lease is
+# used only on the LAN it came from, and it is given back there, once.
 #
 #               bd1: e545a -- eth0 192.0.2.1/24    [A] dnsmasq 192.0.2.50 to .60
 #   [Teraplane] irb.10 (dhcp), the gateway of bd1 or bd2
 #               bd2: e545c -- eth0 198.51.100.1/24 [B] dnsmasq 198.51.100.50 to .60
+#               e545z -- eth0 [Z] (a port that comes and goes: a port restart)
 #
 # What it holds Teraplane to:
 #   - irb.10, the gateway of bd1, is bound by A;
@@ -12,21 +14,32 @@
 #     not there fails the filter step, after the domain's) is undone: A sees
 #     no DHCPRELEASE and keeps the lease, B sees no DISCOVER, and irb.10 goes
 #     on with its address, which A's side still reaches;
-#   - the same move, standing: A sees the DHCPRELEASE (it leaves by the gateway
-#     after the gateway left bd1) and drops the lease, B leases irb.10 an
-#     address of its own range, which B's side reaches and A's no longer;
+#   - the same move, standing: A sees one DHCPRELEASE (out of e545a, the
+#     gateway having left bd1) and drops the lease, B leases irb.10 an address
+#     of its own range, which B's side reaches and A's no longer;
 #   - bd2's gateway and the unit's dhcp taken away in one commit (dhcp on a
-#     unit no domain names is refused): B sees the DHCPRELEASE, which leaves
-#     by the gateway after the gateway left bd2, and irb.10 has no client;
+#     unit no domain names is refused): B sees one DHCPRELEASE, and irb.10 has
+#     no client;
 #   - with bd2's only member down, deleting dhcp sends nothing; the link back,
-#     the RELEASE leaves.
-SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-200}
+#     the RELEASE leaves, once;
+#   - the move to bd1 in a commit that restarts the ports, both domains with
+#     one gateway MAC: B's lease is not used on A's LAN; B sees one RELEASE and
+#     A leases irb.10 an address, with A's default route; and back to bd2 with
+#     another restart and two MACs: A sees its RELEASE, B none of it;
+#   - bd2's member leaves the domain, irb.10 still its gateway: B sees one
+#     RELEASE (out of e545c, routed now), and irb.10 has no lease;
+#   - bd2 deleted, e545c a routed port again, with the unit's dhcp: B sees one
+#     RELEASE;
+#   - a static address on irb.10 lives through the failed move: A's side
+#     still reaches it.
+SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-400}
 source "$(dirname "$0")/../lib/common.sh"
 source "$(dirname "$0")/../lib/dhcp.sh"
 [ -x /usr/sbin/dnsmasq ] || { echo "SKIP: dnsmasq is not installed"; exit $E2E_SKIP; }
 T=e545
 SOCK="$RUNDIR/$T.sock"
 C=irb.10
+MAC=02:00:00:00:54:5a
 
 # server <ns> <name> <network prefix, three octets> : a dnsmasq on eth0 of
 # <ns>, .1 of the network, leasing .50 to .60 for two minutes, with its log
@@ -46,8 +59,26 @@ server() {
 count() { grep -c "$2(" "$RUNDIR/$1.log"; }  # count <server> <DHCPRELEASE|DHCPDISCOVER|DHCPACK>
 leases() { grep -q " $2 " "$RUNDIR/$1.leases" 2>/dev/null; }  # leases <server> <address>
 more() { [ "$(count "$1" "$2")" -gt "$3" ]; }
+# one_release <server> <count before> <address> : the server logs a
+# DHCPRELEASE, it is the only one in 3 s, and it is of <address>.
+one_release() {
+	local n
+	expect_eventually "$1 saw a DHCPRELEASE" 12 more "$1" DHCPRELEASE "$2" || return
+	sleep 3
+	n=$(count "$1" DHCPRELEASE)
+	[ "$n" = $(($2 + 1)) ] && pass "only one" || fail "$1 saw $((n - $2)) DHCPRELEASEs: $(grep 'DHCPRELEASE(' "$RUNDIR/$1.log" | tail -$((n - $2)))"
+	grep 'DHCPRELEASE(' "$RUNDIR/$1.log" | tail -1 | grep -q " $3 " && pass "of $3" || fail "of another address: $(grep 'DHCPRELEASE(' "$RUNDIR/$1.log" | tail -1)"
+	expect_fail "$1 has no lease of $3" leases "$1" "$3"
+}
+no_release() { # no_release <server> <count before>
+	[ "$(count "$1" DHCPRELEASE)" = "$2" ] && pass "$1 saw no DHCPRELEASE" || fail "$1 saw a DHCPRELEASE: $(grep 'DHCPRELEASE(' "$RUNDIR/$1.log" | tail -1)"
+}
 load_commit() { rc "$SOCK" config load "$1" && rc "$SOCK" commit; }
 addr() { local a; a=$(dhcp_field "$SOCK" $C address); echo "${a%/*}"; }
+bound_in() { # bound_in <three octets> : irb.10 is bound, to an address of that network
+	local a; a=$(addr)
+	dhcp_is "$SOCK" $C bound && case "$a" in "$1".*) true ;; *) false ;; esac
+}
 
 section "Topology"
 nsadd $T-a
@@ -56,19 +87,27 @@ server $T-a A 192.0.2 || { finish; exit 1; }
 nsadd $T-b
 vlink ${T}c $T-b eth0
 server $T-b B 198.51.100 || { finish; exit 1; }
-conf() { # conf <l3-interface of bd1> <of bd2> <dhcp line of irb.10>
+nsadd $T-z
+vlink ${T}z $T-z eth0
+# conf <l3-interface of bd1> <of bd2> <irb.10's statements>, and from the
+# environment: M1, M2 the domains' mac statements; Z a port statement; CM the
+# member statement of e545c; BD2 the whole of bd2 (default: present).
+conf() {
+	local cm="${CM-bridge-domain bd2;}" bd2=""
+	[ "${BD2-yes}" = yes ] && bd2="bd2 { $2 ${M2:-} }"
 	cat <<EOT
 system {
     hostname $T;
 }
 interfaces {
     ${T}a { driver afpacket; bridge-domain bd1; }
-    ${T}c { driver afpacket; bridge-domain bd2; }
+    ${T}c { driver afpacket; $cm }
+    ${Z:-}
     irb { unit 10 { $3 } }
 }
 bridge-domains {
-    bd1 { $1 }
-    bd2 { $2 }
+    bd1 { $1 ${M1:-} }
+    $bd2
 }
 routing { table main { } }
 EOT
@@ -86,10 +125,12 @@ section "moved to bd2 in a commit that fails: undone, nothing given back or aske
 nA=$(count A DHCPRELEASE); nB=$(count B DHCPDISCOVER)
 conf "" "l3-interface irb.10;" "dhcp;" | sed "/hostname/a geoip { country-database /nonexistent/teraplane-test.mmdb; }" >"$RUNDIR/bad.conf"
 expect_ok "config load: irb.10 the gateway of bd2, and a geoip database that is not there" rc "$SOCK" config load "$RUNDIR/bad.conf"
-if out=$(rc "$SOCK" commit 2>&1); then fail "the commit stood: $out"; else pass "the commit fails: $(tail -1 <<<"$out")"; fi
+if out=$(rc "$SOCK" commit 2>&1); then fail "the commit stood: $out"
+elif grep -q "teraplane-test.mmdb" <<<"$out"; then pass "the commit fails at the geoip database"
+else fail "the commit failed, of something else: $out"; fi
 rc "$SOCK" discard >/dev/null
 sleep 2
-[ "$(count A DHCPRELEASE)" = "$nA" ] && pass "A saw no DHCPRELEASE" || fail "A saw a DHCPRELEASE: $(grep 'DHCPRELEASE(' "$RUNDIR/A.log" | tail -1)"
+no_release A "$nA"
 [ "$(count B DHCPDISCOVER)" = "$nB" ] && pass "B saw no DHCPDISCOVER" || fail "B saw a DHCPDISCOVER"
 expect_ok "A still has the lease of $A" leases A "$A"
 expect_ok "$C is still bound" dhcp_is "$SOCK" $C bound
@@ -101,11 +142,8 @@ section "moved to bd2, standing: given back to A, leased by B"
 nA=$(count A DHCPRELEASE)
 conf "" "l3-interface irb.10;" "dhcp;" >"$RUNDIR/move.conf"
 expect_ok "config load + commit: irb.10 the gateway of bd2" load_commit "$RUNDIR/move.conf"
-expect_eventually "A saw the DHCPRELEASE of $A" 5 more A DHCPRELEASE "$nA"
-expect_fail "A has no lease of $A" leases A "$A"
-B=""
-got_b() { B=$(addr); dhcp_is "$SOCK" $C bound && case "$B" in 198.51.100.*) true ;; *) false ;; esac; }
-expect_eventually "$C is bound again, by B" 30 got_b
+one_release A "$nA" "$A"
+expect_eventually "$C is bound again, by B" 30 bound_in 198.51.100
 B=$(addr)
 pass "$C has $B"
 expect_ping "B's side reaches $B" $T-b "$B"
@@ -115,13 +153,12 @@ section "bd2's gateway and the unit's dhcp taken away: given back to B"
 nB=$(count B DHCPRELEASE)
 conf "" "" "" >"$RUNDIR/unbound.conf"
 expect_ok "config load + commit: no gateway, no dhcp" load_commit "$RUNDIR/unbound.conf"
-expect_eventually "B saw the DHCPRELEASE of $B" 5 more B DHCPRELEASE "$nB"
-expect_fail "B has no lease of $B" leases B "$B"
+one_release B "$nB" "$B"
 expect_show "show dhcp has no client" "$SOCK" "no dhcp clients" -- show dhcp
 
 section "the RELEASE waits for bd2's link"
 expect_ok "config load + commit: irb.10 the gateway of bd2 with dhcp again" load_commit "$RUNDIR/move.conf"
-expect_eventually "$C is bound by B" 30 got_b
+expect_eventually "$C is bound by B" 30 bound_in 198.51.100
 B=$(addr)
 expect_ping "B's side reaches $B (and the router knows B's MAC)" $T-b "$B"
 nB=$(count B DHCPRELEASE)
@@ -130,8 +167,64 @@ sleep 1
 conf "" "l3-interface irb.10;" "" >"$RUNDIR/nodhcp.conf"
 expect_ok "config load + commit: dhcp deleted, with bd2's link down" load_commit "$RUNDIR/nodhcp.conf"
 sleep 2
-[ "$(count B DHCPRELEASE)" = "$nB" ] && pass "nothing reached B" || fail "B saw a DHCPRELEASE with the link down"
+no_release B "$nB"
 ip -n $T-b link set eth0 up
-expect_eventually "the link back: B saw the DHCPRELEASE of $B" 12 more B DHCPRELEASE "$nB"
-expect_fail "B has no lease of $B" leases B "$B"
+one_release B "$nB" "$B"
+
+section "to bd1 with a port restart, one gateway MAC on both domains: B's lease stays on B's LAN"
+export M1="mac $MAC;" M2="mac $MAC;"
+conf "" "l3-interface irb.10;" "dhcp;" >"$RUNDIR/samemac.conf"
+expect_ok "config load + commit: both domains $MAC, irb.10 the gateway of bd2 with dhcp" load_commit "$RUNDIR/samemac.conf"
+expect_eventually "$C is bound by B" 30 bound_in 198.51.100
+B=$(addr)
+nA=$(count A DHCPRELEASE); nB=$(count B DHCPRELEASE)
+Z="${T}z { driver afpacket; }" conf "l3-interface irb.10;" "" "dhcp;" >"$RUNDIR/restart1.conf"
+expect_ok "config load + commit: irb.10 the gateway of bd1, and port ${T}z (a port restart)" load_commit "$RUNDIR/restart1.conf"
+one_release B "$nB" "$B"
+expect_eventually "$C is bound by A" 40 bound_in 192.0.2
+A=$(addr)
+pass "$C has $A"
+expect_show "the default route is A's" "$SOCK" "192\.0\.2\.1" -- show rib
+expect_noshow "and nothing of B's network" "$SOCK" "198\.51\.100\." -- show rib
+expect_ping "A's side reaches $A" $T-a "$A"
+no_release A "$nA"
+
+section "to bd2 with a port restart, two gateway MACs: A's lease is given back on A's LAN"
+nA=$(count A DHCPRELEASE); nB=$(count B DHCPRELEASE)
+export M1="" M2=""
+expect_ok "config load + commit: irb.10 the gateway of bd2, port ${T}z gone (a port restart)" load_commit "$RUNDIR/move.conf"
+one_release A "$nA" "$A"
+expect_eventually "$C is bound by B" 40 bound_in 198.51.100
+B=$(addr)
+no_release B "$nB"
+
+section "bd2's member leaves the domain, irb.10 still its gateway: given back to B"
+nB=$(count B DHCPRELEASE)
+CM="" conf "" "l3-interface irb.10;" "dhcp;" >"$RUNDIR/nomember.conf"
+expect_ok "config load + commit: ${T}c a routed port" load_commit "$RUNDIR/nomember.conf"
+one_release B "$nB" "$B"
+expect_fail "$C is not bound" dhcp_is "$SOCK" $C bound
+
+section "bd2 deleted, ${T}c a routed port again, with the unit's dhcp: given back to B"
+expect_ok "config load + commit: ${T}c in bd2 again" load_commit "$RUNDIR/move.conf"
+expect_eventually "$C is bound by B" 30 bound_in 198.51.100
+B=$(addr)
+nB=$(count B DHCPRELEASE)
+CM="" BD2="" conf "" "" "" >"$RUNDIR/nobd2.conf"
+expect_ok "config load + commit: no bd2, no dhcp" load_commit "$RUNDIR/nobd2.conf"
+one_release B "$nB" "$B"
+expect_show "show dhcp has no client" "$SOCK" "no dhcp clients" -- show dhcp
+
+section "a static address lives through the failed move"
+conf "l3-interface irb.10;" "" "address 192.0.2.120/24;" >"$RUNDIR/static.conf"
+expect_ok "config load + commit: irb.10 192.0.2.120/24, the gateway of bd1" load_commit "$RUNDIR/static.conf"
+expect_ping "A's side reaches 192.0.2.120" $T-a 192.0.2.120
+conf "" "l3-interface irb.10;" "address 192.0.2.120/24;" | sed "/hostname/a geoip { country-database /nonexistent/teraplane-test.mmdb; }" >"$RUNDIR/badstatic.conf"
+expect_ok "config load: the move to bd2, and the missing geoip database" rc "$SOCK" config load "$RUNDIR/badstatic.conf"
+if out=$(rc "$SOCK" commit 2>&1); then fail "the commit stood: $out"; else pass "the commit fails"; fi
+rc "$SOCK" discard >/dev/null
+expect_show "show routes has 192.0.2.120/32" "$SOCK" "192\.0\.2\.120/32" -- show routes
+expect_show "and 192.0.2.0/24" "$SOCK" "192\.0\.2\.0/24" -- show routes
+ip -n $T-a neigh flush dev eth0
+expect_ping "A's side still reaches 192.0.2.120" $T-a 192.0.2.120
 finish

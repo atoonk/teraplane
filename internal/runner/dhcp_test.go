@@ -1020,6 +1020,7 @@ func newDHCPIRBRig(t *testing.T, cfg *config.Config) *dhcpRig {
 	t.Helper()
 	d := &dhcpRig{t: t, now: time.Unix(9000, 0), cfg: cfg, r: irbRunner(t)}
 	d.r.BdIDs["cc"] = 2
+	d.r.Ports = map[string]uint16{"lan": portLan, "wan": portWan, "lan2": portLan2}
 	d.r.ExecEach(func(_ int, dp *dataplane.Dataplane) { dp.BdIndex(2) })
 	d.r.clock = func() time.Time { return d.now }
 	d.r.slowTx = func(f []dataplane.RawFrame) { d.sent = append(d.sent, f...) }
@@ -1101,9 +1102,8 @@ func TestDHCPIRBWaitsForDomain(t *testing.T) {
 // A commit that moves the unit to another domain changes nothing in the
 // unit's own configuration: the client follows the move all the same. Its
 // address comes off the gateway with the move, and its lease goes back when
-// the commit ends, from the gateway it had, which the move detached from the
-// domain (the dataplane lets a detached gateway's DHCP client send there:
-// TestDHCPFromDetachedBVI). Then it asks again on the domain it went to.
+// the commit ends, out of the port of the domain it had (the gateway is out
+// of that domain by then). Then it asks again on the domain it went to.
 func TestDHCPIRBMovesDomain(t *testing.T) {
 	d := newDHCPIRBRig(t, dhcpIRBCfg(t, "l3-interface irb.10;", ""))
 	d.irbCommit("bd")
@@ -1122,9 +1122,9 @@ func TestDHCPIRBMovesDomain(t *testing.T) {
 	d.r.SetDHCP(d.cfg)
 	now, _ := d.gateway(2)
 	sent := d.take()
-	if len(sent) != 2 || sent[0].m.MessageType() != dhcpv4.MessageTypeRelease || sent[0].port != old ||
+	if len(sent) != 2 || sent[0].m.MessageType() != dhcpv4.MessageTypeRelease || sent[0].port != portLan ||
 		sent[1].m.MessageType() != dhcpv4.MessageTypeDiscover || sent[1].port != now || now == old {
-		t.Fatalf("moved: %+v, want a RELEASE on %d then a DISCOVER on %d", sent, old, now)
+		t.Fatalf("moved: %+v, want a RELEASE on lan (%d) then a DISCOVER on %d", sent, portLan, now)
 	}
 	if _, ok := d.gateway(1); ok {
 		t.Fatal("bd still has a gateway")

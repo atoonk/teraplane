@@ -218,9 +218,9 @@ func TestDHCPOnBVIOff(t *testing.T) {
 	}
 }
 
-// A gateway detached from its domain sends nothing into it but what its DHCP
-// client sends: the RELEASE of the lease it held there, which a commit that
-// took the gateway away gives back only after the detach.
+// A gateway detached from its domain sends nothing into it, not even what its
+// DHCP client sends: a client whose gateway a commit took away waits for the
+// commit, and its RELEASE leaves out of the domain's ports (runner/dhcp.go).
 func TestDHCPFromDetachedBVI(t *testing.T) {
 	dp, bvi := irbHome(t, 0)
 	udp := func(src, dst uint16) []byte {
@@ -253,15 +253,14 @@ func TestDHCPFromDetachedBVI(t *testing.T) {
 		}
 	}
 	dp.DetachBVI(1)
-	if p := send(client); len(p) != 2 {
-		t.Fatalf("detached: the client's frame left by %v, want both members", p)
-	}
+	others["the client's"] = client
 	for name, f := range others {
 		was := dp.Drops[ErrNoRoute]
 		if p := send(f); len(p) != 0 || dp.Drops[ErrNoRoute] != was+1 {
 			t.Fatalf("detached: a frame %s left by %v (no-route drops %d to %d), want dropped", name, p, was, dp.Drops[ErrNoRoute])
 		}
 	}
+	delete(others, "the client's")
 	dp.AddBVI(1, bviMAC) // back in service: everything goes again
 	for name, f := range others {
 		if p := send(f); len(p) != 2 {

@@ -97,7 +97,10 @@ type dhcpOpts struct {
 }
 
 // dhcpID is a client's identity across commits and port restarts: its
-// options and the MAC it sends from.
+// options and the MAC it sends from. For an irb unit that is not all: the LAN
+// is its domain's members (dhcpWithin), which a gateway's number does not
+// say. A port restart numbers the gateways afresh, and two domains may have
+// one gateway MAC.
 type dhcpID struct {
 	mac  [6]byte
 	opts dhcpOpts
@@ -114,12 +117,16 @@ type dhcpIf struct {
 	port uint16
 	// links are where the link under the interface is read: whether a
 	// RELEASE can leave now (dhcpCanSend). One for a port, a VLAN or a bond;
-	// for an irb unit, the members of its bridge domain, any one of which
-	// will do.
+	// none for an irb unit, which has members.
 	links []dhcpLink
-	id    dhcpID
-	table string // the table the interface is bound to
-	c     *dhcp.Client
+	// members are the ports of an irb unit's bridge domain, as of the last
+	// commit that kept the client: the LAN its lease came from. Its RELEASE
+	// leaves out of each of them (dhcpIntoLAN), not by the gateway, which may
+	// be out of the domain by then, or a gateway of another LAN.
+	members []dhcpMember
+	id      dhcpID
+	table   string // the table the interface is bound to
+	c       *dhcp.Client
 	// held is a renewal waiting for its next hop's MAC, until heldUntil.
 	held      []byte
 	heldUntil time.Time
@@ -182,9 +189,22 @@ type dhcpIf struct {
 }
 
 // same reports whether w is d unchanged: the same interface, port and
-// identity. Anything else is another client.
+// identity, and for an irb unit a domain that still has every member it had.
+// Anything else is another client.
 func (d *dhcpIf) same(w *dhcpIf) bool {
-	return d.ifID == w.ifID && d.port == w.port && d.id == w.id
+	return d.ifID == w.ifID && d.port == w.port && d.id == w.id && dhcpWithin(d.members, w.members)
+}
+
+// dhcpWithin reports whether every member of had is one of has: the LAN a
+// lease was got on is still all there. A member that left may be the one the
+// server is behind; one that joined changes nothing.
+func dhcpWithin(had, has []dhcpMember) bool {
+	for _, m := range had {
+		if !slices.ContainsFunc(has, func(o dhcpMember) bool { return o.dev == m.dev && o.vlan == m.vlan }) {
+			return false
+		}
+	}
+	return true
 }
 
 // viaFor is the next hop d last sent by, when that was toward server.
@@ -316,11 +336,20 @@ func dhcpOptions(cfg *config.Config, lif config.LogicalIf, d *config.DHCPConfig)
 // dhcpLink is one link a client's frames can leave by (config.LinkOf).
 type dhcpLink struct{ bond, netdev string }
 
+// dhcpMember is one port of a bridge domain: a device, or a VLAN of one
+// (whose frames carry the tag), and the link under it.
+type dhcpMember struct {
+	dev  string
+	vlan uint16
+	link dhcpLink
+}
+
 // dhcpAt is where a client sends from (dhcpWhere).
 type dhcpAt struct {
-	port  uint16
-	mac   [6]byte
-	links []dhcpLink
+	port    uint16
+	mac     [6]byte
+	links   []dhcpLink
+	members []dhcpMember
 }
 
 // dhcpWhere is where the client of lif, numbered ifID, sends from: the port
@@ -329,10 +358,10 @@ type dhcpAt struct {
 //
 // An irb unit asks on its bridge domain: its frames name the gateway (the
 // dataplane bridges them in), come from the gateway's MAC and are untagged,
-// its number being no VLAN; and it can send while any member of the domain is
-// up. Until it is the gateway of the domain the configuration gives it, it
-// has nowhere to ask: it waits for that domain's change (SetBridgeIRB), as its
-// virtual routers do.
+// its number being no VLAN. Its RELEASE leaves out of the domain's members
+// (dhcpIntoLAN). Until it is the gateway of the domain the configuration gives
+// it, it has nowhere to ask: it waits for that domain's change
+// (SetBridgeIRB), as its virtual routers do.
 func (r *Runner) dhcpWhere(cfg *config.Config, lif config.LogicalIf, ifID uint16) (dhcpAt, bool) {
 	if lif.Device != config.IRBDevice {
 		port, ok1 := r.TxPort(lif.Device)
@@ -351,22 +380,28 @@ func (r *Runner) dhcpWhere(cfg *config.Config, lif config.LogicalIf, ifID uint16
 	if !on || gw != ifID {
 		return dhcpAt{}, false
 	}
-	at := dhcpAt{port: ifID, mac: r.bviMAC(name, bdc)}
+	return dhcpAt{port: ifID, mac: r.bviMAC(name, bdc), members: dhcpMembers(cfg, name)}, true
+}
+
+// dhcpMembers is the ports cfg gives bridge domain name.
+func dhcpMembers(cfg *config.Config, name string) []dhcpMember {
+	var out []dhcpMember
 	for _, dev := range slices.Sorted(maps.Keys(cfg.Interfaces)) {
 		ifc := cfg.Interfaces[dev]
 		if ifc.Inactive {
 			continue
 		}
-		member := ifc.Bridge == name
-		for _, sub := range ifc.VLANs {
-			member = member || !sub.Inactive && sub.Bridge == name
+		bond, netdev := config.LinkOf(cfg, dev)
+		if ifc.Bridge == name {
+			out = append(out, dhcpMember{dev: dev, link: dhcpLink{bond, netdev}})
 		}
-		if member {
-			bond, netdev := config.LinkOf(cfg, dev)
-			at.links = append(at.links, dhcpLink{bond, netdev})
+		for _, vid := range slices.Sorted(maps.Keys(ifc.VLANs)) {
+			if sub := ifc.VLANs[vid]; !sub.Inactive && sub.Bridge == name {
+				out = append(out, dhcpMember{dev: dev, vlan: vid, link: dhcpLink{bond, netdev}})
+			}
 		}
 	}
-	return at, true
+	return out
 }
 
 // dhcpWanted is the clients the configuration asks for, each with its
@@ -390,8 +425,8 @@ func (r *Runner) dhcpWanted(cfg *config.Config) []*dhcpIf {
 		if lif.Device == config.IRBDevice {
 			o.VLAN, opts.vlan = 0, 0 // its frames go into the domain untagged
 		}
-		out = append(out, &dhcpIf{lif: lif, ifID: ifID, port: at.port, links: at.links, seen: dhcp.Init,
-			id: dhcpID{at.mac, opts}, table: dhcpTable(cfg, lif), c: dhcp.New(o)})
+		out = append(out, &dhcpIf{lif: lif, ifID: ifID, port: at.port, links: at.links, members: at.members,
+			seen: dhcp.Init, id: dhcpID{at.mac, opts}, table: dhcpTable(cfg, lif), c: dhcp.New(o)})
 	}
 	slices.SortFunc(out, func(a, b *dhcpIf) int {
 		return cmp.Or(cmp.Compare(a.lif.Device, b.lif.Device), cmp.Compare(a.lif.VLAN, b.lif.VLAN))
@@ -508,13 +543,27 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 	}
 	var order, gone, fresh []*dhcpIf
 	for _, w := range wanted {
-		if d := old[w.lif]; d != nil && d.same(w) {
+		p := st.parked[w.lif]
+		if p != nil && !(p.port == w.port && p.id == w.id && dhcpWithin(p.members, w.members)) {
+			p = nil
+		}
+		// One that a step of this commit made, and that has asked for
+		// nothing, gives way to the one the commit parked: the commit is
+		// being undone, and that one has the lease (its domain had fewer
+		// members, say, and this one fits the domain as it was too).
+		if d := old[w.lif]; d != nil && d.same(w) && !(d.unstarted && p != nil) {
 			d.table = w.table // a commit may have moved the interface (Rebind)
+			d.links = w.links
+			if !stage {
+				// The members it has when the commit stands. Not in a
+				// step: an undo must find the client as it was.
+				d.members = w.members
+			}
 			order = append(order, d)
 			delete(old, w.lif)
 			continue
 		}
-		if p := st.parked[w.lif]; p != nil && p.port == w.port && p.id == w.id {
+		if p != nil {
 			// The commit that took it away is being undone: it goes on, and
 			// the flush below puts its address back. Nothing of it is in
 			// the workers, so it takes the interface as it is numbered now
@@ -524,7 +573,7 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 			// that collides with it.
 			p.claim = p.used
 			p.parked, p.used, p.direct, p.keep, p.table = false, false, false, nil, w.table
-			p.ifID, p.links = w.ifID, w.links
+			p.ifID, p.links, p.members = w.ifID, w.links, w.members
 			order = append(order, p)
 			continue
 		}
@@ -532,7 +581,7 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 		c := st.carry[w.lif]
 		delete(st.carry, w.lif)
 		switch {
-		case c != nil && c.id == w.id:
+		case c != nil && c.id == w.id && dhcpWithin(c.members, w.members):
 			// The client the runner before this one ran here, same MAC and
 			// options: it goes on where it was, on the interface as it is
 			// numbered now, with a renewal it had waiting. Its lease is
@@ -546,10 +595,11 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 			}
 			continue
 		case c != nil:
-			// Its MAC or options changed with the restart: the old lease is
-			// given back, from this runner's port, and a new client starts.
-			g := &dhcpIf{lif: w.lif, ifID: w.ifID, port: w.port, links: w.links, id: c.id,
-				table: w.table, c: c.c, seen: c.seen, via: c.via, direct: true}
+			// Its MAC, options or LAN changed with the restart: the old lease
+			// is given back, from this runner's port (an irb unit's, out of
+			// the ports its domain had), and a new client starts.
+			g := &dhcpIf{lif: w.lif, ifID: w.ifID, port: w.port, links: w.links, members: dhcpRelinked(cfg, c.members), id: c.id,
+				table: w.table, c: c.c, seen: c.seen, via: c.via, direct: true, bare: w.lif.Device == config.IRBDevice}
 			g.release(now, nil)
 			gone = append(gone, g)
 		}
@@ -564,13 +614,17 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 		// lease runs out at the server.
 		ifID, ok1 := r.IfID(lif)
 		at, ok2 := r.dhcpWhere(cfg, lif, ifID)
+		if lif.Device == config.IRBDevice {
+			// Out of the ports its domain had, whatever the unit is now.
+			at, ok1, ok2 = dhcpAt{members: dhcpRelinked(cfg, c.members)}, false, true
+		}
 		if !ok2 {
 			slog.Warn("dhcp: the interface went with the port restart; its lease is not given back, and runs out",
 				"interface", dhcpName(lif))
 			continue
 		}
-		g := &dhcpIf{lif: lif, ifID: ifID, port: at.port, links: at.links, id: c.id, c: c.c, seen: c.seen,
-			via: c.via, direct: true, bare: !ok1}
+		g := &dhcpIf{lif: lif, ifID: ifID, port: at.port, links: at.links, members: at.members, id: c.id, c: c.c,
+			seen: c.seen, via: c.via, direct: true, bare: !ok1}
 		g.release(now, nil)
 		gone = append(gone, g)
 	}
@@ -579,6 +633,13 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 		// A RELEASE the runner before this one could not send: it waits on
 		// here, for the same link, until the time it was given. A second
 		// port restart is no reason to lose it.
+		if p.lif.Device == config.IRBDevice {
+			// Out of the ports its domain had (dhcpIntoLAN): nothing of the
+			// unit as it is now says where its lease came from.
+			p.members, p.bare = dhcpRelinked(cfg, p.members), true
+			st.pending = append(st.pending, p)
+			continue
+		}
 		ifID, _ := r.IfID(p.lif)
 		at, ok := r.dhcpWhere(cfg, p.lif, ifID)
 		if !ok {
@@ -799,9 +860,25 @@ func (r *Runner) dhcpViaNow(d *dhcpIf) [6]byte {
 }
 
 // dhcpCanSend reports whether a frame of d would leave now: a link under its
-// interface is up (for an irb unit, a member of its bridge domain), and a bond
-// has a member to send on.
+// interface is up, and a bond has a member to send on. For an irb unit that is
+// leaving, a port of its domain that is up and can send: the RELEASE leaves
+// out of every port, and one up is a way to the server. Waiting for all of
+// them would hold it back behind a port that is unplugged for good, while a
+// client that replaces it with the same MAC asks the server first.
 func (r *Runner) dhcpCanSend(d *dhcpIf) bool {
+	if d.lif.Device == config.IRBDevice && d.leaving {
+		ports := r.dhcpMemberPorts(d)
+		if len(ports) == 0 {
+			return false
+		}
+		ok := false
+		for _, p := range ports {
+			if r.vrrpLinkIsUp(p.link.bond, p.link.netdev) {
+				r.execWorker0(func(dp *dataplane.Dataplane) { ok = ok || dp.RawTxReady(p.port) })
+			}
+		}
+		return ok
+	}
 	up := len(d.links) == 0
 	for _, l := range d.links {
 		if r.vrrpLinkIsUp(l.bond, l.netdev) {
@@ -815,6 +892,66 @@ func (r *Runner) dhcpCanSend(d *dhcpIf) bool {
 	ok := true
 	r.execWorker0(func(dp *dataplane.Dataplane) { ok = dp.RawTxReady(d.port) })
 	return ok
+}
+
+// dhcpMemberPort is a member of an irb unit's domain with the port this
+// runner has for it.
+type dhcpMemberPort struct {
+	dhcpMember
+	port uint16
+}
+
+// dhcpMemberPorts is the members of d's domain this runner has a port for:
+// one whose device went has nothing to send from.
+func (r *Runner) dhcpMemberPorts(d *dhcpIf) []dhcpMemberPort {
+	var out []dhcpMemberPort
+	for _, m := range d.members {
+		if p, ok := r.TxPort(m.dev); ok {
+			out = append(out, dhcpMemberPort{m, p})
+		}
+	}
+	return out
+}
+
+// dhcpRelinked is members with the link under each as cfg has it (a device
+// may have joined a bond since).
+func dhcpRelinked(cfg *config.Config, members []dhcpMember) []dhcpMember {
+	out := slices.Clone(members)
+	for i, m := range out {
+		if cfg.Interfaces[m.dev] != nil {
+			bond, netdev := config.LinkOf(cfg, m.dev)
+			out[i].link = dhcpLink{bond, netdev}
+		}
+	}
+	return out
+}
+
+// dhcpIntoLAN is the frames of an irb unit that is leaving, each sent out of
+// every port of the domain its lease came from, tagged as the port is: not by
+// the gateway, which by now may have left the domain, or have been given to
+// another LAN (a domain made again, a port restart that numbered it afresh).
+// The members of one domain are separate segments (else the domain loops),
+// so the server gets one copy.
+func (r *Runner) dhcpIntoLAN(d *dhcpIf, frames []dataplane.RawFrame) []dataplane.RawFrame {
+	ports := r.dhcpMemberPorts(d)
+	if len(ports) == 0 && len(frames) > 0 {
+		slog.Warn("dhcp: no port of the bridge domain is left to give the lease back by; it runs out at the server",
+			"interface", dhcpName(d.lif), "address", d.gave, "server", d.gaveTo)
+	}
+	var out []dataplane.RawFrame
+	for _, f := range frames {
+		for _, p := range ports {
+			data := f.Data
+			if p.vlan != 0 {
+				data = make([]byte, 0, len(f.Data)+4)
+				data = append(data, f.Data[:12]...)
+				data = append(data, 0x81, 0x00, byte(p.vlan>>8), byte(p.vlan))
+				data = append(data, f.Data[12:]...)
+			}
+			out = append(out, dataplane.RawFrame{Port: p.port, Data: data})
+		}
+	}
+	return out
 }
 
 // dhcpUnicast sends a client's packets for its server, and returns the ones
@@ -913,10 +1050,15 @@ func (r *Runner) dhcpSend(clients []*dhcpIf, force bool) {
 	var frames []dataplane.RawFrame
 	now := r.vrrpNow()
 	send := func(d *dhcpIf) {
+		var out []dataplane.RawFrame
 		for _, f := range d.c.Frames() {
-			frames = append(frames, dataplane.RawFrame{Port: d.port, Data: f})
+			out = append(out, dataplane.RawFrame{Port: d.port, Data: f})
 		}
-		frames = append(frames, r.dhcpUnicast(d, now)...)
+		out = append(out, r.dhcpUnicast(d, now)...)
+		if d.lif.Device == config.IRBDevice && d.leaving {
+			out = r.dhcpIntoLAN(d, out)
+		}
+		frames = append(frames, out...)
 	}
 	drop := func(d *dhcpIf) {
 		d.c.Frames()
@@ -1239,9 +1381,10 @@ type dhcpCarried struct {
 	id        dhcpID
 	held      []byte
 	heldUntil time.Time
-	used      bool    // its lease was in use
-	via       [6]byte // the next hop toward its server, as the old runner had it
-	unstarted bool    // it has asked for nothing yet: the next runner starts it
+	used      bool         // its lease was in use
+	via       [6]byte      // the next hop toward its server, as the old runner had it
+	unstarted bool         // it has asked for nothing yet: the next runner starts it
+	members   []dhcpMember // an irb unit's: the LAN its lease came from
 }
 
 // DHCPCarry is the DHCP clients of a runner that is stopping for a port
@@ -1278,7 +1421,7 @@ func (r *Runner) DHCPHandOver() *DHCPCarry {
 	carry := &DHCPCarry{clients: map[config.LogicalIf]*dhcpCarried{}, pending: pending}
 	for _, d := range clients {
 		carry.clients[d.lif] = &dhcpCarried{c: d.c, seen: d.seen, id: d.id, held: d.held, heldUntil: d.heldUntil,
-			used: d.addr.IsValid(), via: r.dhcpViaNow(d), unstarted: d.unstarted}
+			used: d.addr.IsValid(), via: r.dhcpViaNow(d), unstarted: d.unstarted, members: d.members}
 	}
 	r.dhcpMu.Unlock()
 	wait()

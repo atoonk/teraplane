@@ -133,8 +133,13 @@ dhcp_noroute() {
 dhcp_release() {
 	local s="$1" p="$2"; shift 2
 	section "dhcp deleted, by commit: the address is released"
+	local n
+	n=$(grep -c "DHCPRELEASE(" "$DNSMASQ_LOG")
 	expect_ok "delete $*; commit" set_commit "$s" delete "$@"
 	expect_eventually "dnsmasq logged a DHCPRELEASE of $DHCP_A" 10 grep -q "DHCPRELEASE(.*) $DHCP_A " "$DNSMASQ_LOG"
+	sleep 2 # a second one would be a duplicate: the server logs an unknown lease
+	[ "$(grep -c "DHCPRELEASE(" "$DNSMASQ_LOG")" = $((n + 1)) ] && pass "only one DHCPRELEASE" \
+		|| fail "$(($(grep -c "DHCPRELEASE(" "$DNSMASQ_LOG") - n)) DHCPRELEASEs: $(grep "DHCPRELEASE(" "$DNSMASQ_LOG" | tail -3)"
 	expect_show "show dhcp has no client" "$s" "no dhcp clients configured" -- show dhcp
 	expect_noshow "show rib has nothing on 192.0.2.0/24" "$s" "^192\.0\.2\." -- show rib
 	expect_noping "the leased address no longer answers" "$p" "$DHCP_A"

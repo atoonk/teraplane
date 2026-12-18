@@ -2505,10 +2505,9 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 		// A leased address on the gateway comes off with the others: the
 		// gateway may leave the domain, or go to another unit. The lease
 		// itself is kept until the commit is decided, as for a table move
-		// (dhcpForget): the SetDHCP that ends the commit gives it back, into
-		// the domain the gateway left (a detached gateway still sends its
-		// DHCP client's frames there), or, if the commit is undone, finds
-		// the gateway back and uses the lease again.
+		// (dhcpForget): the SetDHCP that ends the commit gives it back, out
+		// of the ports of the domain it came from (dhcpIntoLAN), or, if the
+		// commit is undone, finds the gateway back and uses the lease again.
 		r.dhcpMu.Lock()
 		leased := r.dhcpForget(old)
 		r.dhcpMu.Unlock()

@@ -67,11 +67,10 @@ func TestDHCPIRBMoveUndone(t *testing.T) {
 // A commit that takes the gateway away from the unit's domain, and dhcp off
 // the unit with it (dhcp on a unit no domain names is refused). Deletes run
 // highest rank first: the DHCP step parks the client, the IRB step detaches
-// the gateway, and the SetDHCP that ends the commit gives the lease back into
-// the domain, from the detached gateway. No client is left.
+// the gateway, and the SetDHCP that ends the commit gives the lease back out
+// of the domain's port. No client is left.
 func TestDHCPIRBUnbound(t *testing.T) {
 	d := boundIRB(t)
-	old, _ := d.gateway(1)
 	d.cfg = dhcpIRBCfg(t, "", "")
 	d.cfg.Interfaces[config.IRBDevice].VLANs[10].DHCP = nil
 	d.r.StageDHCP(d.cfg)
@@ -84,8 +83,8 @@ func TestDHCPIRBUnbound(t *testing.T) {
 	}
 	d.r.SetDHCP(d.cfg)
 	types, ports := msgs(d)
-	if len(types) != 1 || types[0] != dhcpv4.MessageTypeRelease || ports[0] != old {
-		t.Fatalf("sent %v by %v, want one RELEASE by the gateway bd had (%d)", types, ports, old)
+	if len(types) != 1 || types[0] != dhcpv4.MessageTypeRelease || ports[0] != portLan {
+		t.Fatalf("sent %v by %v, want one RELEASE out of bd's port lan (%d)", types, ports, portLan)
 	}
 	if st := d.r.DHCPStatus(); len(st) != 0 {
 		t.Fatalf("a client is left: %+v", st)
@@ -94,7 +93,8 @@ func TestDHCPIRBUnbound(t *testing.T) {
 
 // The domain's gateway goes to another unit with dhcp of its own. The domain
 // keeps its gateway (one per domain), now the other unit's: the first unit's
-// lease goes back by it, and then the second unit asks. Both send from the
+// lease goes back out of the domain's port, and then the second unit asks by
+// the gateway. Both send from the
 // domain's MAC, so a server that knows clients by MAC sees one client, and
 // the RELEASE has to come first.
 func TestDHCPIRBGatewayToAnotherUnit(t *testing.T) {
@@ -114,8 +114,8 @@ func TestDHCPIRBGatewayToAnotherUnit(t *testing.T) {
 	d.irbCommit("bd")
 	types, ports := msgs(d)
 	if len(types) != 2 || types[0] != dhcpv4.MessageTypeRelease || types[1] != dhcpv4.MessageTypeDiscover ||
-		ports[0] != gw || ports[1] != gw {
-		t.Fatalf("sent %v by %v, want a RELEASE and then a DISCOVER, both by the gateway (%d)", types, ports, gw)
+		ports[0] != portLan || ports[1] != gw {
+		t.Fatalf("sent %v by %v, want a RELEASE out of lan (%d) and then a DISCOVER by the gateway (%d)", types, ports, portLan, gw)
 	}
 	if st := d.r.DHCPStatus(); len(st) != 1 || st[0].If != (config.LogicalIf{Device: config.IRBDevice, VLAN: 20}) {
 		t.Fatalf("clients: %+v, want irb.20's alone", st)
@@ -199,14 +199,13 @@ func TestDHCPIRBWaitingReleaseCrossesRestart(t *testing.T) {
 	up["lan"] = true
 	b.now = b.now.Add(time.Second)
 	b.r.dhcpTurn(nil)
-	gw, _ := b.gateway(1)
-	if types, ports := msgs(b); len(types) != 1 || types[0] != dhcpv4.MessageTypeRelease || ports[0] != gw {
-		t.Fatalf("a member up: sent %v by %v, want the RELEASE by the gateway (%d)", types, ports, gw)
+	if types, ports := msgs(b); len(types) != 1 || types[0] != dhcpv4.MessageTypeRelease || ports[0] != portLan {
+		t.Fatalf("a member up: sent %v by %v, want the RELEASE out of lan (%d)", types, ports, portLan)
 	}
 }
 
 // `dhcp` taken off an irb unit together with a port restart: the runner that
-// starts gives the carried lease back, by the gateway.
+// starts gives the carried lease back, out of the domain's port.
 func TestDHCPIRBRemovedWithRestart(t *testing.T) {
 	a := boundIRB(t)
 	carry := a.r.DHCPHandOver()
@@ -217,32 +216,49 @@ func TestDHCPIRBRemovedWithRestart(t *testing.T) {
 	b.now = a.now
 	b.r.dhcp.carry, b.r.dhcp.late = carry.clients, carry.pending
 	b.irbCommit("bd")
-	gw, _ := b.gateway(1)
-	if types, ports := msgs(b); len(types) != 1 || types[0] != dhcpv4.MessageTypeRelease || ports[0] != gw {
-		t.Fatalf("sent %v by %v, want the RELEASE by the gateway (%d)", types, ports, gw)
+	if types, ports := msgs(b); len(types) != 1 || types[0] != dhcpv4.MessageTypeRelease || ports[0] != portLan {
+		t.Fatalf("sent %v by %v, want the RELEASE out of lan (%d)", types, ports, portLan)
 	}
 }
 
-// One member of the domain up is enough to send by: a frame from the gateway
-// goes to every member.
+// The RELEASE of an irb unit leaves once one port of its domain is up, out of
+// every port: the server is behind one of them, and which one is not known
+// here. Waiting for all of them would hold it back behind a port unplugged for
+// good. With all of them down it waits.
 func TestDHCPIRBReleaseOneMemberUp(t *testing.T) {
-	d := newDHCPIRBRig(t, vrrpIRBParse(t, `interfaces {
-		lan { driver afpacket; bridge-domain bd; }
-		lan2 { driver afpacket; bridge-domain bd; }
-		irb { unit 10 { dhcp; } }
-	}
-	bridge-domains { bd { l3-interface irb.10; mac `+irbMAC1+`; } }`))
-	d.irbCommit("bd")
-	d.serve()
-	d.take()
-	for _, down := range []string{"lan", "lan2"} {
-		d.r.linkState = func(dev string) bool { return dev != down }
-		if !d.r.dhcpCanSend(d.r.dhcp.order[0]) {
-			t.Fatalf("%s down, the other up: cannot send", down)
+	cfg := func(dhcp string) *config.Config {
+		return vrrpIRBParse(t, `interfaces {
+			lan { driver afpacket; bridge-domain bd; }
+			lan2 { driver afpacket; bridge-domain bd; }
+			irb { unit 10 { `+dhcp+` } }
 		}
+		bridge-domains { bd { l3-interface irb.10; mac `+irbMAC1+`; } }`)
 	}
-	d.r.linkState = func(string) bool { return false }
-	if d.r.dhcpCanSend(d.r.dhcp.order[0]) {
-		t.Fatal("both down: can send")
+	for _, first := range []string{"", "lan", "lan2"} {
+		t.Run("first up: "+first, func(t *testing.T) {
+			d := newDHCPIRBRig(t, cfg("dhcp;"))
+			d.irbCommit("bd")
+			d.serve()
+			d.take()
+			up := map[string]bool{first: true}
+			d.r.linkState = func(dev string) bool { return up[dev] }
+			if first == "" { // all down: it waits, and the first port up sends it
+				d.r.StageDHCP(cfg(""))
+				d.r.SetDHCP(cfg(""))
+				if types, _ := msgs(d); len(types) != 0 || len(d.r.dhcp.pending) != 1 {
+					t.Fatalf("all down: sent %v, %d waiting; want nothing sent and one waiting", types, len(d.r.dhcp.pending))
+				}
+				up["lan2"] = true
+				d.now = d.now.Add(time.Second)
+				d.r.dhcpTurn(nil)
+			} else {
+				d.r.StageDHCP(cfg(""))
+				d.r.SetDHCP(cfg(""))
+			}
+			if types, ports := msgs(d); len(types) != 2 || types[0] != dhcpv4.MessageTypeRelease || types[1] != dhcpv4.MessageTypeRelease ||
+				ports[0] != portLan || ports[1] != portLan2 || len(d.r.dhcp.pending) != 0 {
+				t.Fatalf("sent %v by %v, %d waiting; want the RELEASE out of lan (%d) and lan2 (%d)", types, ports, len(d.r.dhcp.pending), portLan, portLan2)
+			}
+		})
 	}
 }
