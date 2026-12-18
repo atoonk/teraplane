@@ -33,10 +33,16 @@ func up(t *testing.T, p Params) *Session {
 	return s
 }
 
-// fast completes the Poll sequence of an up session: the peer answers with
-// Final, then sends a plain packet once it has itself moved to 300 ms.
+// fast completes the Poll sequence of an up session: its Poll leaves at now
+// (a Final answers only a Poll that was sent), the peer answers with Final,
+// then sends a plain packet once it has itself moved to 300 ms.
 func fast(t *testing.T, s *Session, now time.Time) {
 	t.Helper()
+	if s.polling && !s.pollSent {
+		s.nextTx = now
+		s.Advance(now)
+		s.Packets()
+	}
 	p := peer(StateUp, 1)
 	p.Final, p.DesiredMinTx = true, 300*time.Millisecond
 	s.Receive(p, now)
@@ -468,5 +474,90 @@ func TestSessionPollDuringPoll(t *testing.T) {
 	s.Receive(p, now.Add(ms)) // its Final
 	if d := s.DetectTime(); d != 150*ms {
 		t.Fatalf("after the second Final detection is %v, want 150ms", d)
+	}
+}
+
+// A Poll sent twice is answered by two Finals. The first applies it and lets
+// a change made meanwhile start its own Poll; the second answers the first
+// Poll too, and must not complete the new one, which has not left yet:
+// applied, it cut detection to 150 ms while the peer had seen no 50 ms.
+func TestSessionFinalBeforeNewPollLeaves(t *testing.T) {
+	ms := time.Millisecond
+	s := up(t, Params{time.Second, 3})
+	p := peer(StateUp, 1)
+	p.DesiredMinTx, p.RequiredMinRx = 50*ms, 300*ms
+	s.Receive(p, t0)
+	s.Advance(t0)
+	s.Packets()
+	s.SetParams(Params{300 * ms, 3}, t0.Add(ms))
+	at, o := tick(s)
+	at2, o2 := tick(s)
+	for _, q := range [][]Packet{o, o2} {
+		if len(q) != 1 || !q[0].Poll || q[0].RequiredMinRx != 300*ms {
+			t.Fatalf("the 300 ms Polls: %+v", q)
+		}
+	}
+	s.SetParams(Params{50 * ms, 3}, at2.Add(ms))
+	p.Final = true
+	s.Receive(p, at.Add(305*ms))
+	s.Receive(p, at.Add(315*ms))
+	if d := s.DetectTime(); d != 900*ms {
+		t.Fatalf("after two Finals for the 300 ms Poll detection is %v, want 900ms", d)
+	}
+	s.Advance(at.Add(466 * ms))
+	if !s.Usable() {
+		t.Fatalf("down before the 50 ms Poll left: %v %v", s.State(), s.Diag())
+	}
+	// The 50 ms Poll leaves; its own Final applies it.
+	var poll *Packet
+	now := at.Add(466 * ms)
+	plain := p
+	plain.Final = false
+	for i := 0; i < 20 && poll == nil; i++ {
+		now = now.Add(100 * ms)
+		s.Receive(plain, now)
+		s.Advance(now)
+		for _, q := range s.Packets() {
+			if q.Poll {
+				poll = &q
+			}
+		}
+	}
+	if poll == nil || poll.RequiredMinRx != 50*ms {
+		t.Fatalf("the 50 ms Poll: %+v", poll)
+	}
+	s.Receive(p, now.Add(ms))
+	if d := s.DetectTime(); d != 150*ms {
+		t.Fatalf("after its Final detection is %v, want 150ms", d)
+	}
+}
+
+// A change waiting for a Poll's Final when the session goes down applies
+// with everything else out of Up: what is announced is what detection uses.
+// Left at the old value, Init timed out in 3 s while the peer was told 10 s.
+func TestSessionPendingThenDown(t *testing.T) {
+	ms := time.Millisecond
+	s := up(t, Params{time.Second, 3})
+	s.Advance(t0)
+	s.Packets()
+	s.SetParams(Params{300 * ms, 3}, t0.Add(ms))
+	at, o := tick(s)
+	if len(o) != 1 || !o[0].Poll {
+		t.Fatalf("the Poll: %+v", o)
+	}
+	s.SetParams(Params{10 * time.Second, 3}, at.Add(ms))
+	p := peer(StateDown, 0)
+	s.Receive(p, at.Add(2*ms))
+	d, out := tick(s)
+	if len(out) != 1 || out[0].State != StateDown || out[0].RequiredMinRx != 10*time.Second {
+		t.Fatalf("Down: %+v", out)
+	}
+	s.Receive(p, d.Add(ms))
+	if s.State() != StateInit {
+		t.Fatalf("state %v, want init", s.State())
+	}
+	s.Advance(d.Add(3002 * ms))
+	if s.State() != StateInit {
+		t.Fatalf("Init timed out at 3 s while 10 s was announced: %v %v", s.State(), s.Diag())
 	}
 }

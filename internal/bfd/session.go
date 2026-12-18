@@ -36,7 +36,11 @@ type Session struct {
 	// pending: Params changed while a Poll was out. One Poll at a time (RFC
 	// 5880 6.5): the Final applies what that Poll announced, and a new Poll
 	// for the change follows it.
-	pending          bool
+	pending bool
+	// pollSent: the outstanding Poll has left at least once. A Final before
+	// that answers an earlier Poll (one sent twice is answered twice), not
+	// this one, which the peer has not seen.
+	pollSent         bool
 	nextTx, detectAt time.Time
 	out              []Packet
 	downs            uint64
@@ -100,10 +104,12 @@ func (s *Session) Wake() time.Time {
 func (s *Session) running() bool { return s.state == StateInit || s.state == StateUp }
 
 // slow puts the transmit rate back to the not-Up floor at once.
+// Out of Up every timer applies at once, Required Min RX included: what is
+// announced is what detection uses, a change that waited for a Final too.
 func (s *Session) slow() {
 	s.tx = max(slow, s.p.Interval)
-	s.txAnnounced, s.polling = s.tx, false
-	s.rxAnnounced, s.pending = s.p.Interval, false
+	s.txAnnounced, s.polling, s.pollSent = s.tx, false, false
+	s.rx, s.rxAnnounced, s.pending = s.p.Interval, s.p.Interval, false
 }
 
 // Advance fires the detection timer and the periodic transmission.
@@ -114,6 +120,7 @@ func (s *Session) Advance(now time.Time) {
 	}
 	if !s.nextTx.IsZero() && !now.Before(s.nextTx) {
 		s.out = append(s.out, s.packet(s.polling, false))
+		s.pollSent = s.pollSent || s.polling
 		s.schedule(now)
 	}
 }
@@ -184,7 +191,7 @@ func (s *Session) Receive(p Packet, now time.Time) {
 	if faster || s.nextTx.IsZero() {
 		s.pullIn(now)
 	}
-	if p.Final && s.polling {
+	if p.Final && s.polling && s.pollSent {
 		// What the Poll announced is in force; a change made since gets its
 		// own Poll now.
 		s.polling = false
@@ -239,7 +246,7 @@ func (s *Session) setRates(now time.Time) {
 		return
 	}
 	if s.txAnnounced != s.p.Interval || s.rxAnnounced != s.p.Interval {
-		s.polling = true
+		s.polling, s.pollSent = true, false
 	}
 	s.txAnnounced, s.rxAnnounced = s.p.Interval, s.p.Interval
 	if s.txAnnounced < s.tx {
