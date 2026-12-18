@@ -31,6 +31,14 @@ const (
 	// bgpMaxPushDelay bounds how long sustained churn can defer a push. Without
 	// it a peer that never goes quiet would never converge into the RIB.
 	bgpMaxPushDelay = 250 * time.Millisecond
+	// bgpPushRest is how long the coalescer leaves between pushes, in units
+	// of the push that just ran. A push costs time in proportion to the
+	// table: microseconds for a lab, a second or more for full tables. With
+	// no rest, a converging full table is re-read back to back and the
+	// reading takes more of the machine than the converging. Two rests to
+	// one push bounds the pushes to a third of the time, whatever the table
+	// size, and adds nothing measurable when a push is cheap.
+	bgpPushRest = 2
 )
 
 // coalescer collapses a burst of signals into as few calls to fn as the timing
@@ -44,6 +52,10 @@ type coalescer struct {
 	// fired counts calls to fn, for tests and for the observability of how much
 	// work the coalescing actually saved. Touched only from run.
 	fired uint64
+
+	// rest is how long after a call to fn the next may start, as a multiple
+	// of the time that call took (0: no rest).
+	rest int
 }
 
 func newCoalescer(quiet, maxDelay time.Duration, fn func()) *coalescer {
@@ -86,6 +98,18 @@ func (c *coalescer) run(ctx context.Context) {
 			}
 		}
 		c.fired++
+		start := time.Now()
 		c.fn()
+		if c.rest > 0 {
+			// Signals raised meanwhile stay pending in sig: the next push
+			// reads everything, so resting loses nothing.
+			t := time.NewTimer(time.Duration(c.rest) * time.Since(start))
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+		}
 	}
 }

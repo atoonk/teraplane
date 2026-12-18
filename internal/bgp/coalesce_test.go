@@ -133,3 +133,45 @@ func waitFor(t *testing.T, n *atomic.Int64, want int64, timeout time.Duration) {
 	}
 	t.Fatalf("counter reached %d, want %d within %s", n.Load(), want, timeout)
 }
+
+// A push that takes long is followed by a rest in proportion, so pushes of a
+// big table cannot run back to back; and a change raised meanwhile is still
+// pushed.
+func TestCoalescerRestsAfterASlowPush(t *testing.T) {
+	const work = 40 * time.Millisecond
+	var mu sync.Mutex
+	var starts []time.Time
+	var c *coalescer
+	c = newCoalescer(time.Millisecond, 5*time.Millisecond, func() {
+		mu.Lock()
+		starts = append(starts, time.Now())
+		mu.Unlock()
+		time.Sleep(work)
+	})
+	c.rest = 2
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.run(ctx)
+	c.signal()
+	time.Sleep(work / 2) // the first push is running
+	c.signal()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		n := len(starts)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the change raised during the first push was never pushed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mu.Lock()
+	gap := starts[1].Sub(starts[0])
+	mu.Unlock()
+	if gap < 3*work {
+		t.Errorf("second push started %v after the first; want at least the push (%v) and two rests", gap, work)
+	}
+}

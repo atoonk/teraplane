@@ -700,7 +700,14 @@ func (e *Engine) bgpOnBest(table string, epoch uint64) func([]bgp.Route) {
 		// Split by peer type: eBGP and iBGP land in separate sources so they carry
 		// distance 20 vs 200. With multipath off a prefix carries one best path;
 		// with it on, every equal-best path rides along as a multipath route.
-		var ebgp, ibgp []EphemeralRoute
+		nIBGP := 0
+		for i := range routes {
+			if routes[i].IsIBGP {
+				nIBGP++
+			}
+		}
+		ebgp := make([]EphemeralRoute, 0, len(routes)-nIBGP)
+		ibgp := make([]EphemeralRoute, 0, nIBGP)
 		for _, r := range routes {
 			er := EphemeralRoute{Prefix: r.Prefix, NextHop: r.NextHop}
 			if len(r.NextHops) > 1 {

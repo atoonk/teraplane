@@ -220,6 +220,7 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 		multipath:         cfg.Multipath,
 	}
 	m.pushes = newCoalescer(bgpQuietWindow, bgpMaxPushDelay, m.pushBest)
+	m.pushes.rest = bgpPushRest
 	// POLICIES FIRST, then peers. gobgp boots with no policy and a default of
 	// accept-all, so a peer added before its filters exist is unfiltered in both
 	// directions for as long as it takes to install them -- and a session that
