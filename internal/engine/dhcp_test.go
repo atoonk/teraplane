@@ -358,6 +358,7 @@ routing { table main { } table blue { } }`
 	g.r.Exec(func(dp *dataplane.Dataplane) { dp.BdIndex(g.r.CreateBridge("bd")); dp.BdIndex(g.r.CreateBridge("cc")) })
 	g.r.SetBridge("a", 0, "bd")
 	g.r.SetBridgeIRB(cfg, "bd")
+	g.r.SetDHCP(cfg) // as a boot ends: the client starts once the unit is the gateway
 	vrWait(t, "the lease of irb.10", func() bool { return dhMirrored(g, "main", irb10, dhLeaseA) })
 	if err := g.commit(text("", "l3-interface irb.10;")); err != nil {
 		t.Fatalf("commit moving irb.10: %v", err)

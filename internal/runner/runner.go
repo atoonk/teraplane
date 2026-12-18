@@ -2502,10 +2502,19 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 		// The virtual routers on the gateway leave first, while it is still
 		// in the domain to say so from.
 		r.vrrpQuit(old)
-		// So does a DHCP client the change takes off it: its RELEASE goes
-		// out of the gateway, which the detach below takes out of the
-		// domain (a frame named for a detached gateway is dropped).
-		r.SetDHCP(cfg)
+		// A leased address on the gateway comes off with the others: the
+		// gateway may leave the domain, or go to another unit. The lease
+		// itself is kept until the commit is decided, as for a table move
+		// (dhcpForget): the SetDHCP that ends the commit gives it back, into
+		// the domain the gateway left (a detached gateway still sends its
+		// DHCP client's frames there), or, if the commit is undone, finds
+		// the gateway back and uses the lease again.
+		r.dhcpMu.Lock()
+		leased := r.dhcpForget(old)
+		r.dhcpMu.Unlock()
+		if leased.IsValid() {
+			r.Exec(func(dp *dataplane.Dataplane) { r.delAddr(dp, old, leased, nil) })
+		}
 	}
 	var applied []netip.Prefix
 	if hadBVI { // no BVI yet: nothing was ever programmed on it
@@ -2628,9 +2637,8 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 	if cfg.HasVRRP() {
 		r.SetVRRP(cfg)
 	}
-	// And the DHCP client of the unit that is the gateway now, which had
-	// none until the gateway was its.
-	r.SetDHCP(cfg)
+	// The DHCP client of the unit that is the gateway now starts with the
+	// SetDHCP that ends the commit: not before it stands.
 	// The filters of an irb unit are attached to the number of its gateway,
 	// and that has just changed hands: a unit that moved to another domain
 	// has another number, and a domain that got another unit keeps its own.

@@ -1001,7 +1001,7 @@ func TestDHCPRunnerReassertAfterUndo(t *testing.T) {
 // A bound client on an irb unit follows a change of the unit's table too.
 func TestDHCPIRBRebindMovesLease(t *testing.T) {
 	d := newDHCPIRBRig(t, dhcpIRBCfg(t, "l3-interface irb.10;", ""))
-	d.r.SetBridgeIRB(d.cfg, "bd")
+	d.irbCommit("bd")
 	d.serve()
 	d.r.Rebind("irb", 10, "blue", nil)
 	// The commit that moved it ends: the lease is written in the new table
@@ -1039,6 +1039,15 @@ func dhcpIRBCfg(t *testing.T, bd, cc string) *config.Config {
 
 var dhcpIRB10 = config.LogicalIf{Device: config.IRBDevice, VLAN: 10}
 
+// irbCommit is a commit that changes the gateway of the named domains: their
+// KindIRB steps, then the SetDHCP that ends every commit (engine applyAll).
+func (d *dhcpRig) irbCommit(names ...string) {
+	for _, n := range names {
+		d.r.SetBridgeIRB(d.cfg, n)
+	}
+	d.r.SetDHCP(d.cfg)
+}
+
 func (d *dhcpRig) gateway(bd dataplane.BdID) (at uint16, ok bool) {
 	d.r.execWorker0(func(dp *dataplane.Dataplane) { at, ok = dp.BVIFor(bd) })
 	return at, ok
@@ -1046,7 +1055,7 @@ func (d *dhcpRig) gateway(bd dataplane.BdID) (at uint16, ok bool) {
 
 func TestDHCPIRBClient(t *testing.T) {
 	d := newDHCPIRBRig(t, dhcpIRBCfg(t, "l3-interface irb.10;", ""))
-	d.r.SetBridgeIRB(d.cfg, "bd")
+	d.irbCommit("bd")
 	gw, _ := d.gateway(1)
 	mac, _ := d.r.BVIMAC(d.cfg, "irb.10")
 	sent := d.take()
@@ -1058,7 +1067,7 @@ func TestDHCPIRBClient(t *testing.T) {
 		t.Fatalf("status %+v", st)
 	}
 	d.sent = nil
-	d.r.SetDHCP(d.cfg) // the commit's own reconcile, after the domain's
+	d.r.SetDHCP(d.cfg) // another commit that changes nothing of it
 	if len(d.sent) != 0 {
 		t.Fatalf("an unchanged configuration sent %d frames", len(d.sent))
 	}
@@ -1071,8 +1080,8 @@ func TestDHCPIRBClient(t *testing.T) {
 }
 
 // Until the unit is the gateway of the domain the configuration gives it,
-// it has no client: started there it would ask on no LAN. The domain's own
-// change starts it.
+// it has no client: started there it would ask on no LAN. The commit that
+// makes it the gateway starts it, when it ends.
 func TestDHCPIRBWaitsForDomain(t *testing.T) {
 	d := newDHCPIRBRig(t, dhcpIRBCfg(t, "l3-interface irb.10;", ""))
 	d.r.SetDHCP(d.cfg)
@@ -1080,6 +1089,10 @@ func TestDHCPIRBWaitsForDomain(t *testing.T) {
 		t.Fatalf("before its domain: status %+v, %d frames", st, len(d.sent))
 	}
 	d.r.SetBridgeIRB(d.cfg, "bd")
+	if st := d.r.DHCPStatus(); len(st) != 0 || len(d.sent) != 0 {
+		t.Fatalf("before the commit ends: status %+v, %d frames", st, len(d.sent))
+	}
+	d.r.SetDHCP(d.cfg)
 	if st := d.r.DHCPStatus(); len(st) != 1 || st[0].If != dhcpIRB10 || !hasMsg(d.take(), dhcpv4.MessageTypeDiscover) {
 		t.Fatalf("on its domain: status %+v", st)
 	}
@@ -1087,36 +1100,34 @@ func TestDHCPIRBWaitsForDomain(t *testing.T) {
 
 // A commit that moves the unit to another domain changes nothing in the
 // unit's own configuration: the client follows the move all the same. Its
-// lease goes back into the domain it leaves, while the gateway is still
-// there to send it, and it asks again on the one it goes to.
+// address comes off the gateway with the move, and its lease goes back when
+// the commit ends, from the gateway it had, which the move detached from the
+// domain (the dataplane lets a detached gateway's DHCP client send there:
+// TestDHCPFromDetachedBVI). Then it asks again on the domain it went to.
 func TestDHCPIRBMovesDomain(t *testing.T) {
 	d := newDHCPIRBRig(t, dhcpIRBCfg(t, "l3-interface irb.10;", ""))
-	d.r.SetBridgeIRB(d.cfg, "bd")
+	d.irbCommit("bd")
 	d.serve()
 	if len(d.r.DHCPLeases()) != 1 {
 		t.Fatalf("not bound: %+v", d.r.DHCPStatus())
 	}
 	old, _ := d.gateway(1)
-	var into []bool // whether the gateway a frame names was in its domain
-	d.r.slowTx = func(f []dataplane.RawFrame) {
-		for _, x := range f {
-			b1, ok1 := d.gateway(1)
-			b2, ok2 := d.gateway(2)
-			into = append(into, (ok1 && b1 == x.Port) || (ok2 && b2 == x.Port))
-		}
-		d.sent = append(d.sent, f...)
-	}
 	d.cfg = dhcpIRBCfg(t, "", "l3-interface irb.10;")
 	d.r.SetBridgeIRB(d.cfg, "bd")
 	d.r.SetBridgeIRB(d.cfg, "cc")
+	if d.local("main", dhcpLeased.Addr()) || len(d.r.DHCPLeases()) != 0 || len(d.sent) != 0 {
+		t.Fatalf("before the commit ends: the address is still on the old gateway (%v), or %d frames",
+			d.local("main", dhcpLeased.Addr()), len(d.sent))
+	}
+	d.r.SetDHCP(d.cfg)
 	now, _ := d.gateway(2)
 	sent := d.take()
 	if len(sent) != 2 || sent[0].m.MessageType() != dhcpv4.MessageTypeRelease || sent[0].port != old ||
 		sent[1].m.MessageType() != dhcpv4.MessageTypeDiscover || sent[1].port != now || now == old {
 		t.Fatalf("moved: %+v, want a RELEASE on %d then a DISCOVER on %d", sent, old, now)
 	}
-	if !into[0] || !into[1] {
-		t.Fatalf("a frame named a gateway out of its domain: %v", into)
+	if _, ok := d.gateway(1); ok {
+		t.Fatal("bd still has a gateway")
 	}
 	if d.local("main", dhcpLeased.Addr()) {
 		t.Fatal("the old lease stayed")

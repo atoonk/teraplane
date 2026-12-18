@@ -126,3 +126,17 @@ func (dp *Dataplane) RawTxReady(port uint16) bool {
 	}
 	return true
 }
+
+// dhcpClientFrame reports whether frame is an untagged IPv4 UDP datagram from
+// the DHCP client port to the server port (68 to 67): what a DHCP client sends.
+func dhcpClientFrame(frame []byte) bool {
+	if len(frame) < EthHeaderLen+20+8 || binary.BigEndian.Uint16(frame[12:14]) != EtherTypeIPv4 {
+		return false
+	}
+	ip := frame[EthHeaderLen:]
+	ihl := int(ip[0]&0x0f) * 4
+	if ip[0]>>4 != 4 || ihl < 20 || ip[9] != protoUDP || len(ip) < ihl+8 {
+		return false
+	}
+	return binary.BigEndian.Uint16(ip[ihl:]) == 68 && binary.BigEndian.Uint16(ip[ihl+2:]) == 67
+}

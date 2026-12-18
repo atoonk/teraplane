@@ -102,13 +102,18 @@ func (dp *Dataplane) TxRawBatch(frames []RawFrame) {
 // port, the interface's output filter is for what the router forwards and
 // does not see these frames: a filter that denied them would leave every
 // router of the group Active.
+//
+// A gateway detached from its domain (DetachBVI) sends nothing, with one
+// exception: what its DHCP client sends. That is the RELEASE of the lease it
+// held there, which a commit that took the gateway away gives back only once
+// the commit stands, after the detach (runner/dhcp.go).
 func (dp *Dataplane) txRawBVI(bvi uint16, frame []byte) {
 	if len(frame) < EthHeaderLen {
 		dp.Drops[ErrBadLength]++
 		return
 	}
-	if dp.bds[dp.ifs.entries[bvi].bviBd-1].bvi != bvi+1 { // out of its domain
-		dp.Drops[ErrNoRoute]++
+	if bd := dp.bds[dp.ifs.entries[bvi].bviBd-1]; bd.bvi != bvi+1 && (bd.bviIdle != bvi+1 || !dhcpClientFrame(frame)) {
+		dp.Drops[ErrNoRoute]++ // out of its domain
 		return
 	}
 	id, ok := dp.Pool.Alloc()
