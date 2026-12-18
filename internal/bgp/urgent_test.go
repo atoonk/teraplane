@@ -150,3 +150,75 @@ func TestCountByPeerOneKeyPerPeer(t *testing.T) {
 		t.Fatalf("counts %v, want 192.0.2.2: 3", by)
 	}
 }
+
+// A peer that flaps over and over cannot make pushes run back to back: after
+// the burst, an urgent push waits the rest out like any other.
+func TestCoalescerUrgentIsBounded(t *testing.T) {
+	const work = 50 * time.Millisecond
+	var p pushTimes
+	c := newCoalescer(time.Millisecond, 5*time.Millisecond, p.fn(work))
+	c.rest = 2
+	c.burst, c.skips, c.refill = 2, 2, time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.run(ctx)
+	c.urgent()
+	const pushes = 6
+	for i := 1; i < pushes; i++ {
+		p.waitStarts(t, i)
+		time.Sleep(work / 5) // a session drops during every push
+		c.urgent()
+	}
+	p.waitStarts(t, pushes)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rested := 0
+	for i := 1; i < pushes; i++ {
+		gap := p.starts[i].Sub(p.ends[i-1])
+		if gap >= 2*work-work/5 {
+			rested++
+		} else if gap > work/2 {
+			t.Errorf("push %d started %v after the last: neither at once nor after a rest of %v", i, gap, 2*work)
+		}
+	}
+	// Five follow-up pushes, two early ends allowed: three must have rested.
+	if rested != 3 {
+		t.Fatalf("%d of 5 urgent pushes waited the rest out, want 3 (burst of 2)", rested)
+	}
+}
+
+// The early ends come back with time.
+func TestCoalescerUrgentBudgetRefills(t *testing.T) {
+	c := newCoalescer(0, 0, func() {})
+	c.burst, c.skips, c.refill = 2, 2, time.Second
+	t0 := time.Unix(1000, 0)
+	for i, s := range []struct {
+		at   time.Duration
+		want bool
+	}{
+		{0, true}, {10 * time.Millisecond, true}, {20 * time.Millisecond, false},
+		{900 * time.Millisecond, false}, {1100 * time.Millisecond, true}, {1200 * time.Millisecond, false},
+		{10 * time.Second, true}, {10 * time.Second, true}, {10 * time.Second, false}, // refills to the burst, no further
+	} {
+		if got := c.takeSkip(t0.Add(s.at)); got != s.want {
+			t.Fatalf("step %d at %v: early end %v, want %v", i, s.at, got, s.want)
+		}
+	}
+}
+
+// Removing a neighbor drops its routes with no state change reported, so the
+// removal itself must ask for the urgent push.
+func TestDeletePeerIsUrgent(t *testing.T) {
+	a, _, _, _ := twoSpeakers(t, permitAllRules)
+	// A coalescer that is not running: what deletePeer queues stays visible.
+	c := newCoalescer(time.Hour, time.Hour, func() {})
+	a.pushes = c
+	if err := a.deletePeer(netip.MustParseAddr("10.0.0.2")); err != nil {
+		t.Fatalf("delete peer: %v", err)
+	}
+	select {
+	case <-c.hurry:
+	default:
+		t.Fatal("removing a neighbor queued no urgent push")
+	}
+}

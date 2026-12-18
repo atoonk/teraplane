@@ -560,7 +560,15 @@ func sortedNeighborIPs(m map[netip.Addr]*config.BGPNeighbor) []netip.Addr {
 }
 
 func (m *Manager) deletePeer(ip netip.Addr) error {
-	return m.s.DeletePeer(m.ctx, &api.DeletePeerRequest{Address: ip.String()})
+	if err := m.s.DeletePeer(m.ctx, &api.DeletePeerRequest{Address: ip.String()}); err != nil {
+		return err
+	}
+	// gobgp drops the peer's paths inside DeletePeer but reports no state
+	// change for it: the routes leave the RIB as urgently as a lost session's.
+	if m.pushes != nil {
+		m.pushes.urgent()
+	}
+	return nil
 }
 
 // configuredPeers is the set of peers the speaker actually holds (configured,

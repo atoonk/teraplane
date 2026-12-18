@@ -40,6 +40,12 @@ const (
 	// size, and adds nothing measurable when a push is cheap. A session that
 	// goes down does not wait for it (coalescer.urgent).
 	bgpPushRest = 2
+	// bgpUrgentBurst urgent pushes may skip the rest at once (several
+	// sessions lost together, as over one failed link), and one more every
+	// bgpUrgentRefill. Past that, a peer flapping over and over would push
+	// back to back: its urgent pushes rest like any other.
+	bgpUrgentBurst  = 4
+	bgpUrgentRefill = 5 * time.Second
 )
 
 // coalescer collapses a burst of signals into as few calls to fn as the timing
@@ -58,10 +64,39 @@ type coalescer struct {
 	// rest is how long after a call to fn the next may start, as a multiple
 	// of the time that call took (0: no rest).
 	rest int
+
+	// skips is how many urgent pushes may still end a rest early, refilled
+	// one per refill up to burst. Touched only from run.
+	skips, burst int
+	refill       time.Duration
+	refilled     time.Time
 }
 
 func newCoalescer(quiet, maxDelay time.Duration, fn func()) *coalescer {
-	return &coalescer{sig: make(chan struct{}, 1), hurry: make(chan struct{}, 1), quiet: quiet, maxDelay: maxDelay, fn: fn}
+	return &coalescer{sig: make(chan struct{}, 1), hurry: make(chan struct{}, 1), quiet: quiet, maxDelay: maxDelay, fn: fn,
+		skips: bgpUrgentBurst, burst: bgpUrgentBurst, refill: bgpUrgentRefill}
+}
+
+// takeSkip spends one early end of a rest, if any is left.
+func (c *coalescer) takeSkip(now time.Time) bool {
+	if c.refill > 0 && c.skips < c.burst {
+		if c.refilled.IsZero() {
+			c.refilled = now
+		}
+		n := int(now.Sub(c.refilled) / c.refill)
+		if n > 0 {
+			c.skips = min(c.burst, c.skips+n)
+			c.refilled = c.refilled.Add(time.Duration(n) * c.refill)
+		}
+	}
+	if c.skips == 0 {
+		return false
+	}
+	if c.skips == c.burst {
+		c.refilled = now // the refill clock starts with the first spend
+	}
+	c.skips--
+	return true
 }
 
 // signal marks the state dirty. Never blocks: a signal already pending means the
@@ -134,14 +169,23 @@ func (c *coalescer) run(ctx context.Context) {
 			// reads everything, so resting loses nothing. An urgent one ends
 			// the rest.
 			t := time.NewTimer(time.Duration(c.rest) * time.Since(start))
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return
-			case <-c.hurry:
-				t.Stop()
-				now = true
-			case <-t.C:
+		rest:
+			for {
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return
+				case <-c.hurry:
+					now = true
+					if c.takeSkip(time.Now()) {
+						t.Stop()
+						break rest
+					}
+					// Out of early ends: the urgent push waits the rest
+					// out, then goes without the quiet window.
+				case <-t.C:
+					break rest
+				}
 			}
 		}
 	}
