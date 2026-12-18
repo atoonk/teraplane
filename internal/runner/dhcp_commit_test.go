@@ -605,8 +605,9 @@ func TestDHCPRunnerTableMoveUndoneKeepsItsNetwork(t *testing.T) {
 		d.r.Rebind("eth1", 0, "blue", nil)
 		d.r.StageDHCP(next)
 		d.r.dhcpTurn(nil)
-		if l := d.r.DHCPLeases(); len(l) != 1 || !l[eth1].Addr.IsValid() || d.local("main", dhcpLeased.Addr()) {
-			t.Fatalf("during the commit: in use %v, main has the address: %v; want eth1's alone, in blue", l, d.local("main", dhcpLeased.Addr()))
+		// Nothing is written while the commit is undecided, in either table.
+		if l := d.r.DHCPLeases(); len(l) != 0 || d.local("main", dhcpLeased.Addr()) || d.local("blue", dhcpLeased.Addr()) {
+			t.Fatalf("during the commit: in use %v, want none, and the address in neither table", l)
 		}
 		d.r.StageDHCP(d.cfg)
 		d.r.Rebind("eth1", 0, "main", nil)
@@ -811,6 +812,299 @@ func TestDHCPRunnerWaitingReleaseAndItsBinding(t *testing.T) {
 		turn(d)
 		if n := releases(t, d); n != 1 || len(d.r.dhcp.pending) != 0 {
 			t.Fatalf("%d RELEASEs, %d waiting; want one and none", n, len(d.r.dhcp.pending))
+		}
+	})
+}
+
+// moveSrc is two clients, eth0's in main and eth1's in blue, with what each
+// interface has besides.
+func moveSrc(eth0, eth1 string) string {
+	return "interfaces {\n    eth0 { driver afpacket; " + eth0 + " }\n    eth1 { driver afpacket; " + eth1 + " }\n}\n" +
+		"routing { table main { } table blue { } }\n"
+}
+
+// owner is the interface the leased /24 leaves by in table, on every worker;
+// "" when the table has no such route.
+func (d *dhcpRig) owner(table string) string {
+	d.t.Helper()
+	var w [2]string
+	fib := d.r.FibIDs[table]
+	d.r.ExecEach(func(i int, dp *dataplane.Dataplane) {
+		e := dp.ExplainLookup4(dp.V4FibIndex(fib), be32(netip.MustParseAddr("192.0.2.77")))
+		if e.Matched && e.Plen == 24 {
+			for lif, id := range d.r.IfIDs {
+				if id == e.IfID {
+					w[i] = lif.Device
+				}
+			}
+		}
+	})
+	if w[0] != w[1] {
+		d.t.Fatalf("the workers disagree about 192.0.2.0/24 in %s: %v", table, w)
+	}
+	return w[0]
+}
+
+// A commit that moves a DHCP interface into a table where another client
+// uses the same network takes nothing from that client, whenever the monitor
+// has its turn: the workers have the interface in the new table from the
+// move on, and the client is decided against that table only when the commit
+// ends. A renewal that comes due in between writes no address.
+func TestDHCPRunnerTableMoveWritesNothingUntilDecided(t *testing.T) {
+	// eth0 leases .10/24 in main, eth1 .11/24 in blue: each uses its own.
+	rig := func(t *testing.T) *dhcpRig {
+		was := dhcpLeased
+		t.Cleanup(func() { dhcpLeased = was })
+		d := newDHCPRig(t, moveSrc("dhcp;", "table blue;"))
+		d.serve()
+		dhcpLeased = netip.MustParsePrefix("192.0.2.11/24")
+		d.cfg = vrrpParse(t, moveSrc("dhcp;", "table blue; dhcp;"))
+		d.r.SetDHCP(d.cfg)
+		d.serve()
+		if d.owner("main") != "eth0" || d.owner("blue") != "eth1" {
+			t.Fatalf("before: main by %q, blue by %q; want eth0 and eth1", d.owner("main"), d.owner("blue"))
+		}
+		return d
+	}
+	// due is a turn of the monitor with every renewal due: half the lease
+	// on, and from there a minute at a time, so that no lease runs out.
+	due := func(d *dhcpRig) {
+		step := time.Minute
+		if d.now.Before(time.Unix(9000+1800, 0)) {
+			step = 1801 * time.Second
+		}
+		d.now = d.now.Add(step)
+		d.r.dhcpTurn(nil)
+	}
+	for _, c := range []struct{ name, eth0 string }{
+		{"dhcp kept", "table blue; dhcp;"},
+		{"dhcp removed", "table blue;"},
+		{"dhcp changed", "table blue; dhcp { hostname other; }"},
+	} {
+		t.Run("into the other's table, "+c.name, func(t *testing.T) {
+			d := rig(t)
+			next := vrrpParse(t, moveSrc(c.eth0, "table blue; dhcp;"))
+			d.r.Rebind("eth0", 0, "blue", nil)
+			due(d)
+			if got := d.owner("blue"); got != "eth1" {
+				t.Fatalf("during the commit blue has the network by %q, want eth1", got)
+			}
+			if c.name != "dhcp kept" {
+				d.r.StageDHCP(next)
+				due(d)
+			}
+			d.r.SetDHCP(next)
+			d.r.dhcpTurn(nil)
+			if got := d.owner("blue"); got != "eth1" {
+				t.Fatalf("after the commit blue has the network by %q, want eth1", got)
+			}
+			if d.owner("main") != "" {
+				t.Fatalf("after the commit main still has the network, by %q", d.owner("main"))
+			}
+		})
+	}
+	t.Run("into the other's table, undone", func(t *testing.T) {
+		d := rig(t)
+		d.r.Rebind("eth0", 0, "blue", nil)
+		due(d)
+		d.r.Rebind("eth0", 0, "main", nil)
+		due(d)
+		d.r.SetDHCP(d.cfg)
+		if d.owner("main") != "eth0" || d.owner("blue") != "eth1" {
+			t.Fatalf("after the undo: main by %q, blue by %q; want eth0 and eth1", d.owner("main"), d.owner("blue"))
+		}
+	})
+	t.Run("the other moves in", func(t *testing.T) {
+		// eth1 comes to main, where eth0 uses the network.
+		d := rig(t)
+		next := vrrpParse(t, moveSrc("dhcp;", "dhcp;"))
+		d.r.Rebind("eth1", 0, "main", nil)
+		due(d)
+		if got := d.owner("main"); got != "eth0" {
+			t.Fatalf("during the commit main has the network by %q, want eth0", got)
+		}
+		d.r.SetDHCP(next)
+		d.r.dhcpTurn(nil)
+		if got := d.owner("main"); got != "eth0" {
+			t.Fatalf("after the commit main has the network by %q, want eth0", got)
+		}
+	})
+}
+
+// A client that was not using its lease is moved like one that was: decided
+// when the commit ends, against the table it ends in. Here the lease it gave
+// way to runs out while the commit is undecided.
+func TestDHCPRunnerTableMoveOfAnUnusedLeaseWaitsToo(t *testing.T) {
+	eth1 := config.LogicalIf{Device: "eth1"}
+	d := newDHCPRig(t, clashSrc(""))
+	d.serve()
+	d.now = d.now.Add(1000 * time.Second)
+	d.cfg = vrrpParse(t, clashSrc("dhcp;"))
+	d.r.SetDHCP(d.cfg)
+	d.serve()
+	if l := d.r.DHCPLeases(); len(l) != 1 || !l[dhcpEth0].Addr.IsValid() {
+		t.Fatalf("before: in use %v, want eth0's alone", l)
+	}
+	d.r.Rebind("eth1", 0, "blue", nil)
+	// It kept no network in main, and keeps none now: eth0 goes on using its
+	// lease, with eth1 moved and with eth1's client taken away as well.
+	inUse := func(when string) {
+		t.Helper()
+		d.now = d.now.Add(time.Second)
+		d.r.dhcpTurn(nil)
+		if l := d.r.DHCPLeases(); len(l) != 1 || !l[dhcpEth0].Addr.IsValid() || !d.local("main", dhcpLeased.Addr()) {
+			t.Fatalf("%s: in use %v, want eth0's alone; status %+v", when, l, d.r.DHCPStatus())
+		}
+	}
+	inUse("eth1 moved")
+	d.r.StageDHCP(vrrpParse(t, clashSrc("table blue;")))
+	inUse("eth1 moved and its client parked")
+	d.r.StageDHCP(vrrpParse(t, clashSrc("dhcp; table blue;")))
+	inUse("eth1's client back")
+	d.now = d.now.Add(2601 * time.Second) // eth0's hour is over, eth1's is not
+	d.r.dhcpTurn(nil)
+	if l := d.r.DHCPLeases(); len(l) != 0 || d.local("blue", dhcpLeased.Addr()) || d.local("main", dhcpLeased.Addr()) {
+		t.Fatalf("during the commit: in use %v, want none, and the address in neither table", l)
+	}
+	d.r.SetDHCP(vrrpParse(t, clashSrc("dhcp; table blue;")))
+	if l := d.r.DHCPLeases(); !l[eth1].Addr.IsValid() || !d.local("blue", dhcpLeased.Addr()) || d.local("main", dhcpLeased.Addr()) {
+		t.Fatalf("after the commit: in use %v; want eth1's, in blue alone", l)
+	}
+}
+
+// To a server a client is its client identifier, whatever port it asks from.
+// A RELEASE that waits on the first port is for the lease the second port
+// holds once the identifier moved there.
+func TestDHCPRunnerWaitingReleaseAndAnotherPort(t *testing.T) {
+	const id = "dhcp { client-id 01:52:54:00:12:34:56; }"
+	eth1 := config.LogicalIf{Device: "eth1"}
+	// moved: eth0 bound as first, then in one commit `dhcp` goes from eth0,
+	// whose link is down (its RELEASE waits), and eth1 is bound as second, to
+	// the same address at the same server.
+	moved := func(t *testing.T, first, second string, up *bool) *dhcpRig {
+		d := bound(t, moveSrc(first, ""))
+		d.knowServer()
+		d.r.Exec(func(dp *dataplane.Dataplane) { dp.AddNeighborStatic(d.r.IfIDs[eth1], be32(dhcpServer), dhcpServerMAC) })
+		d.r.linkState = func(dev string) bool { return dev != "eth0" || *up }
+		d.cfg = vrrpParse(t, moveSrc("", second))
+		d.r.SetDHCP(d.cfg)
+		if len(d.r.dhcp.pending) != 1 {
+			t.Fatalf("%d releases waiting, want 1", len(d.r.dhcp.pending))
+		}
+		d.serve()
+		if l, ok := d.r.DHCPLeases()[eth1]; !ok || l.Addr != dhcpLeased {
+			t.Fatalf("eth1 is not bound to %v: %+v", dhcpLeased, d.r.DHCPStatus())
+		}
+		if hasMsg(d.take(), dhcpv4.MessageTypeRelease) {
+			t.Fatal("a RELEASE left with the link down")
+		}
+		return d
+	}
+	releases := func(d *dhcpRig) (n int) {
+		d.now = d.now.Add(time.Second)
+		d.r.dhcpTurn(nil)
+		for _, s := range d.take() {
+			if s.m.MessageType() == dhcpv4.MessageTypeRelease {
+				n++
+			}
+		}
+		return n
+	}
+	t.Run("the identifier moved: not sent", func(t *testing.T) {
+		up := false
+		d := moved(t, id, id, &up)
+		up = true
+		if n := releases(d); n != 0 || len(d.r.dhcp.pending) != 0 {
+			t.Fatalf("%d RELEASEs, %d waiting; want none: it would take the lease eth1 holds", n, len(d.r.dhcp.pending))
+		}
+		if l, ok := d.r.DHCPLeases()[eth1]; !ok || l.Addr != dhcpLeased {
+			t.Fatalf("eth1 lost its lease: %+v", d.r.DHCPStatus())
+		}
+	})
+	t.Run("the identifier moved, then deleted: one", func(t *testing.T) {
+		up := false
+		d := moved(t, id, id, &up)
+		d.r.SetDHCP(vrrpParse(t, moveSrc("", "")))
+		n := 0
+		for _, s := range d.take() {
+			if s.m.MessageType() == dhcpv4.MessageTypeRelease {
+				n++
+			}
+		}
+		up = true
+		if n += releases(d); n != 1 || len(d.r.dhcp.pending) != 0 {
+			t.Fatalf("%d RELEASEs, %d waiting; want one and none", n, len(d.r.dhcp.pending))
+		}
+	})
+	// both: the identifier on eth0 and on eth1 at once, all links up. The
+	// server has one lease for the two; eth1's collides with eth0's here and
+	// is held.
+	both := func(t *testing.T) *dhcpRig {
+		d := bound(t, moveSrc(id, ""))
+		d.knowServer()
+		d.r.Exec(func(dp *dataplane.Dataplane) { dp.AddNeighborStatic(d.r.IfIDs[eth1], be32(dhcpServer), dhcpServerMAC) })
+		d.r.SetDHCP(vrrpParse(t, moveSrc(id, id)))
+		d.serve()
+		if _, ok := d.r.dhcp.order[1].c.Lease(); !ok || len(d.r.DHCPLeases()) != 1 {
+			t.Fatalf("eth1 has no lease, or both are in use: %+v", d.r.DHCPStatus())
+		}
+		d.take()
+		return d
+	}
+	t.Run("the identifier on both ports, deleted from the first: not sent", func(t *testing.T) {
+		d := both(t)
+		d.r.SetDHCP(vrrpParse(t, moveSrc("", id)))
+		if n := releases(d); n != 0 || len(d.r.dhcp.pending) != 0 {
+			t.Fatalf("%d RELEASEs, %d waiting; want none: eth1 holds the lease", n, len(d.r.dhcp.pending))
+		}
+		if l, ok := d.r.DHCPLeases()[eth1]; !ok || l.Addr != dhcpLeased {
+			t.Fatalf("eth1 does not use the lease: %+v", d.r.DHCPStatus())
+		}
+	})
+	t.Run("the identifier on both ports, deleted from both: one", func(t *testing.T) {
+		d := both(t)
+		d.r.SetDHCP(vrrpParse(t, moveSrc("", "")))
+		if n := releases(d); n != 1 || len(d.r.dhcp.pending) != 0 {
+			t.Fatalf("%d RELEASEs, %d waiting; want one and none", n, len(d.r.dhcp.pending))
+		}
+	})
+	t.Run("the identifier on both ports, deleted from both, one link down: one, at once", func(t *testing.T) {
+		for _, down := range []string{"eth0", "eth1"} {
+			d := both(t)
+			d.r.linkState = func(dev string) bool { return dev != down }
+			d.r.SetDHCP(vrrpParse(t, moveSrc("", "")))
+			n := 0
+			for _, s := range d.take() {
+				if s.m.MessageType() == dhcpv4.MessageTypeRelease {
+					n++
+				}
+			}
+			if n != 1 || len(d.r.dhcp.pending) != 0 {
+				t.Fatalf("%s down: %d RELEASEs at the commit, %d waiting; want one and none", down, n, len(d.r.dhcp.pending))
+			}
+		}
+	})
+	t.Run("the identifier on both ports, the runner stops: one", func(t *testing.T) {
+		d := both(t)
+		d.r.Stop()
+		if n := releases(d); n != 1 {
+			t.Fatalf("%d RELEASEs, want 1", n)
+		}
+	})
+	t.Run("no identifier, another MAC: sent", func(t *testing.T) {
+		up := false
+		d := moved(t, "dhcp;", "dhcp;", &up)
+		up = true
+		if n := releases(d); n != 1 {
+			t.Fatalf("%d RELEASEs, want 1: to the server eth1 is another client", n)
+		}
+	})
+	t.Run("another identifier: sent", func(t *testing.T) {
+		up := false
+		d := moved(t, id, "dhcp { client-id 01:52:54:00:12:34:57; }", &up)
+		up = true
+		if n := releases(d); n != 1 {
+			t.Fatalf("%d RELEASEs, want 1: the server has the first binding still", n)
 		}
 	})
 }

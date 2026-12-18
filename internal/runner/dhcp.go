@@ -155,8 +155,10 @@ type dhcpIf struct {
 	// its lease, and a server that knows both by one MAC would hand the new
 	// one the same address, which the RELEASE of the old one then takes.
 	unstarted bool
-	// moved: the commit being applied moved the interface out of table
-	// movedFrom, where its lease was in use (dhcpForget). Until the commit is
+	// moved: the commit being applied moved the interface to another table
+	// (dhcpForget), and no address of the lease is written until the commit
+	// is decided (dhcpDecide). movedFrom is the table it left, when its lease
+	// was in use there, and empty when it was not: until the commit is
 	// decided the lease keeps other clients off its network there
 	// (dhcpConflict); undone, it is used there again ahead of them.
 	moved     bool
@@ -350,12 +352,13 @@ func (d *dhcpIf) release(now time.Time, keep []netip.Prefix) {
 }
 
 // dhcpBinding is what a server holds for a client, and what one RELEASE
-// ends: an address, at that server, for the client as it names itself. Two
-// clients on one interface are the same to a server only when all of it is
-// the same.
+// ends: an address, at that server, for the client as the server knows it.
+// That is its client identifier when it sends one, and its MAC when it does
+// not (RFC 2131, 4.2); never the interface it asks from. A client identifier
+// moved to another port is the same client to the server, and a RELEASE from
+// the first port ends the lease the second one holds.
 type dhcpBinding struct {
-	lif      config.LogicalIf
-	mac      [6]byte
+	mac      [6]byte // zero when clientID names the client
 	clientID string
 	addr     netip.Addr
 	server   netip.Addr
@@ -364,7 +367,10 @@ type dhcpBinding struct {
 // binding is the one d holds, or, of a client that is leaving, the one its
 // RELEASE gives back. False when it has neither.
 func (d *dhcpIf) binding() (dhcpBinding, bool) {
-	b := dhcpBinding{lif: d.lif, mac: d.id.mac, clientID: d.id.opts.clientID, addr: d.gave, server: d.gaveTo}
+	b := dhcpBinding{clientID: d.id.opts.clientID, addr: d.gave, server: d.gaveTo}
+	if b.clientID == "" {
+		b.mac = d.id.mac
+	}
 	if !d.leaving {
 		l, ok := d.c.Lease()
 		if !ok {
@@ -523,7 +529,7 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 			d.via, d.parked, d.held, d.keep = r.dhcpViaNow(d), true, nil, dhcpStatic(static, d.lif)
 			// Its address may be off already: a step before this one moved
 			// the interface to another table (dhcpForget).
-			d.used = d.addr.IsValid() || d.moved
+			d.used = d.addr.IsValid() || d.movedFrom != ""
 			if l, ok := d.c.Lease(); ok {
 				d.viaTo = l.Server
 			}
@@ -813,12 +819,24 @@ func (r *Runner) dhcpFlush(clients []*dhcpIf) {
 }
 
 // dhcpSend sends what the clients queued. A RELEASE that cannot leave now
-// waits for its link (pending), unless force: the runner is stopping.
+// waits for its link (pending), unless force: the runner is stopping. A
+// RELEASE ends a binding at the server, whoever holds it: none is sent for one
+// that another client holds (the same client identifier on a second port has
+// the same lease), and one for a binding that several give back at once. Two
+// servers with one address that gave one identifier the same address look
+// like one binding from here; the lease not given back runs out there.
 func (r *Runner) dhcpSend(clients []*dhcpIf, force bool) {
 	var frames []dataplane.RawFrame
 	now := r.vrrpNow()
+	gave := map[dhcpBinding]bool{}
 	for _, d := range clients {
+		b, bound := dhcpBinding{}, false
 		if d.leaving {
+			if b, bound = d.binding(); bound && (gave[b] || r.dhcpHeldAgain(d, r.dhcp.order)) {
+				d.c.Frames() // not sent
+				d.c.Unicast()
+				continue
+			}
 			r.dhcpSuperseded(d)
 		}
 		if d.leaving && !force && !r.dhcpCanSend(d) {
@@ -831,6 +849,9 @@ func (r *Runner) dhcpSend(clients []*dhcpIf, force bool) {
 				r.dhcp.pending = append(r.dhcp.pending, d)
 			}
 			continue
+		}
+		if bound {
+			gave[b] = true
 		}
 		for _, f := range d.c.Frames() {
 			frames = append(frames, dataplane.RawFrame{Port: d.port, Data: f})
@@ -874,16 +895,16 @@ func (r *Runner) dhcpPending(now time.Time) {
 }
 
 // dhcpHeldAgain reports whether one of clients holds the binding d's RELEASE
-// would end: a client that started on the interface since, as the same client
-// to the same server, and was given the same address. The RELEASE is not
+// would end: a client that started since, on this interface or another, as
+// the same client to the same server, and was given the same address. The RELEASE is not
 // sent then. Another server, or another client identifier, is another
 // binding, and the first server is still to be told.
 func (r *Runner) dhcpHeldAgain(d *dhcpIf, clients []*dhcpIf) bool {
 	b, _ := d.binding()
 	for _, o := range clients {
 		if ob, ok := o.binding(); ok && !o.leaving && ob == b {
-			slog.Info("dhcp: the release that waited is not sent; the address is leased again",
-				"interface", dhcpName(d.lif), "address", d.gave, "server", d.gaveTo)
+			slog.Info("dhcp: no release is sent; the lease is held again",
+				"interface", dhcpName(d.lif), "by", dhcpName(o.lif), "address", d.gave, "server", d.gaveTo)
 			return true
 		}
 	}
@@ -903,7 +924,11 @@ func (r *Runner) dhcpDecide(clients []*dhcpIf) (again bool) {
 		if !ok && !d.leaving {
 			d.via, d.viaTo = [6]byte{}, netip.Addr{} // the lease ended: so did what was known of its server
 		}
-		if ok && !d.leaving && !d.parked {
+		// Not while a commit that moved its interface is undecided: the
+		// workers have the interface in the new table already, and the client
+		// is still decided against the old one. The SetDHCP that ends the
+		// commit decides, in the table the interface ends in.
+		if ok && !d.leaving && !d.parked && !d.moved {
 			if conflict = r.dhcpConflict(d, l); conflict == "" {
 				addr, router = l.Addr, l.Router
 			}
@@ -1147,21 +1172,30 @@ func (r *Runner) DHCPReassert() {
 // decides whether it is used in the new table. Under dhcpMu.
 func (r *Runner) dhcpForget(ifID uint16) netip.Prefix {
 	for _, d := range r.dhcp.order {
-		if d.ifID == ifID && d.addr.IsValid() {
-			was := d.addr
-			d.addr, d.router = netip.Prefix{}, netip.Addr{}
-			// It was using its lease in the table it leaves, and keeps
-			// that network there until the commit is decided: one that is
-			// undone must find it free, not taken by a client whose lease
-			// collides with it.
-			if !d.moved {
-				d.moved, d.movedFrom = true, d.table
-			}
-			if r.dhcp.hook != nil {
-				r.dhcp.hook()
-			}
-			return was
+		if d.ifID != ifID {
+			continue
 		}
+		if !d.moved {
+			// A client using its lease in the table it leaves keeps that
+			// network there until the commit is decided: one that is undone
+			// must find it free, not taken by a client whose lease collides
+			// with it. One that was not using it has nothing to keep
+			// (movedFrom is empty), and like the first writes no address
+			// until then (dhcpDecide).
+			d.moved, d.movedFrom = true, ""
+			if d.addr.IsValid() {
+				d.movedFrom = d.table
+			}
+		}
+		if !d.addr.IsValid() {
+			return netip.Prefix{}
+		}
+		was := d.addr
+		d.addr, d.router = netip.Prefix{}, netip.Addr{}
+		if r.dhcp.hook != nil {
+			r.dhcp.hook()
+		}
+		return was
 	}
 	return netip.Prefix{}
 }
