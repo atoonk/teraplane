@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"net/netip"
+
 	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/dataplane"
 )
@@ -16,7 +18,7 @@ import (
 func NewTestRunner(dp *dataplane.Dataplane) (r *Runner, stop func()) {
 	w := newWorker(0, dp, &idlePort{}, -1)
 	go w.run(dataplane.MaxFrame)
-	r = &Runner{Workers: []*Worker{w}, greTuns: map[string]greTunState{},
+	r = &Runner{Workers: []*Worker{w}, greTuns: map[string]greTunState{}, bviAddrs: map[uint16][]netip.Prefix{},
 		poolBufSize: config.PoolBufSizeDefault}
 	return r, func() { r.dhcpStop(); r.vrrpStopMonitor(); w.requestStop(); <-w.done }
 }

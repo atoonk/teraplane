@@ -67,8 +67,14 @@ func dhBoot(t *testing.T, text string) *acRig {
 			sent = nil
 			mu.Unlock()
 			for _, f := range frames {
-				if rep := dhAnswer(f.Data, leases[f.Port]); rep != nil {
-					dhInject(g, f.Port, rep)
+				// A frame out of an irb unit's gateway is answered as a
+				// host on interface a, a member of the unit's domain.
+				port, lease := f.Port, leases[f.Port]
+				if !lease.IsValid() {
+					port, lease = 0, dhLeaseA
+				}
+				if rep := dhAnswer(f.Data, lease); rep != nil {
+					dhInject(g, port, rep)
 				}
 			}
 			select {
@@ -325,6 +331,40 @@ func TestDHCPEngineFailedCommitUndone(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if _, ok := dhRoute(g, "main"); ok || dhMirrored(g, "main", vrIfA, dhLeaseA) {
 		t.Fatal("a lease from a failed commit is in the RIB")
+	}
+}
+
+// A commit that moves an irb unit to another domain gives its lease back with
+// the unit's old gateway, and the RIB loses the lease at once: the default
+// route through the router of the old domain and the leased subnet do not
+// wait for the bell.
+func TestDHCPEngineIRBMoveWithdraws(t *testing.T) {
+	text := func(bd, cc string) string {
+		return `interfaces {
+    a { driver afpacket; bridge-domain bd; }
+    b { driver afpacket; }
+    irb { unit 10 { dhcp; } }
+}
+bridge-domains { bd { ` + bd + ` mac 02:00:00:00:10:01; } cc { ` + cc + ` mac 02:00:00:00:10:02; } }
+routing { table main { } table blue { } }`
+	}
+	irb10 := config.LogicalIf{Device: config.IRBDevice, VLAN: 10}
+	cfg, err := config.Parse("t", text("l3-interface irb.10;", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := dhBoot(t, text("l3-interface irb.10;", ""))
+	g.r.BdIDs = map[string]dataplane.BdID{}
+	g.r.Exec(func(dp *dataplane.Dataplane) { dp.BdIndex(g.r.CreateBridge("bd")); dp.BdIndex(g.r.CreateBridge("cc")) })
+	g.r.SetBridge("a", 0, "bd")
+	g.r.SetBridgeIRB(cfg, "bd")
+	g.r.SetDHCP(cfg) // as a boot ends: the client starts once the unit is the gateway
+	vrWait(t, "the lease of irb.10", func() bool { return dhMirrored(g, "main", irb10, dhLeaseA) })
+	if err := g.commit(text("", "l3-interface irb.10;")); err != nil {
+		t.Fatalf("commit moving irb.10: %v", err)
+	}
+	if _, ok := dhRoute(g, "main"); ok || dhMirrored(g, "main", irb10, dhLeaseA) {
+		t.Fatalf("the old lease is still in the RIB: %v", g.e.RIB().Candidates("main"))
 	}
 }
 

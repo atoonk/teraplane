@@ -171,3 +171,100 @@ func TestNextHopOn4ECMP(t *testing.T) {
 		}
 	}
 }
+
+// The bridge hands the gateway of a domain (its irb unit) the replies the
+// DHCP client is waiting for, as it does on a routed port. A broadcast reply
+// is also flooded on: other members of the domain may be waiting for it.
+func TestDHCPOnBVIUnicast(t *testing.T) {
+	dp, bvi := irbHome(t, 0)
+	sink := &dhcpSinkT{}
+	dp.SetDHCPSink(sink)
+	dp.SetDHCP(bvi, true, bviMAC)
+	pkt := dhcpReplyFor(bviMAC, bviMAC, 0, hostIP)
+	outs, _ := injectAll(t, dp, 0, pkt)
+	if len(outs) != 0 {
+		t.Fatalf("the reply was forwarded %d times", len(outs))
+	}
+	if len(sink.pkts) != 1 || sink.ifs[0] != bvi || !bytes.Equal(sink.pkts[0], pkt[EthHeaderLen:]) {
+		t.Fatalf("not handed over right (%d pkts, ifs %v)", len(sink.pkts), sink.ifs)
+	}
+}
+
+func TestDHCPOnBVIFlooded(t *testing.T) {
+	dp, bvi := irbHome(t, 0)
+	sink := &dhcpSinkT{}
+	dp.SetDHCPSink(sink)
+	dp.SetDHCP(bvi, true, bviMAC)
+	pkt := dhcpReplyFor(bviMAC, bcastMAC, 0, 0xffffffff)
+	outs, metas := injectAll(t, dp, 0, pkt)
+	if len(sink.pkts) != 1 || sink.ifs[0] != bvi || !bytes.Equal(sink.pkts[0], pkt[EthHeaderLen:]) {
+		t.Fatalf("not handed over right (%d pkts, ifs %v)", len(sink.pkts), sink.ifs)
+	}
+	if len(outs) != 1 || metas[0].OutputIf != 1 {
+		t.Fatalf("the reply went to %d members, want the one other member", len(outs))
+	}
+}
+
+func TestDHCPOnBVIOff(t *testing.T) {
+	dp, bvi := irbHome(t, 0)
+	sink := &dhcpSinkT{}
+	dp.SetDHCPSink(sink)
+	dp.SetDHCP(bvi, true, bviMAC)
+	dp.SetDHCP(bvi, false, bviMAC)
+	injectAll(t, dp, 0, dhcpReplyFor(bviMAC, bcastMAC, 0, 0xffffffff))
+	injectAll(t, dp, 0, dhcpReplyFor(bviMAC, bviMAC, 0, hostIP))
+	if len(sink.pkts) != 0 {
+		t.Fatalf("a reply was taken on an irb unit without dhcp")
+	}
+}
+
+// A gateway detached from its domain sends nothing into it, not even what its
+// DHCP client sends: a client whose gateway a commit took away waits for the
+// commit, and its RELEASE leaves out of the domain's ports (runner/dhcp.go).
+func TestDHCPFromDetachedBVI(t *testing.T) {
+	dp, bvi := irbHome(t, 0)
+	udp := func(src, dst uint16) []byte {
+		u := make([]byte, 8+240)
+		binary.BigEndian.PutUint16(u[0:], src)
+		binary.BigEndian.PutUint16(u[2:], dst)
+		binary.BigEndian.PutUint16(u[4:], uint16(len(u)))
+		return u
+	}
+	const server = 0xc00002fe
+	client := mkIP4(hostA, bviMAC, 0, hostIP, server, protoUDP, udp(68, 67))
+	others := map[string][]byte{
+		"from the server port": mkIP4(hostA, bviMAC, 0, hostIP, server, protoUDP, udp(67, 68)),
+		"to another port":      mkIP4(hostA, bviMAC, 0, hostIP, server, protoUDP, udp(68, 53)),
+		"not UDP":              mkIP4(hostA, bviMAC, 0, hostIP, server, protoTCP, udp(68, 67)),
+	}
+	send := func(frame []byte) (ports []uint16) {
+		dp.TxHook = func(_ BufferID, m *PacketBuffer, _ []byte) { ports = append(ports, m.OutputIf) }
+		dp.TxRawBatch([]RawFrame{{Port: bvi, Data: frame}})
+		dp.RunPending()
+		dp.TxHook = nil
+		return ports
+	}
+	if p := send(client); len(p) != 2 {
+		t.Fatalf("attached: the client's frame left by %v, want both members", p)
+	}
+	for name, f := range others {
+		if p := send(f); len(p) != 2 {
+			t.Fatalf("attached: a frame %s left by %v, want both members", name, p)
+		}
+	}
+	dp.DetachBVI(1)
+	others["the client's"] = client
+	for name, f := range others {
+		was := dp.Drops[ErrNoRoute]
+		if p := send(f); len(p) != 0 || dp.Drops[ErrNoRoute] != was+1 {
+			t.Fatalf("detached: a frame %s left by %v (no-route drops %d to %d), want dropped", name, p, was, dp.Drops[ErrNoRoute])
+		}
+	}
+	delete(others, "the client's")
+	dp.AddBVI(1, bviMAC) // back in service: everything goes again
+	for name, f := range others {
+		if p := send(f); len(p) != 2 {
+			t.Fatalf("attached again: a frame %s left by %v", name, p)
+		}
+	}
+}

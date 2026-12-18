@@ -235,7 +235,7 @@ func validateDHCP(c *Config, addf func(string, ...any)) {
 			}
 		}
 	}
-	check := func(where, name string, ifc *Interface, d *DHCPConfig, sub *Subinterface) {
+	check := func(where, name string, vid uint16, ifc *Interface, d *DHCPConfig, sub *Subinterface) {
 		if d == nil {
 			return
 		}
@@ -245,9 +245,21 @@ func validateDHCP(c *Config, addf func(string, ...any)) {
 			bridge, lcp, addrs = sub.Bridge, sub.LinuxCP != nil, sub.Addrs
 		}
 		switch {
-		case name == IRBDevice:
-			addf("%s: dhcp on an irb unit is not supported yet", where)
+		case name == IRBDevice && sub == nil:
+			addf("%s: dhcp belongs on an irb unit, which has the addresses", where)
 			return
+		case name == IRBDevice:
+			// The gateway of a bridge domain leases like a routed port, but
+			// it is of no use until a domain names it, and a VXLAN domain's
+			// gateway is not supported (as for vrrp).
+			switch bdName, bd := IRBBridge(c, vid); {
+			case bd == nil:
+				addf("%s: dhcp needs a bridge domain whose l3-interface is %s.%d", where, name, vid)
+				return
+			case bd.VXLAN != nil:
+				addf("%s: dhcp is not supported on the gateway of a VXLAN bridge domain (%s)", where, bdName)
+				return
+			}
 		case ifc.Loopback != nil || ifc.Tunnel != nil || ifc.Tailscale != nil || ifc.Wireguard != nil:
 			addf("%s: dhcp needs an Ethernet interface: a port, a bond, or a VLAN on one", where)
 			return
@@ -275,10 +287,10 @@ func validateDHCP(c *Config, addf func(string, ...any)) {
 	}
 	for _, name := range sortedKeys(c.Interfaces) {
 		ifc := c.Interfaces[name]
-		check(name, name, ifc, ifc.DHCP, nil)
+		check(name, name, 0, ifc, ifc.DHCP, nil)
 		for _, vid := range sortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
-			check(fmt.Sprintf("%s vlan %d", name, vid), name, ifc, sub.DHCP, sub)
+			check(fmt.Sprintf("%s vlan %d", name, vid), name, vid, ifc, sub.DHCP, sub)
 		}
 	}
 }
