@@ -189,18 +189,22 @@ func TestSessionPeerSignaledDown(t *testing.T) {
 	}
 }
 
+// The peer's AdminDown is no failure (a client with liveness detection of its
+// own takes no action, RFC 5882 4.2), and the session is not usable: a client
+// without one assumes Down (3.2). A peer that said AdminDown and went silent
+// leaves the session unusable, not a dead path in use.
 func TestSessionPeerAdminDown(t *testing.T) {
 	s := up(t, def)
 	p := peer(StateAdminDown, 1)
 	p.Diag = DiagAdminDown
 	s.Receive(p, t0.Add(time.Second))
-	if s.State() != StateDown || s.Diag() != DiagNeighborDown || !s.Usable() || s.LastDownFailed() || s.Downs() != 1 {
+	if s.State() != StateDown || s.Diag() != DiagNeighborDown || s.Usable() || s.LastDownFailed() || s.Downs() != 1 {
 		t.Fatalf("peer admin down: %v diag %v usable %v detected %v downs %d",
 			s.State(), s.Diag(), s.Usable(), s.LastDownFailed(), s.Downs())
 	}
-	s.Advance(t0.Add(time.Minute)) // the peer went silent: still nothing to act on
-	if !s.Usable() {
-		t.Fatal("not usable after the peer went silent")
+	s.Advance(t0.Add(time.Minute)) // the peer went silent
+	if s.Usable() || s.LastDownFailed() {
+		t.Fatalf("after the peer went silent: usable %v failed %v", s.Usable(), s.LastDownFailed())
 	}
 	// The peer comes back; once Up and detected down again, it is not usable.
 	s.Receive(peer(StateDown, 0), t0.Add(time.Minute))

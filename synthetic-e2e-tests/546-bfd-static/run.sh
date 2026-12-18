@@ -11,8 +11,10 @@
 #     detection-time-expired, and withdraws the route; `teractl events` says so;
 #   - the loss lifted, the session comes Up again and the route is back;
 #   - FRR shutting its session down (AdminDown) takes ours down with diag
-#     neighbor-signaled-down, and the route STAYS: a peer that says it is going
-#     away administratively is not a failed path (RFC 5882 section 3.2).
+#     neighbor-signaled-down, counted as no failure, and the route is
+#     withdrawn: a static route has no liveness detection of its own, so it
+#     takes AdminDown as Down (RFC 5882 section 3.2); `no shutdown` brings it
+#     back.
 SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-150}
 source "$(dirname "$0")/../lib/common.sh"
 source "$(dirname "$0")/../lib/bfd.sh"
@@ -83,16 +85,16 @@ expect_eventually "session Up" 15 bfd_is "$SOCK" $NH up
 expect_eventually "0.0.0.0/0 via $NH is installed again" 5 fib_has_default
 [ "$(bfd_field "$SOCK" $NH downs)" = 1 ] && pass "show bfd counts one down" || fail "downs: $(bfd_field "$SOCK" $NH downs)"
 
-section "FRR shuts its session down (AdminDown): ours goes down, the route stays"
+section "FRR shuts its session down (AdminDown): ours goes down, the route is withdrawn"
 frr_bfd_conf "bfd" "peer 10.0.0.1 interface eth0" "shutdown"
 expect_eventually "session down" 3 bfd_is "$SOCK" $NH down
 [ "$(bfd_field "$SOCK" $NH diag)" = neighbor-signaled-down ] && pass "diag neighbor-signaled-down" || fail "diag: $(bfd_field "$SOCK" $NH diag)"
 [ "$(bfd_field "$SOCK" $NH remoteState)" = admin-down ] && pass "remote state admin-down" || fail "remote state: $(bfd_field "$SOCK" $NH remoteState)"
-sleep 2   # past two detection times: nothing withdraws it later either
-fib_has_default && pass "0.0.0.0/0 is still installed, 2 s on" || fail "0.0.0.0/0 was withdrawn on AdminDown"
+expect_eventually "0.0.0.0/0 is withdrawn" 2 fib_no_default
+[ "$(bfd_field "$SOCK" $NH downs)" = 2 ] && pass "show bfd counts the down" || fail "downs: $(bfd_field "$SOCK" $NH downs)"
 frr_bfd_conf "bfd" "peer 10.0.0.1 interface eth0" "no shutdown"
 expect_eventually "FRR's no shutdown: session Up again" 15 bfd_is "$SOCK" $NH up
-fib_has_default && pass "and the route is still there" || fail "0.0.0.0/0 is missing after no shutdown"
+expect_eventually "and the route is back" 5 fib_has_default
 
 [ "$FAIL" -gt 0 ] && { bfd_dump "$SOCK"; sed 's/^/    event: /' "$RUNDIR/events.log" | tail -10; }
 frr_stop

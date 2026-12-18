@@ -36,14 +36,14 @@ type Session struct {
 	// pending: Params changed while a Poll was out. One Poll at a time (RFC
 	// 5880 6.5): the Final applies what that Poll announced, and a new Poll
 	// for the change follows it.
-	pending           bool
-	nextTx, detectAt  time.Time
-	out               []Packet
-	downs             uint64
-	failed, peerAdmin bool
-	lastDetect        time.Duration
-	shutdown          bool
-	shutdownAt        time.Time
+	pending          bool
+	nextTx, detectAt time.Time
+	out              []Packet
+	downs            uint64
+	failed           bool
+	lastDetect       time.Duration
+	shutdown         bool
+	shutdownAt       time.Time
 }
 
 // NewSession returns a Down session whose first packet is due at now.
@@ -61,14 +61,16 @@ func (s *Session) Diag() Diag         { return s.diag }
 func (s *Session) Downs() uint64      { return s.downs }
 
 // LastDownFailed says the last Up -> Down was a failure: the detection timer,
-// or the peer saying Down (it detected us). Only the peer's AdminDown is not
-// one (RFC 5882 3.2).
+// or the peer saying Down (it detected us). The peer's AdminDown is not one:
+// a client with liveness detection of its own (BGP, its hold timer) takes no
+// action on it (RFC 5882 3.2, 4.2).
 func (s *Session) LastDownFailed() bool { return s.failed }
 
-// Usable is Up, or not Up only because the peer said AdminDown while we were
-// Up (RFC 5882 3.2: clients do not act on that), until the session is Up
-// again or detected down.
-func (s *Session) Usable() bool { return s.state == StateUp || s.peerAdmin }
+// Usable is Up: what a client without liveness detection of its own (a static
+// route) may use. AdminDown, ours or the peer's, is Down for such a client
+// (RFC 5882 3.2): it says nothing of the path, and a peer that said it and
+// then went silent would otherwise keep a dead path in use for good.
+func (s *Session) Usable() bool { return s.state == StateUp }
 
 // TxInterval is the transmit interval before jitter.
 func (s *Session) TxInterval() time.Duration { return max(s.tx, s.remoteRx) }
@@ -108,7 +110,6 @@ func (s *Session) slow() {
 func (s *Session) Advance(now time.Time) {
 	if s.running() && !now.Before(s.detectAt) {
 		s.down(DiagTimeExpired)
-		s.peerAdmin = false
 		s.yourDisc, s.remoteState = 0, StateDown
 	}
 	if !s.nextTx.IsZero() && !now.Before(s.nextTx) {
@@ -201,13 +202,13 @@ func (s *Session) Receive(p Packet, now time.Time) {
 			s.down(DiagNeighborDown)
 		}
 		if wasUp {
-			s.peerAdmin, s.failed = true, false
+			s.failed = false
 		}
 	case s.state == StateDown && p.State == StateDown:
 		s.state = StateInit
 	case s.state == StateDown && p.State == StateInit,
 		s.state == StateInit && (p.State == StateInit || p.State == StateUp):
-		s.state, s.diag, s.peerAdmin = StateUp, DiagNone, false
+		s.state, s.diag = StateUp, DiagNone
 		s.setRates(now)
 	case s.state == StateUp && p.State == StateDown:
 		s.down(DiagNeighborDown)
@@ -266,7 +267,7 @@ func (s *Session) SetParams(p Params, now time.Time) {
 // so one lost copy does not let the peer time out and act; Done says when it
 // may stop.
 func (s *Session) Shutdown(now time.Time) {
-	s.state, s.diag, s.peerAdmin = StateAdminDown, DiagAdminDown, false
+	s.state, s.diag = StateAdminDown, DiagAdminDown
 	s.shutdown, s.shutdownAt = true, now
 	s.polling = false
 	s.out = append(s.out, s.packet(false, false))

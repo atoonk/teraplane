@@ -247,9 +247,10 @@ func bfSession(g *acRig) (runner.BFDStatus, bool) {
 
 func bfUp(g *acRig) bool { s, _ := bfSession(g); return s.State == bfd.StateUp }
 
-// A route with bfd is in the FIB only while its next-hop's session is usable:
-// not before it is Up, and not after detection takes it down. The peer saying
-// AdminDown is not a failure (RFC 5882 3.2): the route stays.
+// A route with bfd is in the FIB only while its next-hop's session is Up: not
+// before, not after detection takes it down, and not after the peer says
+// AdminDown, which is no failure but leaves a static route nothing to go by
+// (RFC 5882 3.2).
 func TestBFDRouteWaitsForUp(t *testing.T) {
 	g, p := bfBoot(t, bfText(""), true)
 	if err := g.commit(bfText(bfRoute)); err != nil {
@@ -278,14 +279,16 @@ func TestBFDRouteWaitsForUp(t *testing.T) {
 	p.setMute(false)
 	vrWait(t, "the route back", func() bool { return bfInstalled(g, bfDest) })
 
+	// The peer's AdminDown: a static route has no liveness detection of its
+	// own, so it is withdrawn (RFC 5882 3.2).
 	p.shutdown()
 	vrWait(t, "the peer's AdminDown heard", func() bool {
 		s, _ := bfSession(g)
 		return s.State == bfd.StateDown && s.Remote == bfd.StateAdminDown
 	})
-	time.Sleep(100 * time.Millisecond)
-	if !bfInstalled(g, bfDest) {
-		t.Fatal("the route went when the peer said AdminDown")
+	vrWait(t, "the route withdrawn on the peer's AdminDown", func() bool { return !bfInstalled(g, bfDest) })
+	if s, _ := bfSession(g); s.LastDownFailed {
+		t.Fatal("the peer's AdminDown counted as a failure")
 	}
 }
 

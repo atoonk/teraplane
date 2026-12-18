@@ -8,7 +8,7 @@
 # What it holds Teraplane to, as in 546: no route before Up; 100% loss on the
 # peer's side takes the session down within 1000 ms and withdraws the route;
 # the loss lifted, both are back; FRR's AdminDown takes the session down with
-# diag neighbor-signaled-down and the route stays. Here the session runs over
+# diag neighbor-signaled-down and withdraws the route (RFC 5882 3.2). Here the session runs over
 # IPv6 (hop limit 255, a UDP checksum that is not optional) on a tagged
 # sub-interface, and the route is in a table that is not main.
 SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-150}
@@ -79,12 +79,14 @@ uncut $T-p eth0
 expect_eventually "session Up" 15 bfd_is "$SOCK" $NH up
 expect_eventually "::/0 via $NH is installed in red again" 5 fib_has_default
 
-section "FRR shuts its session down (AdminDown): ours goes down, the route stays"
+section "FRR shuts its session down (AdminDown): ours goes down, the route is withdrawn"
 frr_bfd_conf "bfd" "peer $ME local-address $NH interface eth0.100" "shutdown"
 expect_eventually "session down" 3 bfd_is "$SOCK" $NH down
 [ "$(bfd_field "$SOCK" $NH diag)" = neighbor-signaled-down ] && pass "diag neighbor-signaled-down" || fail "diag: $(bfd_field "$SOCK" $NH diag)"
-sleep 2   # past two detection times: nothing withdraws it later either
-fib_has_default && pass "::/0 is still installed in red, 2 s on" || fail "::/0 was withdrawn on AdminDown"
+expect_eventually "::/0 is withdrawn from red" 2 fib_no_default
+frr_bfd_conf "bfd" "peer $ME local-address $NH interface eth0.100" "no shutdown"
+expect_eventually "FRR's no shutdown: session Up again" 15 bfd_is "$SOCK" $NH up
+expect_eventually "and ::/0 is back in red" 5 fib_has_default
 
 [ "$FAIL" -gt 0 ] && bfd_dump "$SOCK"
 frr_stop

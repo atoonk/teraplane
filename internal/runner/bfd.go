@@ -371,7 +371,10 @@ func (r *Runner) bfdWait(now time.Time) time.Duration {
 // returns. The engine calls it on the old runner of a port restart, just
 // before Stop: the new runner's sessions start over with new discriminators,
 // and a peer still Up on the old ones would take their first Down for a
-// failure (reset BGP, drop its statics). AdminDown tells it not to act.
+// failure. AdminDown tells a client of its with liveness detection of its own
+// (BGP) not to act, so a restart of about a second costs no BGP session; one
+// without (a static route) takes it as Down (RFC 5882 3.2), which it is: the
+// ports are closed until the new runner runs.
 func (r *Runner) BFDAdminDown() {
 	now := r.vrrpNow()
 	var out []LocalInject
