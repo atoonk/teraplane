@@ -410,3 +410,59 @@ func TestSessionRemoteRxPullsIn(t *testing.T) {
 		t.Fatalf("next in %v after the peer's faster rx, want 400ms", s.Wake().Sub(now))
 	}
 }
+
+// A second change of the timers while a Poll is out waits for its Final (RFC
+// 5880 6.5): the Final applies what that Poll announced, not the newer value
+// the peer has not seen, and a new Poll for the newer value follows. Applied
+// early, a detection time cut to 150 ms ran out while the peer still sent at
+// the 300 ms it had agreed to.
+func TestSessionPollDuringPoll(t *testing.T) {
+	ms := time.Millisecond
+	s := up(t, Params{time.Second, 3})
+	p := peer(StateUp, 1)
+	p.RequiredMinRx, p.DesiredMinTx = time.Second, 50*ms
+	s.Receive(p, t0)
+	s.Advance(t0)
+	s.Packets()
+	s.SetParams(Params{300 * ms, 3}, t0.Add(ms))
+	at, out := tick(s)
+	if len(out) != 1 || !out[0].Poll || out[0].RequiredMinRx != 300*ms {
+		t.Fatalf("first Poll: %+v", out)
+	}
+	s.SetParams(Params{50 * ms, 3}, at.Add(ms))
+	p.Final = true
+	s.Receive(p, at.Add(2*ms)) // the Final for 300 ms
+	if d := s.DetectTime(); d != 900*ms {
+		t.Fatalf("after the first Final detection is %v, want 900ms (3 x the 300 ms that Poll announced)", d)
+	}
+	s.Advance(at.Add(152 * ms))
+	if !s.Usable() {
+		t.Fatalf("down at +152 ms: %v %v", s.State(), s.Diag())
+	}
+	// The change made during the first Poll gets its own: the next packet
+	// sent is a Poll for 50 ms. The peer goes on sending plain packets.
+	plain := p
+	plain.Final = false
+	now := at.Add(152 * ms)
+	var poll *Packet
+	for i := 0; i < 20 && poll == nil; i++ {
+		now = now.Add(100 * ms)
+		s.Receive(plain, now)
+		s.Advance(now)
+		for _, q := range s.Packets() {
+			if q.Poll {
+				poll = &q
+			}
+		}
+	}
+	if poll == nil || poll.RequiredMinRx != 50*ms || poll.DesiredMinTx != 50*ms {
+		t.Fatalf("second Poll: %+v", poll)
+	}
+	if d := s.DetectTime(); d != 900*ms {
+		t.Fatalf("before the second Final detection is %v, want 900ms still", d)
+	}
+	s.Receive(p, now.Add(ms)) // its Final
+	if d := s.DetectTime(); d != 150*ms {
+		t.Fatalf("after the second Final detection is %v, want 150ms", d)
+	}
+}

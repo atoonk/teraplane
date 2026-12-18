@@ -31,14 +31,19 @@ type Session struct {
 	remoteMult         uint8
 	tx, rx             time.Duration // in force: transmit floor and detection's Required Min RX
 	txAnnounced        time.Duration // sent; above tx while a slower rate awaits the Final
+	rxAnnounced        time.Duration // the Required Min RX sent: the outstanding Poll's while polling
 	polling            bool
-	nextTx, detectAt   time.Time
-	out                []Packet
-	downs              uint64
-	failed, peerAdmin  bool
-	lastDetect         time.Duration
-	shutdown           bool
-	shutdownAt         time.Time
+	// pending: Params changed while a Poll was out. One Poll at a time (RFC
+	// 5880 6.5): the Final applies what that Poll announced, and a new Poll
+	// for the change follows it.
+	pending           bool
+	nextTx, detectAt  time.Time
+	out               []Packet
+	downs             uint64
+	failed, peerAdmin bool
+	lastDetect        time.Duration
+	shutdown          bool
+	shutdownAt        time.Time
 }
 
 // NewSession returns a Down session whose first packet is due at now.
@@ -96,6 +101,7 @@ func (s *Session) running() bool { return s.state == StateInit || s.state == Sta
 func (s *Session) slow() {
 	s.tx = max(slow, s.p.Interval)
 	s.txAnnounced, s.polling = s.tx, false
+	s.rxAnnounced, s.pending = s.p.Interval, false
 }
 
 // Advance fires the detection timer and the periodic transmission.
@@ -143,7 +149,7 @@ func (s *Session) packet(poll, final bool) Packet {
 	}
 	return Packet{Diag: s.diag, State: s.state, Poll: poll, Final: final,
 		DetectMult: s.p.Multiplier, MyDisc: s.myDisc, YourDisc: s.yourDisc,
-		DesiredMinTx: tx, RequiredMinRx: s.p.Interval}
+		DesiredMinTx: tx, RequiredMinRx: s.rxAnnounced}
 }
 
 // down leaves Init or Up for Down; Downs and LastDownFailed count Up only.
@@ -178,8 +184,14 @@ func (s *Session) Receive(p Packet, now time.Time) {
 		s.pullIn(now)
 	}
 	if p.Final && s.polling {
+		// What the Poll announced is in force; a change made since gets its
+		// own Poll now.
 		s.polling = false
-		s.tx, s.rx = s.txAnnounced, s.p.Interval
+		s.tx, s.rx = s.txAnnounced, s.rxAnnounced
+		if s.pending {
+			s.pending = false
+			s.setRates(now)
+		}
 	}
 
 	switch {
@@ -196,7 +208,7 @@ func (s *Session) Receive(p Packet, now time.Time) {
 	case s.state == StateDown && p.State == StateInit,
 		s.state == StateInit && (p.State == StateInit || p.State == StateUp):
 		s.state, s.diag, s.peerAdmin = StateUp, DiagNone, false
-		s.setRates(s.p.Interval, now)
+		s.setRates(now)
 	case s.state == StateUp && p.State == StateDown:
 		s.down(DiagNeighborDown)
 	}
@@ -218,27 +230,31 @@ func (s *Session) Receive(p Packet, now time.Time) {
 // setRates announces Params in Up, with a Poll if a timer changed from what
 // was announced (RFC 5880 6.8.3). What cannot hurt the peer applies at once: a
 // faster transmit rate and a longer Required Min RX. A slower transmit rate
-// and a shorter Required Min RX wait for the Final.
-func (s *Session) setRates(oldRx time.Duration, now time.Time) {
-	if s.txAnnounced != s.p.Interval || oldRx != s.p.Interval {
+// and a shorter Required Min RX wait for the Final. While a Poll is out
+// nothing changes: the change waits for its Final (pending).
+func (s *Session) setRates(now time.Time) {
+	if s.polling {
+		s.pending = true
+		return
+	}
+	if s.txAnnounced != s.p.Interval || s.rxAnnounced != s.p.Interval {
 		s.polling = true
 	}
-	s.txAnnounced = s.p.Interval
+	s.txAnnounced, s.rxAnnounced = s.p.Interval, s.p.Interval
 	if s.txAnnounced < s.tx {
 		s.tx = s.txAnnounced
 		s.pullIn(now)
 	}
-	s.rx = max(s.rx, s.p.Interval)
+	s.rx = max(s.rx, s.rxAnnounced)
 }
 
 // SetParams changes what the session asks for. In Up it starts a Poll
 // sequence; otherwise it applies at once.
 func (s *Session) SetParams(p Params, now time.Time) {
-	oldRx := s.p.Interval
 	s.p = p
 	switch s.state {
 	case StateUp:
-		s.setRates(oldRx, now)
+		s.setRates(now)
 	case StateAdminDown:
 	default:
 		s.rx = p.Interval
