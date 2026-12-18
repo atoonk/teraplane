@@ -248,3 +248,33 @@ func TestBFDDiff(t *testing.T) {
 		t.Fatal("adding bfd resets the BGP session")
 	}
 }
+
+// The interface a next-hop is on is looked up in the client's own table: the
+// same network on a linux-cp interface in another table is no reason to refuse
+// bfd on a route in main, and is one in its own table.
+func TestBFDValidateOwnTable(t *testing.T) {
+	mk := func(routing string) *Config {
+		c, err := Parse("t", `system { hostname t; }
+interfaces {
+    a { driver afpacket; address 192.0.2.1/24; }
+    b { driver afpacket; table blue; address 192.0.2.3/24; linux-cp on; }
+}
+routing { table blue { } `+routing+` }`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	for name, routing := range map[string]string{
+		"route in main":    "table main { route 198.51.100.0/24 { next-hop 192.0.2.2; bfd; } }",
+		"neighbor in main": "bgp { local-as 1; router-id 1.1.1.1; neighbor 192.0.2.2 { peer-as 2; bfd; } }",
+	} {
+		if err := Validate(mk(routing)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	err := Validate(mk("table blue { route 198.51.100.0/24 { next-hop 192.0.2.2; bfd; } }"))
+	if !strings.Contains(problems(err), "linux-cp") {
+		t.Errorf("route in blue, on b: want refused for linux-cp, got %v", err)
+	}
+}

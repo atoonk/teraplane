@@ -234,16 +234,18 @@ func bgpWithoutBFD(b *BGPConfig) *BGPConfig {
 // a linux-cp interface, or anything but Ethernet (a port, a VLAN or a bond) is
 // refused (the session's packets would not be ours to send there, or would
 // not leave as single-hop Ethernet frames). An address in no configured
-// prefix is fine: it may come from a DHCP lease.
+// prefix is fine: it may come from a DHCP lease. Only the client's own table
+// counts: the same network in another VRF is another interface's business.
 func validateBFD(c *Config, addf func(string, ...any)) {
 	type zone struct {
-		pfx netip.Prefix
-		why string
+		table string
+		pfx   netip.Prefix
+		why   string
 	}
 	var zones []zone
-	add := func(addrs []netip.Prefix, why string) {
+	add := func(table string, addrs []netip.Prefix, why string) {
 		for _, a := range addrs {
-			zones = append(zones, zone{a.Masked(), why})
+			zones = append(zones, zone{tableOrMain(table), a.Masked(), why})
 		}
 	}
 	for _, name := range sortedKeys(c.Interfaces) {
@@ -253,28 +255,28 @@ func validateBFD(c *Config, addf func(string, ...any)) {
 		}
 		nonEth := bfdNonEthernet(ifc)
 		if name == IRBDevice {
-			add(ifc.Addrs, "irb")
+			add(ifc.Table, ifc.Addrs, "irb")
 		} else if nonEth != "" {
-			add(ifc.Addrs, nonEth+" interface "+name)
+			add(ifc.Table, ifc.Addrs, nonEth+" interface "+name)
 		} else if ifc.LinuxCP != nil {
-			add(ifc.Addrs, "interface "+name+" with linux-cp")
+			add(ifc.Table, ifc.Addrs, "interface "+name+" with linux-cp")
 		}
 		for _, vid := range sortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
 			switch {
 			case sub.Inactive:
 			case name == IRBDevice:
-				add(sub.Addrs, fmt.Sprintf("irb unit %d", vid))
+				add(sub.Table, sub.Addrs, fmt.Sprintf("irb unit %d", vid))
 			case nonEth != "":
-				add(sub.Addrs, fmt.Sprintf("%s interface %s vlan %d", nonEth, name, vid))
+				add(sub.Table, sub.Addrs, fmt.Sprintf("%s interface %s vlan %d", nonEth, name, vid))
 			case sub.LinuxCP != nil:
-				add(sub.Addrs, fmt.Sprintf("interface %s vlan %d with linux-cp", name, vid))
+				add(sub.Table, sub.Addrs, fmt.Sprintf("interface %s vlan %d with linux-cp", name, vid))
 			}
 		}
 	}
-	onZone := func(a netip.Addr) string {
+	onZone := func(table string, a netip.Addr) string {
 		for _, z := range zones {
-			if z.pfx.Contains(a) {
+			if z.table == tableOrMain(table) && z.pfx.Contains(a) {
 				return z.why
 			}
 		}
@@ -299,7 +301,7 @@ func validateBFD(c *Config, addf func(string, ...any)) {
 				continue
 			}
 			for _, h := range rt.Hops() {
-				if why := onZone(h); why != "" {
+				if why := onZone(tn, h); why != "" {
 					addf("%s: bfd is not supported on next-hop %s, which is on %s", where, h, why)
 				}
 			}
@@ -313,7 +315,7 @@ func validateBFD(c *Config, addf func(string, ...any)) {
 			}
 			where := "bgp neighbor " + ip.String()
 			timers(where, n.BFD)
-			if why := onZone(ip); why != "" {
+			if why := onZone(n.Table, ip); why != "" {
 				addf("%s: bfd is not supported on a peer that is on %s", where, why)
 			}
 		}
