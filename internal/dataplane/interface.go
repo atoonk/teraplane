@@ -73,6 +73,8 @@ type ifEntry struct {
 	// is the hardware address its replies carry.
 	dhcp    bool
 	dhcpMAC [6]byte
+	// bfd marks an interface that runs BFD (bfd.go).
+	bfd bool
 }
 
 // DefaultMTU is the L3 MTU assumed for an interface with no explicit mtu set.

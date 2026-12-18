@@ -253,6 +253,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 	validateWeb(c, addf)
 	validateVRRP(c, addf)
 	validateDHCP(c, addf)
+	validateBFD(c, addf)
 
 	// interfaces
 	driver := ""

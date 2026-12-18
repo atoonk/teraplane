@@ -60,6 +60,10 @@ const (
 	// declarative reconcile: a client starts, stops or restarts with its
 	// settings, and releases its lease when it goes.
 	KindDHCP Kind = "dhcp" // rank 16 — DHCPv4 clients (live declarative reconcile)
+	// KindBFD covers every `bfd` statement on static routes and BGP neighbors
+	// as ONE declarative reconcile of the sessions. A bfd edit alone is never a
+	// KindRoute, and never resets a BGP session.
+	KindBFD Kind = "bfd" // rank 16 — BFD sessions (live declarative reconcile)
 	// KindFlows covers system flows + system dpi: the flow table and the
 	// application classifier. Both are built when the runner starts, so any
 	// change is a port restart rather than a live update. Emitting the change
@@ -154,7 +158,7 @@ func rank(k Kind) int {
 		return 14
 	case KindBond:
 		return 15
-	case KindWireguard, KindVRRP, KindDHCP:
+	case KindWireguard, KindVRRP, KindDHCP, KindBFD:
 		return 16
 	case KindMPLS:
 		return 19
@@ -479,6 +483,12 @@ func Diff(old, new *Config) []Change {
 			Old: dhcpShown(old), New: dhcpShown(new)})
 	}
 
+	// BFD (KindBFD): one coarse declarative change when any client differs.
+	if bfdSummary(old) != bfdSummary(new) {
+		add(Change{Kind: KindBFD, Verb: Modify, Path: "bfd",
+			Old: bfdShown(old), New: bfdShown(new)})
+	}
+
 	// neighbors — live
 	for ip := range unionAddrKeys(old.Routing.Neighbors, new.Routing.Neighbors) {
 		o, has0 := old.Routing.Neighbors[ip]
@@ -682,7 +692,7 @@ func diffMPLS(old, new *Config) *Change {
 }
 
 func diffBGP(old, new *Config) *Change {
-	if reflect.DeepEqual(old.Routing.BGP, new.Routing.BGP) {
+	if reflect.DeepEqual(bgpWithoutBFD(old.Routing.BGP), bgpWithoutBFD(new.Routing.BGP)) {
 		return nil
 	}
 	summary := func(c *Config) string {
@@ -798,7 +808,7 @@ func bgpChanged(o, n *BGPConfig) []string {
 			what = append(what, "neighbor "+ip.String()+" removed")
 		case BGPNeighborResets(on, nn):
 			what = append(what, "neighbor "+ip.String()+" (its session resets)")
-		case !reflect.DeepEqual(on, nn):
+		case !reflect.DeepEqual(withoutBFD(on), withoutBFD(nn)):
 			what = append(what, "neighbor "+ip.String())
 		}
 	}

@@ -427,6 +427,13 @@ func (m *Manager) ClearPeer(peer netip.Addr, soft bool) error {
 	return m.s.EnablePeer(m.ctx, &api.EnablePeerRequest{Address: peer.String()})
 }
 
+// ResetPeer hard-resets a peer's session: it drops at once, the routes the peer
+// sent are withdrawn, and the session reconnects the normal way. reason is sent
+// to the peer in the Cease notification.
+func (m *Manager) ResetPeer(peer netip.Addr, reason string) error {
+	return m.s.ResetPeer(m.ctx, &api.ResetPeerRequest{Address: peer.String(), Soft: false, Communication: reason})
+}
+
 // ShutdownReason is why a peer's session is administratively down, or "" when it
 // is not. gobgp knows this and it is the answer to the only question an operator
 // asks about an IDLE peer.

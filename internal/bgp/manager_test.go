@@ -1799,3 +1799,26 @@ func TestShutdownReasonNamesThePrefixLimit(t *testing.T) {
 		}
 	}
 }
+
+// TestResetPeerHard: a hard reset drops an established session at once and it
+// comes back by itself.
+func TestResetPeerHard(t *testing.T) {
+	a, _, _, _ := twoSpeakers(t, nil)
+	wait := func(what string, want bool) {
+		t.Helper()
+		deadline := time.After(60 * time.Second)
+		for established(a) != want {
+			select {
+			case <-deadline:
+				t.Fatalf("timeout waiting for %s", what)
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
+	wait("the session up", true)
+	if err := a.ResetPeer(netip.MustParseAddr("10.0.0.2"), "BFD down"); err != nil {
+		t.Fatal(err)
+	}
+	wait("the session to drop", false)
+	wait("the session to come back", true)
+}

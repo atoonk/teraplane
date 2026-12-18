@@ -96,12 +96,15 @@ func (e *Engine) mirrorsLocked(eff *config.Config) []rib.Entry {
 }
 
 // staticsOf derives the static-source candidate set from an effective
-// config.
-func staticsOf(c *config.Config) []rib.Entry {
+// config. usable says which next-hops of a route with bfd may be used
+// (Engine.bfdUsable); a route without bfd is not asked about.
+func staticsOf(c *config.Config, usable func(table string, nh netip.Addr) bool) []rib.Entry {
 	var out []rib.Entry
 	for tname, t := range c.Routing.Tables {
 		for pfx, rt := range t.Routes {
-			out = append(out, staticEntry(tname, pfx, rt))
+			if e, ok := staticEntry(tname, pfx, rt, usable); ok {
+				out = append(out, e)
+			}
 		}
 	}
 	return out
@@ -113,21 +116,64 @@ func staticsOf(c *config.Config) []rib.Entry {
 // both build their statics here. They used to have a copy each, and the copies
 // disagreed: the live one put a tunnel route into the RIB as a next-hop static
 // with no next hop, and the boot one left it out.
-func staticEntry(table string, pfx netip.Prefix, rt config.Route) rib.Entry {
+//
+// A route with bfd keeps only its usable next-hops, their weights and labels
+// with them; with none it is not held (false), so the prefix falls through to
+// a covering route.
+func staticEntry(table string, pfx netip.Prefix, rt config.Route, usable func(table string, nh netip.Addr) bool) (rib.Entry, bool) {
+	if rt.BFD != nil {
+		var ok bool
+		if rt, ok = bfdFilter(table, rt, usable); !ok {
+			return rib.Entry{}, false
+		}
+	}
 	switch {
 	case rt.Tunnel != "":
 		return rib.Entry{Table: table, Prefix: pfx, Kind: rib.KindTunnel,
-			Tunnel: rt.Tunnel, Source: rib.SourceStatic}
+			Tunnel: rt.Tunnel, Source: rib.SourceStatic}, true
 	case rt.NextTable != "":
 		return rib.Entry{Table: table, Prefix: pfx, Kind: rib.KindNextTable,
-			NextTable: rt.NextTable, Source: rib.SourceStatic}
+			NextTable: rt.NextTable, Source: rib.SourceStatic}, true
 	case rt.Discard:
 		return rib.Entry{Table: table, Prefix: pfx, Kind: rib.KindDiscard,
-			Source: rib.SourceStatic}
+			Source: rib.SourceStatic}, true
 	}
 	return rib.Entry{Table: table, Prefix: pfx,
 		NextHop: rt.NextHop, NextHops: rt.NextHops, Weights: rt.HopWeights(),
-		Labels: rt.HopLabels(), Source: rib.SourceStatic}
+		Labels: rt.HopLabels(), Source: rib.SourceStatic}, true
+}
+
+// bfdFilter is rt with only its usable next-hops, false when none is. Weights
+// and labels are parallel to the hops and filtered with them; one hop left is
+// a single-path route.
+func bfdFilter(table string, rt config.Route, usable func(table string, nh netip.Addr) bool) (config.Route, bool) {
+	hops := rt.Hops()
+	keep := make([]int, 0, len(hops))
+	for i, h := range hops {
+		if usable(table, h) {
+			keep = append(keep, i)
+		}
+	}
+	switch {
+	case len(keep) == 0:
+		return rt, false
+	case len(keep) == len(hops):
+		return rt, true
+	}
+	out := rt
+	out.NextHop, out.NextHops, out.Weights, out.Labels = hops[keep[0]], nil, nil, nil
+	for _, i := range keep {
+		if len(keep) > 1 {
+			out.NextHops = append(out.NextHops, hops[i])
+		}
+		if len(rt.Weights) == len(hops) {
+			out.Weights = append(out.Weights, rt.Weights[i])
+		}
+		if len(rt.Labels) == len(hops) {
+			out.Labels = append(out.Labels, rt.Labels[i])
+		}
+	}
+	return out, true
 }
 
 // routeIn is the route configured for (table, prefix) in c.
@@ -147,7 +193,7 @@ func routeIn(c *config.Config, table string, pfx netip.Prefix) (config.Route, bo
 // after a port restart.
 func (e *Engine) syncRoutesFromConfig(eff *config.Config) []rib.Op {
 	ops := e.rib.SyncConnected(e.mirrorsLocked(eff))
-	sOps, _ := e.rib.SyncSource(rib.SourceStatic, staticsOf(eff)) // sources pre-registered
+	sOps, _ := e.rib.SyncSource(rib.SourceStatic, staticsOf(eff, e.bfdUsable)) // sources pre-registered
 	ops = append(ops, sOps...)
 	ops = append(ops, e.syncTailscaleRoutesLocked(eff)...)
 	return append(ops, e.syncDHCPRoutesLocked(eff)...)

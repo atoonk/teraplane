@@ -935,6 +935,18 @@ func pathRouting(cfg *Config, p []string, o op) error {
 		}
 		pfx = pfx.Masked()
 		rt, exists := t.Routes[pfx]
+		if len(rest) >= 3 && rest[2] == "bfd" {
+			// bfd is a statement of an existing route (even for delete, which
+			// would otherwise remove the route), not one of the four forms.
+			if !exists {
+				return fmt.Errorf("no route %s in table %s", pfx, name)
+			}
+			if err := pathBFD(&rt.BFD, rest[2:], o); err != nil {
+				return err
+			}
+			t.Routes[pfx] = rt
+			return nil
+		}
 		switch o {
 		case opDelete:
 			if !exists {
@@ -1294,6 +1306,8 @@ func pathBGP(cfg *Config, p []string, o op) error {
 			}
 			n.RemovePrivateAS = mode
 			return nil
+		case "bfd":
+			return pathBFD(&n.BFD, p[2:], o)
 		case "import", "export":
 			if o == opDelete {
 				if p[2] == "import" {

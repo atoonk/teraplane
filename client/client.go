@@ -278,6 +278,13 @@ func (c *Client) DHCP(ctx context.Context) (api.DHCPState, error) {
 	return out, err
 }
 
+// BFD returns the BFD sessions.
+func (c *Client) BFD(ctx context.Context) (api.BFDState, error) {
+	var out api.BFDState
+	err := c.do(ctx, "GET", "/v1/state/bfd", nil, &out, nil)
+	return out, err
+}
+
 // Policers lists all policers with their conform/exceed counters.
 func (c *Client) Policers(ctx context.Context) ([]api.PolicerInfo, error) {
 	var out []api.PolicerInfo

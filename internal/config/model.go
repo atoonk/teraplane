@@ -1187,6 +1187,9 @@ type BGPNeighbor struct {
 	// session down. What operators use to size a limit on a live peer before
 	// enforcing it, and the reason the limit is not simply a number.
 	MaxPrefixWarnOnly bool `json:"maxPrefixWarnOnly,omitempty"`
+	// BFD watches the peer with a BFD session (bfd.go); nil = no bfd. Never a
+	// reason to reset the session.
+	BFD *BFDConfig `json:"bfd,omitempty"`
 }
 
 // BGPFilterRule is one prefix filter rule. Match controls how the route's mask
@@ -1274,7 +1277,9 @@ type Route struct {
 	// parallel to Hops() — the labelled-next-hop form (`next-hop <ip> labels
 	// [ ... ];`). nil = unlabelled; an individual path's nil/empty stack is
 	// an unlabelled path within a mixed ECMP set.
-	Labels   [][]uint32 `json:"labels,omitempty"`
+	Labels [][]uint32 `json:"labels,omitempty"`
+	// BFD watches each next-hop with a BFD session (bfd.go); nil = no bfd.
+	BFD      *BFDConfig `json:"bfd,omitempty"`
 	Inactive bool       `json:"inactive,omitempty"`
 	Comment  string     `json:"comment,omitempty"`
 }
@@ -1735,6 +1740,7 @@ func (c *Config) Clone() *Config {
 				}
 				r.Labels = ls
 			}
+			r.BFD = cloneBFD(r.BFD)
 			nt.Routes[p] = r
 		}
 		out.Routing.Tables[name] = nt
@@ -1750,6 +1756,7 @@ func (c *Config) Clone() *Config {
 			nn := *n
 			nn.Import = append([]string(nil), n.Import...)
 			nn.Export = append([]string(nil), n.Export...)
+			nn.BFD = cloneBFD(n.BFD)
 			nb.Neighbors[ip] = &nn
 		}
 		if c.Routing.BGP.Filters != nil {

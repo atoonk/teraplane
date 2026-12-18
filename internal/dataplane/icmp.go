@@ -59,6 +59,11 @@ func ip4LocalFn(dp *Dataplane, n *Node, in *Frame) {
 				continue
 			}
 		}
+		if dp.hasBFD && dp.bfdRx(m, p.Bytes(id, m), false) { // BFD control packet for the daemon (bfd.go)
+			m.Error = ErrLocalConsumed
+			nexts[i] = NextDrop
+			continue
+		}
 		if dp.ifs.entries[m.InputIf].lcp && dp.puntLocalToTap(id, m) { // Linux Control Plane owns it
 			if m.Error == 0 { // else a super-frame that would not split, and why
 				m.Error = ErrLocalConsumed
@@ -116,6 +121,11 @@ func ip6LocalFn(dp *Dataplane, n *Node, in *Frame) {
 				}
 				continue
 			}
+		}
+		if dp.hasBFD && dp.bfdRx(m, p.Bytes(id, m), true) { // BFD control packet for the daemon (bfd.go)
+			m.Error = ErrLocalConsumed
+			nexts[i] = NextDrop
+			continue
 		}
 		if dp.ifs.entries[m.InputIf].lcp && dp.puntLocalToTap(id, m) { // Linux Control Plane owns it
 			if m.Error == 0 { // else a super-frame that would not split, and why
