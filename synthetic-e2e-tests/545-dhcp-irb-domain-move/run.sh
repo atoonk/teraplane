@@ -59,19 +59,32 @@ server() {
 count() { grep -c "$2(" "$RUNDIR/$1.log"; }  # count <server> <DHCPRELEASE|DHCPDISCOVER|DHCPACK>
 leases() { grep -q " $2 " "$RUNDIR/$1.leases" 2>/dev/null; }  # leases <server> <address>
 more() { [ "$(count "$1" "$2")" -gt "$3" ]; }
+# wire <server> : how many DHCP RELEASEs the capture on the server's link
+# has, whoever they are for: a server ignores one for another server, which
+# its log then does not show.
+wire() { tcpdump -n -v -r "$RUNDIR/$1.pcap" 2>/dev/null | grep -c "DHCP-Message.*: Release"; }
+other() { [ "$1" = A ] && echo B || echo A; }
+# mark : the RELEASEs each server's link has carried so far (W_A, W_B), taken
+# before the commit or link change a check is about: one taken after it could
+# already count a RELEASE that went the wrong way.
+mark() { W_A=$(wire A); W_B=$(wire B); }
 # one_release <server> <count before> <address> : the server logs a
-# DHCPRELEASE, it is the only one in 3 s, and it is of <address>.
+# DHCPRELEASE, it is the only one in 3 s, it is of <address>, and the other
+# server's link carried none since the last mark.
 one_release() {
-	local n
+	local n o w
+	o=$(other "$1"); w=$(eval echo "\$W_$o")
 	expect_eventually "$1 saw a DHCPRELEASE" 12 more "$1" DHCPRELEASE "$2" || return
 	sleep 3
 	n=$(count "$1" DHCPRELEASE)
 	[ "$n" = $(($2 + 1)) ] && pass "only one" || fail "$1 saw $((n - $2)) DHCPRELEASEs: $(grep 'DHCPRELEASE(' "$RUNDIR/$1.log" | tail -$((n - $2)))"
 	grep 'DHCPRELEASE(' "$RUNDIR/$1.log" | tail -1 | grep -q " $3 " && pass "of $3" || fail "of another address: $(grep 'DHCPRELEASE(' "$RUNDIR/$1.log" | tail -1)"
 	expect_fail "$1 has no lease of $3" leases "$1" "$3"
+	[ "$(wire "$o")" = "$w" ] && pass "$o's link carried no RELEASE" || fail "$o's link carried a RELEASE: $(tcpdump -n -v -r "$RUNDIR/$o.pcap" 2>/dev/null | grep -B12 "DHCP-Message.*: Release" | grep -E "Client-IP|Server-ID" | tail -2 | tr -s ' ')"
 }
-no_release() { # no_release <server> <count before>
+no_release() { # no_release <server> <count before> [<wire count before>]
 	[ "$(count "$1" DHCPRELEASE)" = "$2" ] && pass "$1 saw no DHCPRELEASE" || fail "$1 saw a DHCPRELEASE: $(grep 'DHCPRELEASE(' "$RUNDIR/$1.log" | tail -1)"
+	[ -z "${3:-}" ] || { [ "$(wire "$1")" = "$3" ] && pass "$1's link carried none" || fail "$1's link carried a RELEASE"; }
 }
 load_commit() { rc "$SOCK" config load "$1" && rc "$SOCK" commit; }
 addr() { local a; a=$(dhcp_field "$SOCK" $C address); echo "${a%/*}"; }
@@ -87,6 +100,10 @@ server $T-a A 192.0.2 || { finish; exit 1; }
 nsadd $T-b
 vlink ${T}c $T-b eth0
 server $T-b B 198.51.100 || { finish; exit 1; }
+for x in a:A b:B; do # everything to a server port on each server's link
+	ip netns exec $T-${x%:*} tcpdump -U -n -i eth0 -w "$RUNDIR/${x#*:}.pcap" "udp dst port 67" 2>/dev/null &
+	_PIDS+=("$!")
+done
 nsadd $T-z
 vlink ${T}z $T-z eth0
 # conf <l3-interface of bd1> <of bd2> <irb.10's statements>, and from the
@@ -122,7 +139,7 @@ case "$A" in 192.0.2.*) pass "$C has $A, from A" ;; *) fail "$C has [$A], want o
 expect_ping "A's side reaches $A" $T-a "$A"
 
 section "moved to bd2 in a commit that fails: undone, nothing given back or asked"
-nA=$(count A DHCPRELEASE); nB=$(count B DHCPDISCOVER)
+nA=$(count A DHCPRELEASE); nB=$(count B DHCPDISCOVER); wA=$(wire A); wB=$(wire B)
 conf "" "l3-interface irb.10;" "dhcp;" | sed "/hostname/a geoip { country-database /nonexistent/teraplane-test.mmdb; }" >"$RUNDIR/bad.conf"
 expect_ok "config load: irb.10 the gateway of bd2, and a geoip database that is not there" rc "$SOCK" config load "$RUNDIR/bad.conf"
 if out=$(rc "$SOCK" commit 2>&1); then fail "the commit stood: $out"
@@ -130,7 +147,8 @@ elif grep -q "teraplane-test.mmdb" <<<"$out"; then pass "the commit fails at the
 else fail "the commit failed, of something else: $out"; fi
 rc "$SOCK" discard >/dev/null
 sleep 2
-no_release A "$nA"
+no_release A "$nA" "$wA"
+[ "$(wire B)" = "$wB" ] && pass "B's link carried no RELEASE" || fail "B's link carried a RELEASE"
 [ "$(count B DHCPDISCOVER)" = "$nB" ] && pass "B saw no DHCPDISCOVER" || fail "B saw a DHCPDISCOVER"
 expect_ok "A still has the lease of $A" leases A "$A"
 expect_ok "$C is still bound" dhcp_is "$SOCK" $C bound
@@ -140,6 +158,7 @@ expect_ping "A's side still reaches $A" $T-a "$A"
 
 section "moved to bd2, standing: given back to A, leased by B"
 nA=$(count A DHCPRELEASE)
+mark
 conf "" "l3-interface irb.10;" "dhcp;" >"$RUNDIR/move.conf"
 expect_ok "config load + commit: irb.10 the gateway of bd2" load_commit "$RUNDIR/move.conf"
 one_release A "$nA" "$A"
@@ -151,6 +170,7 @@ expect_noping "A's side no longer reaches $A" $T-a "$A"
 
 section "bd2's gateway and the unit's dhcp taken away: given back to B"
 nB=$(count B DHCPRELEASE)
+mark
 conf "" "" "" >"$RUNDIR/unbound.conf"
 expect_ok "config load + commit: no gateway, no dhcp" load_commit "$RUNDIR/unbound.conf"
 one_release B "$nB" "$B"
@@ -162,6 +182,7 @@ expect_eventually "$C is bound by B" 30 bound_in 198.51.100
 B=$(addr)
 expect_ping "B's side reaches $B (and the router knows B's MAC)" $T-b "$B"
 nB=$(count B DHCPRELEASE)
+mark
 ip -n $T-b link set eth0 down
 sleep 1
 conf "" "l3-interface irb.10;" "" >"$RUNDIR/nodhcp.conf"
@@ -178,6 +199,7 @@ expect_ok "config load + commit: both domains $MAC, irb.10 the gateway of bd2 wi
 expect_eventually "$C is bound by B" 30 bound_in 198.51.100
 B=$(addr)
 nA=$(count A DHCPRELEASE); nB=$(count B DHCPRELEASE)
+mark
 Z="${T}z { driver afpacket; }" conf "l3-interface irb.10;" "" "dhcp;" >"$RUNDIR/restart1.conf"
 expect_ok "config load + commit: irb.10 the gateway of bd1, and port ${T}z (a port restart)" load_commit "$RUNDIR/restart1.conf"
 one_release B "$nB" "$B"
@@ -186,11 +208,13 @@ A=$(addr)
 pass "$C has $A"
 expect_show "the default route is A's" "$SOCK" "192\.0\.2\.1" -- show rib
 expect_noshow "and nothing of B's network" "$SOCK" "198\.51\.100\." -- show rib
+ip -n $T-a neigh flush dev eth0 # it knew irb.10 by bd1's MAC before this section set one for both
 expect_ping "A's side reaches $A" $T-a "$A"
 no_release A "$nA"
 
 section "to bd2 with a port restart, two gateway MACs: A's lease is given back on A's LAN"
 nA=$(count A DHCPRELEASE); nB=$(count B DHCPRELEASE)
+mark
 export M1="" M2=""
 expect_ok "config load + commit: irb.10 the gateway of bd2, port ${T}z gone (a port restart)" load_commit "$RUNDIR/move.conf"
 one_release A "$nA" "$A"
@@ -200,6 +224,7 @@ no_release B "$nB"
 
 section "bd2's member leaves the domain, irb.10 still its gateway: given back to B"
 nB=$(count B DHCPRELEASE)
+mark
 CM="" conf "" "l3-interface irb.10;" "dhcp;" >"$RUNDIR/nomember.conf"
 expect_ok "config load + commit: ${T}c a routed port" load_commit "$RUNDIR/nomember.conf"
 one_release B "$nB" "$B"
@@ -210,6 +235,7 @@ expect_ok "config load + commit: ${T}c in bd2 again" load_commit "$RUNDIR/move.c
 expect_eventually "$C is bound by B" 30 bound_in 198.51.100
 B=$(addr)
 nB=$(count B DHCPRELEASE)
+mark
 CM="" BD2="" conf "" "" "" >"$RUNDIR/nobd2.conf"
 expect_ok "config load + commit: no bd2, no dhcp" load_commit "$RUNDIR/nobd2.conf"
 one_release B "$nB" "$B"
@@ -221,7 +247,9 @@ expect_ok "config load + commit: irb.10 192.0.2.120/24, the gateway of bd1" load
 expect_ping "A's side reaches 192.0.2.120" $T-a 192.0.2.120
 conf "" "l3-interface irb.10;" "address 192.0.2.120/24;" | sed "/hostname/a geoip { country-database /nonexistent/teraplane-test.mmdb; }" >"$RUNDIR/badstatic.conf"
 expect_ok "config load: the move to bd2, and the missing geoip database" rc "$SOCK" config load "$RUNDIR/badstatic.conf"
-if out=$(rc "$SOCK" commit 2>&1); then fail "the commit stood: $out"; else pass "the commit fails"; fi
+if out=$(rc "$SOCK" commit 2>&1); then fail "the commit stood: $out"
+elif grep -q "teraplane-test.mmdb" <<<"$out"; then pass "the commit fails at the geoip database"
+else fail "the commit failed, of something else: $out"; fi
 rc "$SOCK" discard >/dev/null
 expect_show "show routes has 192.0.2.120/32" "$SOCK" "192\.0\.2\.120/32" -- show routes
 expect_show "and 192.0.2.0/24" "$SOCK" "192\.0\.2\.0/24" -- show routes
