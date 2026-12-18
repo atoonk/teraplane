@@ -24,7 +24,12 @@
 #   - the identifier on both ports at once, and `dhcp` deleted from the one
 #     that uses the address: no DHCPRELEASE, the other port goes on with the
 #     lease; deleted from that one too, the server sees the one RELEASE.
-SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-120}
+#   - on both ports and deleted from both with both links down: nothing is
+#     sent, and whichever link comes back first sends the one RELEASE (each
+#     order once); the second link back sends none;
+#   - on both ports and stopped with one link down: the RELEASE leaves by the
+#     port that is up.
+SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-240}
 source "$(dirname "$0")/../lib/common.sh"
 source "$(dirname "$0")/../lib/dhcp.sh"
 [ -x /usr/sbin/dnsmasq ] || { echo "SKIP: dnsmasq is not installed"; exit $E2E_SKIP; }
@@ -118,5 +123,49 @@ expect_ok "the server still has the lease of $A" leased
 expect_ping "the peer pings $A, now on ${T}a" $T-p "$A"
 expect_ok "dhcp is deleted from ${T}a" set_commit "$SOCK" delete interfaces ${T}a dhcp
 expect_eventually "the server saw one more DHCPRELEASE" 5 two_releases
+expect_fail "the server has no lease of $A" leased
+
+# both_up: the identifier on both ports, one after the other, and the lease
+# reachable from the server's side. Sets A and N (the RELEASEs so far).
+both_up() {
+	expect_ok "the identifier is set on ${T}w" set_commit "$SOCK" set interfaces ${T}w dhcp client-id $ID
+	expect_eventually "${T}w is bound" 30 dhcp_is "$SOCK" ${T}w bound
+	expect_ok "and on ${T}a" set_commit "$SOCK" set interfaces ${T}a dhcp client-id $ID
+	expect_eventually "${T}a has a lease" 30 dhcp_is "$SOCK" ${T}a bound
+	A=$(dhcp_field "$SOCK" ${T}a address); A=${A%/*}
+	expect_ping "the peer pings $A" $T-p "$A"
+	N=$(releases)
+}
+more() { [ "$(releases)" -gt "$N" ]; }
+# Both deleted in one commit with both links down: each port's RELEASE waits,
+# and whichever link comes back first sends the one RELEASE.
+for first in eth0 eth1; do
+	other=eth1; [ $first = eth1 ] && other=eth0
+	section "on both ports, deleted from both with both links down; $first's link back first"
+	both_up
+	ip -n $T-p link set eth0 down; ip -n $T-p link set eth1 down
+	sleep 0.4
+	rc "$SOCK" delete interfaces ${T}w dhcp
+	rc "$SOCK" delete interfaces ${T}a dhcp
+	expect_ok "the commit is applied" rc "$SOCK" commit
+	sleep 2
+	[ "$(releases)" = "$N" ] && pass "no DHCPRELEASE with both links down" || fail "a DHCPRELEASE left with both links down"
+	ip -n $T-p link set $first up
+	expect_eventually "$first back: the server saw the DHCPRELEASE" 8 more
+	expect_fail "the server has no lease of $A" leased
+	ip -n $T-p link set $other up
+	sleep 3
+	[ "$(releases)" = $((N + 1)) ] && pass "$other back too: one DHCPRELEASE in all" || fail "$(( $(releases) - N )) DHCPRELEASEs for one lease"
+done
+
+section "on both ports, stopped with SIGTERM while the unused port's link is down"
+both_up
+ip -n $T-p link set eth1 down
+sleep 0.4
+kill -TERM "$LASTPID" 2>/dev/null
+wait_for 10 bash -c "! kill -0 $LASTPID 2>/dev/null" && pass "teraplane exited" || fail "teraplane did not exit in 10 s"
+expect_eventually "the server saw the DHCPRELEASE, by ${T}w" 5 more
+sleep 1
+[ "$(releases)" = $((N + 1)) ] && pass "one DHCPRELEASE" || fail "$(( $(releases) - N )) DHCPRELEASEs for one lease"
 expect_fail "the server has no lease of $A" leased
 finish

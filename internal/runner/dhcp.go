@@ -382,8 +382,9 @@ func (d *dhcpIf) binding() (dhcpBinding, bool) {
 }
 
 // dhcpSuperseded takes out of the RELEASEs that wait the ones for the binding
-// d gives back now: one RELEASE ends a binding, and d's is the later word.
-// Under dhcpMu.
+// d has just sent the RELEASE of, d's own included: one RELEASE ends a
+// binding. Only once one has left: a client that has to wait itself takes no
+// other's place in the wait. Under dhcpMu.
 func (r *Runner) dhcpSuperseded(d *dhcpIf) {
 	b, ok := d.binding()
 	if !ok {
@@ -391,7 +392,7 @@ func (r *Runner) dhcpSuperseded(d *dhcpIf) {
 	}
 	r.dhcp.pending = slices.DeleteFunc(r.dhcp.pending, func(p *dhcpIf) bool {
 		pb, ok := p.binding()
-		return p != d && ok && pb == b
+		return p == d || ok && pb == b
 	})
 }
 
@@ -818,45 +819,93 @@ func (r *Runner) dhcpFlush(clients []*dhcpIf) {
 	}
 }
 
-// dhcpSend sends what the clients queued. A RELEASE that cannot leave now
-// waits for its link (pending), unless force: the runner is stopping. A
-// RELEASE ends a binding at the server, whoever holds it: none is sent for one
-// that another client holds (the same client identifier on a second port has
-// the same lease), and one for a binding that several give back at once. Two
-// servers with one address that gave one identifier the same address look
-// like one binding from here; the lease not given back runs out there.
+// dhcpSend sends what the clients queued. Under dhcpMu.
+//
+// A RELEASE ends a binding at the server, whoever holds it, so the RELEASEs
+// are decided per binding, not per client. None is sent for a binding a live
+// client holds (the same client identifier on a second port has the same
+// lease). Of the clients that give one binding back, one sends: one whose
+// link can take it now. When none can, all of them wait for their link
+// (pending) and the first link back sends it; force (the runner is stopping,
+// or the wait is over) sends it at once on the first one, link or none. The
+// others are taken out of the wait only once a RELEASE has left. Two servers
+// with one address that gave one identifier the same address look like one
+// binding from here; the lease not given back runs out there.
 func (r *Runner) dhcpSend(clients []*dhcpIf, force bool) {
 	var frames []dataplane.RawFrame
 	now := r.vrrpNow()
-	gave := map[dhcpBinding]bool{}
-	for _, d := range clients {
-		b, bound := dhcpBinding{}, false
-		if d.leaving {
-			if b, bound = d.binding(); bound && (gave[b] || r.dhcpHeldAgain(d, r.dhcp.order)) {
-				d.c.Frames() // not sent
-				d.c.Unicast()
-				continue
-			}
-			r.dhcpSuperseded(d)
-		}
-		if d.leaving && !force && !r.dhcpCanSend(d) {
-			if d.until.IsZero() {
-				d.until = now.Add(dhcpReleaseFor)
-				// Its address goes now, and its routes with it: the RELEASE
-				// that leaves later goes to the next hop noted when the
-				// lease was given back.
-				d.direct = true
-				r.dhcp.pending = append(r.dhcp.pending, d)
-			}
-			continue
-		}
-		if bound {
-			gave[b] = true
-		}
+	send := func(d *dhcpIf) {
 		for _, f := range d.c.Frames() {
 			frames = append(frames, dataplane.RawFrame{Port: d.port, Data: f})
 		}
 		frames = append(frames, r.dhcpUnicast(d, now)...)
+	}
+	drop := func(d *dhcpIf) {
+		d.c.Frames()
+		d.c.Unicast()
+	}
+	// The RELEASEs go first: a client that replaces one with the same MAC
+	// asks after the old binding has ended.
+	var groups [][]*dhcpIf
+	var rest []*dhcpIf
+	at := map[dhcpBinding]int{}
+	for _, d := range clients {
+		if !d.leaving {
+			rest = append(rest, d)
+			continue
+		}
+		b, ok := d.binding()
+		if !ok {
+			send(d) // nothing to give back; whatever it queued goes
+			continue
+		}
+		if r.dhcpHeldAgain(d, r.dhcp.order) {
+			drop(d)
+			r.dhcp.pending = slices.DeleteFunc(r.dhcp.pending, func(p *dhcpIf) bool { return p == d })
+			continue
+		}
+		i, seen := at[b]
+		if !seen {
+			i = len(groups)
+			at[b] = i
+			groups = append(groups, nil)
+		}
+		groups[i] = append(groups[i], d)
+	}
+	for _, g := range groups {
+		var by *dhcpIf
+		for _, d := range g {
+			if r.dhcpCanSend(d) {
+				by = d
+				break
+			}
+		}
+		if by == nil && force {
+			by = g[0]
+		}
+		if by == nil {
+			for _, d := range g {
+				if d.until.IsZero() {
+					d.until = now.Add(dhcpReleaseFor)
+					// Its address goes now, and its routes with it: the
+					// RELEASE that leaves later goes to the next hop noted
+					// when the lease was given back.
+					d.direct = true
+					r.dhcp.pending = append(r.dhcp.pending, d)
+				}
+			}
+			continue
+		}
+		for _, d := range g {
+			if d != by {
+				drop(d)
+			}
+		}
+		send(by)
+		r.dhcpSuperseded(by)
+	}
+	for _, d := range rest {
+		send(d)
 	}
 	r.txSlow(frames)
 }
@@ -867,9 +916,18 @@ func (r *Runner) dhcpPending(now time.Time) {
 	if len(st.pending) == 0 {
 		return
 	}
+	// A binding one of whose RELEASEs can leave, or has waited long enough,
+	// is decided now with all the others for it (dhcpSend): the one whose
+	// link is up sends, and the rest are dropped.
+	due := map[dhcpBinding]bool{}
+	for _, d := range st.pending {
+		if b, ok := d.binding(); ok && (!now.Before(d.until) || r.dhcpCanSend(d)) {
+			due[b] = true
+		}
+	}
 	var ready, wait []*dhcpIf
 	for _, d := range st.pending {
-		if !now.Before(d.until) || r.dhcpCanSend(d) {
+		if b, ok := d.binding(); !ok || due[b] {
 			ready = append(ready, d)
 		} else {
 			wait = append(wait, d)
@@ -1083,15 +1141,14 @@ func (r *Runner) dhcpStop() {
 	r.dhcpMu.Lock()
 	now := r.vrrpNow()
 	clients, pending, wait := r.dhcpEnd()
-	// A RELEASE that waited for its link leaves now, link or none: there is
-	// no later. Not one for a binding a client holds again: that client gives
-	// it back below, once.
-	pending = slices.DeleteFunc(pending, func(p *dhcpIf) bool { return r.dhcpHeldAgain(p, clients) })
-	r.dhcpSend(pending, true)
+	// Every lease is given back now, and a RELEASE that waited for its link
+	// leaves now, link or none: there is no later. All in one decision: of
+	// the clients that give one binding back, waiting or not, one sends, on a
+	// link that is up if one of them has it.
 	for _, d := range clients {
 		d.release(now, nil)
 	}
-	r.dhcpSend(clients, true)
+	r.dhcpSend(append(pending, clients...), true)
 	r.dhcpDecide(clients)
 	r.dhcpMu.Unlock()
 	wait()

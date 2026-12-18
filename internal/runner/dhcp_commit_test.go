@@ -795,8 +795,9 @@ func TestDHCPRunnerWaitingReleaseAndItsBinding(t *testing.T) {
 		up := false
 		d := waiting(t, id, &up)
 		d.r.SetDHCP(vrrpParse(t, none))
-		if len(d.r.dhcp.pending) != 1 {
-			t.Fatalf("%d releases waiting for one binding, want 1", len(d.r.dhcp.pending))
+		// Both wait, one for each client: the first link back sends one.
+		if n := releases(t, d); n != 0 || len(d.r.dhcp.pending) == 0 {
+			t.Fatalf("%d RELEASEs with the link down, %d waiting; want none sent and both waiting", n, len(d.r.dhcp.pending))
 		}
 		up = true
 		turn(d)
@@ -1089,6 +1090,85 @@ func TestDHCPRunnerWaitingReleaseAndAnotherPort(t *testing.T) {
 		d.r.Stop()
 		if n := releases(d); n != 1 {
 			t.Fatalf("%d RELEASEs, want 1", n)
+		}
+	})
+	// relOn is the ports the RELEASEs in what was sent left by.
+	relOn := func(d *dhcpRig) (ports []int) {
+		for _, s := range d.take() {
+			if s.m.MessageType() == dhcpv4.MessageTypeRelease {
+				ports = append(ports, int(s.port))
+			}
+		}
+		return ports
+	}
+	for i, down := range []string{"eth0", "eth1"} {
+		upPort := 1 - i
+		t.Run("the identifier on both ports, "+down+" down, the runner stops: one, by the port that is up", func(t *testing.T) {
+			d := both(t)
+			d.r.linkState = func(dev string) bool { return dev != down }
+			d.r.Stop()
+			if p := relOn(d); len(p) != 1 || p[0] != upPort {
+				t.Fatalf("RELEASEs left by ports %v, want one by port %d", p, upPort)
+			}
+		})
+		t.Run("the identifier on both ports, both deleted with both links down, "+down+" back last: one, by the first back", func(t *testing.T) {
+			d := both(t)
+			first := "eth0"
+			if down == "eth0" {
+				first = "eth1"
+			}
+			firstPort := 0
+			if first == "eth1" {
+				firstPort = 1
+			}
+			back := map[string]bool{}
+			d.r.linkState = func(dev string) bool { return back[dev] }
+			d.r.SetDHCP(vrrpParse(t, moveSrc("", "")))
+			if p := relOn(d); len(p) != 0 {
+				t.Fatalf("RELEASEs left by %v with both links down", p)
+			}
+			back[first] = true
+			d.now = d.now.Add(time.Second)
+			d.r.dhcpTurn(nil)
+			if p := relOn(d); len(p) != 1 || p[0] != firstPort {
+				t.Fatalf("%s back: RELEASEs left by ports %v, want one by port %d", first, p, firstPort)
+			}
+			if len(d.r.dhcp.pending) != 0 {
+				t.Fatalf("%d still waiting after the binding was given back", len(d.r.dhcp.pending))
+			}
+			back[down] = true
+			d.now = d.now.Add(time.Second)
+			d.r.dhcpTurn(nil)
+			if p := relOn(d); len(p) != 0 {
+				t.Fatalf("%s back too: another RELEASE by %v", down, p)
+			}
+		})
+	}
+	t.Run("the identifier on both ports, both deleted with both links down, no link back: one, when the wait is over", func(t *testing.T) {
+		d := both(t)
+		d.r.linkState = func(string) bool { return false }
+		d.r.SetDHCP(vrrpParse(t, moveSrc("", "")))
+		d.now = d.now.Add(dhcpReleaseFor + time.Second)
+		d.r.dhcpTurn(nil)
+		if p := relOn(d); len(p) != 1 || len(d.r.dhcp.pending) != 0 {
+			t.Fatalf("RELEASEs by %v, %d waiting; want one and none", p, len(d.r.dhcp.pending))
+		}
+	})
+	t.Run("the identifier on both ports, both deleted with both links down, the runner stops: one", func(t *testing.T) {
+		d := both(t)
+		d.r.linkState = func(string) bool { return false }
+		d.r.SetDHCP(vrrpParse(t, moveSrc("", "")))
+		d.r.Stop()
+		if p := relOn(d); len(p) != 1 {
+			t.Fatalf("RELEASEs by %v, want one", p)
+		}
+	})
+	t.Run("a RELEASE waits on eth0, eth1 holds the binding, the runner stops with eth0 down: one, by eth1", func(t *testing.T) {
+		up := false
+		d := moved(t, id, id, &up)
+		d.r.Stop()
+		if p := relOn(d); len(p) != 1 || p[0] != 1 {
+			t.Fatalf("RELEASEs left by ports %v, want one by port 1", p)
 		}
 	})
 	t.Run("no identifier, another MAC: sent", func(t *testing.T) {
