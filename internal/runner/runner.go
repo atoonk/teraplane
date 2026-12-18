@@ -2580,6 +2580,27 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 	var bvi uint16
 	var haveBVI bool
 	r.execWorker0(func(dp *dataplane.Dataplane) { bvi, haveBVI = dp.BVIFor(r.BdIDs[name]) })
+	// A unit that leaves this gateway may still be another domain's: a
+	// commit changes one domain at a time, and an irb unit moved from bd to
+	// cc is "add cc" and then "delete bd". One that fails between the two
+	// undoes "add cc" alone, and the unit is bd's gateway as it was.
+	elsewhere := map[uint16]uint16{} // unit -> the gateway of the other domain cfg gives it
+	if hadBVI {
+		for n, o := range cfg.Bridges {
+			if n == name || o == nil {
+				continue
+			}
+			u, ok := config.IRBUnit(o.L3Interface)
+			if !ok {
+				continue
+			}
+			r.execWorker0(func(dp *dataplane.Dataplane) {
+				if gw, on := dp.BVIFor(r.BdIDs[n]); on {
+					elsewhere[u] = gw
+				}
+			})
+		}
+	}
 	r.mapMu.Lock()
 	// A domain keeps ONE BVI, so an irb unit that no longer names it must lose
 	// its mapping: everything that reads back per-interface state keys off
@@ -2590,6 +2611,9 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 		for lif, id := range r.IfIDs {
 			if lif.Device == config.IRBDevice && id == old && !(bound && lif.VLAN == unit) {
 				delete(r.IfIDs, lif)
+				if gw, ok := elsewhere[lif.VLAN]; ok {
+					r.IfIDs[lif] = gw
+				}
 			}
 		}
 		delete(r.bviAddrs, old)
