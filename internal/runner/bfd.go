@@ -177,18 +177,29 @@ func (r *Runner) SetBFD(wants []BFDWant) {
 	}
 }
 
-// bfdIDs draws a discriminator and a source port no live session uses.
-// Under bfdMu.
+// bfdIDs draws a discriminator and a source port no live session uses. The
+// ports are 16384 (RFC 5881 section 4: 49152 to 65535), and unique SHOULD be,
+// not must: past bfdPortTries draws that all hit a port in use, one is shared,
+// so a draw ends whatever the number of sessions (it holds bfdMu, and the
+// engine waits on that). The discriminator is 32 bits: a free one comes first
+// time but for a vanishing chance. Under bfdMu.
 func (r *Runner) bfdIDs() (disc uint32, port uint16) {
 	used := func(f func(b *bfdSess) bool) bool { return slices.ContainsFunc(r.bfd.sess, f) }
 	for disc == 0 || used(func(b *bfdSess) bool { return b.disc == disc }) {
 		disc = rand.Uint32()
 	}
-	for port == 0 || used(func(b *bfdSess) bool { return b.sport == port }) {
+	for range bfdPortTries {
 		port = uint16(49152 + rand.IntN(65536-49152))
+		if !used(func(b *bfdSess) bool { return b.sport == port }) {
+			return disc, port
+		}
 	}
+	slog.Warn("bfd: no free source port found, sharing one", "port", port, "sessions", len(r.bfd.sess))
 	return disc, port
 }
+
+// bfdPortTries is how many source ports bfdIDs draws before it shares one.
+const bfdPortTries = 64
 
 // bfdFlush returns what the sessions queued, for bfdSend once bfdMu is
 // released, reports their changes, drops the gone ones that are done, marks

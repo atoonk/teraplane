@@ -366,3 +366,23 @@ func TestBFDSinkFullNoAlloc(t *testing.T) {
 		t.Fatalf("queue holds %d, want 2", len(s))
 	}
 }
+
+// With every source port of the range in use, a new session still gets one
+// (RFC 5881 section 4: unique SHOULD be, not must), at once: the draw holds
+// bfdMu, and the engine waits on it.
+func TestBFDIDsRangeFull(t *testing.T) {
+	r := &Runner{}
+	for p := 49152; p <= 65535; p++ {
+		r.bfd.sess = append(r.bfd.sess, &bfdSess{disc: uint32(p), sport: uint16(p)})
+	}
+	done := make(chan uint16, 1)
+	go func() { _, port := r.bfdIDs(); done <- port }()
+	select {
+	case p := <-done:
+		if p < 49152 {
+			t.Fatalf("port %d is outside 49152..65535", p)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("bfdIDs did not return with every port in use")
+	}
+}
