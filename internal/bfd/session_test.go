@@ -561,3 +561,143 @@ func TestSessionPendingThenDown(t *testing.T) {
 		t.Fatalf("Init timed out at 3 s while 10 s was announced: %v %v", s.State(), s.Diag())
 	}
 }
+
+// simPeer is the other end of a session, a packet at a time, on a clock in
+// 1 ms steps: it sends a plain packet every max(its Desired Min TX, our
+// Required Min RX as it last heard it), answers each Poll with a Final, and
+// sees ours and we see its after delay. dup delivers each Final twice, 10 ms
+// apart; lose drops the Finals of the first lose Polls; loseOut drops the
+// first loseOut of our packets that carry a new Required Min RX.
+type simPeer struct {
+	p       Packet
+	desired time.Duration
+	delay   time.Duration
+	dup     bool
+	lose    int
+	loseOut int
+	ourRx   time.Duration
+	toPeer  []simPkt
+	toUs    []simPkt
+	next    time.Time
+	polls   int
+}
+
+type simPkt struct {
+	at time.Time
+	p  Packet
+}
+
+// run steps s and the peer from `from` for d, failing the test the moment s
+// is not usable (the peer never stops sending), and returns the end time.
+func (q *simPeer) run(t *testing.T, s *Session, from time.Time, d time.Duration, change map[time.Duration]time.Duration) time.Time {
+	t.Helper()
+	now := from
+	for i := time.Duration(0); i < d; i += time.Millisecond {
+		now = from.Add(i)
+		if iv, ok := change[i]; ok {
+			s.SetParams(Params{iv, 3}, now)
+		}
+		var keep []simPkt
+		for _, x := range q.toPeer {
+			if now.Before(x.at) {
+				keep = append(keep, x)
+				continue
+			}
+			if x.p.RequiredMinRx != q.ourRx && q.loseOut > 0 {
+				q.loseOut--
+				continue
+			}
+			if x.p.RequiredMinRx < q.ourRx {
+				// It sends at the faster rate from now (6.8.7), as FRR and
+				// this session do (pullIn): not a full old interval on.
+				if n := now.Add(max(q.desired, x.p.RequiredMinRx)); n.Before(q.next) {
+					q.next = n
+				}
+			}
+			q.ourRx = x.p.RequiredMinRx
+			if x.p.Poll {
+				q.polls++
+				if q.polls > q.lose {
+					f := q.p
+					f.Final = true
+					q.toUs = append(q.toUs, simPkt{now.Add(q.delay), f})
+					if q.dup {
+						q.toUs = append(q.toUs, simPkt{now.Add(q.delay + 10*time.Millisecond), f})
+					}
+				}
+			}
+		}
+		q.toPeer = keep
+		if !now.Before(q.next) {
+			q.toUs = append(q.toUs, simPkt{now.Add(q.delay), q.p})
+			q.next = now.Add(max(q.desired, q.ourRx))
+		}
+		keep = nil
+		for _, x := range q.toUs {
+			if now.Before(x.at) {
+				keep = append(keep, x)
+				continue
+			}
+			s.Receive(x.p, now)
+		}
+		q.toUs = keep
+		s.Advance(now)
+		for _, x := range s.Packets() {
+			q.toPeer = append(q.toPeer, simPkt{now.Add(q.delay), x})
+		}
+		if !s.Usable() {
+			t.Fatalf("down at +%v: %v %v (detection %v, peer sends every %v)", i, s.State(), s.Diag(), s.DetectTime(), max(q.desired, q.ourRx))
+		}
+	}
+	return now
+}
+
+// upFor is a session at interval iv brought Up by a simulated peer that
+// wants to send every desired, with detect multiplier mult, the two
+// exchanging packets with delay each way.
+func upFor(t *testing.T, iv, desired, delay time.Duration, mult uint8) (*Session, *simPeer, time.Time) {
+	t.Helper()
+	s := up(t, Params{iv, 3})
+	p := peer(StateUp, 1)
+	p.DesiredMinTx, p.RequiredMinRx, p.DetectMult = desired, 50*time.Millisecond, mult
+	q := &simPeer{p: p, desired: desired, delay: delay, ourRx: iv, next: t0}
+	now := q.run(t, s, t0, 5*time.Second, nil)
+	return s, q, now
+}
+
+// Timer changes, one at a time and one made while a Poll is out, against a
+// peer that keeps sending as told: the session never goes down and ends at
+// the timers last set. Out of scope by design (RFC-literal, as FRR): a Final
+// delayed past the next Poll's transmission and duplicated, which can apply
+// timers the peer has not seen; a Final carries nothing that says which Poll
+// it answers (RFC 5880 6.5).
+func TestSessionTimerChangesNeverFalseDown(t *testing.T) {
+	ms := time.Millisecond
+	for _, tc := range []struct {
+		name    string
+		delay   time.Duration
+		lose    int
+		loseOut int
+		mult    uint8
+	}{
+		{"near", ms, 0, 0, 3},
+		{"20 ms each way", 20 * ms, 0, 0, 3},
+		{"first Finals lost", 20 * ms, 2, 0, 3},
+		{"multiplier 1", 5 * ms, 0, 0, 1},
+		{"one of ours lost", 20 * ms, 0, 1, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, q, now := upFor(t, time.Second, 50*ms, tc.delay, tc.mult)
+			q.lose, q.loseOut = tc.lose, tc.loseOut
+			now = q.run(t, s, now, 20*time.Second, map[time.Duration]time.Duration{
+				0: 300 * ms, 301 * ms: 50 * ms, 8 * time.Second: time.Second, 8*time.Second + 50*ms: 100 * ms,
+			})
+			if s.polling {
+				t.Fatal("still polling after 20 s")
+			}
+			if d, want := s.DetectTime(), time.Duration(tc.mult)*100*ms; d != want {
+				t.Fatalf("detection %v, want %v (%d x the 100 ms last set)", d, want, tc.mult)
+			}
+		})
+	}
+}
