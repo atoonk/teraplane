@@ -71,7 +71,7 @@ func (t *table) connLen(nh netip.Addr) int16 {
 		if err != nil {
 			continue
 		}
-		if bySrc := t.cands[pfx]; bySrc != nil && bySrc[SourceConnected] != nil {
+		if bySrc := t.cands[pfx]; bySrc != nil && bySrc.get(SourceConnected) != nil {
 			return int16(l)
 		}
 	}

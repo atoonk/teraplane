@@ -292,9 +292,9 @@ type installed struct {
 func (t *table) withdraw(tname string, pfx netip.Prefix, src string) Op {
 	op := Op{Add: false, Table: tname, Prefix: pfx, Source: src}
 	bySrc := t.cands[pfx]
-	m := bySrc[SourceLocal]
+	m := bySrc.get(SourceLocal)
 	if m == nil {
-		m = bySrc[SourceConnected]
+		m = bySrc.get(SourceConnected)
 	}
 	if m != nil {
 		op.Yield, op.If = true, m.If
@@ -336,9 +336,22 @@ func sameInstalled(a, b installed) bool {
 	return true
 }
 
+// bySource is one prefix's candidates, at most one per source. Nearly every
+// prefix has one, and a slice of one costs a fraction of what a map does.
+type bySource []*Entry
+
+func (b bySource) get(source string) *Entry {
+	for _, e := range b {
+		if e.Source == source {
+			return e
+		}
+	}
+	return nil
+}
+
 type table struct {
 	// candidates: prefix -> source -> entry
-	cands map[netip.Prefix]map[string]*Entry
+	cands map[netip.Prefix]bySource
 	// what we've told the FIB (non-mirror winners only)
 	installed map[netip.Prefix]installed
 
@@ -388,7 +401,7 @@ func New() *RIB {
 func (r *RIB) tbl(name string) *table {
 	t := r.tables[name]
 	if t == nil {
-		t = &table{cands: map[netip.Prefix]map[string]*Entry{},
+		t = &table{cands: map[netip.Prefix]bySource{},
 			installed: map[netip.Prefix]installed{}}
 		r.tables[name] = t
 	}
@@ -410,7 +423,7 @@ func (r *RIB) RegisterSource(name string, distance uint8) []Op {
 	r.dirty = true
 	for _, t := range r.tables {
 		for _, bySrc := range t.cands {
-			if e := bySrc[name]; e != nil {
+			if e := bySrc.get(name); e != nil {
 				e.Distance = distance
 			}
 		}
@@ -482,11 +495,7 @@ func (r *RIB) setEntry(e Entry) ([]Op, error) {
 	e.Prefix = e.Prefix.Masked()
 	t := r.tbl(e.Table)
 	bySrc := t.cands[e.Prefix]
-	if bySrc == nil {
-		bySrc = map[string]*Entry{}
-		t.cands[e.Prefix] = bySrc
-	}
-	if old := bySrc[e.Source]; old != nil && old.Kind == e.Kind && old.NextTable == e.NextTable &&
+	if old := bySrc.get(e.Source); old != nil && old.Kind == e.Kind && old.NextTable == e.NextTable &&
 		old.Tunnel == e.Tunnel && old.NextHop == e.NextHop && sameAddrs(old.NextHops, e.NextHops) &&
 		sameWeights(old.Weights, e.Weights) && sameLabelSets(old.Labels, e.Labels) &&
 		old.Metric == e.Metric && old.NextHopIf == e.NextHopIf &&
@@ -495,11 +504,22 @@ func (r *RIB) setEntry(e Entry) ([]Op, error) {
 		// is input: it is the whole next hop of a link-local route.
 		return nil, nil
 	}
-	if old := bySrc[e.Source]; old != nil {
-		t.unrefEntry(old)
-	}
 	ec := e
-	bySrc[e.Source] = &ec
+	replaced := false
+	for i, old := range bySrc {
+		if old.Source == e.Source {
+			t.unrefEntry(old)
+			bySrc[i], replaced = &ec, true
+			break
+		}
+	}
+	if !replaced {
+		// Grown by exactly one: no spare capacity held per prefix.
+		grown := make(bySource, len(bySrc)+1)
+		copy(grown, bySrc)
+		grown[len(bySrc)] = &ec
+		t.cands[e.Prefix] = grown
+	}
 	t.refEntry(&ec)
 	r.changed(t, &ec)
 	return nil, nil // settle computes the delta
@@ -562,13 +582,21 @@ func (r *RIB) deleteEntry(tableName string, pfx netip.Prefix, source string) []O
 	pfx = pfx.Masked()
 	t := r.tbl(tableName)
 	bySrc := t.cands[pfx]
-	if bySrc == nil || bySrc[source] == nil {
+	old := bySrc.get(source)
+	if old == nil {
 		return nil
 	}
-	old := bySrc[source]
-	delete(bySrc, source)
-	if len(bySrc) == 0 {
+	if len(bySrc) == 1 {
 		delete(t.cands, pfx)
+	} else {
+		// A fresh slice: a caller ranging over the old one is not disturbed.
+		rest := make(bySource, 0, len(bySrc)-1)
+		for _, e := range bySrc {
+			if e != old {
+				rest = append(rest, e)
+			}
+		}
+		t.cands[pfx] = rest
 	}
 	t.unrefEntry(old)
 	r.changed(t, old)
@@ -581,7 +609,7 @@ func (r *RIB) FlushSource(source string) []Op {
 	var ops []Op
 	for tname, t := range r.tables {
 		for pfx, bySrc := range t.cands {
-			if bySrc[source] != nil {
+			if bySrc.get(source) != nil {
 				ops = append(ops, r.deleteEntry(tname, pfx, source)...)
 			}
 		}
@@ -622,7 +650,7 @@ func (r *RIB) SyncSource(source string, entries []Entry) ([]Op, error) {
 	}
 	for tname, t := range r.tables {
 		for pfx, bySrc := range t.cands {
-			if bySrc[source] != nil && !want[tname][pfx] {
+			if bySrc.get(source) != nil && !want[tname][pfx] {
 				ops = append(ops, r.deleteEntry(tname, pfx, source)...)
 			}
 		}
@@ -661,7 +689,7 @@ func (r *RIB) SyncSourceTable(source, table string, entries []Entry) ([]Op, erro
 	}
 	if t := r.tables[table]; t != nil {
 		for pfx, bySrc := range t.cands {
-			if bySrc[source] != nil && !want[pfx] {
+			if bySrc.get(source) != nil && !want[pfx] {
 				ops = append(ops, r.deleteEntry(table, pfx, source)...)
 			}
 		}
@@ -696,7 +724,7 @@ func (r *RIB) SyncConnected(mirrors []Entry) []Op {
 	for tname, t := range r.tables {
 		for pfx, bySrc := range t.cands {
 			for _, src := range []string{SourceConnected, SourceLocal} {
-				if bySrc[src] != nil && !seen[tname][pfx][src] {
+				if bySrc.get(src) != nil && !seen[tname][pfx][src] {
 					ops = append(ops, r.deleteEntry(tname, pfx, src)...)
 				}
 			}
@@ -834,7 +862,7 @@ func (r *RIB) resolve(tableName string, nh netip.Addr, self netip.Prefix) (paths
 			continue
 		}
 		if bySrc := t.cands[pfx]; bySrc != nil {
-			if c := bySrc[SourceConnected]; c != nil {
+			if c := bySrc.get(SourceConnected); c != nil {
 				return []Path{{NextHop: nh, If: c.If}}, pfx, false, true // on-link
 			}
 		}
@@ -1111,7 +1139,7 @@ func less(a, b *Entry, incumbent string) bool {
 	return a.Source < b.Source
 }
 
-func sortedCandidates(bySrc map[string]*Entry) []*Entry {
+func sortedCandidates(bySrc bySource) []*Entry {
 	out := make([]*Entry, 0, len(bySrc))
 	for _, e := range bySrc {
 		out = append(out, e)
@@ -1170,11 +1198,11 @@ func (r *RIB) Lookup(tableName string, ip netip.Addr) (Match, bool) {
 
 func (r *RIB) activeBest(t *table, pfx netip.Prefix) *Entry {
 	if inst, ok := t.installed[pfx]; ok {
-		return t.cands[pfx][inst.Source]
+		return t.cands[pfx].get(inst.Source)
 	}
 	// mirrors are active without being installed
 	for _, src := range []string{SourceLocal, SourceConnected} {
-		if e := t.cands[pfx][src]; e != nil && e.Status == StatusActive {
+		if e := t.cands[pfx].get(src); e != nil && e.Status == StatusActive {
 			return e
 		}
 	}
@@ -1222,7 +1250,7 @@ func (r *RIB) Candidate(tableName string, pfx netip.Prefix, source string) (Entr
 	if t == nil {
 		return Entry{}, false
 	}
-	e := t.cands[pfx.Masked()][source]
+	e := t.cands[pfx.Masked()].get(source)
 	if e == nil {
 		return Entry{}, false
 	}
