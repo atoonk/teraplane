@@ -52,9 +52,19 @@ func swapPorts(ip []byte) []byte {
 	return ip
 }
 
+// all drains what c queued: its broadcast frames, then its unicast packets,
+// each framed as the runner frames one it cannot route.
+func all(c *Client) [][]byte {
+	fs := c.Frames()
+	for _, ip := range c.Unicast() {
+		fs = append(fs, c.Broadcast(ip))
+	}
+	return fs
+}
+
 func one(t *testing.T, c *Client) *dhcpv4.DHCPv4 {
 	t.Helper()
-	fs := c.Frames()
+	fs := all(c)
 	if len(fs) != 1 {
 		t.Fatalf("got %d frames, want 1", len(fs))
 	}
@@ -154,11 +164,15 @@ func TestRenewRebindExpire(t *testing.T) {
 		t.Fatal("early")
 	}
 	c.Advance(t0.Add(30 * time.Minute))
-	fs := c.Frames()
-	if c.State() != Renewing || len(fs) != 1 {
-		t.Fatal(c.State(), len(fs))
+	// The renewal is for the server alone: a packet to route, not a frame.
+	if n := len(c.Frames()); n != 0 {
+		t.Fatalf("renewing queued %d broadcast frames, want the request as a unicast packet", n)
 	}
-	m, src, dst := sent(t, fs[0])
+	us := c.Unicast()
+	if c.State() != Renewing || len(us) != 1 {
+		t.Fatal(c.State(), len(us))
+	}
+	m, src, dst := sent(t, c.Broadcast(us[0]))
 	if m.MessageType() != dhcpv4.MessageTypeRequest || dst != server || src != netip.MustParseAddr("192.0.2.10") ||
 		!m.ClientIPAddr.Equal(net.ParseIP("192.0.2.10")) {
 		t.Fatalf("renew %v %v %v", m, src, dst)
@@ -167,11 +181,12 @@ func TestRenewRebindExpire(t *testing.T) {
 	if c.State() != Rebinding {
 		t.Fatal(c.State())
 	}
-	var last []byte
-	for _, f := range c.Frames() {
-		last = f
+	// Rebinding asks anyone: a broadcast frame, and nothing to route.
+	fs := c.Frames()
+	if len(fs) != 1 || len(c.Unicast()) != 0 {
+		t.Fatalf("rebinding queued %d frames, want 1 and no unicast packet", len(fs))
 	}
-	if _, _, dst := sent(t, last); dst != allOnes {
+	if _, _, dst := sent(t, fs[0]); dst != allOnes {
 		t.Fatal(dst)
 	}
 	c.Advance(t0.Add(time.Hour))
@@ -232,7 +247,11 @@ func TestReleaseFrame(t *testing.T) {
 	c := newClient(0)
 	bind(t, c, 3600)
 	c.Release(t0.Add(time.Minute))
-	m, _, dst := sent(t, c.Frames()[0])
+	us := c.Unicast()
+	if len(us) != 1 || len(c.Frames()) != 0 {
+		t.Fatalf("release queued %d unicast packets, want 1 and no broadcast frame", len(us))
+	}
+	m, _, dst := sent(t, c.Broadcast(us[0]))
 	if m.MessageType() != dhcpv4.MessageTypeRelease || dst != server || !m.ClientIPAddr.Equal(net.ParseIP("192.0.2.10")) ||
 		m.GetOneOption(dhcpv4.OptionClientIdentifier) == nil || m.GetOneOption(dhcpv4.OptionServerIdentifier) == nil ||
 		m.GetOneOption(dhcpv4.OptionHostName) != nil || m.GetOneOption(dhcpv4.OptionClassIdentifier) != nil {
@@ -372,5 +391,89 @@ func TestRequestingIgnoresOtherServer(t *testing.T) {
 		if c.State() != Bound {
 			t.Fatalf("ACK from the offer's server after a foreign %s: state %s", typ, c.State())
 		}
+	}
+}
+
+// A lease shorter than a minute is kept for as long as it was given, not a
+// minute: the address is gone at its expiry.
+func TestShortLeaseExpiresOnTime(t *testing.T) {
+	c := newClient(0)
+	bind(t, c, 30)
+	l, ok := c.Lease()
+	if !ok || l.Duration != 30*time.Second || l.T1 != 15*time.Second || l.T2 != 26250*time.Millisecond {
+		t.Fatalf("lease %+v, want 30 s with T1 15 s and T2 26.25 s", l)
+	}
+	for _, at := range []time.Duration{15 * time.Second, 26250 * time.Millisecond, 29 * time.Second} {
+		c.Advance(t0.Add(at))
+		all(c)
+		if _, ok := c.Lease(); !ok {
+			t.Fatalf("lease gone at %v, before its 30 s", at)
+		}
+	}
+	if w := c.Wake(); w.After(t0.Add(30 * time.Second)) {
+		t.Fatalf("next wake %v after the expiry", w.Sub(t0))
+	}
+	c.Advance(t0.Add(30 * time.Second))
+	if _, ok := c.Lease(); ok || c.State() != Init {
+		t.Fatalf("at 30 s: state %v, lease kept", c.State())
+	}
+}
+
+// A zero lease time is no lease a server means: a minute, not a busy loop.
+func TestZeroLeaseIsAMinute(t *testing.T) {
+	c := newClient(0)
+	bind(t, c, 0)
+	if l, _ := c.Lease(); l.Duration != time.Minute {
+		t.Fatalf("zero lease: %v", l.Duration)
+	}
+}
+
+// A server that refuses every request is not asked again at the rate it
+// answers: the first NAK restarts at once, the next ones back off, and a
+// lease ends the backoff.
+func TestNakBacksOff(t *testing.T) {
+	c := newClient(0)
+	bind(t, c, 3600)
+	now := t0.Add(30 * time.Minute)
+	c.Advance(now)
+	req := one(t, c)
+	c.Receive(swapPorts(reply(req, dhcpv4.MessageTypeNak, "", 0)), now)
+	if w := c.Wake(); w.After(now) {
+		t.Fatalf("first NAK: restart at %v, want at once", w.Sub(now))
+	}
+	var gaps []time.Duration
+	for i := 0; i < 6; i++ {
+		c.Advance(now)
+		d := one(t, c) // DISCOVER
+		c.Receive(swapPorts(reply(d, dhcpv4.MessageTypeOffer, "192.0.2.10", 3600)), now)
+		r := one(t, c) // REQUEST
+		c.Receive(swapPorts(reply(r, dhcpv4.MessageTypeNak, "", 0)), now)
+		if c.State() != Init {
+			t.Fatal(c.State())
+		}
+		c.Advance(now)
+		if n := len(all(c)); n != 0 {
+			t.Fatalf("NAK %d: %d frames at once, want a wait", i+2, n)
+		}
+		gaps = append(gaps, c.Wake().Sub(now))
+		now = c.Wake()
+	}
+	for i, want := range []time.Duration{4, 8, 16, 32, 64, 64} {
+		if d := gaps[i] - want*time.Second; d < -time.Second || d > time.Second {
+			t.Fatalf("waits after NAKs %v, want 4 8 16 32 64 64 s", gaps)
+		}
+	}
+	// A lease, and the next NAK goes straight back to DISCOVER again.
+	c.Advance(now)
+	d := one(t, c)
+	c.Receive(swapPorts(reply(d, dhcpv4.MessageTypeOffer, "192.0.2.10", 3600)), now)
+	r := one(t, c)
+	c.Receive(swapPorts(reply(r, dhcpv4.MessageTypeAck, "192.0.2.10", 3600)), now)
+	now = now.Add(31 * time.Minute)
+	c.Advance(now)
+	r = one(t, c)
+	c.Receive(swapPorts(reply(r, dhcpv4.MessageTypeNak, "", 0)), now)
+	if w := c.Wake(); w.After(now) {
+		t.Fatalf("NAK after a lease: restart at %v, want at once", w.Sub(now))
 	}
 }

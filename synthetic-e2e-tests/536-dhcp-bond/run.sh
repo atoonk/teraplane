@@ -64,5 +64,6 @@ wait_for 30 dhcp_is "$SOCK" bond0 bound
 BMAC=$(lacp_field "$SOCK" bond0 - mac)
 grep -q "DHCPACK(pbond) .* $BMAC " "$DNSMASQ_LOG" && pass "the lease is for the bond's MAC, $BMAC" || fail "no DHCPACK for the bond's MAC [$BMAC]: $(grep DHCPACK "$DNSMASQ_LOG" | head -2)"
 
+DHCP_CAPDEV=pbond
 dhcp_lab "$SOCK" bond0 $T-p interfaces bond0 dhcp
 finish

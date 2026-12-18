@@ -40,6 +40,7 @@ func dhcpInfo(sts []runner.DHCPStatus, now time.Time) api.DHCPState {
 			} else {
 				di.ExpiresIn = max(0, int64(l.Since.Add(l.Duration).Sub(now)/time.Second))
 			}
+			di.Unused = st.Unused
 		}
 		out.Leases = append(out.Leases, di)
 	}

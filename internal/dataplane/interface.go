@@ -69,8 +69,10 @@ type ifEntry struct {
 	lcp bool
 	// vrrp is non-nil when the interface has VRRP virtual routers (vrrp.go).
 	vrrp *vrrpIf
-	// dhcp marks an interface that runs a DHCP client (dhcp.go).
-	dhcp bool
+	// dhcp marks an interface that runs a DHCP client (dhcp.go), and dhcpMAC
+	// is the hardware address its replies carry.
+	dhcp    bool
+	dhcpMAC [6]byte
 }
 
 // DefaultMTU is the L3 MTU assumed for an interface with no explicit mtu set.

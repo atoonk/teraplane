@@ -1089,6 +1089,13 @@ func (r *Runner) MACBytes(dev string) ([6]byte, bool) {
 // Start opens backends and launches workers programmed with cfg. The
 // config must already be validated.
 func Start(cfg *config.Config, frameSize int) (*Runner, error) {
+	return StartCarrying(cfg, frameSize, nil)
+}
+
+// StartCarrying is Start for the runner that replaces another on a port
+// restart: carry is what the one that stopped handed over (DHCPHandOver), and
+// nil is none. A Start that fails has taken nothing from it.
+func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner, error) {
 	if frameSize <= 0 {
 		frameSize = 256
 	}
@@ -1549,6 +1556,11 @@ func Start(cfg *config.Config, frameSize int) (*Runner, error) {
 	// member state to all of them.
 	r.startBondMonitor()
 	r.startVRRP(cfg)
+	if carry != nil {
+		// SetDHCP, the last step, takes them: a Start that failed before it
+		// left the carry whole for the restore.
+		r.dhcp.carry, r.dhcp.late = carry.clients, carry.pending
+	}
 	r.SetDHCP(cfg) // after the workers: it writes to them
 	return r, nil
 }
@@ -3853,14 +3865,12 @@ func (r *Runner) Rebind(dev string, vid uint16, table string, addrs []netip.Pref
 	r.mapMu.RLock()
 	assigned := append([]netip.Prefix(nil), r.tsAddrs[ifID]...)
 	r.mapMu.RUnlock()
-	// So is a leased address, and the lock holds the DHCP monitor off until
-	// it is back, in the new table.
+	// A leased address leaves the old table too, and is not put back here:
+	// whether it is used in the new one is the collision rule's to say
+	// (runner/dhcp.go), and the SetDHCP at the end of the commit says it.
 	r.dhcpMu.Lock()
 	defer r.dhcpMu.Unlock()
-	leased := r.dhcpAddr(ifID)
-	if leased.IsValid() {
-		addrs = append(append([]netip.Prefix(nil), addrs...), leased)
-	}
+	leased := r.dhcpForget(ifID)
 	r.Exec(func(dp *dataplane.Dataplane) {
 		// The virtual addresses this router is the Active Router for are in
 		// the same position as the tailnet's: local routes no configured
@@ -3872,6 +3882,9 @@ func (r *Runner) Rebind(dev string, vid uint16, table string, addrs []netip.Pref
 		}
 		for _, a := range addrs {
 			r.delAddr(dp, ifID, a, nil)
+		}
+		if leased.IsValid() {
+			r.delAddr(dp, ifID, leased, nil)
 		}
 		applyTailscaleAddrs(dp, ifID, assigned, nil)
 		dp.ClearInterfaceLinkLocal6(ifID) // its /128 moves tables too

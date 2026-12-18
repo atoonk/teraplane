@@ -104,14 +104,23 @@ func dhcpConfigured(eff *config.Config, lif config.LogicalIf) (*config.DHCPConfi
 	return d, table
 }
 
-// dhcpMirrors is the connected and local entries of the leased addresses, as
-// far as eff still asks for the client: a commit that removes `dhcp` or its
-// interface takes them out of the RIB before the runner releases the lease.
-// Caller holds e.mu.
+// dhcpMirrors is the connected and local entries of the leases in use. A
+// lease whose `dhcp` statement eff removes stays until the runner has given it
+// back, in the table it was in, as long as its interface is still there: the
+// RELEASE is routed (runner/dhcp.go), and to a server behind a relay it needs
+// the route through the leased network that this entry resolves. The sync
+// after the release takes it out. One whose interface goes is taken out at
+// once. Caller holds e.mu.
 func (e *Engine) dhcpMirrors(eff *config.Config) []rib.Entry {
 	var out []rib.Entry
 	for lif, l := range e.dhcpLeases {
-		if d, table := dhcpConfigured(eff, lif); d != nil {
+		d, table := dhcpConfigured(eff, lif)
+		if d == nil && lifPresent(eff, lif) {
+			if a := e.active.Load(); a != nil && a.Effective != nil {
+				d, table = dhcpConfigured(a.Effective, lif)
+			}
+		}
+		if d != nil {
 			out = append(out,
 				rib.Entry{Table: table, Prefix: l.Addr.Masked(), Source: rib.SourceConnected, If: lif},
 				rib.Entry{Table: table, Prefix: netip.PrefixFrom(l.Addr.Addr(), 32), Source: rib.SourceLocal, If: lif})
@@ -154,4 +163,17 @@ func (e *Engine) syncDHCPRoutesLocked(eff *config.Config) []rib.Op {
 		slog.Error("dhcp: routes not accepted by the RIB", "err", err)
 	}
 	return ops
+}
+
+// lifPresent reports whether eff has lif as an active interface.
+func lifPresent(eff *config.Config, lif config.LogicalIf) bool {
+	ifc := eff.Interfaces[lif.Device]
+	if ifc == nil || ifc.Inactive {
+		return false
+	}
+	if lif.VLAN == 0 {
+		return true
+	}
+	sub := ifc.VLANs[lif.VLAN]
+	return sub != nil && !sub.Inactive
 }

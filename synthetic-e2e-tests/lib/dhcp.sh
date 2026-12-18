@@ -99,11 +99,24 @@ dhcp_lab() {
 
 	section "the renewal at T1 (60 s into a 2 minute lease)"
 	n=$(acks)
+	# DHCP_CAPDEV, when a lab sets it, is the peer's device the server
+	# listens on: the renewal is captured there.
+	[ -n "${DHCP_CAPDEV:-}" ] && capture "$p" "$DHCP_CAPDEV" "udp dst port 67" "$RUNDIR/renew.pcap"
 	wait_for 80 more_acks "$n"
 	secs=$(($(date +%s) - secs))
 	[ "$(acks)" -gt "$n" ] && pass "dnsmasq acked a second request, $secs s after the first" || fail "no second DHCPACK in 80 s"
 	[ "$secs" -ge 50 ] && [ "$secs" -le 70 ] && pass "at T1: $secs s (want 50 to 70)" || fail "the renewal came $secs s after the lease, want 50 to 70"
 	grep "DHCPREQUEST(" "$DNSMASQ_LOG" | tail -1 | grep -q " $a " && pass "the request renewed $a" || fail "the last request was: $(grep "DHCPREQUEST(" "$DNSMASQ_LOG" | tail -1)"
+	if [ -n "${DHCP_CAPDEV:-}" ]; then
+		sleep 0.5; stop_capture
+		local pmac ren
+		pmac=$(ip -n "$p" -br link show "$DHCP_CAPDEV" | awk '{print $3}')
+		ren=$(tcpdump -e -n -r "$RUNDIR/renew.pcap" "src host $a and dst host $DHCP_GW" 2>/dev/null)
+		info "the renewal on $DHCP_CAPDEV: $(head -1 <<<"$ren" | sed 's/, ethertype.*: \([0-9.]* > [0-9.]*\).*/ \1/')"
+		[ -n "$ren" ] && ! grep -qi "ff:ff:ff:ff:ff:ff" <<<"$ren" && grep -qi "> $pmac" <<<"$ren" \
+			&& pass "it went to the server's MAC, $pmac, as a unicast frame" \
+			|| fail "the renewal from $a to $DHCP_GW was not a unicast frame to $pmac: $(head -2 <<<"$ren")"
+	fi
 	sleep 0.5
 	dhcp_is "$s" "$c" bound && [ "$(dhcp_field "$s" "$c" address)" = "$addr" ] && pass "$c is still bound to $addr" || fail "after the renewal: [$(dhcp_field "$s" "$c" state)] [$(dhcp_field "$s" "$c" address)]"
 	[ "$(dhcp_field "$s" "$c" expiresIn)" -ge 110 ] && pass "the lease runs from the renewal: expires in $(dhcp_field "$s" "$c" expiresIn) s" || fail "the lease expires in [$(dhcp_field "$s" "$c" expiresIn)] s after the renewal"

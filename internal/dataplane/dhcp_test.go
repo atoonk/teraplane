@@ -18,12 +18,21 @@ func (s *dhcpSinkT) DHCPPacket(ifID uint16, l3 []byte) {
 
 var bcastMAC = [6]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 
-// dhcpReply is a server (192.0.2.254) reply, UDP 67 -> 68.
+// dhcpReply is a server (192.0.2.254) reply for the client of the rig's
+// interface (chaddr vrIfMAC), UDP 67 -> 68.
 func dhcpReply(dstMAC [6]byte, vlan uint16, dstIP uint32) []byte {
-	u := make([]byte, 8+16)
+	return dhcpReplyFor(vrIfMAC, dstMAC, vlan, dstIP)
+}
+
+// dhcpReplyFor is a BOOTREPLY for the client whose hardware address is chaddr.
+func dhcpReplyFor(chaddr, dstMAC [6]byte, vlan uint16, dstIP uint32) []byte {
+	u := make([]byte, 8+240)
 	binary.BigEndian.PutUint16(u[0:], 67)
 	binary.BigEndian.PutUint16(u[2:], 68)
 	binary.BigEndian.PutUint16(u[4:], uint16(len(u)))
+	b := u[8:]
+	b[0], b[1], b[2] = 2, 1, 6 // BOOTREPLY, Ethernet, 6-byte address
+	copy(b[28:], chaddr[:])
 	return mkIP4(dstMAC, vrFarMAC, vlan, 0xc00002fe, dstIP, protoUDP, u)
 }
 
@@ -34,8 +43,8 @@ func TestDHCPRx(t *testing.T) {
 			sub := dp.AddInterface(0, 100)
 			sink := &dhcpSinkT{}
 			dp.SetDHCPSink(sink)
-			dp.SetDHCP(0, true)
-			dp.SetDHCP(sub, true)
+			dp.SetDHCP(0, true, vrIfMAC)
+			dp.SetDHCP(sub, true, vrIfMAC)
 			consumed := dp.Drops[ErrLocalConsumed]
 
 			cases := []struct {
@@ -68,8 +77,24 @@ func TestDHCPRx(t *testing.T) {
 			req := dhcpReply(bcastMAC, 0, 0xffffffff)
 			req[EthHeaderLen+IPv4HeaderLen+1], req[EthHeaderLen+IPv4HeaderLen+3] = 68, 67
 			short := dhcpReply(bcastMAC, 0, 0xffffffff)[:EthHeaderLen+IPv4HeaderLen+3]
-			for _, p := range [][]byte{frag, req, short} {
+			// Nor this client's: a reply for another hardware address (a relay
+			// answering a client behind this router), a BOOTREQUEST from port
+			// 67 (a relay forwarding one), a UDP payload too short to say.
+			other := dhcpReplyFor([6]byte{2, 0, 0, 0, 0, 0x99}, vrIfMAC, 0, vrOwn)
+			bootreq := dhcpReply(vrIfMAC, 0, vrOwn)
+			bootreq[EthHeaderLen+IPv4HeaderLen+8] = 1
+			stub := dhcpReply(vrIfMAC, 0, vrOwn)[:EthHeaderLen+IPv4HeaderLen+8+20]
+			for _, p := range [][]byte{frag, req, short, other, bootreq, stub} {
 				path.send(t, dp, 0, p)
+			}
+			if got := dp.Drops[ErrLocalConsumed] - consumed; got != uint64(len(cases)) {
+				t.Fatalf("local-consumed grew to %d on packets that are not this client's, want %d", got, len(cases))
+			}
+			// And one in transit, a relay's reply for a host past the router:
+			// routed out of port 1 to the next router, as any packet.
+			transit := dhcpReplyFor([6]byte{2, 0, 0, 0, 0, 0x98}, vrIfMAC, 0, vrFar)
+			if out := path.send(t, dp, 0, transit); out == nil || [6]byte(out[0:6]) != vrFarMAC {
+				t.Fatalf("a reply for another client, in transit, was not forwarded: %v", dropNames(dp))
 			}
 			// An interface that runs no client.
 			path.send(t, dp, 1, dhcpReply(bcastMAC, 0, 0xffffffff))
@@ -79,8 +104,8 @@ func TestDHCPRx(t *testing.T) {
 			}
 
 			// Off again, and the check is gone; no sink still consumes.
-			dp.SetDHCP(0, false)
-			dp.SetDHCP(sub, false)
+			dp.SetDHCP(0, false, [6]byte{})
+			dp.SetDHCP(sub, false, [6]byte{})
 			if dp.hasDHCP {
 				t.Fatal("hasDHCP still set")
 			}
@@ -89,12 +114,60 @@ func TestDHCPRx(t *testing.T) {
 				t.Fatal("reply taken after SetDHCP(false)")
 			}
 			dp.SetDHCPSink(nil)
-			dp.SetDHCP(0, true)
+			dp.SetDHCP(0, true, vrIfMAC)
 			consumed = dp.Drops[ErrLocalConsumed]
 			path.send(t, dp, 0, dhcpReply(bcastMAC, 0, 0xffffffff))
 			if dp.Drops[ErrLocalConsumed] != consumed+1 {
 				t.Fatal("reply with no sink not consumed")
 			}
 		})
+	}
+}
+
+// What a DHCP client sends for its server leaves by its own interface or not
+// at all: a route out of another one is no route for it.
+func TestNextHopOn4OwnInterfaceOnly(t *testing.T) {
+	dp := vrrpRig(t)
+	if mac, st := dp.NextHopOn4(1, vrFar); st != EgressOK || mac != vrFarMAC {
+		t.Fatalf("on its own link: %x %v", mac, st)
+	}
+	if _, st := dp.NextHopOn4(0, vrFar); st != EgressNoRoute {
+		t.Fatalf("toward a host on the other port: %v, want EgressNoRoute", st)
+	}
+}
+
+// On a VLAN of a port the next hop is the VLAN's own: NextHopOn4 takes it
+// there, and refuses it from the untagged interface of the same port.
+func TestNextHopOn4VLAN(t *testing.T) {
+	dp := vrrpRig(t)
+	sub := dp.AddInterface(0, 100)
+	const subNet, subNH = 0xcb007100, 0xcb007109 // 203.0.113.0/24, .9
+	dp.SetInterfaceAddr(sub, subNet+2)
+	dp.AddConnectedV4(subNet, 24, sub)
+	nhMAC := [6]byte{2, 0xcc, 0, 0, 0, 9}
+	dp.AddNeighborStatic(sub, subNH, nhMAC)
+	if mac, st := dp.NextHopOn4(sub, subNH); st != EgressOK || mac != nhMAC {
+		t.Fatalf("on the VLAN: %x %v", mac, st)
+	}
+	if _, st := dp.NextHopOn4(0, subNH); st != EgressNoRoute {
+		t.Fatalf("from the untagged interface of the same port: %v, want EgressNoRoute", st)
+	}
+}
+
+// Of a route with several next hops, NextHopOn4 answers with the one on the
+// interface asked about, for every destination: not with whichever the first
+// bucket holds, and not with none because that one is elsewhere.
+func TestNextHopOn4ECMP(t *testing.T) {
+	dp, macs, nh := ecmp3(t)
+	dp.AddRouteV4Multi(0xc6336400, 24, nh[:2], []uint16{0, 1})
+	for i := uint32(1); i < 255; i++ {
+		for ifID := uint16(0); ifID < 2; ifID++ {
+			if via, st := dp.NextHopOn4(ifID, 0xc6336400+i); st != EgressOK || via != macs[ifID] {
+				t.Fatalf("198.51.100.%d from interface %d: %x %v, want %x", i, ifID, via, st, macs[ifID])
+			}
+		}
+		if _, st := dp.NextHopOn4(2, 0xc6336400+i); st != EgressNoRoute {
+			t.Fatalf("198.51.100.%d from an interface with no path: %v", i, st)
+		}
 	}
 }

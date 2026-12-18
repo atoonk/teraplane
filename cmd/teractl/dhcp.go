@@ -10,7 +10,8 @@ import (
 )
 
 // printDHCP writes `show dhcp`: a row per client. A client without a lease
-// shows "-" for what the lease would say.
+// shows "-" for what the lease would say. Under the table, a line for each
+// lease that is held but not used, and why.
 func printDHCP(w io.Writer, st api.DHCPState) {
 	if len(st.Leases) == 0 {
 		fmt.Fprintln(w, "no dhcp clients configured")
@@ -36,4 +37,9 @@ func printDHCP(w io.Writer, st api.DHCPState) {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", l.Interface, l.State, dash(l.Address), dash(l.Router), dash(l.Server), exp)
 	}
 	tw.Flush()
+	for _, l := range st.Leases {
+		if l.Unused != "" {
+			fmt.Fprintf(w, "%s: the lease is not used: %s\n", l.Interface, l.Unused)
+		}
+	}
 }

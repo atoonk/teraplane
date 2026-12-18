@@ -310,6 +310,11 @@ func (dp *Dataplane) egressAdj4(fibIdx uint16, dst uint32) (adj *Adjacency, plen
 	if adjIdx == 0 {
 		return nil, 0, EgressNoRoute
 	}
+	return dp.egressOfAdj4(adjIdx, dst, plen)
+}
+
+// egressOfAdj4 is egressAdj4 once the route's adjacency is chosen.
+func (dp *Dataplane) egressOfAdj4(adjIdx, dst uint32, plen uint8) (adj *Adjacency, _ uint8, st EgressStatus) {
 	adj = &dp.Adj[adjIdx]
 	switch adj.Kind {
 	case AdjLocal:
