@@ -182,35 +182,41 @@ func (m *Manager) acceptedByPeer() map[string]uint64 {
 	// Read off the speaker's own table: an API message per path, only to
 	// count them, was gigabytes of garbage per call with full feeds.
 	byAddr := map[netip.Addr]uint64{}
-	count := func(_ bgp.AddrPrefixInterface, paths []server.PathView) {
-		var seen [8]netip.Addr // a prefix counts once per peer; few paths per prefix
-		k := 0
-	paths:
-		for i := range paths {
-			from, ok := netip.AddrFromSlice(paths[i].Neighbor)
-			if !ok {
-				continue // a path this router originated: no peer to count it for
-			}
-			for _, s := range seen[:k] {
-				if s == from {
-					continue paths
-				}
-			}
-			byAddr[from]++
-			if k < len(seen) {
-				seen[k] = from
-				k++
-			}
-		}
-	}
+	count := func(_ bgp.AddrPrefixInterface, paths []server.PathView) { countByPeer(byAddr, paths) }
 	for _, fam := range []bgp.RouteFamily{bgp.RF_IPv4_UC, bgp.RF_IPv6_UC} {
 		_ = m.s.WalkGlobalRib(m.ctx, fam, count)
 	}
 	n := make(map[string]uint64, len(byAddr))
 	for a, c := range byAddr {
-		n[a.Unmap().String()] = c
+		n[a.String()] = c
 	}
 	return n
+}
+
+// countByPeer counts one destination's paths into byAddr, once per peer.
+func countByPeer(byAddr map[netip.Addr]uint64, paths []server.PathView) {
+	var seen [8]netip.Addr // a prefix counts once per peer; few paths per prefix
+	k := 0
+paths:
+	for i := range paths {
+		from, ok := netip.AddrFromSlice(paths[i].Neighbor)
+		if !ok {
+			continue // a path this router originated: no peer to count it for
+		}
+		// One peer, one key: an IPv4 address held in 16 bytes is the
+		// same peer as in 4, as the API's string made them.
+		from = from.Unmap()
+		for _, s := range seen[:k] {
+			if s == from {
+				continue paths
+			}
+		}
+		byAddr[from]++
+		if k < len(seen) {
+			seen[k] = from
+			k++
+		}
+	}
 }
 
 // Session is a peer's address and session state, without the route counts:

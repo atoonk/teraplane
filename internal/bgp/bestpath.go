@@ -56,6 +56,10 @@ type Route struct {
 // changed, and the push answers by reading everything. Signalling rather than
 // pushing inline is what keeps a peer converging a full table from turning a
 // million UPDATEs into a million full-table walks (coalesce.go).
+//
+// Peer state rides the same watch. A session leaving ESTABLISHED asks for an
+// urgent push: gobgp drops the peer's paths from the table before it reports
+// the state change, so the push that answers reads the table without them.
 func (m *Manager) watch() error {
 	return m.s.WatchEvent(m.ctx, &api.WatchEventRequest{
 		Table: &api.WatchEventRequest_Table{
@@ -63,7 +67,36 @@ func (m *Manager) watch() error {
 				{Type: api.WatchEventRequest_Table_Filter_BEST, Init: true},
 			},
 		},
-	}, func(*api.WatchEventResponse) { m.pushes.signal() })
+		Peer: &api.WatchEventRequest_Peer{},
+	}, m.onWatchEvent(m.pushes))
+}
+
+// onWatchEvent is the watch callback. Events arrive one at a time, in order,
+// so the session states it keeps need no lock.
+func (m *Manager) onWatchEvent(c *coalescer) func(*api.WatchEventResponse) {
+	up := map[string]bool{} // peer -> last reported state was ESTABLISHED
+	return func(r *api.WatchEventResponse) {
+		pe := r.GetPeer()
+		if pe == nil {
+			c.signal()
+			return
+		}
+		if pe.Type != api.WatchEventResponse_PeerEvent_STATE || pe.Peer == nil || pe.Peer.State == nil {
+			return
+		}
+		peer := pe.Peer.State.NeighborAddress
+		if peer == "" && pe.Peer.Conf != nil {
+			peer = pe.Peer.Conf.NeighborAddress
+		}
+		established := pe.Peer.State.SessionState == api.PeerState_ESTABLISHED
+		was, known := up[peer]
+		up[peer] = established
+		// A peer first seen in a state other than ESTABLISHED may have been
+		// up before the watch began: once per peer, it counts as a loss.
+		if !established && (was || !known) {
+			c.urgent()
+		}
+	}
 }
 
 // collectDest turns one destination's paths into routes, one per routing table,

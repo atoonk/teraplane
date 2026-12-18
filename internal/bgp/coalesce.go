@@ -37,7 +37,8 @@ const (
 	// no rest, a converging full table is re-read back to back and the
 	// reading takes more of the machine than the converging. Two rests to
 	// one push bounds the pushes to a third of the time, whatever the table
-	// size, and adds nothing measurable when a push is cheap.
+	// size, and adds nothing measurable when a push is cheap. A session that
+	// goes down does not wait for it (coalescer.urgent).
 	bgpPushRest = 2
 )
 
@@ -45,6 +46,7 @@ const (
 // allows. fn runs on the coalescer's own goroutine, one at a time.
 type coalescer struct {
 	sig      chan struct{} // capacity 1: holds "something changed", never blocks a signaller
+	hurry    chan struct{} // capacity 1: holds "push now", see urgent
 	quiet    time.Duration
 	maxDelay time.Duration
 	fn       func()
@@ -59,7 +61,7 @@ type coalescer struct {
 }
 
 func newCoalescer(quiet, maxDelay time.Duration, fn func()) *coalescer {
-	return &coalescer{sig: make(chan struct{}, 1), quiet: quiet, maxDelay: maxDelay, fn: fn}
+	return &coalescer{sig: make(chan struct{}, 1), hurry: make(chan struct{}, 1), quiet: quiet, maxDelay: maxDelay, fn: fn}
 }
 
 // signal marks the state dirty. Never blocks: a signal already pending means the
@@ -71,18 +73,35 @@ func (c *coalescer) signal() {
 	}
 }
 
+// urgent asks for a push without the quiet window or the rest: a session that
+// went down takes its routes with it, and forwarding to its next hops must
+// stop now, not after the next bulk push. Raised during a push, it starts the
+// next one as soon as that push ends, so a push that read the table before
+// the routes left is followed at once by one that reads it after.
+func (c *coalescer) urgent() {
+	select {
+	case c.hurry <- struct{}{}:
+	default:
+	}
+}
+
 // run is the coalescing loop. Returns when ctx is done.
 func (c *coalescer) run(ctx context.Context) {
+	now := false // an urgent push is owed
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-c.sig:
+		if !now {
+			select {
+			case <-ctx.Done():
+				return
+			case <-c.sig:
+			case <-c.hurry:
+				now = true
+			}
 		}
 		// Something changed. Wait for the table to settle, but never past the
 		// deadline — sustained churn must still converge.
 		deadline := time.Now().Add(c.maxDelay)
-		for settled := false; !settled; {
+		for settled := now; !settled; {
 			t := time.NewTimer(c.quiet)
 			select {
 			case <-ctx.Done():
@@ -93,21 +112,35 @@ func (c *coalescer) run(ctx context.Context) {
 				// deferred as long as we are allowed to.
 				t.Stop()
 				settled = !time.Now().Before(deadline)
+			case <-c.hurry:
+				t.Stop()
+				settled = true
 			case <-t.C:
 				settled = true
 			}
+		}
+		now = false
+		// The push reads everything, so a signal pending from before it
+		// starts is answered by it.
+		select {
+		case <-c.sig:
+		default:
 		}
 		c.fired++
 		start := time.Now()
 		c.fn()
 		if c.rest > 0 {
 			// Signals raised meanwhile stay pending in sig: the next push
-			// reads everything, so resting loses nothing.
+			// reads everything, so resting loses nothing. An urgent one ends
+			// the rest.
 			t := time.NewTimer(time.Duration(c.rest) * time.Since(start))
 			select {
 			case <-ctx.Done():
 				t.Stop()
 				return
+			case <-c.hurry:
+				t.Stop()
+				now = true
 			case <-t.C:
 			}
 		}
