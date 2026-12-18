@@ -208,6 +208,10 @@ type Dataplane struct {
 	// gates the check in the packet path; dhcpSink consumes the replies.
 	hasDHCP  bool
 	dhcpSink DHCPSink
+	// BFD (bfd.go): hasBFD is set while any interface runs BFD and gates the
+	// check in the local nodes; bfdSink consumes the control packets.
+	hasBFD  bool
+	bfdSink BFDSink
 
 	Sink   Sink                                         // optional custom sink
 	TxHook func(id BufferID, m *PacketBuffer, b []byte) // test hook; nil in benchmarks

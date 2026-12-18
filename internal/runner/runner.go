@@ -462,6 +462,16 @@ type Runner struct {
 	dhcpWG sync.WaitGroup
 	dhcpRx dhcpSink
 
+	// BFD sessions (bfd.go), the same way: bfdMu guards bfd and serializes
+	// what drives the sessions; bfdRx receives the control packets from the
+	// workers, created once, never replaced. bfdTx, when set, takes the
+	// packets in place of ExecOne/InjectLocalFrom (tests).
+	bfdMu sync.Mutex
+	bfd   bfdState
+	bfdWG sync.WaitGroup
+	bfdRx bfdSink
+	bfdTx func([]LocalInject)
+
 	// natCGStore is the shared CGNAT session table, handed to every worker so
 	// masquerade works multi-queue. nil when no masquerade/cgnat rule is
 	// configured. natStoreKey fingerprints the config the store was built from
@@ -2113,6 +2123,7 @@ func (r *Runner) program(dp *dataplane.Dataplane, cfg *config.Config) error {
 	r.programBond(dp, cfg)
 	r.programVRRP(dp, cfg) // after every interface it can be on exists
 	r.programDHCP(dp)
+	r.programBFD(dp)
 
 	// Discard (blackhole) routes and next-table route leaks
 	// (docs/DESIGN-NEXT-TABLE.md) are not programmed here: each is a RIB route
@@ -4011,8 +4022,9 @@ func (r *Runner) Stop() {
 			r.bondWG.Wait()
 		}
 		// DHCP and VRRP say goodbye before LACP does: their frames need the
-		// bundle to leave on.
+		// bundle to leave on. BFD stops silently (see bfdStop).
 		r.dhcpStop()
+		r.bfdStop()
 		r.vrrpStopMonitor()
 		r.vrrpLeave()
 		r.lacpLeave() // after the monitor, before the workers: see lacpLeave

@@ -106,6 +106,9 @@ func (dp *Dataplane) cloneBuffer(id BufferID, m *PacketBuffer) (BufferID, bool) 
 	}
 	nm := dp.Pool.Meta(nid)
 	*nm = *m
+	if dp.Pool.IsLocal(id) { // a copy of a router-originated packet stays one
+		dp.Pool.MarkLocal(nid)
+	}
 	copy(dp.Pool.Data(nid)[m.DataOff:int(m.DataOff)+int(m.Length)],
 		dp.Pool.Data(id)[m.DataOff:int(m.DataOff)+int(m.Length)])
 	return nid, true

@@ -1143,6 +1143,10 @@ func (b *binder) routing(cfg *Config, sec *stmt) error {
 							return b.errf(cc, "expected: discard;")
 						}
 						rt.Discard = true
+					case "bfd":
+						if err := b.bfd(cc, &rt.BFD); err != nil {
+							return err
+						}
 					default:
 						return b.errf(cc, "unknown route statement %q", cc.words[0])
 					}
@@ -1472,6 +1476,10 @@ func (b *binder) bgp(cfg *Config, sec *stmt) error {
 						nb.Import = names
 					} else {
 						nb.Export = names
+					}
+				case "bfd":
+					if err := b.bfd(c, &nb.BFD); err != nil {
+						return err
 					}
 				default:
 					return b.errf(c, "unknown bgp neighbor statement %q", c.words[0])

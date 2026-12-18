@@ -105,6 +105,12 @@ const (
 	// a frame whose destination it has not learned to every port; routing
 	// such a copy delivers the packet a second time.
 	ErrNotOurMAC
+	// ErrBFDRejected: UDP to the BFD port on an interface that runs BFD,
+	// that is no single-hop control packet: its TTL / hop limit is not 255
+	// (it came from off the link, RFC 5881 section 5), or it is longer than
+	// any control packet. Dropped here, before it is copied for the daemon:
+	// a flood of such packets would push the peers' own out of its queue.
+	ErrBFDRejected
 	NumErrors
 )
 
@@ -157,6 +163,7 @@ var ErrorNames = [NumErrors]string{
 	ErrVRRPAddress:         "vrrp-address",
 	ErrL2ToSelf:            "l2-to-self",
 	ErrNotOurMAC:           "not-our-mac",
+	ErrBFDRejected:         "bfd-rejected",
 }
 
 // isSuperFrame reports whether this packet is a GSO super-frame carried as a
@@ -521,14 +528,16 @@ func (dp *Dataplane) rewriteIPv4(id BufferID, m *PacketBuffer, buf []byte) bool 
 		m.Error = ErrTTLExpired
 		return false
 	}
-	buf[l3+8] = ttl - 1
-	// TTL is the high byte of the word at offset 8, so the word decreased by
-	// 0x0100 and the one's-complement checksum increases by 0x0100.
-	c := uint32(binary.BigEndian.Uint16(buf[l3+10:l3+12])) + 0x0100
-	if c >= 0xffff {
-		c++ // end-around carry; uint16 truncation below completes the fold
+	if !dp.Pool.IsLocal(id) { // router-originated: keeps the TTL it was given
+		buf[l3+8] = ttl - 1
+		// TTL is the high byte of the word at offset 8, so the word decreased by
+		// 0x0100 and the one's-complement checksum increases by 0x0100.
+		c := uint32(binary.BigEndian.Uint16(buf[l3+10:l3+12])) + 0x0100
+		if c >= 0xffff {
+			c++ // end-around carry; uint16 truncation below completes the fold
+		}
+		binary.BigEndian.PutUint16(buf[l3+10:l3+12], uint16(c))
 	}
-	binary.BigEndian.PutUint16(buf[l3+10:l3+12], uint16(c))
 
 	adj := &dp.Adj[m.NextHop]
 	rw := adj.rw()

@@ -87,7 +87,14 @@ type BufferPool struct {
 	// benchmarks; clearing unconditionally in FreeN cost 2.5%).
 	steered     []uint16
 	steeredLive int
-	dbg         *poolDebug // nil unless EnableDebug: ownership checks + poison-on-free
+	// local marks a packet the router itself originated (InjectLocal): the
+	// forwarding rewrite must not decrement its TTL / hop limit, since a
+	// protocol such as BFD sends with 255 and the peer checks for it. Same
+	// sparse-sidecar shape as steered, for the same reason: localLive lets the
+	// free paths and the rewrite nodes pay one compare in the common case.
+	local     []bool
+	localLive int
+	dbg       *poolDebug // nil unless EnableDebug: ownership checks + poison-on-free
 	// external: the arena is caller-owned I/O memory (UMEM); frames circulate
 	// through kernel rings the pool cannot see. Set by NewExternalPool.
 	external bool
@@ -156,6 +163,7 @@ func NewBufferPool(nBuffers, bufSize int) *BufferPool {
 		bufSize: bufSize,
 		chain:   make([]chainRec, nBuffers),
 		steered: make([]uint16, nBuffers),
+		local:   make([]bool, nBuffers),
 	}
 	for i := range p.free {
 		// LIFO: hand out low IDs first so recently-freed (cache-warm) buffers
@@ -188,6 +196,7 @@ func NewExternalPool(mem []byte, frameSize int) *BufferPool {
 		bufSize:  frameSize,
 		chain:    make([]chainRec, n), // keep chain ops safe (GSO postdates e30645b)
 		steered:  make([]uint16, n),
+		local:    make([]bool, n),
 		external: true,
 	}
 }
@@ -237,6 +246,9 @@ func (p *BufferPool) LoanIn(id BufferID) {
 // out a frame the dataplane does not own panics (transmitting a freed or
 // foreign frame). No-op without debug.
 func (p *BufferPool) LoanOut(id BufferID) {
+	if p.localLive != 0 {
+		p.unmarkLocal(id) // the frame leaves the pool's control; a later reuse of the id starts unmarked
+	}
 	if p.dbg == nil {
 		return
 	}
@@ -251,6 +263,9 @@ func (p *BufferPool) LoanOut(id BufferID) {
 // (frames pulled from the backend's own pools for future Alloc). Free would
 // panic here under debug because the frame was never loaned in.
 func (p *BufferPool) Park(id BufferID) {
+	if p.localLive != 0 {
+		p.unmarkLocal(id)
+	}
 	if p.dbg != nil && p.dbg.held(id) {
 		panic("BufferPool: Park of a dataplane-owned frame (use Free)")
 	}
@@ -298,6 +313,9 @@ func (p *BufferPool) Free(id BufferID) {
 	if p.steeredLive != 0 {
 		p.unsteer(id)
 	}
+	if p.localLive != 0 {
+		p.unmarkLocal(id)
+	}
 	p.free = append(p.free, id)
 }
 
@@ -316,6 +334,11 @@ func (p *BufferPool) FreeN(ids []BufferID) {
 			p.unsteer(id)
 		}
 	}
+	if p.localLive != 0 {
+		for _, id := range ids {
+			p.unmarkLocal(id)
+		}
+	}
 	p.free = append(p.free, ids...)
 }
 
@@ -332,6 +355,9 @@ func (p *BufferPool) FreeChain(id BufferID) {
 		}
 		if p.steeredLive != 0 {
 			p.unsteer(id)
+		}
+		if p.localLive != 0 {
+			p.unmarkLocal(id)
 		}
 		p.free = append(p.free, id)
 		if next == 0 {
@@ -413,9 +439,33 @@ func (p *BufferPool) unsteer(id BufferID) {
 	}
 }
 
+// unsteerAll also drops every local mark: it is the bulk reset of the sidecars.
 func (p *BufferPool) unsteerAll() {
 	clear(p.steered)
 	p.steeredLive = 0
+	clear(p.local)
+	p.localLive = 0
+}
+
+// MarkLocal flags a buffer as router-originated: the rewrite nodes leave its
+// TTL / hop limit alone. The mark dies with the buffer (every free path).
+func (p *BufferPool) MarkLocal(id BufferID) {
+	if !p.local[id] {
+		p.local[id] = true
+		p.localLive++
+	}
+}
+
+// IsLocal reports whether MarkLocal flagged the buffer; one compare when none is.
+func (p *BufferPool) IsLocal(id BufferID) bool {
+	return p.localLive != 0 && p.local[id]
+}
+
+func (p *BufferPool) unmarkLocal(id BufferID) {
+	if p.local[id] {
+		p.local[id] = false
+		p.localLive--
+	}
 }
 
 // rxIf is the interface the packet arrived on: InputIf, unless steerLookup

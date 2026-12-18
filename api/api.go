@@ -597,7 +597,19 @@ const (
 	EventBond EventType = "bond" // BondEvent — a bond, or one member of it, changed state
 	EventVRRP EventType = "vrrp" // VRRPEvent — a virtual router changed state, priority or checksum form
 	EventDHCP EventType = "dhcp" // DHCPEvent — a DHCP client changed state, or its address or router
+	EventBFD  EventType = "bfd"  // BFDEvent — a BFD session changed state
 )
+
+// BFDEvent is a state change of one BFD session. States are admin-down, down,
+// init and up; Diag is why it went down (none, detection-time-expired,
+// neighbor-signaled-down, admin-down).
+type BFDEvent struct {
+	Interface string `json:"interface"` // eth0, or eth0.100 for a VLAN
+	Peer      string `json:"peer"`
+	From      string `json:"from"`
+	To        string `json:"to"`
+	Diag      string `json:"diag"`
+}
 
 // DHCPEvent is a state change of one DHCP client. States are init, selecting,
 // requesting, bound, renewing and rebinding. Address and Router are the
@@ -2602,4 +2614,27 @@ type DHCPInfo struct {
 	// address or network the router already has in the interface's table.
 	// Empty when the lease is used, or there is none.
 	Unused string `json:"unused,omitempty"`
+}
+
+// BFDState is GET /v1/state/bfd: every BFD session, by interface then peer.
+type BFDState struct {
+	Sessions []BFDInfo `json:"sessions"`
+}
+
+// BFDInfo is one BFD session. A peer no interface reaches has no Interface and
+// a Reason, and its state stays down.
+type BFDInfo struct {
+	Interface   string   `json:"interface,omitempty"` // eth0, or eth0.100 for a VLAN
+	Table       string   `json:"table"`
+	Peer        string   `json:"peer"`
+	Local       string   `json:"local,omitempty"`
+	State       string   `json:"state"`
+	RemoteState string   `json:"remoteState"`
+	Diag        string   `json:"diag"` // none, detection-time-expired, neighbor-signaled-down, admin-down
+	TxMs        int64    `json:"txMs"`
+	DetectMs    int64    `json:"detectMs"`
+	Since       string   `json:"since"` // RFC 3339 UTC time of the last state change, empty if none
+	Downs       uint64   `json:"downs"`
+	Clients     []string `json:"clients"` // "static [table ]prefix", "bgp peer"
+	Reason      string   `json:"reason,omitempty"`
 }

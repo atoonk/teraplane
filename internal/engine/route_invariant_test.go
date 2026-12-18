@@ -115,7 +115,7 @@ routing {
 				if _, err := e.Commit(CommitOpts{Comment: to}); err != nil {
 					t.Fatalf("commit %s: %v", to, err)
 				}
-				want := staticKey(staticsOf(e.ActiveConfig().Effective))
+				want := staticKey(staticsOf(e.ActiveConfig().Effective, e.bfdUsable))
 				got := staticKey(e.RIB().Candidates("main"))
 				if !reflect.DeepEqual(got, want) {
 					t.Errorf("RIB static candidates after the live commit:\n  got  %v\n  boot %v", got, want)
