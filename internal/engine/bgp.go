@@ -345,7 +345,7 @@ func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 					reported[t] = true
 				}
 			}
-			m.SetOriginated(redistributeRoutes(new, t, inst.listenNets, e.vrrpSubnets(new, t)))
+			m.SetOriginated(redistributeRoutes(new, t, inst.listenNets, e.vrrpSubnets(new, t), e.bfdUsable))
 		default: // global param changed (or no old to compare): restart this speaker
 			e.bgpStopSpeakerLocked(t)
 			e.clearBGPTableLocked(t)
@@ -452,7 +452,7 @@ func (e *Engine) startInstanceLocked(table string, inst bgpInstance, full *confi
 			}
 		}
 	}
-	m.SetOriginated(redistributeRoutes(full, table, inst.listenNets, e.vrrpSubnets(full, table)))
+	m.SetOriginated(redistributeRoutes(full, table, inst.listenNets, e.vrrpSubnets(full, table), e.bfdUsable))
 	if e.bgpLog != nil {
 		e.bgpLog.Info("bgp up", "table", table, "local-as", inst.cfg.LocalAS,
 			"router-id", inst.cfg.RouterID, "neighbors", len(inst.cfg.Neighbors))
@@ -525,7 +525,13 @@ func (e *Engine) clearBGPTableLocked(table string) {
 // listen address advertised, over the backup session, a next-hop reachable only
 // across the primary link, so the "standby" path pointed at the link that had
 // just failed.
-func redistributeRoutes(full *config.Config, table string, listenNets, held []netip.Prefix) []bgp.Route {
+//
+// A static route with bfd is announced while it has a usable next-hop
+// (usable, Engine.bfdUsable; nil: every one is), as it is installed
+// (staticEntry): announced with none, it would draw traffic this router
+// drops. bfdSyncLocked announces again when that changes.
+func redistributeRoutes(full *config.Config, table string, listenNets, held []netip.Prefix,
+	usable func(table string, nh netip.Addr) bool) []bgp.Route {
 	bg := full.Routing.BGP
 	if bg == nil || len(bg.Redistribute) == 0 {
 		return nil
@@ -581,6 +587,11 @@ func redistributeRoutes(full *config.Config, table string, listenNets, held []ne
 				if rt.NextHop.IsValid() || len(rt.NextHops) > 0 || rt.Discard {
 					if !rt.Discard && away(rt) {
 						continue
+					}
+					if rt.BFD != nil && usable != nil {
+						if _, ok := bfdFilter(table, rt, usable); !ok {
+							continue
+						}
 					}
 					add(pfx)
 				}

@@ -255,6 +255,9 @@ func (e *Engine) bfdSyncLocked(eff *config.Config) {
 	ops, _ := e.rib.SyncSource(rib.SourceStatic, staticsOf(eff, e.bfdUsable)) // sources pre-registered
 	run.ApplyRoutes(ops)
 	e.publishRouteEvent(rib.SourceStatic, ops)
+	// A redistributed static route is announced while it is installed
+	// (redistributeRoutes): announced again with what is usable now.
+	e.vrrpReoriginateLocked(eff)
 }
 
 // bfdLost is the sessions that failed between two reads: Downs went up and the

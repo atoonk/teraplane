@@ -139,14 +139,15 @@ func (e *Engine) vrrpSubnets(eff *config.Config, table string) []netip.Prefix {
 // a following virtual router changes it between commits, each time it takes
 // over or stands down. Without this the subnet it brings would be announced
 // from the next commit on, by whichever router that commit found Active, and
-// never withdrawn. Caller holds e.mu.
+// never withdrawn. A BFD session that comes or goes changes what `redistribute
+// static` announces the same way (bfdSyncLocked). Caller holds e.mu.
 func (e *Engine) vrrpReoriginateLocked(eff *config.Config) {
 	if len(e.bgpMgrs) == 0 {
 		return
 	}
 	for t, inst := range bgpPlan(eff) {
 		if m := e.bgpMgrs[t]; m != nil {
-			m.SetOriginated(redistributeRoutes(eff, t, inst.listenNets, e.vrrpSubnets(eff, t)))
+			m.SetOriginated(redistributeRoutes(eff, t, inst.listenNets, e.vrrpSubnets(eff, t), e.bfdUsable))
 		}
 	}
 }
