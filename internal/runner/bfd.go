@@ -33,10 +33,15 @@ type bfdPkt struct {
 }
 
 // bfdSink is where the workers leave BFD control packets. It is called in the
-// receive path, so it copies and never blocks: what does not fit is dropped.
+// receive path, so it copies and never blocks: what does not fit is dropped,
+// and is not copied first (a full queue under a flood would otherwise cost
+// the workers an allocation per packet thrown away).
 type bfdSink chan bfdPkt
 
 func (s bfdSink) BFDPacket(ifID uint16, l3 []byte) {
+	if len(s) == cap(s) {
+		return
+	}
 	select {
 	case s <- bfdPkt{ifID, append([]byte(nil), l3...)}:
 	default:

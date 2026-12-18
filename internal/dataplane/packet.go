@@ -105,6 +105,12 @@ const (
 	// a frame whose destination it has not learned to every port; routing
 	// such a copy delivers the packet a second time.
 	ErrNotOurMAC
+	// ErrBFDRejected: UDP to the BFD port on an interface that runs BFD,
+	// that is no single-hop control packet: its TTL / hop limit is not 255
+	// (it came from off the link, RFC 5881 section 5), or it is longer than
+	// any control packet. Dropped here, before it is copied for the daemon:
+	// a flood of such packets would push the peers' own out of its queue.
+	ErrBFDRejected
 	NumErrors
 )
 
@@ -157,6 +163,7 @@ var ErrorNames = [NumErrors]string{
 	ErrVRRPAddress:         "vrrp-address",
 	ErrL2ToSelf:            "l2-to-self",
 	ErrNotOurMAC:           "not-our-mac",
+	ErrBFDRejected:         "bfd-rejected",
 }
 
 // isSuperFrame reports whether this packet is a GSO super-frame carried as a

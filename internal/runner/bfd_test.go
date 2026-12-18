@@ -351,3 +351,18 @@ func TestBFDReresolvesInterface(t *testing.T) {
 		t.Fatalf("sessions %+v", st)
 	}
 }
+
+// A full queue drops a packet without copying it first: a flood that fills
+// it costs the workers no allocation per packet thrown away.
+func TestBFDSinkFullNoAlloc(t *testing.T) {
+	s := make(bfdSink, 2)
+	pkt := make([]byte, 52)
+	s.BFDPacket(1, pkt)
+	s.BFDPacket(1, pkt)
+	if n := testing.AllocsPerRun(100, func() { s.BFDPacket(1, pkt) }); n != 0 {
+		t.Fatalf("%v allocations per packet dropped by a full queue", n)
+	}
+	if len(s) != 2 {
+		t.Fatalf("queue holds %d, want 2", len(s))
+	}
+}

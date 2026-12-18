@@ -145,8 +145,8 @@ func (dp *Dataplane) forwardOne(id BufferID, txf *Frame) {
 					return
 				}
 			}
-			if dp.hasBFD && dp.bfdRx(m, data, false) { // parity with ip4-local (bfd.go)
-				dp.Drops[ErrLocalConsumed]++
+			if e := dp.bfdRxIf(m, data, false); e != 0 { // parity with ip4-local (bfd.go)
+				dp.Drops[e]++
 				p.FreeChain(id)
 				return
 			}

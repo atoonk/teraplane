@@ -561,8 +561,8 @@ func (dp *Dataplane) forwardOne6(id BufferID, m *PacketBuffer, data []byte) bool
 					return false
 				}
 			}
-			if dp.hasBFD && dp.bfdRx(m, data, true) { // parity with ip6-local (bfd.go)
-				dp.Drops[ErrLocalConsumed]++
+			if e := dp.bfdRxIf(m, data, true); e != 0 { // parity with ip6-local (bfd.go)
+				dp.Drops[e]++
 				p.FreeChain(id)
 				return false
 			}

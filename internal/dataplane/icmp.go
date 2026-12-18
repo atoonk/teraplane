@@ -59,8 +59,8 @@ func ip4LocalFn(dp *Dataplane, n *Node, in *Frame) {
 				continue
 			}
 		}
-		if dp.hasBFD && dp.bfdRx(m, p.Bytes(id, m), false) { // BFD control packet for the daemon (bfd.go)
-			m.Error = ErrLocalConsumed
+		if e := dp.bfdRxIf(m, p.Bytes(id, m), false); e != 0 { // BFD control packet for the daemon (bfd.go)
+			m.Error = e
 			nexts[i] = NextDrop
 			continue
 		}
@@ -122,8 +122,8 @@ func ip6LocalFn(dp *Dataplane, n *Node, in *Frame) {
 				continue
 			}
 		}
-		if dp.hasBFD && dp.bfdRx(m, p.Bytes(id, m), true) { // BFD control packet for the daemon (bfd.go)
-			m.Error = ErrLocalConsumed
+		if e := dp.bfdRxIf(m, p.Bytes(id, m), true); e != 0 { // BFD control packet for the daemon (bfd.go)
+			m.Error = e
 			nexts[i] = NextDrop
 			continue
 		}
