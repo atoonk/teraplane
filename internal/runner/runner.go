@@ -2592,7 +2592,10 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 	// A unit that leaves this gateway may still be another domain's: a
 	// commit changes one domain at a time, and an irb unit moved from bd to
 	// cc is "add cc" and then "delete bd". One that fails between the two
-	// undoes "add cc" alone, and the unit is bd's gateway as it was.
+	// undoes "add cc" alone, and the unit is bd's gateway as it was. Its
+	// addresses are too: "add cc" put them on cc's gateway, which took their
+	// routes over from bd's (one entry per prefix), and the detach above took
+	// them out of the table.
 	elsewhere := map[uint16]uint16{} // unit -> the gateway of the other domain cfg gives it
 	if hadBVI {
 		for n, o := range cfg.Bridges {
@@ -2610,6 +2613,7 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 			})
 		}
 	}
+	remapped := map[uint16]uint16{} // unit -> the gateway elsewhere it is mapped back to
 	r.mapMu.Lock()
 	// A domain keeps ONE BVI, so an irb unit that no longer names it must lose
 	// its mapping: everything that reads back per-interface state keys off
@@ -2622,6 +2626,7 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 				delete(r.IfIDs, lif)
 				if gw, ok := elsewhere[lif.VLAN]; ok {
 					r.IfIDs[lif] = gw
+					remapped[lif.VLAN] = gw
 				}
 			}
 		}
@@ -2631,7 +2636,30 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 		r.bviAddrs[bvi] = append([]netip.Prefix(nil), sub.Addrs...)
 		r.IfIDs[config.LogicalIf{Device: config.IRBDevice, VLAN: unit}] = bvi
 	}
+	// Only a gateway that still holds the unit's own addresses: in a swap
+	// of two domains' units, the other domain's gateway holds its old unit's
+	// until its own step, which reprograms it.
+	back := map[uint16][]netip.Prefix{} // a gateway elsewhere whose unit was here: its addresses
+	for u, gw := range remapped {
+		if have := r.bviAddrs[gw]; samePrefixes(have, irbUnitAddrs(cfg, u)) {
+			back[gw] = append([]netip.Prefix(nil), have...)
+		}
+	}
 	r.mapMu.Unlock()
+	if len(back) > 0 {
+		r.Exec(func(dp *dataplane.Dataplane) {
+			// Off and on again, as DHCPReassert: the gateway still lists them
+			// as its own, and an add of an address it lists installs nothing.
+			for gw, addrs := range back {
+				for _, a := range addrs {
+					r.delAddr(dp, gw, a, nil)
+				}
+				for _, a := range addrs {
+					r.addAddr(dp, gw, a)
+				}
+			}
+		})
+	}
 	// The virtual routers of the gateway as it is now. Also the ones of a
 	// unit that had no domain until this commit, and so did not run.
 	if cfg.HasVRRP() {
@@ -4786,4 +4814,29 @@ func bondMAC(name string, first [6]byte) [6]byte {
 		h = (h ^ uint32(b)) * 16777619
 	}
 	return [6]byte{0x02, 0xbd, byte(h >> 24), byte(h >> 16), byte(h >> 8), byte(h)}
+}
+
+// irbUnitAddrs is the addresses cfg gives irb unit u.
+func irbUnitAddrs(cfg *config.Config, u uint16) []netip.Prefix {
+	if irb := cfg.Interfaces[config.IRBDevice]; irb != nil && irb.VLANs[u] != nil {
+		return irb.VLANs[u].Addrs
+	}
+	return nil
+}
+
+// samePrefixes reports whether a and b hold the same prefixes, in any order.
+func samePrefixes(a, b []netip.Prefix) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, p := range a {
+		found := false
+		for _, q := range b {
+			found = found || p == q
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
