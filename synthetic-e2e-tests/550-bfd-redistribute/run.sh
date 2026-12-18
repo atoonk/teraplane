@@ -58,12 +58,17 @@ $BFD_TIMERS
  no bgp ebgp-requires-policy
  neighbor 10.0.0.1 remote-as 65001
 !" || { finish; exit 1; }
-# frr_has <prefix>: FRR's BGP table has it, from us
-frr_has() { vty -c "show bgp ipv4 unicast $1 json" | python3 -c '
+# frr_from_us <prefix>: 0 FRR's BGP table has it from us, 1 it has no such
+# path, 2 the query failed or did not answer in JSON; one query each.
+frr_from_us() { vty -c "show bgp ipv4 unicast $1 json" | python3 -c '
 import json, sys
-d = json.load(sys.stdin)
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(2)
 sys.exit(0 if any(p.get("peer", {}).get("peerId") == "10.0.0.1" for p in d.get("paths", [])) else 1)'; }
-frr_lacks() { local o; o=$(vty -c "show bgp ipv4 unicast $1 json") || return 1; [ -n "$o" ] && ! frr_has "$1"; }
+frr_has() { frr_from_us "$1"; }
+frr_lacks() { frr_from_us "$1"; [ $? -eq 1 ]; }
 fib_has() { rc "$SOCK" show routes 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -E "^${1//./\\.} " >/dev/null; }
 fib_lacks() { local o; o=$(rc "$SOCK" show routes 2>/dev/null) || return 1; ! sed 's/\x1b\[[0-9;]*m//g' <<<"$o" | grep -E "^${1//./\\.} " >/dev/null; }
 established() { rc "$SOCK" show bgp 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -E "${NH//./\\.} .*ESTABLISHED" >/dev/null; }

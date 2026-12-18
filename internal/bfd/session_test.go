@@ -698,6 +698,9 @@ func TestSessionTimerChangesNeverFalseDown(t *testing.T) {
 			if d, want := s.DetectTime(), time.Duration(tc.mult)*100*ms; d != want {
 				t.Fatalf("detection %v, want %v (%d x the 100 ms last set)", d, want, tc.mult)
 			}
+			if tx := s.TxInterval(); tx != 100*ms {
+				t.Fatalf("transmit interval %v, want the 100 ms last set", tx)
+			}
 		})
 	}
 }
