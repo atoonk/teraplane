@@ -854,7 +854,7 @@ func checkIndex(r *RIB, settled bool) error {
 			}
 			conn := int16(-1)
 			for p, bySrc := range t.cands {
-				if bySrc[SourceConnected] != nil && p.Contains(a) && int16(p.Bits()) > conn {
+				if bySrc.get(SourceConnected) != nil && p.Contains(a) && int16(p.Bits()) > conn {
 					conn = int16(p.Bits())
 				}
 			}

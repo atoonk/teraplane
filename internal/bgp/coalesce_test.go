@@ -11,17 +11,27 @@ import (
 // The coalescer's contract, which is entirely about not losing a change while
 // refusing to do the same full-table walk a thousand times a second.
 
+// timed adapts a test's push to the coalescer: the work it reports is all the
+// time it took.
+func timed(f func()) func() time.Duration {
+	return func() time.Duration {
+		start := time.Now()
+		f()
+		return time.Since(start)
+	}
+}
+
 // newTestCoalescer runs a coalescer on short windows and returns it plus a
 // counter of fires and a cancel func.
 func newTestCoalescer(t *testing.T, quiet, maxDelay time.Duration, fn func()) (*coalescer, *atomic.Int64, context.CancelFunc) {
 	t.Helper()
 	var fires atomic.Int64
-	c := newCoalescer(quiet, maxDelay, func() {
+	c := newCoalescer(quiet, maxDelay, timed(func() {
 		fires.Add(1)
 		if fn != nil {
 			fn()
 		}
-	})
+	}))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); c.run(ctx) }()
@@ -132,4 +142,46 @@ func waitFor(t *testing.T, n *atomic.Int64, want int64, timeout time.Duration) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("counter reached %d, want %d within %s", n.Load(), want, timeout)
+}
+
+// A push that takes long is followed by a rest in proportion, so pushes of a
+// big table cannot run back to back; and a change raised meanwhile is still
+// pushed.
+func TestCoalescerRestsAfterASlowPush(t *testing.T) {
+	const work = 40 * time.Millisecond
+	var mu sync.Mutex
+	var starts []time.Time
+	var c *coalescer
+	c = newCoalescer(time.Millisecond, 5*time.Millisecond, timed(func() {
+		mu.Lock()
+		starts = append(starts, time.Now())
+		mu.Unlock()
+		time.Sleep(work)
+	}))
+	c.rest = 2
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go c.run(ctx)
+	c.signal()
+	time.Sleep(work / 2) // the first push is running
+	c.signal()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		n := len(starts)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the change raised during the first push was never pushed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mu.Lock()
+	gap := starts[1].Sub(starts[0])
+	mu.Unlock()
+	if gap < 3*work {
+		t.Errorf("second push started %v after the first; want at least the push (%v) and two rests", gap, work)
+	}
 }

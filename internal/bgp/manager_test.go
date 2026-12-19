@@ -352,14 +352,22 @@ func TestReconcileNeighbors(t *testing.T) {
 // like a table whose routes went away. Pushing it would withdraw live routes from
 // the RIB on the way out.
 func TestStoppingSpeakerDoesNotPushATruncatedTable(t *testing.T) {
-	a, _, _, _ := twoSpeakers(t, nil)
-	pushed := make(chan []Route, 8)
-	a.onBest = func(r []Route) { pushed <- r }
+	a, _, pushed, _ := twoSpeakers(t, nil)
 
 	if err := a.Announce(netip.MustParsePrefix("10.99.0.0/24"), netip.IPv4Unspecified()); err != nil {
 		t.Fatalf("announce: %v", err)
 	}
 	a.cancel() // what Stop does first
+	// The coalescer may have had a push under way when the context ended:
+	// let it land before calling pushBest by hand.
+	for quiet := time.After(300 * time.Millisecond); quiet != nil; {
+		select {
+		case <-pushed:
+			quiet = time.After(300 * time.Millisecond)
+		case <-quiet:
+			quiet = nil
+		}
+	}
 
 	a.pushBest()
 	select {

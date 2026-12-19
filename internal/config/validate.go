@@ -1867,6 +1867,13 @@ func validateBGP(c *Config, addf, addBoot func(string, ...any)) {
 			addBoot("bgp neighbor %s: link-local peering is not supported by the native speaker; peer over a global address, or use linux-cp with FRR", ip)
 			continue
 		}
+		// An IPv4 peer written as an IPv6 address (::ffff:a.b.c.d) is the same
+		// peer as a.b.c.d to the speaker: beside it, the two would be one
+		// session reported under one address. Tolerated at boot only as far as
+		// the mapping goes: the checks below still apply, as they did before.
+		if ip.Is4In6() {
+			addBoot("bgp neighbor %s: write the IPv4 peer as %s", ip, ip.Unmap())
+		}
 		if n.LocalAddress.Is6() && n.LocalAddress.IsLinkLocalUnicast() {
 			addBoot("bgp neighbor %s: local-address %s is link-local and cannot source a session; use a global address", ip, n.LocalAddress)
 		}

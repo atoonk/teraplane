@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"net/netip"
 	"strings"
 	"testing"
@@ -1039,5 +1040,45 @@ routing {
 	}
 	if n := c.Effective().Routing.BGP.Neighbors[netip.MustParseAddr("10.0.0.2")]; n.MaxPrefix != 0 {
 		t.Fatalf("delete left %+v", n)
+	}
+}
+
+// An IPv4 peer written as ::ffff:a.b.c.d is refused: to the speaker it is
+// the same peer as a.b.c.d, so beside it the two would be one session.
+func TestBGPNeighborMappedAddressRefused(t *testing.T) {
+	base := `interfaces { eth0 { driver afpacket; address 10.0.0.1/24; } }
+routing { table main { }
+    bgp { local-as 1; router-id 10.0.0.1;
+`
+	c, err := Parse("t", base+`        neighbor 10.0.0.2 { peer-as 2; }
+        neighbor ::ffff:10.0.0.2 { peer-as 2; }`+"\n} }")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ve *ValidationError
+	if err := Validate(c.Effective()); !errors.As(err, &ve) || !contains(strings.Join(ve.Problems, "\n"), "write the IPv4 peer as 10.0.0.2") {
+		t.Errorf("a mapped neighbor address should be refused, got: %v", err)
+	}
+	c, _ = Parse("t", base+`        neighbor 10.0.0.2 { peer-as 2; }`+"\n} }")
+	if err := Validate(c.Effective()); err != nil {
+		t.Errorf("the plain IPv4 neighbor should validate, got: %v", err)
+	}
+}
+
+// A mapped neighbor is tolerated at boot, but only as far as the mapping: the
+// checks every neighbor has (its filters, its table) still refuse a bad one,
+// as they did before the mapping was noticed.
+func TestBGPNeighborMappedAddressKeepsOtherChecksAtBoot(t *testing.T) {
+	base := `interfaces { eth0 { driver afpacket; address 10.0.0.1/24; } }
+routing { table main { }
+    bgp { local-as 1; router-id 10.0.0.1;
+`
+	c, err := Parse("t", base+`        neighbor ::ffff:10.0.0.2 { peer-as 2; local-address 10.0.0.1; import [ nosuch ]; }`+"\n} }")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ve *ValidationError
+	if _, err := ValidateBoot(c.Effective()); !errors.As(err, &ve) || !contains(strings.Join(ve.Problems, "\n"), `filter "nosuch" is not defined`) {
+		t.Errorf("a mapped neighbor's undefined filter should still refuse the boot, got: %v", err)
 	}
 }
