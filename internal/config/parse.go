@@ -1077,23 +1077,36 @@ func (b *binder) routing(cfg *Config, sec *stmt) error {
 				var hops []netip.Addr
 				var weights []uint16
 				var stacks [][]uint32
-				weighted, labelled := false, false
+				var dists []uint16
+				weighted, labelled, distanced := false, false, false
 				for _, cc := range c.children {
 					switch cc.words[0] {
 					case "next-hop":
-						// `next-hop <ip> [weight <n>] [labels [ <l> ... ]]`
-						// (weighted ECMP; labels = MPLS imposition on this path).
+						// `next-hop <ip> [weight <n>] [distance <n>] [labels [ <l> ... ]]`
+						// (weighted ECMP; distance = a next-hop used only while
+						// no better one is; labels = MPLS imposition on this path).
 						if cc.block || len(cc.words) < 2 {
-							return b.errf(cc, "expected: next-hop <ip> [weight <n>] [labels [ <label> ... ]]")
+							return b.errf(cc, "expected: next-hop <ip> [weight <n>] [distance <n>] [labels [ <label> ... ]]")
 						}
 						nh, err := netip.ParseAddr(cc.words[1])
 						if err != nil {
 							return b.errf(cc, "bad next-hop %q", cc.words[1])
 						}
-						w := uint16(1)
+						w, dist := uint16(1), uint16(1)
 						var stack []uint32
 						for wi := 2; wi < len(cc.words); {
 							switch cc.words[wi] {
+							case "distance":
+								if wi+1 >= len(cc.words) {
+									return b.errf(cc, "expected: next-hop <ip> distance <n>")
+								}
+								n, err := strconv.Atoi(cc.words[wi+1])
+								if err != nil || n < 1 || n > 255 {
+									return b.errf(cc, "bad distance %q (want 1..255)", cc.words[wi+1])
+								}
+								dist = uint16(n)
+								distanced = distanced || n != 1
+								wi += 2
 							case "weight":
 								if wi+1 >= len(cc.words) {
 									return b.errf(cc, "expected: next-hop <ip> weight <n>")
@@ -1126,6 +1139,7 @@ func (b *binder) routing(cfg *Config, sec *stmt) error {
 						hops = append(hops, nh) // repeated next-hop = ECMP
 						weights = append(weights, w)
 						stacks = append(stacks, stack)
+						dists = append(dists, dist)
 					case "tunnel": // egress a GRE tunnel interface by name
 						v, err := b.leafValue(cc)
 						if err != nil {
@@ -1181,6 +1195,9 @@ func (b *binder) routing(cfg *Config, sec *stmt) error {
 				}
 				if labelled {
 					rt.Labels = stacks
+				}
+				if distanced {
+					rt.Distances = dists
 				}
 				t.Routes[pfx] = rt
 			}

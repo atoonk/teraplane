@@ -6,6 +6,7 @@ package engine
 
 import (
 	"net/netip"
+	"slices"
 
 	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/rib"
@@ -138,7 +139,9 @@ func staticsOf(c *config.Config, usable func(table string, nh netip.Addr) bool) 
 //
 // A route with bfd keeps only its usable next-hops, their weights and labels
 // with them; with none it is not held (false), so the prefix falls through to
-// a covering route.
+// a covering route. Of those, only the next-hops of the lowest distance are
+// held, and theirs is the entry's distance: a next-hop with a worse one is
+// used while no better one is usable.
 func staticEntry(table string, pfx netip.Prefix, rt config.Route, usable func(table string, nh netip.Addr) bool) (rib.Entry, bool) {
 	if rt.BFD != nil {
 		var ok bool
@@ -157,14 +160,24 @@ func staticEntry(table string, pfx netip.Prefix, rt config.Route, usable func(ta
 		return rib.Entry{Table: table, Prefix: pfx, Kind: rib.KindDiscard,
 			Source: rib.SourceStatic}, true
 	}
+	var distance uint8 // 0: the static source's
+	if ds := rt.HopDistances(); ds != nil {
+		best := slices.Min(ds)
+		distance = uint8(best) // validated: 1..255
+		var keep []int
+		for i, d := range ds {
+			if d == best {
+				keep = append(keep, i)
+			}
+		}
+		rt = hopSubset(rt, keep)
+	}
 	return rib.Entry{Table: table, Prefix: pfx,
 		NextHop: rt.NextHop, NextHops: rt.NextHops, Weights: rt.HopWeights(),
-		Labels: rt.HopLabels(), Source: rib.SourceStatic}, true
+		Labels: rt.HopLabels(), Source: rib.SourceStatic, Distance: distance}, true
 }
 
-// bfdFilter is rt with only its usable next-hops, false when none is. Weights
-// and labels are parallel to the hops and filtered with them; one hop left is
-// a single-path route.
+// bfdFilter is rt with only its usable next-hops, false when none is.
 func bfdFilter(table string, rt config.Route, usable func(table string, nh netip.Addr) bool) (config.Route, bool) {
 	hops := rt.Hops()
 	keep := make([]int, 0, len(hops))
@@ -173,14 +186,19 @@ func bfdFilter(table string, rt config.Route, usable func(table string, nh netip
 			keep = append(keep, i)
 		}
 	}
-	switch {
-	case len(keep) == 0:
-		return rt, false
-	case len(keep) == len(hops):
-		return rt, true
+	return hopSubset(rt, keep), len(keep) != 0
+}
+
+// hopSubset is rt with only the next-hops at the indexes keep (of Hops(), in
+// order). Weights, labels and distances are parallel to the hops and go with
+// them; one hop left is a single-path route.
+func hopSubset(rt config.Route, keep []int) config.Route {
+	hops := rt.Hops()
+	if len(keep) == 0 || len(keep) == len(hops) {
+		return rt
 	}
 	out := rt
-	out.NextHop, out.NextHops, out.Weights, out.Labels = hops[keep[0]], nil, nil, nil
+	out.NextHop, out.NextHops, out.Weights, out.Labels, out.Distances = hops[keep[0]], nil, nil, nil, nil
 	for _, i := range keep {
 		if len(keep) > 1 {
 			out.NextHops = append(out.NextHops, hops[i])
@@ -191,8 +209,11 @@ func bfdFilter(table string, rt config.Route, usable func(table string, nh netip
 		if len(rt.Labels) == len(hops) {
 			out.Labels = append(out.Labels, rt.Labels[i])
 		}
+		if len(rt.Distances) == len(hops) {
+			out.Distances = append(out.Distances, rt.Distances[i])
+		}
 	}
-	return out, true
+	return out
 }
 
 // routeIn is the route configured for (table, prefix) in c.
