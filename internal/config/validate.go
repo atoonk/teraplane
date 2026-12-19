@@ -1004,6 +1004,14 @@ func validate(c *Config) (probs, bootTolerable []string) {
 					}
 				}
 			}
+			if len(rt.Distances) != 0 {
+				if len(rt.Distances) != len(hops) {
+					addf("table %s route %s: %d distances for %d next-hops (must match)", tname, pfx, len(rt.Distances), len(hops))
+				}
+				if slices.Min(rt.Distances) < 1 || slices.Max(rt.Distances) > 255 {
+					addf("table %s route %s: next-hop distance must be 1..255", tname, pfx)
+				}
+			}
 			if len(rt.Labels) != 0 { // MPLS imposition stacks (labelled next hops)
 				if len(rt.Labels) != len(hops) {
 					addf("table %s route %s: %d label stacks for %d next-hops (must match)", tname, pfx, len(rt.Labels), len(hops))

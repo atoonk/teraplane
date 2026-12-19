@@ -157,8 +157,8 @@ func Print(c *Config) string {
 				fmt.Fprintf(&b, "        %sroute %s { discard; }\n",
 					inactivePrefix(rt.Inactive), pfx)
 			case len(hops) <= 1:
-				fmt.Fprintf(&b, "        %sroute %s { next-hop %s%s; }\n",
-					inactivePrefix(rt.Inactive), pfx, rt.NextHop, labelsSuffix(rt.Labels, 0))
+				fmt.Fprintf(&b, "        %sroute %s { next-hop %s%s%s; }\n",
+					inactivePrefix(rt.Inactive), pfx, rt.NextHop, distanceSuffix(rt, 0), labelsSuffix(rt.Labels, 0))
 			default: // multipath (ECMP): one next-hop per line, with weight if unequal
 				fmt.Fprintf(&b, "        %sroute %s {\n", inactivePrefix(rt.Inactive), pfx)
 				printRouteBody(&b, rt)
@@ -849,12 +849,21 @@ func printRouteBody(b *strings.Builder, rt Route) {
 		weights := rt.HopWeights()
 		for i, nh := range rt.Hops() {
 			if weights != nil {
-				fmt.Fprintf(b, "            next-hop %s weight %d%s;\n", nh, weights[i], labelsSuffix(rt.Labels, i))
+				fmt.Fprintf(b, "            next-hop %s weight %d%s%s;\n", nh, weights[i], distanceSuffix(rt, i), labelsSuffix(rt.Labels, i))
 			} else {
-				fmt.Fprintf(b, "            next-hop %s%s;\n", nh, labelsSuffix(rt.Labels, i))
+				fmt.Fprintf(b, "            next-hop %s%s%s;\n", nh, distanceSuffix(rt, i), labelsSuffix(rt.Labels, i))
 			}
 		}
 	}
+}
+
+// distanceSuffix renders next-hop i's distance (" distance <n>"), or "" at
+// the default.
+func distanceSuffix(rt Route, i int) string {
+	if d := rt.HopDistances(); d != nil && d[i] != 1 {
+		return fmt.Sprintf(" distance %d", d[i])
+	}
+	return ""
 }
 
 // labelsSuffix renders a route path's imposed label stack (" labels [ ... ]"),
