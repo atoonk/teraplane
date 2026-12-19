@@ -239,6 +239,16 @@ type Interface struct {
 	DpdkCoexists  bool   `json:"dpdkCoexists,omitempty"`
 	DpdkLinkUp    bool   `json:"dpdkLinkUp,omitempty"`
 	DpdkSpeedMbps uint32 `json:"dpdkSpeedMbps,omitempty"`
+	// Link is the operational state of the port's link, "up" or "down": the
+	// carrier of the kernel netdev an afpacket, afpacketmmap, afxdp or mlx5 port
+	// is opened on, followed by netlink notifications ("unknown" counts as up; a
+	// netdev deleted, or re-created as another device, is down). A VLAN unit has
+	// its port's. Empty on other interfaces: memif, vhost-user and dpdk have the
+	// fields above, a bond has show bonds.
+	Link string `json:"link,omitempty"`
+	// LinkSince is when the daemon saw Link become what it is, RFC 3339 UTC;
+	// the port's opening when it has not changed since.
+	LinkSince string `json:"linkSince,omitempty"`
 	// GSO passthrough counters (driver vhostuser); present only when non-zero,
 	// i.e. when GSO passthrough is enabled and has seen super-frames.
 	GSO *GSOStats `json:"gso,omitempty"`
@@ -658,7 +668,8 @@ type BGPNeighborEvent struct {
 
 // LinkEvent is an operational link change on a port whose backend reports
 // one: a memif or vhost-user peer connecting or leaving, a dpdk port
-// re-opened with a different carrier.
+// re-opened with a different carrier, an afpacket, afxdp or mlx5 port's netdev
+// gaining or losing carrier.
 type LinkEvent struct {
 	Interface string `json:"interface"`
 	Driver    string `json:"driver"`

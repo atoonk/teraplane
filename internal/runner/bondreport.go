@@ -128,7 +128,7 @@ func (r *Runner) note(n any) {
 }
 
 // DrainNotices returns the state changes reported since the last call, oldest
-// first: BondChange, VRRPChange and DHCPChange values. The log has each of
+// first: BondChange, VRRPChange, BFDChange, DHCPChange and LinkChange values. The log has each of
 // them already; this is for the event stream.
 func (r *Runner) DrainNotices() []any {
 	r.noteMu.Lock()
