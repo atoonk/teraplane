@@ -338,6 +338,10 @@ func sameInstalled(a, b installed) bool {
 
 // bySource is one prefix's candidates, at most one per source. Nearly every
 // prefix has one, and a slice of one costs a fraction of what a map does.
+//
+// Never shrink one in place (no slices.Delete): SyncConnected ranges over a
+// prefix's candidates while it deletes some, so a delete builds a new slice
+// (deleteEntry) and a replace stores into the existing element (setEntry).
 type bySource []*Entry
 
 func (b bySource) get(source string) *Entry {

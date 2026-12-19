@@ -13,8 +13,9 @@ package bgp
 // churn goes quiet, and at least every maxDelay while it does not, so a steady
 // stream converges promptly instead of being starved by its own noise. After a
 // push it rests in proportion to what the push cost (bgpPushRest), so a full
-// table is not re-read back to back. A session that goes down skips the quiet
-// window and, within a budget, the rest (urgent).
+// table is not re-read back to back. A session that goes down, or a neighbor
+// that is removed, skips the quiet window and, within a budget, the rest
+// (urgent).
 //
 // The correctness argument is entirely the level-triggered one: a signal that
 // arrives while a push is running or the coalescer rests is not lost (the
@@ -36,14 +37,15 @@ const (
 	// bgpMaxPushDelay bounds how long sustained churn can defer a push. Without
 	// it a peer that never goes quiet would never converge into the RIB.
 	bgpMaxPushDelay = 250 * time.Millisecond
-	// bgpPushRest is how long the coalescer leaves between pushes, in units
-	// of the work the push that just ran reported: reading and collecting the
-	// table, not time spent waiting for the engine lock behind a commit. That
+	// bgpPushRest is a multiplier, not a time: the rest after a push is this
+	// many times the work the push that just ran reported (reading and collecting the
+	// table, not time spent waiting for the engine lock behind a commit). That
 	// work grows with the table: microseconds for a lab, a second or more for
 	// full tables. With no rest, a converging full table is re-read back to
 	// back and the reading takes more of the machine than the converging. Two
-	// rests to one push bounds the reading to a third of the time, and adds
-	// nothing measurable when a push is cheap.
+	// rests to one push bounds the reading to a third of the time while a push
+	// costs up to bgpMaxRest/2; past that the cap wins (a 6 s push reads two
+	// thirds of the time). It adds nothing measurable when a push is cheap.
 	bgpPushRest = 2
 	// bgpMaxRest caps a rest, whatever the push reported: a route change that
 	// is not urgent never waits longer than this behind a slow push.
@@ -77,8 +79,8 @@ type coalescer struct {
 	// only from run.
 	budget urgentBudget
 
-	// urgents counts urgent requests, for observability: how often a lost
-	// session or a removed neighbor asked for a push.
+	// urgents counts urgent requests (not pushes: requests that arrive
+	// together share one push). Read by tests; not exported anywhere yet.
 	urgents atomic.Uint64
 }
 
@@ -96,7 +98,7 @@ func newCoalescer(quiet, maxDelay time.Duration, fn func() time.Duration) *coale
 type urgentBudget struct {
 	tokens, burst int
 	refill        time.Duration
-	refilled      time.Time // when the last token was earned; zero while full
+	refilled      time.Time // the refill clock: reset by the first spend from a full budget
 	inRow         int       // rests ended early since the last full one
 }
 
@@ -138,9 +140,10 @@ func (c *coalescer) signal() {
 // urgent asks for a push without the quiet window and, within the budget,
 // without the rest: a session that went down took its routes with it, and
 // forwarding to its next hops must stop now, not after the next bulk push.
-// Raised during a push, it starts the next one as soon as that push ends, so
-// a push that read the table before the routes left is followed at once by
-// one that reads it after.
+// Raised during a push, it starts the next one as soon as that push ends if
+// the budget allows, else after the rest (at most bgpMaxRest), so a push that
+// read the table before the routes left is always followed by one that reads
+// it after.
 func (c *coalescer) urgent() {
 	c.urgents.Add(1)
 	select {

@@ -93,6 +93,16 @@ func (m *Manager) onWatchEvent(r *api.WatchEventResponse) {
 	established := pe.Peer.State.SessionState == api.PeerState_ESTABLISHED
 	peer := peerKey(pe.Peer.State.NeighborAddress)
 	m.peerMu.Lock()
+	if tomb, gone := m.peerGone[peer]; gone {
+		// A removed peer: what is still queued is from its old session. Its
+		// next life starts at the IDLE gobgp reports when it is added again.
+		if tomb == tombReadded && !established && pe.Type == api.WatchEventResponse_PeerEvent_STATE {
+			delete(m.peerGone, peer)
+			m.peerUp[peer] = false
+		}
+		m.peerMu.Unlock()
+		return
+	}
 	was := m.peerUp[peer]
 	m.peerUp[peer] = established
 	m.peerMu.Unlock()
@@ -104,9 +114,37 @@ func (m *Manager) onWatchEvent(r *api.WatchEventResponse) {
 // forgetPeer drops what the Manager knows of a removed peer's session. Its
 // removal asks for its own urgent push (deletePeer): gobgp reports no state
 // change for it, and a peer added again later starts from IDLE.
+//
+// It runs on the config goroutine while the watch may still hold the old
+// session's events, so the peer is not merely deleted: a queued ESTABLISHED
+// would bring it back, and the IDLE of a later re-add would then read as a
+// lost session. It is tombstoned instead (peerGone).
 func (m *Manager) forgetPeer(addr string) {
+	k := peerKey(addr)
 	m.peerMu.Lock()
-	delete(m.peerUp, peerKey(addr))
+	delete(m.peerUp, k)
+	if m.peerGone != nil {
+		m.peerGone[k] = tombGone
+	}
+	m.peerMu.Unlock()
+}
+
+// peerTomb is the state of a removed peer's tombstone.
+type peerTomb uint8
+
+const (
+	tombGone    peerTomb = iota + 1 // removed: ignore its events
+	tombReadded                     // added again: its first IDLE starts it afresh
+)
+
+// readdPeer marks a removed peer as added again, so the IDLE gobgp reports
+// for the new peer ends its tombstone. A peer never removed is untouched.
+func (m *Manager) readdPeer(addr string) {
+	k := peerKey(addr)
+	m.peerMu.Lock()
+	if m.peerGone[k] == tombGone {
+		m.peerGone[k] = tombReadded
+	}
 	m.peerMu.Unlock()
 }
 
@@ -337,7 +375,7 @@ func nlriPrefix(nlri bgp.AddrPrefixInterface) (netip.Prefix, bool) {
 			return netip.PrefixFrom(netip.AddrFrom4([4]byte(ip4)), int(v.Length)), true
 		}
 	case *bgp.IPv6AddrPrefix:
-		if len(v.Prefix) == 16 && v.Prefix.To4() == nil {
+		if len(v.Prefix) == 16 && v.Prefix.To4() == nil && v.Length <= 128 {
 			return netip.PrefixFrom(netip.AddrFrom16([16]byte(v.Prefix)), int(v.Length)), true
 		}
 	}

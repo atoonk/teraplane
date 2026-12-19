@@ -64,8 +64,12 @@ type Manager struct {
 
 	// peerUp is whether each peer's session was last reported ESTABLISHED,
 	// so the watch can tell a lost session from a new peer (onWatchEvent).
-	peerMu sync.Mutex
-	peerUp map[string]bool
+	// peerGone holds removed peers whose old events may still be queued on
+	// the watch (forgetPeer); they are ignored until the peer is added again
+	// and its own first IDLE arrives.
+	peerMu   sync.Mutex
+	peerUp   map[string]bool
+	peerGone map[string]peerTomb
 
 	// policyHealth is what the installed filters are actually doing (guarded by
 	// mu, like the neighbor maps). Written on every policy sync, read by the
@@ -225,6 +229,7 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 		multipath:         cfg.Multipath,
 	}
 	m.peerUp = map[string]bool{}
+	m.peerGone = map[string]peerTomb{}
 	m.pushes = newCoalescer(bgpQuietWindow, bgpMaxPushDelay, m.pushBest)
 	m.pushes.rest = bgpPushRest
 	// POLICIES FIRST, then peers. gobgp boots with no policy and a default of
@@ -281,7 +286,8 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 // router's address on its own link. The negotiated address family follows the
 // neighbor address (IPv4 or IPv6 unicast).
 func (m *Manager) addPeer(ip netip.Addr, n *config.BGPNeighbor) error {
-	src := m.listenFor(ip) // the connected source (auto)
+	m.readdPeer(ip.String()) // before AddPeer: its IDLE may reach the watch first
+	src := m.listenFor(ip)   // the connected source (auto)
 	if n.LocalAddress.IsValid() {
 		src = n.LocalAddress.String() // explicit local-address wins
 	}

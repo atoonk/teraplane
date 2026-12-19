@@ -341,3 +341,31 @@ func TestPeerKeyUnmaps(t *testing.T) {
 		t.Fatalf("forgetting the mapped spelling left %d entries", n)
 	}
 }
+
+// A removed peer's old events can still be queued on the watch when the
+// config goroutine forgets it. A late ESTABLISHED must not bring it back, or
+// the IDLE gobgp reports when it is added again reads as a lost session.
+func TestForgottenPeerIgnoresItsQueuedEvents(t *testing.T) {
+	c := newCoalescer(time.Hour, time.Hour, timed(func() {}))
+	m := &Manager{pushes: c, peerUp: map[string]bool{}, peerGone: map[string]peerTomb{}}
+	m.onWatchEvent(peerInit("10.0.0.2", api.PeerState_ESTABLISHED))
+	m.forgetPeer("10.0.0.2")
+	m.onWatchEvent(peerEvent("10.0.0.2", api.PeerState_ESTABLISHED)) // queued before the delete
+	m.readdPeer("10.0.0.2")
+	m.onWatchEvent(peerEvent("10.0.0.2", api.PeerState_IDLE)) // the re-add's own IDLE
+	if n := c.urgents.Load(); n != 0 {
+		t.Fatalf("a re-added peer's IDLE asked for %d urgent pushes after a stale ESTABLISHED", n)
+	}
+	// The new session lives normally: up, then lost.
+	m.onWatchEvent(peerEvent("10.0.0.2", api.PeerState_ESTABLISHED))
+	m.onWatchEvent(peerEvent("10.0.0.2", api.PeerState_IDLE))
+	if n := c.urgents.Load(); n != 1 {
+		t.Fatalf("the re-added peer's lost session asked for %d urgent pushes, want 1", n)
+	}
+	m.peerMu.Lock()
+	tombs := len(m.peerGone)
+	m.peerMu.Unlock()
+	if tombs != 0 {
+		t.Fatalf("%d tombstones left after the peer came back", tombs)
+	}
+}
