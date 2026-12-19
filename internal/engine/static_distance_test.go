@@ -10,56 +10,61 @@ import (
 	"github.com/atoonk/teraplane/internal/rib"
 )
 
-// A route's next-hops of the lowest distance are the ones held, at that
-// distance, with their weights and labels; among the usable ones when the
-// route has bfd, so a worse next-hop takes over and gives back.
-func TestStaticsLowestDistance(t *testing.T) {
+// A route whose next-hops have two distances or more is held as groups, one
+// per distance, lowest first, each with its next-hops' weights and labels;
+// with bfd, a next-hop whose session is not usable is left out, and a group
+// with it. It stays a grouped route when bfd leaves one group.
+func TestStaticsGroupedByDistance(t *testing.T) {
 	h1, h2, h3 := netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.3"), netip.MustParseAddr("192.0.2.6")
 	rt := config.Route{NextHop: h1, NextHops: []netip.Addr{h1, h2, h3}, Weights: []uint16{3, 1, 1},
 		Labels: [][]uint32{{100}, {200}, {300}}, Distances: []uint16{1, 1, 10}, BFD: &config.BFDConfig{}}
 	only := func(ok ...netip.Addr) func(string, netip.Addr) bool {
 		return func(_ string, nh netip.Addr) bool { return slices.Contains(ok, nh) }
 	}
-	got := func(rt config.Route, usable func(string, netip.Addr) bool) rib.Entry {
+	groups := func(rt config.Route, usable func(string, netip.Addr) bool) []rib.StaticGroup {
 		t.Helper()
 		e, ok := staticEntry("main", bfDest, rt, usable)
 		if !ok {
 			t.Fatalf("no entry for %+v", rt)
 		}
-		return e
+		if e.Static == nil || e.NextHop.IsValid() || e.NextHops != nil {
+			t.Fatalf("not held as groups: %+v", e)
+		}
+		return e.Static.Groups
 	}
 
-	e := got(rt, only(h1, h2, h3))
-	if !slices.Equal(e.NextHops, []netip.Addr{h1, h2}) || e.NextHop != h1 || e.Distance != 1 ||
-		!slices.Equal(e.Weights, []uint16{3, 1}) || !reflect.DeepEqual(e.Labels, [][]uint32{{100}, {200}}) {
-		t.Fatalf("all usable: %+v", e)
+	want := []rib.StaticGroup{
+		{Distance: 1, NextHops: []netip.Addr{h1, h2}, Weights: []uint16{3, 1}, Labels: [][]uint32{{100}, {200}}},
+		{Distance: 10, NextHops: []netip.Addr{h3}, Weights: []uint16{1}, Labels: [][]uint32{{300}}},
 	}
-	if e := got(rt, only(h2, h3)); e.NextHop != h2 || len(e.NextHops) > 1 || e.Distance != 1 {
-		t.Fatalf("one of the best group usable: %+v", e)
+	if g := groups(rt, only(h1, h2, h3)); !reflect.DeepEqual(g, want) {
+		t.Fatalf("all usable:\n got %+v\nwant %+v", g, want)
 	}
-	e = got(rt, only(h3))
-	if e.NextHop != h3 || len(e.NextHops) > 1 || e.Distance != 10 || e.Weights != nil || !reflect.DeepEqual(e.Labels, [][]uint32{{300}}) {
-		t.Fatalf("only the backup usable: %+v", e)
+	if g := groups(rt, only(h2, h3)); len(g) != 2 || !slices.Equal(g[0].NextHops, []netip.Addr{h2}) {
+		t.Fatalf("one of the first group usable: %+v", g)
+	}
+	if g := groups(rt, only(h3)); len(g) != 1 || g[0].Distance != 10 || !slices.Equal(g[0].NextHops, []netip.Addr{h3}) {
+		t.Fatalf("only the backup usable: %+v", g)
 	}
 	if e, ok := staticEntry("main", bfDest, rt, only()); ok {
 		t.Fatalf("none usable: %+v", e)
 	}
 
-	// Without bfd nothing is asked: the best group is the route.
+	// Without bfd nothing is asked: every group is there.
 	plain := rt
 	plain.BFD = nil
-	if e := got(plain, nil); !slices.Equal(e.NextHops, []netip.Addr{h1, h2}) || e.Distance != 1 {
-		t.Fatalf("no bfd: %+v", e)
+	if g := groups(plain, nil); len(g) != 2 {
+		t.Fatalf("no bfd: %+v", g)
 	}
-	// One next-hop with a distance is a static route at that distance.
-	if e := got(config.Route{NextHop: h1, Distances: []uint16{250}}, nil); e.NextHop != h1 || e.Distance != 250 {
+	// Next-hops of one distance are a route at that distance, as before: one
+	// candidate, no groups.
+	e, _ := staticEntry("main", bfDest, config.Route{NextHop: h1, Distances: []uint16{250}}, nil)
+	if e.Static != nil || e.NextHop != h1 || e.Distance != 250 {
 		t.Fatalf("single next-hop: %+v", e)
 	}
-	// A distance on a next-hop that is not in use changes nothing in the RIB.
-	other := rt
-	other.Distances = []uint16{1, 1, 20}
-	if a, b := got(rt, only(h1, h2, h3)), got(other, only(h1, h2, h3)); !reflect.DeepEqual(a, b) {
-		t.Fatalf("the backup's distance changed the entry:\n%+v\n%+v", a, b)
+	e, _ = staticEntry("main", bfDest, config.Route{NextHops: []netip.Addr{h1, h2}, Distances: []uint16{5, 5}}, nil)
+	if e.Static != nil || !slices.Equal(e.NextHops, []netip.Addr{h1, h2}) || e.Distance != 5 {
+		t.Fatalf("two next-hops of one distance: %+v", e)
 	}
 }
 

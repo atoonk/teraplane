@@ -345,7 +345,7 @@ func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 					reported[t] = true
 				}
 			}
-			m.SetOriginated(redistributeRoutes(new, t, inst.listenNets, e.vrrpSubnets(new, t), e.bfdUsable))
+			m.SetOriginated(redistributeRoutes(new, t, inst.listenNets, e.vrrpSubnets(new, t), e.bfdUsable, e.floatingActiveLocked))
 		default: // global param changed (or no old to compare): restart this speaker
 			e.bgpStopSpeakerLocked(t)
 			e.clearBGPTableLocked(t)
@@ -452,7 +452,7 @@ func (e *Engine) startInstanceLocked(table string, inst bgpInstance, full *confi
 			}
 		}
 	}
-	m.SetOriginated(redistributeRoutes(full, table, inst.listenNets, e.vrrpSubnets(full, table), e.bfdUsable))
+	m.SetOriginated(redistributeRoutes(full, table, inst.listenNets, e.vrrpSubnets(full, table), e.bfdUsable, e.floatingActiveLocked))
 	if e.bgpLog != nil {
 		e.bgpLog.Info("bgp up", "table", table, "local-as", inst.cfg.LocalAS,
 			"router-id", inst.cfg.RouterID, "neighbors", len(inst.cfg.Neighbors))
@@ -531,7 +531,7 @@ func (e *Engine) clearBGPTableLocked(table string) {
 // (staticEntry): announced with none, it would draw traffic this router
 // drops. bfdSyncLocked announces again when that changes.
 func redistributeRoutes(full *config.Config, table string, listenNets, held []netip.Prefix,
-	usable func(table string, nh netip.Addr) bool) []bgp.Route {
+	usable func(table string, nh netip.Addr) bool, floating func(table string, pfx netip.Prefix) bool) []bgp.Route {
 	bg := full.Routing.BGP
 	if bg == nil || len(bg.Redistribute) == 0 {
 		return nil
@@ -592,6 +592,11 @@ func redistributeRoutes(full *config.Config, table string, listenNets, held []ne
 						if _, ok := bfdFilter(table, rt, usable); !ok {
 							continue
 						}
+					}
+					// A floating route only while it wins its prefix
+					// (floating.go).
+					if floating != nil && floatingRoute(rt) && !floating(table, pfx) {
+						continue
 					}
 					add(pfx)
 				}
@@ -733,6 +738,7 @@ func (e *Engine) bgpOnBest(table string, epoch uint64) func([]bgp.Route) {
 			}
 		}
 		e.pushEligibility(table, routes)
+		e.floatBell() // after both halves: a floating route may have won or lost
 	}
 }
 

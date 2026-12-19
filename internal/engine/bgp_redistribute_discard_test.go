@@ -29,7 +29,7 @@ routing {
 	}
 	listen := []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24"), netip.MustParsePrefix("2001:db8:1::1/64")}
 	var got []string
-	for _, r := range redistributeRoutes(c, "main", listen, nil, nil) {
+	for _, r := range redistributeRoutes(c, "main", listen, nil, nil, nil) {
 		got = append(got, r.Prefix.String())
 	}
 	slices.Sort(got)
@@ -61,7 +61,7 @@ routing {
 	up := map[string]bool{"192.0.2.3": true} // 192.0.2.2's session is down
 	usable := func(table string, nh netip.Addr) bool { return table == "main" && up[nh.String()] }
 	var got []string
-	for _, r := range redistributeRoutes(c, "main", listen, nil, usable) {
+	for _, r := range redistributeRoutes(c, "main", listen, nil, usable, nil) {
 		got = append(got, r.Prefix.String())
 	}
 	slices.Sort(got)

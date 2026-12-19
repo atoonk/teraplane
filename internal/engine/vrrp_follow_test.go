@@ -128,7 +128,7 @@ routing {
 	held := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("2001:db8:2::/64")}
 	set := func(c *config.Config, held []netip.Prefix) []string {
 		var got []string
-		for _, r := range redistributeRoutes(c, "main", listen, held, nil) {
+		for _, r := range redistributeRoutes(c, "main", listen, held, nil, nil) {
 			got = append(got, r.Prefix.String())
 		}
 		slices.Sort(got)

@@ -966,7 +966,7 @@ func pathRouting(cfg *Config, p []string, o op) error {
 		// braces grammar), so setting one clears the others.
 		clear := func() {
 			rt.NextHop = netip.Addr{}
-			rt.NextHops, rt.Weights, rt.Distances = nil, nil, nil
+			rt.NextHops, rt.Weights, rt.Distances, rt.Labels = nil, nil, nil, nil
 			rt.Tunnel, rt.NextTable = "", ""
 			rt.Discard = false
 		}

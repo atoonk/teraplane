@@ -837,6 +837,12 @@ func checkIndex(r *RIB, settled bool) error {
 				if len(nhs) == 0 && e.NextHop.IsValid() {
 					nhs = []netip.Addr{e.NextHop}
 				}
+				if e.Static != nil { // a floating route names every group's
+					nhs = nil
+					for _, g := range e.Static.Groups {
+						nhs = append(nhs, g.NextHops...)
+					}
+				}
 				for _, nh := range nhs {
 					if nh.IsValid() && !(nh.Is6() && nh.IsLinkLocalUnicast()) {
 						want[nh.WithZone("")]++

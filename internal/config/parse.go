@@ -1093,10 +1093,15 @@ func (b *binder) routing(cfg *Config, sec *stmt) error {
 							return b.errf(cc, "bad next-hop %q", cc.words[1])
 						}
 						w, dist := uint16(1), uint16(1)
+						seenDist := false
 						var stack []uint32
 						for wi := 2; wi < len(cc.words); {
 							switch cc.words[wi] {
 							case "distance":
+								if seenDist {
+									return b.errf(cc, "next-hop %s: distance given twice", cc.words[1])
+								}
+								seenDist = true
 								if wi+1 >= len(cc.words) {
 									return b.errf(cc, "expected: next-hop <ip> distance <n>")
 								}

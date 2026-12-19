@@ -1155,13 +1155,17 @@ func (s *Server) ping(w http.ResponseWriter, r *http.Request) {
 }
 
 func ribEntryAPI(e rib.Entry, table string) api.RibEntry {
+	// A floating static route competes, and is shown, at the distance of the
+	// group selection chose, with that group's next hop (on-link by rule).
 	out := api.RibEntry{Table: table, Prefix: e.Prefix.String(), Source: e.Source,
-		Distance: e.Distance, Metric: e.Metric, Status: string(e.Status),
+		Distance: e.EffectiveDistance(), Metric: e.Metric, Status: string(e.Status),
 		ShadowedBy: e.ShadowedBy, Reason: e.Reason}
 	if e.NextHop.IsValid() {
 		out.NextHop = e.NextHop.String()
+	} else if e.Static != nil && e.Immediate.IsValid() {
+		out.NextHop = e.Immediate.String()
 	}
-	if e.Immediate.IsValid() && e.Immediate != e.NextHop {
+	if e.Immediate.IsValid() && e.Immediate != e.NextHop && e.Static == nil {
 		out.ImmediateNextHop = e.Immediate.String()
 		out.ResolvedVia = e.ViaPrefix.String()
 	}

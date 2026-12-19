@@ -176,9 +176,93 @@ type Entry struct {
 	// triggered blackhole, where a learned route points at a next hop the
 	// operator has discarded. Such a route has no Paths.
 	Drop bool
+
+	// Static is a floating static route's next hops, grouped by distance
+	// (lowest first; configured with two distances or more, BFD may have left
+	// one); nil for every other entry, so a route from any other
+	// source pays one pointer. A grouped entry has no NextHop, NextHops,
+	// Weights or Labels of its own: selection uses the first group with a next
+	// hop on a connected subnet, and that group's distance is the entry's
+	// (EffectiveDistance). Shared between copies of the entry, never written.
+	Static *StaticGroups
+
+	// sel is the group of Static that selection chose (i+1), 0 for none.
+	// Computed on every scoring pass, never compared; on the entry, not in
+	// Static, which copies share.
+	sel int
+}
+
+// StaticGroups is the next hops of a floating static route, one group per
+// distance, lowest distance first.
+type StaticGroups struct {
+	Groups []StaticGroup
+}
+
+// StaticGroup is the next hops of one distance: ECMP among themselves, with
+// optional weights and label stacks parallel to NextHops.
+type StaticGroup struct {
+	Distance uint8
+	NextHops []netip.Addr
+	Weights  []uint16
+	Labels   [][]uint32
+}
+
+// group is the selected group of a grouped entry, nil when there is none.
+func (e *Entry) group() *StaticGroup {
+	if e.Static == nil || e.sel <= 0 || e.sel > len(e.Static.Groups) {
+		return nil
+	}
+	return &e.Static.Groups[e.sel-1]
+}
+
+// EffectiveDistance is the distance the entry competes with: the selected
+// group's for a floating static route, its own for every other.
+func (e Entry) EffectiveDistance() uint8 {
+	if e.Static != nil && e.sel > 0 && e.sel <= len(e.Static.Groups) {
+		return e.Static.Groups[e.sel-1].Distance
+	}
+	return e.Distance
+}
+
+// allNextHops is every next hop the entry may resolve through: a floating
+// static route's of every group, used or not (the next-hop index must hear
+// of a change that makes a standby group usable), else effectiveNextHops.
+func (e *Entry) allNextHops() []netip.Addr {
+	if e.Static == nil {
+		return e.effectiveNextHops()
+	}
+	var out []netip.Addr
+	for _, g := range e.Static.Groups {
+		out = append(out, g.NextHops...)
+	}
+	return out
+}
+
+// sameStatic compares two entries' groups by value.
+func sameStatic(a, b *StaticGroups) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if len(a.Groups) != len(b.Groups) {
+		return false
+	}
+	for i := range a.Groups {
+		x, y := a.Groups[i], b.Groups[i]
+		if x.Distance != y.Distance || !sameAddrs(x.NextHops, y.NextHops) ||
+			!sameWeights(x.Weights, y.Weights) || !sameLabelSets(x.Labels, y.Labels) {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Entry) effectiveNextHops() []netip.Addr {
+	if e.Static != nil {
+		if g := e.group(); g != nil {
+			return g.NextHops
+		}
+		return nil
+	}
 	if len(e.NextHops) > 0 {
 		return e.NextHops
 	}
@@ -191,6 +275,12 @@ func (e *Entry) effectiveNextHops() []netip.Addr {
 // effectiveWeights returns the per-next-hop weight slice parallel to
 // effectiveNextHops (weighted ECMP), or nil for equal-cost.
 func (e *Entry) effectiveWeights() []uint16 {
+	if e.Static != nil {
+		if g := e.group(); g != nil && len(g.NextHops) > 1 && len(g.Weights) == len(g.NextHops) {
+			return g.Weights
+		}
+		return nil
+	}
 	if len(e.NextHops) > 0 && len(e.Weights) == len(e.NextHops) {
 		return e.Weights
 	}
@@ -200,6 +290,12 @@ func (e *Entry) effectiveWeights() []uint16 {
 // effectiveLabels returns the per-next-hop label-stack slice parallel to
 // effectiveNextHops, or nil for an unlabelled entry.
 func (e *Entry) effectiveLabels() [][]uint32 {
+	if e.Static != nil {
+		if g := e.group(); g != nil && len(g.Labels) != 0 {
+			return g.Labels
+		}
+		return nil
+	}
 	if len(e.Labels) == 0 {
 		return nil
 	}
@@ -472,6 +568,25 @@ func (r *RIB) check(e Entry) error {
 			return fmt.Errorf("route %s: a %s route takes no next hop", e.Prefix, e.Kind)
 		}
 	}
+	if e.Static != nil {
+		// The groups are the next hops: one place for them, or a change of
+		// the other would read as no change.
+		if e.Kind != KindNextHop || e.mirror() || e.NextHop.IsValid() || len(e.NextHops) != 0 ||
+			len(e.Weights) != 0 || len(e.Labels) != 0 || e.NextHopIf != (config.LogicalIf{}) {
+			return fmt.Errorf("route %s: a route with next-hop groups takes no other next hop", e.Prefix)
+		}
+		// One group is a floating route whose others BFD took away: it keeps
+		// the groups' rule (a next hop on a connected subnet, or none).
+		if len(e.Static.Groups) == 0 {
+			return fmt.Errorf("route %s: a route with next-hop groups has none", e.Prefix)
+		}
+		for i, g := range e.Static.Groups {
+			if len(g.NextHops) == 0 || g.Distance == 0 ||
+				(i > 0 && g.Distance <= e.Static.Groups[i-1].Distance) {
+				return fmt.Errorf("route %s: next-hop group %d is empty or out of distance order", e.Prefix, i)
+			}
+		}
+	}
 	// The target is the whole of a next-table route and means nothing on any
 	// other: stored there, a later change of it would read as a changed route.
 	switch {
@@ -503,7 +618,7 @@ func (r *RIB) setEntry(e Entry) ([]Op, error) {
 		old.Tunnel == e.Tunnel && old.NextHop == e.NextHop && sameAddrs(old.NextHops, e.NextHops) &&
 		sameWeights(old.Weights, e.Weights) && sameLabelSets(old.Labels, e.Labels) &&
 		old.Metric == e.Metric && old.NextHopIf == e.NextHopIf &&
-		old.Distance == e.Distance && (!e.mirror() || old.If == e.If) {
+		old.Distance == e.Distance && sameStatic(old.Static, e.Static) && (!e.mirror() || old.If == e.If) {
 		// Idempotent. If on a non-mirror is computed, not input; NextHopIf
 		// is input: it is the whole next hop of a link-local route.
 		return nil, nil
@@ -558,6 +673,93 @@ type Change struct {
 // a failed edit does not stop the rest, as it would not have stopped the next
 // of the equivalent sequence of Set and Delete calls.
 //
+// resolvePaths resolves the next hops the entry uses now into its path set:
+// the resolvable subset, recursion flattened, weights composed. firstVia is the
+// prefix that resolved the first path; discardVia the first discard route a
+// next hop fell into, stopVia the first next-table or tunnel route one stopped
+// at. With onLink, only next hops on a connected subnet count (a floating
+// static route's group).
+func (r *RIB) resolvePaths(tableName string, t *table, e *Entry, pfx netip.Prefix, onLink bool) (paths []Path, firstVia, discardVia, stopVia netip.Prefix) {
+	// resolve every next hop; the resolvable subset is the path set.
+	type pathKey struct {
+		nh  netip.Addr
+		iff config.LogicalIf
+		lbl string // label-stack fingerprint: differently-labelled paths never merge
+	}
+	seen := map[pathKey]int{} // (nexthop,if,labels) -> index in paths
+	nhs := e.effectiveNextHops()
+	weights := e.effectiveWeights()
+	nhLabels := e.effectiveLabels()
+	for i, nh := range nhs {
+		pp, via, drop, ok := r.resolveNextHop(tableName, e, nh, pfx)
+		if onLink && (!ok || drop || !t.connectedAt(via)) {
+			// A group's next hop counts only on a connected subnet of an
+			// interface the dataplane has: not through another route, not
+			// into a discard or a next-table route.
+			continue
+		}
+		if !ok {
+			if via.IsValid() && !stopVia.IsValid() {
+				stopVia = via // stopped at a next-table or tunnel route
+			}
+			continue
+		}
+		if drop {
+			// Inside a discard route: this next hop adds no path. The
+			// others still carry the route; with none, it discards.
+			if !discardVia.IsValid() {
+				discardVia = via
+			}
+			continue
+		}
+		if len(paths) == 0 {
+			firstVia = via
+		}
+		ow := uint16(1) // outer (this next-hop's) weight, default 1
+		if weights != nil && weights[i] != 0 {
+			ow = weights[i]
+		}
+		var own []uint32 // this route's imposed stack for next hop i
+		if nhLabels != nil && i < len(nhLabels) {
+			own = nhLabels[i]
+		}
+		for _, p := range pp { // flatten + dedup: the union of inherited paths
+			iw := p.Weight // inner (inherited underlay) weight, default 1
+			if iw == 0 {
+				iw = 1
+			}
+			eff := ow * iw // recursive weight composition: outer × inner
+			if len(own) > 0 || len(p.Labels) > 0 {
+				// compose stacks OUTERMOST FIRST: the resolving route's
+				// (transport) labels wrap this route's own (service)
+				// labels. Copy — inherited slices belong to installed
+				// entries and must never be appended to in place.
+				lbl := make([]uint32, 0, len(p.Labels)+len(own))
+				lbl = append(lbl, p.Labels...)
+				lbl = append(lbl, own...)
+				p.Labels = lbl
+			}
+			key := pathKey{p.NextHop, p.If, labelFP(p.Labels)}
+			if idx, dup := seen[key]; dup {
+				paths[idx].Weight += eff // same on-link labelled path via two next-hops: sum contributions
+				continue
+			}
+			p.Weight = eff
+			seen[key] = len(paths)
+			paths = append(paths, p)
+		}
+	}
+	canonicalizeWeights(paths) // reduce to lowest terms; all-equal => equal-cost (0)
+	return paths, firstVia, discardVia, stopVia
+}
+
+// connectedAt says whether via, the prefix a next hop resolved through, is a
+// connected subnet: the next hop is on-link there.
+func (t *table) connectedAt(via netip.Prefix) bool {
+	bySrc := t.cands[via]
+	return bySrc != nil && bySrc.get(SourceConnected) != nil
+}
+
 // settle recomputes every table from scratch, so it costs the size of the RIB
 // however small the change. Set and Delete pay that per call, and a source
 // that feeds routes one at a time is quadratic: linux-cp importing a 200k
@@ -900,72 +1102,32 @@ func (r *RIB) score(tableName string, t *table, pfx netip.Prefix, incumbent stri
 			e.Drop = e.Kind == KindDiscard
 			e.Status, e.Reason, e.ShadowedBy = StatusActive, "", ""
 		} else {
-			// resolve every next hop; the resolvable subset is the path set.
 			var paths []Path
 			var firstVia, discardVia, stopVia netip.Prefix
-			type pathKey struct {
-				nh  netip.Addr
-				iff config.LogicalIf
-				lbl string // label-stack fingerprint: differently-labelled paths never merge
-			}
-			seen := map[pathKey]int{} // (nexthop,if,labels) -> index in paths
-			nhs := e.effectiveNextHops()
-			weights := e.effectiveWeights()
-			nhLabels := e.effectiveLabels()
-			for i, nh := range nhs {
-				pp, via, drop, ok := r.resolveNextHop(tableName, e, nh, pfx)
-				if !ok {
-					if via.IsValid() && !stopVia.IsValid() {
-						stopVia = via // stopped at a next-table or tunnel route
+			if e.Static == nil {
+				paths, firstVia, discardVia, stopVia = r.resolvePaths(tableName, t, e, pfx, false)
+			} else {
+				// A floating static route: the first group (lowest distance)
+				// with a next hop on a connected subnet is the route. With
+				// none, it is unresolved: a next hop that only resolves
+				// through another route (the default) is not one to fail
+				// back to.
+				e.sel = 0
+				for g := range e.Static.Groups {
+					e.sel = g + 1
+					if paths, firstVia, _, _ = r.resolvePaths(tableName, t, e, pfx, true); len(paths) > 0 {
+						break
 					}
-					continue
-				}
-				if drop {
-					// Inside a discard route: this next hop adds no path. The
-					// others still carry the route; with none, it discards.
-					if !discardVia.IsValid() {
-						discardVia = via
-					}
-					continue
 				}
 				if len(paths) == 0 {
-					firstVia = via
-				}
-				ow := uint16(1) // outer (this next-hop's) weight, default 1
-				if weights != nil && weights[i] != 0 {
-					ow = weights[i]
-				}
-				var own []uint32 // this route's imposed stack for next hop i
-				if nhLabels != nil && i < len(nhLabels) {
-					own = nhLabels[i]
-				}
-				for _, p := range pp { // flatten + dedup: the union of inherited paths
-					iw := p.Weight // inner (inherited underlay) weight, default 1
-					if iw == 0 {
-						iw = 1
-					}
-					eff := ow * iw // recursive weight composition: outer × inner
-					if len(own) > 0 || len(p.Labels) > 0 {
-						// compose stacks OUTERMOST FIRST: the resolving route's
-						// (transport) labels wrap this route's own (service)
-						// labels. Copy — inherited slices belong to installed
-						// entries and must never be appended to in place.
-						lbl := make([]uint32, 0, len(p.Labels)+len(own))
-						lbl = append(lbl, p.Labels...)
-						lbl = append(lbl, own...)
-						p.Labels = lbl
-					}
-					key := pathKey{p.NextHop, p.If, labelFP(p.Labels)}
-					if idx, dup := seen[key]; dup {
-						paths[idx].Weight += eff // same on-link labelled path via two next-hops: sum contributions
-						continue
-					}
-					p.Weight = eff
-					seen[key] = len(paths)
-					paths = append(paths, p)
+					e.sel = 0
+					e.Status, e.ShadowedBy = StatusUnresolved, ""
+					e.Reason = fmt.Sprintf("none of %d next-hop groups has a next hop on a connected subnet", len(e.Static.Groups))
+					e.Drop = false
+					e.If, e.Immediate, e.ViaPrefix, e.Paths = config.LogicalIf{}, netip.Addr{}, netip.Prefix{}, nil
+					continue
 				}
 			}
-			canonicalizeWeights(paths) // reduce to lowest terms; all-equal => equal-cost (0)
 			e.Drop = false
 			if len(paths) == 0 && discardVia.IsValid() {
 				e.If, e.Immediate, e.Paths = config.LogicalIf{}, netip.Addr{}, nil
@@ -1007,7 +1169,7 @@ func (r *RIB) score(tableName string, t *table, pfx netip.Prefix, incumbent stri
 		}
 		e.Status = StatusShadowed
 		e.ShadowedBy = best.Source
-		e.Reason = fmt.Sprintf("shadowed by %s (distance %d < %d)", best.Source, best.Distance, e.Distance)
+		e.Reason = fmt.Sprintf("shadowed by %s (distance %d < %d)", best.Source, best.EffectiveDistance(), e.EffectiveDistance())
 	}
 	return best
 }
@@ -1133,8 +1295,8 @@ func (r *RIB) settleFull(prior []Op, cause string) []Op {
 // stability (an equal-cost newcomer never displaces the installed
 // source), then source name for determinism.
 func less(a, b *Entry, incumbent string) bool {
-	if a.Distance != b.Distance {
-		return a.Distance < b.Distance
+	if da, db := a.EffectiveDistance(), b.EffectiveDistance(); da != db {
+		return da < db
 	}
 	if a.Metric != b.Metric {
 		return a.Metric < b.Metric

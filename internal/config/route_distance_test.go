@@ -146,3 +146,39 @@ func TestRouteDistanceSet(t *testing.T) {
 		}
 	}
 }
+
+// A distance needs a next-hop: one on a route without (set programmatically,
+// as the JSON API can) is refused, and so is a distance given twice.
+func TestRouteDistanceRefusedWithoutANextHop(t *testing.T) {
+	c, err := Parse("t", `interfaces { a { driver afpacket; address 192.0.2.1/24; } }
+routing { table main { route 198.51.100.0/24 { discard; } } }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := c.Routing.Tables["main"].Routes[netip.MustParsePrefix("198.51.100.0/24")]
+	rt.Distances = []uint16{256}
+	c.Routing.Tables["main"].Routes[netip.MustParsePrefix("198.51.100.0/24")] = rt
+	if err := Validate(c.Effective()); err == nil || !strings.Contains(err.Error(), "a distance is set on a next-hop") {
+		t.Fatalf("a discard route with a distance: %v", err)
+	}
+	if _, err := Parse("t", `routing { table main { route 198.51.100.0/24 { next-hop 192.0.2.2 distance 3 distance 80; } } }`); err == nil ||
+		!strings.Contains(err.Error(), "distance given twice") {
+		t.Fatalf("a distance given twice: %v", err)
+	}
+}
+
+// Setting a route's next-hop replaces its next-hops and everything parallel to
+// them: the old next-hop's MPLS labels do not stay on the new one.
+func TestSetNextHopClearsLabels(t *testing.T) {
+	c, err := Parse("t", `routing { table main { route 198.51.100.0/24 { next-hop 192.0.2.2 labels [ 100 ]; } } }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplySet(c, "set routing table main route 198.51.100.0/24 next-hop 192.0.2.3 distance 10"); err != nil {
+		t.Fatal(err)
+	}
+	rt := c.Routing.Tables["main"].Routes[netip.MustParsePrefix("198.51.100.0/24")]
+	if rt.Labels != nil || rt.NextHop != netip.MustParseAddr("192.0.2.3") {
+		t.Fatalf("after set: %+v", rt)
+	}
+}

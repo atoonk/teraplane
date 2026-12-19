@@ -84,7 +84,7 @@ func (t *table) refEntry(e *Entry) {
 	if e.mirror() {
 		return
 	}
-	for _, nh := range e.effectiveNextHops() {
+	for _, nh := range e.allNextHops() {
 		if !resolvesByLPM(nh) {
 			continue
 		}
@@ -107,7 +107,7 @@ func (t *table) unrefEntry(e *Entry) {
 	if e.mirror() {
 		return
 	}
-	for _, nh := range e.effectiveNextHops() {
+	for _, nh := range e.allNextHops() {
 		if !resolvesByLPM(nh) {
 			continue
 		}
@@ -142,7 +142,7 @@ func (t *table) usedBy(pfx netip.Prefix, nh netip.Addr) bool {
 		if e.mirror() {
 			continue
 		}
-		for _, x := range e.effectiveNextHops() {
+		for _, x := range e.allNextHops() {
 			if resolvesByLPM(x) && x.WithZone("") == nh {
 				return true
 			}

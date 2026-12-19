@@ -966,6 +966,12 @@ func validate(c *Config) (probs, bootTolerable []string) {
 					continue
 				}
 			}
+			// A distance belongs to a next-hop: a route with none (discard,
+			// tunnel, next-table) has nowhere to keep one, and printing would
+			// drop it.
+			if len(rt.Distances) != 0 && (rt.Discard || rt.Tunnel != "" || rt.NextTable != "") {
+				addf("table %s route %s: a distance is set on a next-hop; this route has none", tname, pfx)
+			}
 			if rt.Discard { // discard (blackhole) route: no next-hop to resolve
 				continue
 			}

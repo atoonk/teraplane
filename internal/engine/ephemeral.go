@@ -462,6 +462,11 @@ func (e *Engine) publishRouteEvent(source string, ops []rib.Op) {
 	if len(ops) == 0 {
 		return
 	}
+	// A floating static route may have won or lost its prefix. A BGP push
+	// rings after both of its halves (bgpOnBest).
+	if source != ebgpSource && source != ibgpSource {
+		e.floatBell()
+	}
 	ev := api.RouteEvent{Source: source, Total: len(ops)}
 	for _, o := range ops[:min(len(ops), api.RouteEventMaxOps)] {
 		ev.Ops = append(ev.Ops, o.String())
