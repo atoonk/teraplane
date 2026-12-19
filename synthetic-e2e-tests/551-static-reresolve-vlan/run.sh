@@ -67,7 +67,9 @@ vlan_move() {
 	rc "$SOCK" set interfaces ${T}b vlan $2 address 198.51.100.1/24 >/dev/null 2>&1
 	rc "$SOCK" set interfaces ${T}b vlan $2 address 2001:db8:2::1/64 >/dev/null 2>&1
 }
-has_vlan() { rc "$SOCK" show config 2>/dev/null | grep "vlan 270" >/dev/null; }
+# Whole output first, then the match: grep -q exits at the first hit, and
+# under pipefail the writer's SIGPIPE would fail the pipe.
+has_vlan() { o=$(rc "$SOCK" show config 2>/dev/null); printf '%s\n' "$o" | grep -E "vlan $1( |\$)" >/dev/null; }
 
 section "before"
 check "before"
@@ -83,9 +85,13 @@ check "VLAN 270 back"
 section "VLAN 270 becomes 271 by a commit -confirm that rolls back by itself"
 vlan_move 270 271
 expect_ok "commit -confirm 3s: VLAN 271 in place of 270" rc "$SOCK" commit -confirm 3s
-expect_eventually "rolled back: VLAN 270 is in the config again" 10 has_vlan
+# The move took: without this, a move that failed would leave 270 in place
+# and the rollback check below would pass with nothing rolled back.
+if has_vlan 271 && ! has_vlan 270; then pass "VLAN 271 runs in place of 270 before the rollback"; else fail "the move to VLAN 271 did not take"; fi
+expect_eventually "rolled back: VLAN 270 is in the config again" 10 has_vlan 270
 check "rolled back"
 
-if rc "$SOCK" show counters 2>/dev/null | grep -qiE "panic.*[1-9]"; then fail "panics nonzero"; else pass "panics counter is zero"; fi
+counters=$(rc "$SOCK" show counters 2>/dev/null)
+if printf '%s\n' "$counters" | grep -iE "panic.*[1-9]" >/dev/null; then fail "panics nonzero"; else pass "panics counter is zero"; fi
 [ "$FAIL" -gt 0 ] && rc "$SOCK" show routes
 finish

@@ -560,6 +560,19 @@ func (r *Runner) IfID(lif config.LogicalIf) (uint16, bool) {
 	return id, ok
 }
 
+// IfPresent reports whether lif is an interface of this runner. A runner with
+// no interface map (the bare Runner some engine tests use, which programs
+// nothing) has every interface.
+func (r *Runner) IfPresent(lif config.LogicalIf) bool {
+	r.mapMu.RLock()
+	defer r.mapMu.RUnlock()
+	if r.IfIDs == nil {
+		return true
+	}
+	_, ok := r.IfIDs[lif]
+	return ok
+}
+
 // IfNames returns ifID → display name.
 func (r *Runner) IfNames() map[uint16]string {
 	r.mapMu.RLock()

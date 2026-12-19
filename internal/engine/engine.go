@@ -823,15 +823,22 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 		// deletes only what it wrote, and a RIB delete that gives a prefix
 		// back to an address says so (rib.Op.Yield); docs/DESIGN-RIB.md,
 		// "Who may delete a FIB slot".
-		missed := e.run.Load().ApplyRoutes(e.rib.SyncConnected(e.mirrorsLocked(eff)))
+		//
+		// The mirrors are those of interfaces the dataplane has
+		// (mirrorsLocked): this sync takes routes off the interfaces the
+		// commit removes, before applyAll frees their adjacencies, and leaves
+		// a route on its interface until the one it moves to exists.
+		e.run.Load().ApplyRoutes(e.rib.SyncConnected(e.mirrorsLocked(eff)))
 		if err := e.applyAll(changes, eff, old); err != nil {
 			return Result{}, err
 		}
-		// A route that sync moved onto a subinterface this commit creates
-		// could not be programmed then, and the RIB, which has selected it,
-		// has no delta to report for it: it is asked for again now that the
-		// interface exists.
-		e.run.Load().ApplyRoutes(e.rib.InstalledAt(missed))
+		// And again now that the commit's interfaces exist: the routes move
+		// onto the subinterfaces it created, in one step, from where they
+		// were. A path the runner still cannot map is a bug, said so.
+		if missed := e.run.Load().ApplyRoutes(e.rib.SyncConnected(e.mirrorsLocked(eff))); len(missed) > 0 {
+			slog.Warn("route: a path's interface is not in the dataplane after the commit",
+				"prefixes", missed)
+		}
 		// The routes into tailscale interfaces follow from the config too:
 		// the table an interface is bound to is where they are. After the
 		// apply, which is what creates a table this commit added. (A change
