@@ -691,12 +691,17 @@ func (r *RIB) resolvePaths(tableName string, t *table, e *Entry, pfx netip.Prefi
 	weights := e.effectiveWeights()
 	nhLabels := e.effectiveLabels()
 	for i, nh := range nhs {
-		pp, via, drop, ok := r.resolveNextHop(tableName, e, nh, pfx)
-		if onLink && (!ok || drop || !t.connectedAt(via)) {
+		var pp []Path
+		var via netip.Prefix
+		var drop, ok bool
+		if onLink {
 			// A group's next hop counts only on a connected subnet of an
-			// interface the dataplane has: not through another route, not
-			// into a discard or a next-table route.
-			continue
+			// interface the dataplane has (onLinkAt).
+			if pp, via, ok = t.onLinkAt(nh, pfx); !ok {
+				continue
+			}
+		} else {
+			pp, via, drop, ok = r.resolveNextHop(tableName, e, nh, pfx)
 		}
 		if !ok {
 			if via.IsValid() && !stopVia.IsValid() {
@@ -753,11 +758,32 @@ func (r *RIB) resolvePaths(tableName string, t *table, e *Entry, pfx netip.Prefi
 	return paths, firstVia, discardVia, stopVia
 }
 
-// connectedAt says whether via, the prefix a next hop resolved through, is a
-// connected subnet: the next hop is on-link there.
-func (t *table) connectedAt(via netip.Prefix) bool {
-	bySrc := t.cands[via]
-	return bySrc != nil && bySrc.get(SourceConnected) != nil
+// onLinkAt resolves a floating static route's next hop on-link: the longest
+// connected subnet that holds it, looking past more specific routes that
+// forward (a /32 towards the gateway changes nothing about the gateway being
+// on this link, and resolving through one that itself goes through the
+// floating route would make the two chase each other), but not past one that
+// does not forward there: a discard, a next-table or a tunnel route over the
+// next hop blocks it. self is excluded, as in resolve.
+func (t *table) onLinkAt(nh netip.Addr, self netip.Prefix) (paths []Path, via netip.Prefix, ok bool) {
+	if nh.Is6() && nh.IsLinkLocalUnicast() {
+		return nil, netip.Prefix{}, false // a link-local next hop names no link here
+	}
+	for l := nh.BitLen(); l >= 0; l-- {
+		pfx, err := nh.Prefix(l)
+		if err != nil || pfx == self {
+			continue
+		}
+		if bySrc := t.cands[pfx]; bySrc != nil {
+			if c := bySrc.get(SourceConnected); c != nil {
+				return []Path{{NextHop: nh, If: c.If}}, pfx, true
+			}
+		}
+		if inst, has := t.installed[pfx]; has && inst.Kind != KindNextHop {
+			return nil, netip.Prefix{}, false
+		}
+	}
+	return nil, netip.Prefix{}, false
 }
 
 // settle recomputes every table from scratch, so it costs the size of the RIB

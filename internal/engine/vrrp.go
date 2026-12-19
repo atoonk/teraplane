@@ -150,7 +150,7 @@ func (e *Engine) vrrpReoriginateLocked(eff *config.Config) {
 	}
 	for t, inst := range bgpPlan(eff) {
 		if m := e.bgpMgrs[t]; m != nil {
-			m.SetOriginated(redistributeRoutes(eff, t, inst.listenNets, e.vrrpSubnets(eff, t), e.bfdUsable, e.floatingActiveLocked))
+			e.originateLocked(eff, t, m, inst.listenNets)
 		}
 	}
 }

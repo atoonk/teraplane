@@ -21,10 +21,10 @@ package engine
 // configuration, as they always were.
 
 import (
-	"maps"
 	"net/netip"
 	"slices"
 
+	"github.com/atoonk/teraplane/internal/bgp"
 	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/rib"
 )
@@ -52,20 +52,49 @@ func (e *Engine) floatWinnersLocked(eff *config.Config) map[string][]netip.Prefi
 		return nil
 	}
 	var out map[string][]netip.Prefix
-	for tname, t := range eff.Routing.Tables {
-		for pfx, rt := range t.Routes {
-			if floatingRoute(rt) && e.floatingActiveLocked(tname, pfx) {
-				if out == nil {
-					out = map[string][]netip.Prefix{}
-				}
-				out[tname] = append(out[tname], pfx)
+	for tname := range eff.Routing.Tables {
+		if w := e.floatWinnersInLocked(eff, tname); w != nil {
+			if out == nil {
+				out = map[string][]netip.Prefix{}
 			}
+			out[tname] = w
 		}
 	}
-	for _, ps := range out {
-		slices.SortFunc(ps, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr())*256 + a.Bits() - b.Bits() })
-	}
 	return out
+}
+
+// floatWinnersInLocked is one table's floating static routes that win their
+// prefix now, sorted; nil for none. Caller holds e.mu.
+func (e *Engine) floatWinnersInLocked(eff *config.Config, table string) []netip.Prefix {
+	t := eff.Routing.Tables[tableKey(table)]
+	if t == nil {
+		return nil
+	}
+	var out []netip.Prefix
+	for pfx, rt := range t.Routes {
+		if floatingRoute(rt) && e.floatingActiveLocked(table, pfx) {
+			out = append(out, pfx)
+		}
+	}
+	slices.SortFunc(out, func(a, b netip.Prefix) int {
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return a.Bits() - b.Bits()
+	})
+	return out
+}
+
+// originateLocked hands table's speaker the routes it originates, as eff and
+// the RIB have them now, and records the floating routes that were among
+// them: every origination goes through here, so floatCheckLocked compares
+// with what each speaker really has. Caller holds e.mu.
+func (e *Engine) originateLocked(eff *config.Config, table string, m *bgp.Manager, listenNets []netip.Prefix) {
+	m.SetOriginated(redistributeRoutes(eff, table, listenNets, e.vrrpSubnets(eff, table), e.bfdUsable, e.floatingActiveLocked))
+	if e.floatOn == nil {
+		e.floatOn = map[string][]netip.Prefix{}
+	}
+	e.floatOn[tableKey(table)] = e.floatWinnersInLocked(eff, table)
 }
 
 // floatWatched says whether eff has anything floatCheckLocked would announce.
@@ -94,24 +123,26 @@ func (e *Engine) floatBell() {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		e.floatPending.Store(false)
-		e.floatCheckLocked()
+		if a := e.active.Load(); a != nil {
+			e.floatCheckLocked(a.Effective)
+		}
 	}()
 }
 
-// floatCheckLocked re-originates the BGP routes when the floating static
-// routes that win their prefix are not those announced last. Caller holds
-// e.mu.
-func (e *Engine) floatCheckLocked() {
-	a := e.active.Load()
-	if a == nil {
-		return
-	}
-	eff := a.Effective
+// floatCheckLocked re-originates each table whose winning floating static
+// routes are not those its speaker was last handed. eff is the configuration
+// in force: a commit passes the one it applies, before it is published.
+// Caller holds e.mu.
+func (e *Engine) floatCheckLocked(eff *config.Config) {
 	e.floatWatch.Store(floatWatched(eff))
-	now := e.floatWinnersLocked(eff)
-	if maps.EqualFunc(now, e.floatOn, slices.Equal[[]netip.Prefix]) {
-		return
+	for t, inst := range bgpPlan(eff) {
+		m := e.bgpMgrs[t]
+		if m == nil {
+			continue
+		}
+		if slices.Equal(e.floatWinnersInLocked(eff, t), e.floatOn[tableKey(t)]) {
+			continue
+		}
+		e.originateLocked(eff, t, m, inst.listenNets)
 	}
-	e.floatOn = now
-	e.vrrpReoriginateLocked(eff) // every table's speaker, from the RIB as it is now
 }

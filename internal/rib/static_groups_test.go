@@ -193,12 +193,28 @@ func TestStaticGroupsRecursiveDependency(t *testing.T) {
 	sgSet(t, r, sgEntry(1, 30))
 	sgSet(t, r, Entry{Table: "main", Prefix: netip.MustParsePrefix("192.0.2.2/32"), Source: "ebgp",
 		NextHop: netip.MustParseAddr("203.0.113.5")})
-	// The /32 is the longest match for the primary: not a connected
-	// resolution, so the backup is used; the /32 itself resolves through the
-	// floating route, which now goes out b.
-	sgWant(t, r, "primary's gateway behind a /32", "static 10.2.0.2 b")
+	// The primary's gateway is still on a's subnet: the /32 does not take
+	// that away, so the primary stays the route, and the /32 resolves through
+	// it. Resolving the primary through the /32 made the two chase each other.
+	sgWant(t, r, "primary's gateway behind a /32", "static 192.0.2.2 a")
+	// The same with no backup subnet: nothing to fall back to, and still no
+	// cycle (the full settle and the index agree, sgWant checks both).
+	r.SyncConnected(sgConn(true)[2:]) // a only
+	sgWant(t, r, "no backup subnet", "static 192.0.2.2 a")
+	if src, ok := r.ActiveSource("main", sgFloat); !ok || src != SourceStatic {
+		t.Fatalf("active source %q %v, want static", src, ok)
+	}
 	r.Delete("main", netip.MustParsePrefix("192.0.2.2/32"), "ebgp")
 	sgWant(t, r, "the /32 gone", "static 192.0.2.2 a")
+}
+
+// A discard route over the primary's gateway blocks it: the backup is used.
+func TestStaticGroupsBlockedByADiscard(t *testing.T) {
+	r := sgRIB(t)
+	r.SyncConnected(sgConn(true))
+	sgSet(t, r, sgEntry(1, 30))
+	sgSet(t, r, Entry{Table: "main", Prefix: netip.MustParsePrefix("192.0.2.2/32"), Source: "ebgp", Kind: KindDiscard})
+	sgWant(t, r, "primary's gateway discarded", "static 10.2.0.2 b")
 }
 
 // The same groups set again change nothing; another backup distance is a

@@ -861,9 +861,10 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	// Non-fatal by design (logs warnings; never aborts a commit).
 	bgpProblems := e.reconcileBGPLocked(old, eff)
 	// The floating static routes' announcement, against the RIB the commit
-	// left: the reconcile above originated what each table had, and this
-	// records it, re-originating only if the winners moved (floating.go).
-	e.floatCheckLocked()
+	// left and the configuration it applies (not yet published): a table the
+	// reconcile above did not originate is re-originated if its winners moved
+	// (floating.go).
+	e.floatCheckLocked(eff)
 
 	// And the BMP receiver, which must run AFTER the forwarding apply above:
 	// what it needs to know is which peers this commit bound to forwarding

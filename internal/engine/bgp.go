@@ -81,6 +81,7 @@ func (e *Engine) StartBGP(log *slog.Logger) error {
 	for _, p := range e.applyBGPLocked(nil, full) {
 		e.BootProblem(p)
 	}
+	e.floatCheckLocked(full) // the floating routes' announcement watched from boot
 	return nil
 }
 
@@ -345,7 +346,7 @@ func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 					reported[t] = true
 				}
 			}
-			m.SetOriginated(redistributeRoutes(new, t, inst.listenNets, e.vrrpSubnets(new, t), e.bfdUsable, e.floatingActiveLocked))
+			e.originateLocked(new, t, m, inst.listenNets)
 		default: // global param changed (or no old to compare): restart this speaker
 			e.bgpStopSpeakerLocked(t)
 			e.clearBGPTableLocked(t)
@@ -452,7 +453,7 @@ func (e *Engine) startInstanceLocked(table string, inst bgpInstance, full *confi
 			}
 		}
 	}
-	m.SetOriginated(redistributeRoutes(full, table, inst.listenNets, e.vrrpSubnets(full, table), e.bfdUsable, e.floatingActiveLocked))
+	e.originateLocked(full, table, m, inst.listenNets)
 	if e.bgpLog != nil {
 		e.bgpLog.Info("bgp up", "table", table, "local-as", inst.cfg.LocalAS,
 			"router-id", inst.cfg.RouterID, "neighbors", len(inst.cfg.Neighbors))
@@ -503,6 +504,7 @@ func (e *Engine) clearBGPTableLocked(table string) {
 	if r := e.run.Load(); r != nil {
 		r.ApplyRoutes(ops)
 	}
+	e.floatBell() // a floating route the learned routes shadowed may win now
 }
 
 // redistributeRoutes computes the routes a table's speaker originates into BGP,

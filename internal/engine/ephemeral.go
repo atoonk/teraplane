@@ -60,6 +60,7 @@ func (e *Engine) registerEphemeralLocked(name string, distance uint8, ttlSeconds
 	s.ttl = time.Duration(ttlSeconds) * time.Second
 	e.touchLocked(s)
 	e.run.Load().ApplyRoutes(e.rib.RegisterSource(name, distance))
+	e.floatBell() // a new distance can hand a floating route's prefix to another source
 	e.ensureLeaseLoopLocked()
 	return nil
 }
