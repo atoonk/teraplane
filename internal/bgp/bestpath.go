@@ -91,9 +91,10 @@ func (m *Manager) onWatchEvent(r *api.WatchEventResponse) {
 		return
 	}
 	established := pe.Peer.State.SessionState == api.PeerState_ESTABLISHED
+	peer := peerKey(pe.Peer.State.NeighborAddress)
 	m.peerMu.Lock()
-	was := m.peerUp[pe.Peer.State.NeighborAddress]
-	m.peerUp[pe.Peer.State.NeighborAddress] = established
+	was := m.peerUp[peer]
+	m.peerUp[peer] = established
 	m.peerMu.Unlock()
 	if was && !established && pe.Type == api.WatchEventResponse_PeerEvent_STATE {
 		m.pushes.urgent()
@@ -105,8 +106,17 @@ func (m *Manager) onWatchEvent(r *api.WatchEventResponse) {
 // change for it, and a peer added again later starts from IDLE.
 func (m *Manager) forgetPeer(addr string) {
 	m.peerMu.Lock()
-	delete(m.peerUp, addr)
+	delete(m.peerUp, peerKey(addr))
 	m.peerMu.Unlock()
+}
+
+// peerKey is a peer's address in one spelling, so an IPv4 peer is one key
+// however it is written.
+func peerKey(addr string) string {
+	if a, err := netip.ParseAddr(addr); err == nil {
+		return a.Unmap().String()
+	}
+	return addr
 }
 
 // pathIn is one path of a destination as collectPaths reads it: who sent it,

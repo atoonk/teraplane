@@ -323,3 +323,21 @@ func TestDeletePeerIsUrgent(t *testing.T) {
 		t.Fatal("the re-added neighbor's IDLE was taken for a lost session")
 	}
 }
+
+// An IPv4 peer is one session however its address is written.
+func TestPeerKeyUnmaps(t *testing.T) {
+	c := newCoalescer(time.Hour, time.Hour, timed(func() {}))
+	m := &Manager{pushes: c, peerUp: map[string]bool{}}
+	m.onWatchEvent(peerInit("10.0.0.2", api.PeerState_ESTABLISHED))
+	m.onWatchEvent(peerEvent("::ffff:10.0.0.2", api.PeerState_IDLE))
+	if c.urgents.Load() != 1 {
+		t.Fatal("the same IPv4 peer under its mapped spelling was not one session")
+	}
+	m.forgetPeer("::ffff:10.0.0.2")
+	m.peerMu.Lock()
+	n := len(m.peerUp)
+	m.peerMu.Unlock()
+	if n != 0 {
+		t.Fatalf("forgetting the mapped spelling left %d entries", n)
+	}
+}

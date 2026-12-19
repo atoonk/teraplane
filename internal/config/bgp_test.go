@@ -1041,3 +1041,24 @@ routing {
 		t.Fatalf("delete left %+v", n)
 	}
 }
+
+// An IPv4 peer written as ::ffff:a.b.c.d is refused: to the speaker it is
+// the same peer as a.b.c.d, so beside it the two would be one session.
+func TestBGPNeighborMappedAddressRefused(t *testing.T) {
+	base := `interfaces { eth0 { driver afpacket; address 10.0.0.1/24; } }
+routing { table main { }
+    bgp { local-as 1; router-id 10.0.0.1;
+`
+	c, err := Parse("t", base+`        neighbor 10.0.0.2 { peer-as 2; }
+        neighbor ::ffff:10.0.0.2 { peer-as 2; }`+"\n} }")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(c.Effective()); err == nil || !contains(err.Error(), "write the IPv4 peer as 10.0.0.2") {
+		t.Errorf("a mapped neighbor address should be refused, got: %v", err)
+	}
+	c, _ = Parse("t", base+`        neighbor 10.0.0.2 { peer-as 2; }`+"\n} }")
+	if err := Validate(c.Effective()); err != nil {
+		t.Errorf("the plain IPv4 neighbor should validate, got: %v", err)
+	}
+}
