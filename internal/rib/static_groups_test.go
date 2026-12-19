@@ -238,3 +238,52 @@ func TestStaticGroupsEquality(t *testing.T) {
 		t.Fatal("an entry with groups and a next hop of its own was accepted")
 	}
 }
+
+// The selection of a floating route whose gateway is reached through a /32
+// that resolves through the floating route depends on nothing but the
+// candidates: built over and over in different orders, with a covering
+// discard the /32 would fall into, and with a discard declared for the /32
+// itself, it always comes out the same.
+func TestStaticGroupsDeterministicWithDiscards(t *testing.T) {
+	gw := netip.MustParsePrefix("192.0.2.2/32")
+	for _, tc := range []struct {
+		name     string
+		declared bool // a discard candidate for the gateway's /32 itself
+		want     string
+	}{
+		{"covering discard only", false, "static 192.0.2.2 a"},
+		{"discard declared for the gateway", true, "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := 0; i < 50; i++ {
+				r := sgRIB(t)
+				steps := []func(){
+					func() { r.SyncConnected(sgConn(true)[2:]) }, // a only: the backup is unavailable
+					func() {
+						sgSet(t, r, Entry{Table: "main", Prefix: netip.MustParsePrefix("203.0.0.0/16"), Source: SourceStatic, Kind: KindDiscard})
+					},
+					func() {
+						sgSet(t, r, Entry{Table: "main", Prefix: gw, Source: "ebgp", NextHop: netip.MustParseAddr("203.0.113.5")})
+					},
+					func() { sgSet(t, r, sgEntry(1, 30)) },
+				}
+				if tc.declared {
+					steps = append(steps, func() {
+						sgSet(t, r, Entry{Table: "main", Prefix: gw, Source: "ibgp", Kind: KindDiscard})
+					})
+				}
+				for j := range steps { // a different order every round
+					k := (j + i) % len(steps)
+					steps[k]()
+				}
+				// and an unrelated subnet coming and going
+				r.SyncConnected(append(sgConn(true)[2:], Entry{Table: "main", Prefix: netip.MustParsePrefix("198.18.0.0/24"),
+					Source: SourceConnected, If: config.LogicalIf{Device: "c"}}))
+				r.SyncConnected(sgConn(true)[2:])
+				if got := sgVia(r); got != tc.want {
+					t.Fatalf("round %d: %s, want %s", i, got, tc.want)
+				}
+			}
+		})
+	}
+}

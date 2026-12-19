@@ -759,12 +759,15 @@ func (r *RIB) resolvePaths(tableName string, t *table, e *Entry, pfx netip.Prefi
 }
 
 // onLinkAt resolves a floating static route's next hop on-link: the longest
-// connected subnet that holds it, looking past more specific routes that
-// forward (a /32 towards the gateway changes nothing about the gateway being
-// on this link, and resolving through one that itself goes through the
-// floating route would make the two chase each other), but not past one that
-// does not forward there: a discard, a next-table or a tunnel route over the
-// next hop blocks it. self is excluded, as in resolve.
+// connected subnet that holds it. It reads only the candidates as given, never
+// what selection made of them, so a group's eligibility cannot depend on the
+// floating route itself: a more specific route that forwards towards the
+// gateway is looked past (one that went through the floating route would
+// otherwise block it, which unblocked it, and so on), and one declared to
+// discard, continue in another table or go into a tunnel over the next hop
+// blocks it, whether or not it wins its prefix (whether it does can depend on
+// the floating route too). A route that only inherits a discard through its
+// own next hop is a forwarding route here. self is excluded, as in resolve.
 func (t *table) onLinkAt(nh netip.Addr, self netip.Prefix) (paths []Path, via netip.Prefix, ok bool) {
 	if nh.Is6() && nh.IsLinkLocalUnicast() {
 		return nil, netip.Prefix{}, false // a link-local next hop names no link here
@@ -774,13 +777,17 @@ func (t *table) onLinkAt(nh netip.Addr, self netip.Prefix) (paths []Path, via ne
 		if err != nil || pfx == self {
 			continue
 		}
-		if bySrc := t.cands[pfx]; bySrc != nil {
-			if c := bySrc.get(SourceConnected); c != nil {
-				return []Path{{NextHop: nh, If: c.If}}, pfx, true
-			}
+		bySrc := t.cands[pfx]
+		if bySrc == nil {
+			continue
 		}
-		if inst, has := t.installed[pfx]; has && inst.Kind != KindNextHop {
-			return nil, netip.Prefix{}, false
+		if c := bySrc.get(SourceConnected); c != nil {
+			return []Path{{NextHop: nh, If: c.If}}, pfx, true
+		}
+		for _, c := range bySrc {
+			if !c.mirror() && c.Kind != KindNextHop {
+				return nil, netip.Prefix{}, false
+			}
 		}
 	}
 	return nil, netip.Prefix{}, false

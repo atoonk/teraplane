@@ -109,9 +109,17 @@ for e in json.load(sys.stdin) or []:
 }
 # rib_has_bgp: the RIB holds q's eBGP route for the prefix
 rib_has_bgp() { local o; o=$(rc "$SOCK" show rib 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'); grep -E "^${P//./\\.} +bgp " <<<"$o" >/dev/null; }
-# q_has: q has been sent the prefix by Teraplane
-q_has() { local o; o=$(BIRDC show route $P protocol teraplane); grep -F "$P" <<<"$o" >/dev/null; }
-q_lacks() { ! q_has; }
+# q_state: present | absent | error -- whether q has been sent the prefix by
+# Teraplane. Only a query that worked can say absent: a failed one is an error,
+# never a withdrawal.
+q_state() {
+	local o
+	o=$(BIRDC show route $P protocol teraplane) || { echo error; return; }
+	grep -q "BIRD .* ready" <<<"$o" || { echo error; return; }
+	grep -F "$P" <<<"$o" >/dev/null && echo present || echo absent
+}
+q_has() { [ "$(q_state)" = present ]; }
+q_lacks() { [ "$(q_state)" = absent ]; }
 established() { local o; o=$(rc "$SOCK" show bgp 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'); grep -iE "10\.0\.2\.2.*ESTABLISHED" <<<"$o" >/dev/null; }
 icmp_on() { innns "$1" tc -s filter show dev "$2" ingress | awk '/Sent/ { print $4; f = 1; exit } END { if (!f) print 0 }'; }
 # pings_to "<ns> <dev>" "<what>": the client reaches $DST, every ping by that link
