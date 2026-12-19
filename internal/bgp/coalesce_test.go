@@ -11,17 +11,27 @@ import (
 // The coalescer's contract, which is entirely about not losing a change while
 // refusing to do the same full-table walk a thousand times a second.
 
+// timed adapts a test's push to the coalescer: the work it reports is all the
+// time it took.
+func timed(f func()) func() time.Duration {
+	return func() time.Duration {
+		start := time.Now()
+		f()
+		return time.Since(start)
+	}
+}
+
 // newTestCoalescer runs a coalescer on short windows and returns it plus a
 // counter of fires and a cancel func.
 func newTestCoalescer(t *testing.T, quiet, maxDelay time.Duration, fn func()) (*coalescer, *atomic.Int64, context.CancelFunc) {
 	t.Helper()
 	var fires atomic.Int64
-	c := newCoalescer(quiet, maxDelay, func() {
+	c := newCoalescer(quiet, maxDelay, timed(func() {
 		fires.Add(1)
 		if fn != nil {
 			fn()
 		}
-	})
+	}))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); c.run(ctx) }()
@@ -142,12 +152,12 @@ func TestCoalescerRestsAfterASlowPush(t *testing.T) {
 	var mu sync.Mutex
 	var starts []time.Time
 	var c *coalescer
-	c = newCoalescer(time.Millisecond, 5*time.Millisecond, func() {
+	c = newCoalescer(time.Millisecond, 5*time.Millisecond, timed(func() {
 		mu.Lock()
 		starts = append(starts, time.Now())
 		mu.Unlock()
 		time.Sleep(work)
-	})
+	}))
 	c.rest = 2
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

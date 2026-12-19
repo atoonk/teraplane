@@ -176,14 +176,12 @@ func (m *Manager) receivedFrom(peer string) uint64 {
 // It is one walk of the RIB per family whatever the number of peers. It used
 // to be one walk per peer, which with a transit table and eight neighbors was
 // seconds per call: the once-a-second sampler then held the engine lock nearly
-// continuously. Only the binary encoding is asked for, which skips building a
-// protobuf message per path attribute; NeighborIp is set either way.
+// continuously. The walk reads the speaker's own table: an API message per
+// path, only to count them, was gigabytes of garbage per call with full feeds.
 func (m *Manager) acceptedByPeer() map[string]uint64 {
-	// Read off the speaker's own table: an API message per path, only to
-	// count them, was gigabytes of garbage per call with full feeds.
 	byAddr := map[netip.Addr]uint64{}
 	count := func(_ bgp.AddrPrefixInterface, paths []server.PathView) { countByPeer(byAddr, paths) }
-	for _, fam := range []bgp.RouteFamily{bgp.RF_IPv4_UC, bgp.RF_IPv6_UC} {
+	for _, fam := range bestFamilies {
 		_ = m.s.WalkGlobalRib(m.ctx, fam, count)
 	}
 	n := make(map[string]uint64, len(byAddr))

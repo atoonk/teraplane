@@ -11,15 +11,20 @@ package bgp
 //
 // So the watch signals a coalescer rather than pushing inline. It fires once the
 // churn goes quiet, and at least every maxDelay while it does not, so a steady
-// stream converges promptly instead of being starved by its own noise.
+// stream converges promptly instead of being starved by its own noise. After a
+// push it rests in proportion to what the push cost (bgpPushRest), so a full
+// table is not re-read back to back. A session that goes down skips the quiet
+// window and, within a budget, the rest (urgent).
 //
 // The correctness argument is entirely the level-triggered one: a signal that
-// arrives while a push is running is not lost (the channel holds it) and the next
-// push re-reads everything, so no coalescing decision can drop a change. Only the
-// LATENCY of convergence is traded, bounded by maxDelay.
+// arrives while a push is running or the coalescer rests is not lost (the
+// channel holds it) and the next push re-reads everything, so no coalescing
+// decision can drop a change. Only the LATENCY of convergence is traded: at
+// most maxDelay, plus a rest of at most bgpMaxRest after a push.
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,72 +37,94 @@ const (
 	// it a peer that never goes quiet would never converge into the RIB.
 	bgpMaxPushDelay = 250 * time.Millisecond
 	// bgpPushRest is how long the coalescer leaves between pushes, in units
-	// of the push that just ran. A push costs time in proportion to the
-	// table: microseconds for a lab, a second or more for full tables. With
-	// no rest, a converging full table is re-read back to back and the
-	// reading takes more of the machine than the converging. Two rests to
-	// one push bounds the pushes to a third of the time, whatever the table
-	// size, and adds nothing measurable when a push is cheap. A session that
-	// goes down does not wait for it (coalescer.urgent).
+	// of the work the push that just ran reported: reading and collecting the
+	// table, not time spent waiting for the engine lock behind a commit. That
+	// work grows with the table: microseconds for a lab, a second or more for
+	// full tables. With no rest, a converging full table is re-read back to
+	// back and the reading takes more of the machine than the converging. Two
+	// rests to one push bounds the reading to a third of the time, and adds
+	// nothing measurable when a push is cheap.
 	bgpPushRest = 2
-	// bgpUrgentBurst urgent pushes may skip the rest at once (several
+	// bgpMaxRest caps a rest, whatever the push reported: a route change that
+	// is not urgent never waits longer than this behind a slow push.
+	bgpMaxRest = 3 * time.Second
+	// bgpUrgentBurst urgent pushes may end a rest early at once (several
 	// sessions lost together, as over one failed link), and one more every
-	// bgpUrgentRefill. Past that, a peer flapping over and over would push
-	// back to back: its urgent pushes rest like any other.
+	// bgpUrgentRefill. Without the limit, a peer flapping over and over would
+	// keep full-table pushes running back to back; past it, an urgent push
+	// waits the rest out (and still skips the quiet window).
 	bgpUrgentBurst  = 4
 	bgpUrgentRefill = 5 * time.Second
 )
 
 // coalescer collapses a burst of signals into as few calls to fn as the timing
-// allows. fn runs on the coalescer's own goroutine, one at a time.
+// allows. fn runs on the coalescer's own goroutine, one at a time, and returns
+// the work to rest in proportion to.
 type coalescer struct {
 	sig      chan struct{} // capacity 1: holds "something changed", never blocks a signaller
-	hurry    chan struct{} // capacity 1: holds "push now", see urgent
+	hurry    chan struct{} // capacity 1: holds "a session went down", see urgent
 	quiet    time.Duration
 	maxDelay time.Duration
-	fn       func()
-
-	// fired counts calls to fn, for tests and for the observability of how much
-	// work the coalescing actually saved. Touched only from run.
-	fired uint64
+	fn       func() time.Duration
 
 	// rest is how long after a call to fn the next may start, as a multiple
-	// of the time that call took (0: no rest).
-	rest int
+	// of the work fn reported (0: no rest), never longer than maxRest. Set
+	// before run starts.
+	rest    int
+	maxRest time.Duration
 
-	// skips is how many urgent pushes may still end a rest early, refilled
-	// one per refill up to burst. Touched only from run.
-	skips, burst int
-	refill       time.Duration
-	refilled     time.Time
+	// budget decides when an urgent request may end a rest early. Touched
+	// only from run.
+	budget urgentBudget
+
+	// urgents counts urgent requests, for observability: how often a lost
+	// session or a removed neighbor asked for a push.
+	urgents atomic.Uint64
 }
 
-func newCoalescer(quiet, maxDelay time.Duration, fn func()) *coalescer {
-	return &coalescer{sig: make(chan struct{}, 1), hurry: make(chan struct{}, 1), quiet: quiet, maxDelay: maxDelay, fn: fn,
-		skips: bgpUrgentBurst, burst: bgpUrgentBurst, refill: bgpUrgentRefill}
+func newCoalescer(quiet, maxDelay time.Duration, fn func() time.Duration) *coalescer {
+	return &coalescer{sig: make(chan struct{}, 1), hurry: make(chan struct{}, 1),
+		quiet: quiet, maxDelay: maxDelay, fn: fn, maxRest: bgpMaxRest,
+		budget: newUrgentBudget(bgpUrgentBurst, bgpUrgentRefill)}
 }
 
-// takeSkip spends one early end of a rest, if any is left.
-func (c *coalescer) takeSkip(now time.Time) bool {
-	if c.refill > 0 && c.skips < c.burst {
-		if c.refilled.IsZero() {
-			c.refilled = now
-		}
-		n := int(now.Sub(c.refilled) / c.refill)
-		if n > 0 {
-			c.skips = min(c.burst, c.skips+n)
-			c.refilled = c.refilled.Add(time.Duration(n) * c.refill)
+// urgentBudget limits how often urgent pushes may end a rest early: burst at
+// once, one more per refill, and never more than burst in a row. The in-a-row
+// cap is needed beside the rate: a push that takes longer than refill earns
+// back the early end it spent, so the rate alone would let a session lost
+// during every slow push end every rest.
+type urgentBudget struct {
+	tokens, burst int
+	refill        time.Duration
+	refilled      time.Time // when the last token was earned; zero while full
+	inRow         int       // rests ended early since the last full one
+}
+
+func newUrgentBudget(burst int, refill time.Duration) urgentBudget {
+	return urgentBudget{tokens: burst, burst: burst, refill: refill}
+}
+
+// allow spends one early end, if the budget has one.
+func (b *urgentBudget) allow(now time.Time) bool {
+	if b.tokens < b.burst && b.refill > 0 {
+		if n := int(now.Sub(b.refilled) / b.refill); n > 0 {
+			b.tokens = min(b.burst, b.tokens+n)
+			b.refilled = b.refilled.Add(time.Duration(n) * b.refill)
 		}
 	}
-	if c.skips == 0 {
+	if b.tokens == 0 || b.inRow >= b.burst {
 		return false
 	}
-	if c.skips == c.burst {
-		c.refilled = now // the refill clock starts with the first spend
+	if b.tokens == b.burst {
+		b.refilled = now // the refill clock starts with the first spend
 	}
-	c.skips--
+	b.tokens--
+	b.inRow++
 	return true
 }
+
+// rested records a rest that ran to its end.
+func (b *urgentBudget) rested() { b.inRow = 0 }
 
 // signal marks the state dirty. Never blocks: a signal already pending means the
 // next fire will read the new state anyway.
@@ -108,12 +135,14 @@ func (c *coalescer) signal() {
 	}
 }
 
-// urgent asks for a push without the quiet window or the rest: a session that
-// went down takes its routes with it, and forwarding to its next hops must
-// stop now, not after the next bulk push. Raised during a push, it starts the
-// next one as soon as that push ends, so a push that read the table before
-// the routes left is followed at once by one that reads it after.
+// urgent asks for a push without the quiet window and, within the budget,
+// without the rest: a session that went down took its routes with it, and
+// forwarding to its next hops must stop now, not after the next bulk push.
+// Raised during a push, it starts the next one as soon as that push ends, so
+// a push that read the table before the routes left is followed at once by
+// one that reads it after.
 func (c *coalescer) urgent() {
+	c.urgents.Add(1)
 	select {
 	case c.hurry <- struct{}{}:
 	default:
@@ -122,22 +151,22 @@ func (c *coalescer) urgent() {
 
 // run is the coalescing loop. Returns when ctx is done.
 func (c *coalescer) run(ctx context.Context) {
-	now := false // an urgent push is owed
-	early := 0   // rests ended early in a row
+	urgentOwed := false // an urgent request is waiting for the next push
 	for {
-		if !now {
+		if !urgentOwed {
 			select {
 			case <-ctx.Done():
 				return
 			case <-c.sig:
 			case <-c.hurry:
-				now = true
+				urgentOwed = true
 			}
 		}
 		// Something changed. Wait for the table to settle, but never past the
-		// deadline — sustained churn must still converge.
+		// deadline — sustained churn must still converge. An urgent push does
+		// not wait.
 		deadline := time.Now().Add(c.maxDelay)
-		for settled := now; !settled; {
+		for settled := urgentOwed; !settled; {
 			t := time.NewTimer(c.quiet)
 			select {
 			case <-ctx.Done():
@@ -155,7 +184,7 @@ func (c *coalescer) run(ctx context.Context) {
 				settled = true
 			}
 		}
-		now = false
+		urgentOwed = false
 		// The push reads everything, so a signal or an urgent request
 		// pending from before it starts is answered by it: left queued, a
 		// second urgent request would start a second walk for nothing.
@@ -167,36 +196,30 @@ func (c *coalescer) run(ctx context.Context) {
 		case <-c.hurry:
 		default:
 		}
-		c.fired++
-		start := time.Now()
-		c.fn()
-		if c.rest > 0 {
-			// Signals raised meanwhile stay pending in sig: the next push
-			// reads everything, so resting loses nothing. An urgent one ends
-			// the rest.
-			t := time.NewTimer(time.Duration(c.rest) * time.Since(start))
-		rest:
-			for {
-				select {
-				case <-ctx.Done():
+		work := c.fn()
+		if c.rest <= 0 {
+			continue
+		}
+		// Signals raised from here on stay pending in sig: the next push reads
+		// everything, so resting loses nothing.
+		t := time.NewTimer(min(time.Duration(c.rest)*work, c.maxRest))
+	rest:
+		for {
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-c.hurry:
+				urgentOwed = true
+				if c.budget.allow(time.Now()) {
 					t.Stop()
-					return
-				case <-c.hurry:
-					now = true
-					// At most burst early ends in a row, whatever the
-					// time budget says: a push longer than the refill
-					// interval earns back the early end it spent.
-					if early < c.burst && c.takeSkip(time.Now()) {
-						early++
-						t.Stop()
-						break rest
-					}
-					// Out of early ends: the urgent push waits the rest
-					// out, then goes without the quiet window.
-				case <-t.C:
-					early = 0
 					break rest
 				}
+				// Out of early ends: the urgent push waits the rest out,
+				// then goes without the quiet window.
+			case <-t.C:
+				c.budget.rested()
+				break rest
 			}
 		}
 	}

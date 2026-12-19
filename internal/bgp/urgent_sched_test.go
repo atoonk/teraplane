@@ -15,10 +15,10 @@ func TestCoalescerTwoUrgentsOnePush(t *testing.T) {
 		defer cancel()
 		start := time.Now()
 		var starts []time.Duration
-		c := newCoalescer(bgpQuietWindow, bgpMaxPushDelay, func() {
+		c := newCoalescer(bgpQuietWindow, bgpMaxPushDelay, timed(func() {
 			starts = append(starts, time.Since(start))
 			time.Sleep(time.Second)
-		})
+		}))
 		c.rest = bgpPushRest
 		c.urgent()
 		go c.run(ctx)
@@ -32,8 +32,8 @@ func TestCoalescerTwoUrgentsOnePush(t *testing.T) {
 		if len(starts) != 2 {
 			t.Errorf("pushes started at %v: want two, the second answering both requests", starts)
 		}
-		if c.skips != c.burst-1 {
-			t.Errorf("%d early ends left of %d: want one spent", c.skips, c.burst)
+		if b := c.budget; b.tokens != b.burst-1 {
+			t.Errorf("%d early ends left of %d: want one spent", b.tokens, b.burst)
 		}
 	})
 }
@@ -51,7 +51,7 @@ func TestCoalescerUrgentRestsEvenWhenPushesAreSlow(t *testing.T) {
 			var c *coalescer
 			start := time.Now()
 			n := 0
-			c = newCoalescer(bgpQuietWindow, bgpMaxPushDelay, func() {
+			c = newCoalescer(bgpQuietWindow, bgpMaxPushDelay, timed(func() {
 				n++
 				time.Sleep(work)
 				if n == pushes {
@@ -59,15 +59,16 @@ func TestCoalescerUrgentRestsEvenWhenPushesAreSlow(t *testing.T) {
 					return
 				}
 				c.urgent() // a session drops during this push
-			})
+			}))
 			c.rest = bgpPushRest
 			c.urgent()
 			c.run(ctx)
 			rested := time.Since(start) - pushes*work
 			// 19 follow-up pushes, at most bgpUrgentBurst early ends between
-			// full rests: at least three full rests of 2*work.
-			if rested < 3*bgpPushRest*work {
-				t.Errorf("push of %v: %d pushes rested %v in all, want at least %v", work, pushes, rested, 3*bgpPushRest*work)
+			// full rests: at least three full rests, each of 2*work up to the cap.
+			full := min(bgpPushRest*work, bgpMaxRest)
+			if rested < 3*full {
+				t.Errorf("push of %v: %d pushes rested %v in all, want at least %v", work, pushes, rested, 3*full)
 			}
 		})
 	}

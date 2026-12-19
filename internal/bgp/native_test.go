@@ -87,10 +87,6 @@ func TestPathFromViewMatchesAPI(t *testing.T) {
 		}
 		for _, multipath := range []bool{false, true} {
 			want, got := pathFromAPI(p, multipath), pathFromView(&v, multipath)
-			if (want.fromErr != nil) != (got.fromErr != nil) {
-				t.Errorf("%s: peer: api err=%v, view err=%v", c.name, want.fromErr, got.fromErr)
-			}
-			want.fromErr, got.fromErr = nil, nil
 			if want != got {
 				t.Errorf("%s (multipath=%v):\n  api  %+v\n  view %+v", c.name, multipath, want, got)
 			}

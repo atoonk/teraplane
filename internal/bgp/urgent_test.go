@@ -2,10 +2,12 @@ package bgp
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	api "github.com/osrg/gobgp/v3/api"
@@ -19,8 +21,8 @@ type pushTimes struct {
 	ends   []time.Time
 }
 
-func (p *pushTimes) fn(work time.Duration) func() {
-	return func() {
+func (p *pushTimes) fn(work time.Duration) func() time.Duration {
+	return timed(func() {
 		p.mu.Lock()
 		p.starts = append(p.starts, time.Now())
 		p.mu.Unlock()
@@ -28,7 +30,7 @@ func (p *pushTimes) fn(work time.Duration) func() {
 		p.mu.Lock()
 		p.ends = append(p.ends, time.Now())
 		p.mu.Unlock()
-	}
+	})
 }
 
 func (p *pushTimes) waitStarts(t *testing.T, n int) {
@@ -97,12 +99,19 @@ func peerEvent(addr string, st api.PeerState_SessionState) *api.WatchEventRespon
 	}}}
 }
 
-// Only a session leaving ESTABLISHED is urgent; a peer cycling through
-// connection attempts is not, beyond its first report (it may have been up
-// before the watch began). Table events signal as before.
+func peerInit(addr string, st api.PeerState_SessionState) *api.WatchEventResponse {
+	ev := peerEvent(addr, st)
+	ev.GetPeer().Type = api.WatchEventResponse_PeerEvent_INIT
+	return ev
+}
+
+// Only a session leaving ESTABLISHED is urgent. The states gobgp reports when
+// the watch begins (INIT) are learned without a push, so a session up before
+// the watch is known; a peer added later reports IDLE first, which is not a
+// loss, and connection attempts are not either. Table events signal.
 func TestWatchEventUrgentOnlyWhenASessionGoesDown(t *testing.T) {
-	c := newCoalescer(time.Hour, time.Hour, func() {})
-	on := (&Manager{}).onWatchEvent(c)
+	c := newCoalescer(time.Hour, time.Hour, timed(func() {}))
+	m := &Manager{pushes: c, peerUp: map[string]bool{}}
 	took := func(ch chan struct{}) bool {
 		select {
 		case <-ch:
@@ -115,18 +124,20 @@ func TestWatchEventUrgentOnlyWhenASessionGoesDown(t *testing.T) {
 		ev          *api.WatchEventResponse
 		urgent, sig bool
 	}{
-		{peerEvent("192.0.2.1", api.PeerState_ESTABLISHED), false, false},
-		{peerEvent("192.0.2.1", api.PeerState_IDLE), true, false},
+		{peerInit("192.0.2.1", api.PeerState_ESTABLISHED), false, false}, // up before the watch
+		{peerInit("192.0.2.9", api.PeerState_ACTIVE), false, false},
+		{peerEvent("192.0.2.1", api.PeerState_IDLE), true, false}, // lost
 		{peerEvent("192.0.2.1", api.PeerState_ACTIVE), false, false},
 		{peerEvent("192.0.2.1", api.PeerState_CONNECT), false, false},
 		{peerEvent("192.0.2.1", api.PeerState_ESTABLISHED), false, false},
-		{peerEvent("192.0.2.1", api.PeerState_ACTIVE), true, false},
-		{peerEvent("2001:db8::2", api.PeerState_ACTIVE), true, false}, // first seen
-		{peerEvent("2001:db8::2", api.PeerState_CONNECT), false, false},
+		{peerEvent("192.0.2.1", api.PeerState_ACTIVE), true, false},     // lost again
+		{peerEvent("2001:db8::2", api.PeerState_IDLE), false, false},    // added after the watch began
+		{peerEvent("2001:db8::2", api.PeerState_CONNECT), false, false}, // never up
+		{peerEvent("192.0.2.9", api.PeerState_IDLE), false, false},      // never up
 		{&api.WatchEventResponse{Event: &api.WatchEventResponse_Table{Table: &api.WatchEventResponse_TableEvent{}}}, false, true},
 	}
 	for i, s := range steps {
-		on(s.ev)
+		m.onWatchEvent(s.ev)
 		if u := took(c.hurry); u != s.urgent {
 			t.Errorf("step %d: urgent=%v, want %v", i, u, s.urgent)
 		}
@@ -158,7 +169,7 @@ func TestCoalescerUrgentIsBounded(t *testing.T) {
 	var p pushTimes
 	c := newCoalescer(time.Millisecond, 5*time.Millisecond, p.fn(work))
 	c.rest = 2
-	c.burst, c.skips, c.refill = 2, 2, time.Hour
+	c.budget = newUrgentBudget(2, time.Hour)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go c.run(ctx)
@@ -187,10 +198,10 @@ func TestCoalescerUrgentIsBounded(t *testing.T) {
 	}
 }
 
-// The early ends come back with time.
+// The early ends come back with time: one per refill, up to the burst.
+// (Each spend is followed by a full rest here, so only the rate decides.)
 func TestCoalescerUrgentBudgetRefills(t *testing.T) {
-	c := newCoalescer(0, 0, func() {})
-	c.burst, c.skips, c.refill = 2, 2, time.Second
+	b := newUrgentBudget(2, time.Second)
 	t0 := time.Unix(1000, 0)
 	for i, s := range []struct {
 		at   time.Duration
@@ -200,25 +211,115 @@ func TestCoalescerUrgentBudgetRefills(t *testing.T) {
 		{900 * time.Millisecond, false}, {1100 * time.Millisecond, true}, {1200 * time.Millisecond, false},
 		{10 * time.Second, true}, {10 * time.Second, true}, {10 * time.Second, false}, // refills to the burst, no further
 	} {
-		if got := c.takeSkip(t0.Add(s.at)); got != s.want {
+		got := b.allow(t0.Add(s.at))
+		b.rested()
+		if got != s.want {
 			t.Fatalf("step %d at %v: early end %v, want %v", i, s.at, got, s.want)
 		}
 	}
 }
 
+// No more than burst early ends in a row, whatever the tokens say; a full
+// rest starts a new run.
+func TestUrgentBudgetInARow(t *testing.T) {
+	b := newUrgentBudget(2, time.Nanosecond) // tokens come back at once
+	t0 := time.Unix(1000, 0)
+	got := []bool{}
+	for i := 0; i < 3; i++ {
+		got = append(got, b.allow(t0.Add(time.Duration(i)*time.Second)))
+	}
+	b.rested()
+	got = append(got, b.allow(t0.Add(10*time.Second)))
+	if fmt.Sprint(got) != "[true true false true]" {
+		t.Fatalf("early ends %v, want [true true false true]", got)
+	}
+}
+
+// A rest is in proportion to the work the push reports, not the time it took:
+// a push that waited on the engine lock for long does not make the next one
+// wait twice as long.
+func TestCoalescerRestFollowsReportedWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		start := time.Now()
+		var starts []time.Duration
+		c := newCoalescer(bgpQuietWindow, bgpMaxPushDelay, func() time.Duration {
+			starts = append(starts, time.Since(start))
+			time.Sleep(2 * time.Second)   // waiting for a commit
+			return 100 * time.Millisecond // reading the table
+		})
+		c.rest = bgpPushRest
+		c.signal()
+		go c.run(ctx)
+		synctest.Wait()
+		time.Sleep(2100 * time.Millisecond) // the first push is done
+		c.signal()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if len(starts) != 2 {
+			t.Fatalf("pushes at %v, want two", starts)
+		}
+		// first push ends at quiet+2s; rest 200ms; then the quiet window.
+		if gap := starts[1] - starts[0]; gap > 2*time.Second+300*time.Millisecond+2*bgpQuietWindow {
+			t.Errorf("second push %v after the first: the rest counted the wait", gap)
+		}
+	})
+}
+
+// A rest never exceeds bgpMaxRest, whatever the push reported.
+func TestCoalescerRestIsCapped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var ends, starts []time.Time
+		c := newCoalescer(bgpQuietWindow, bgpMaxPushDelay, func() time.Duration {
+			starts = append(starts, time.Now())
+			ends = append(ends, time.Now())
+			return time.Minute
+		})
+		c.rest = bgpPushRest
+		c.signal()
+		go c.run(ctx)
+		time.Sleep(time.Second) // the first push has run; the coalescer rests
+		synctest.Wait()
+		c.signal()
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if len(starts) != 2 {
+			t.Fatalf("%d pushes, want two", len(starts))
+		}
+		if gap := starts[1].Sub(ends[0]); gap > bgpMaxRest+bgpMaxPushDelay {
+			t.Errorf("rested %v after a push that reported a minute of work; the cap is %v", gap, bgpMaxRest)
+		}
+	})
+}
+
 // Removing a neighbor drops its routes with no state change reported, so the
-// removal itself must ask for the urgent push.
+// removal itself must ask for the urgent push; added again, the neighbor
+// reports IDLE first, which is not a second loss.
 func TestDeletePeerIsUrgent(t *testing.T) {
 	a, _, _, _ := twoSpeakers(t, permitAllRules)
-	// A coalescer that is not running: what deletePeer queues stays visible.
-	c := newCoalescer(time.Hour, time.Hour, func() {})
-	a.pushes = c
+	// The case that matters is a session the watch knows to be up.
+	up := func() bool {
+		a.peerMu.Lock()
+		defer a.peerMu.Unlock()
+		return a.peerUp["10.0.0.2"]
+	}
+	for deadline := time.Now().Add(30 * time.Second); !up(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the session never came up")
+		}
+	}
+	before := a.pushes.urgents.Load()
 	if err := a.deletePeer(netip.MustParseAddr("10.0.0.2")); err != nil {
 		t.Fatalf("delete peer: %v", err)
 	}
-	select {
-	case <-c.hurry:
-	default:
-		t.Fatal("removing a neighbor queued no urgent push")
+	if got := a.pushes.urgents.Load() - before; got != 1 {
+		t.Fatalf("removing a neighbor asked for %d urgent pushes, want 1", got)
+	}
+	a.onWatchEvent(peerEvent("10.0.0.2", api.PeerState_IDLE))
+	if got := a.pushes.urgents.Load() - before; got != 1 {
+		t.Fatal("the re-added neighbor's IDLE was taken for a lost session")
 	}
 }

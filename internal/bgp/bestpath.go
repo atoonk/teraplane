@@ -1,13 +1,12 @@
 package bgp
 
 import (
-	"errors"
 	"maps"
 	"net/netip"
+	"time"
 
 	api "github.com/osrg/gobgp/v3/api"
 
-	"github.com/osrg/gobgp/v3/pkg/apiutil"
 	"github.com/osrg/gobgp/v3/pkg/packet/bgp"
 	"github.com/osrg/gobgp/v3/pkg/server"
 )
@@ -20,7 +19,7 @@ import (
 // representation of their own, and also what makes a partial read destructive
 // rather than merely incomplete.
 
-// Route is one BGP-learned best path (IPv4 unicast). Table is the routing table
+// Route is one BGP-learned best path (IPv4 or IPv6 unicast). Table is the routing table
 // the route belongs in, derived from the learned-from neighbor's configured
 // table ("" = main).
 type Route struct {
@@ -68,86 +67,62 @@ func (m *Manager) watch() error {
 			},
 		},
 		Peer: &api.WatchEventRequest_Peer{},
-	}, m.onWatchEvent(m.pushes))
+	}, m.onWatchEvent)
 }
 
 // onWatchEvent is the watch callback. Events arrive one at a time, in order,
-// so the session states it keeps need no lock.
-func (m *Manager) onWatchEvent(c *coalescer) func(*api.WatchEventResponse) {
-	up := map[string]bool{} // peer -> last reported state was ESTABLISHED
-	return func(r *api.WatchEventResponse) {
-		pe := r.GetPeer()
-		if pe == nil {
-			c.signal()
-			return
-		}
-		if pe.Type != api.WatchEventResponse_PeerEvent_STATE || pe.Peer == nil || pe.Peer.State == nil {
-			return
-		}
-		peer := pe.Peer.State.NeighborAddress
-		if peer == "" && pe.Peer.Conf != nil {
-			peer = pe.Peer.Conf.NeighborAddress
-		}
-		established := pe.Peer.State.SessionState == api.PeerState_ESTABLISHED
-		was, known := up[peer]
-		up[peer] = established
-		// A peer first seen in a state other than ESTABLISHED may have been
-		// up before the watch began: once per peer, it counts as a loss.
-		if !established && (was || !known) {
-			c.urgent()
-		}
-	}
-}
-
-// collectDest turns one destination's paths into routes, one per routing table,
-// and accumulates the forwarding-eligibility mask over ALL of them.
+// on the watch's own goroutine.
 //
-// Extracted from pushBest so it can be tested against fixtures: the per-table
-// selection and the multipath tie handling are the subtlest code in this package
-// and had no unit coverage at all, only a lab.
-func (m *Manager) collectDest(d *api.Destination, multipath bool, routes []Route) []Route {
-	pfx, err := netip.ParsePrefix(d.Prefix)
-	if err != nil {
-		return routes
+// A best-path event marks the table dirty. A peer event updates what the
+// Manager knows of that session, and a session that leaves ESTABLISHED asks
+// for an urgent push. When the watch begins, gobgp reports every existing
+// peer's state (INIT), so a session that was up before the watch is known to
+// be up; a peer added later reports IDLE first, which is not a loss.
+func (m *Manager) onWatchEvent(r *api.WatchEventResponse) {
+	pe := r.GetPeer()
+	if pe == nil {
+		m.pushes.signal()
+		return
 	}
-	paths := make([]pathIn, 0, len(d.Paths))
-	for _, p := range d.Paths {
-		paths = append(paths, pathFromAPI(p, multipath))
+	if pe.Type != api.WatchEventResponse_PeerEvent_STATE && pe.Type != api.WatchEventResponse_PeerEvent_INIT {
+		return
 	}
-	return m.collectPaths(pfx, paths, multipath, routes, m)
+	if pe.Peer == nil || pe.Peer.State == nil {
+		return
+	}
+	established := pe.Peer.State.SessionState == api.PeerState_ESTABLISHED
+	m.peerMu.Lock()
+	was := m.peerUp[pe.Peer.State.NeighborAddress]
+	m.peerUp[pe.Peer.State.NeighborAddress] = established
+	m.peerMu.Unlock()
+	if was && !established && pe.Type == api.WatchEventResponse_PeerEvent_STATE {
+		m.pushes.urgent()
+	}
 }
 
-// pathFromAPI reads a path off its API message.
-func pathFromAPI(p *api.Path, multipath bool) pathIn {
-	in := pathIn{}
-	in.from, in.fromErr = netip.ParseAddr(p.NeighborIp)
-	in.nh, in.nhOK = nextHop(p)
-	if multipath {
-		in.cmp = attrsOf(p)
-	}
-	return in
+// forgetPeer drops what the Manager knows of a removed peer's session. Its
+// removal asks for its own urgent push (deletePeer): gobgp reports no state
+// change for it, and a peer added again later starts from IDLE.
+func (m *Manager) forgetPeer(addr string) {
+	m.peerMu.Lock()
+	delete(m.peerUp, addr)
+	m.peerMu.Unlock()
 }
 
 // pathIn is one path of a destination as collectPaths reads it: who sent it,
 // its next hop, and (with multipath on) the attributes that decide a tie.
 type pathIn struct {
 	from    netip.Addr
-	fromErr error // set on a path this router originated: it has no peer
+	hasPeer bool // false on a path this router originated
 	nh      netip.Addr
 	nhOK    bool
 	cmp     pathCompare // without the ibgp bit, which collectPaths fills in
 }
 
-// neighborLookup answers the two per-neighbor questions collectPaths asks. The
-// Manager answers them under its lock; a push answers them from a snapshot
-// taken once, so the whole push sees one neighbor configuration.
-type neighborLookup interface {
-	tableForNeighbor(netip.Addr) string
-	isIBGP(netip.Addr) bool
-}
-
-// collectPaths is collectDest after the paths are read off their encoding.
-func (m *Manager) collectPaths(pfx netip.Prefix, paths []pathIn, multipath bool, routes []Route, look neighborLookup) []Route {
+// collectPaths turns one destination's paths, in gobgp's decision order, into
+// routes, one per routing table, and accumulates the forwarding-eligibility
+// mask over ALL of them. look is the neighbor configuration of this push.
+func (m *Manager) collectPaths(pfx netip.Prefix, paths []pathIn, multipath bool, routes []Route, look neighborSnap) []Route {
 	// The RIB is per-table (VRF), so we select the best path PER TABLE, not
 	// just gobgp's single global best. gobgp returns a destination's paths in
 	// best-first preference order (Destination.sort runs the full decision
@@ -165,10 +140,8 @@ func (m *Manager) collectPaths(pfx netip.Prefix, paths []pathIn, multipath bool,
 	// can be appended to it under multipath.
 	bestAttr := map[string]pathCompare{}
 	for _, p := range paths {
-		// LEARNED paths only. NeighborIp is the peer that sent the path; on a
-		// path this router originated itself there is no peer, and gobgp
-		// renders the absent address as "" or "<nil>" — neither of which
-		// parses. Those are OUR routes coming back around: every redistributed
+		// LEARNED paths only. A path this router originated itself has no
+		// peer. Those are OUR routes coming back around: every redistributed
 		// prefix is one, and it carries the UNSPECIFIED next-hop that makes
 		// gobgp apply per-session next-hop-self (engine.redistributeRoutes).
 		// Importing them back into the learned-route RIB source is wrong twice
@@ -179,7 +152,7 @@ func (m *Manager) collectPaths(pfx netip.Prefix, paths []pathIn, multipath bool,
 		// installing. A router with `redistribute connected` learned nothing
 		// at all.
 		from := p.from
-		if p.fromErr != nil {
+		if !p.hasPeer {
 			continue
 		}
 		nh, ok := p.nh, p.nhOK
@@ -247,11 +220,18 @@ func (m *Manager) collectPaths(pfx netip.Prefix, paths []pathIn, multipath bool,
 	return routes
 }
 
+// bestFamilies are the families the speaker's table is read for.
+var bestFamilies = []bgp.RouteFamily{bgp.RF_IPv4_UC, bgp.RF_IPv6_UC}
+
 // pushBest re-reads the whole best-path table and hands it to onBest as the
 // COMPLETE set: the consumer syncs declaratively, so whatever is missing from a
 // push is withdrawn from the RIB. That makes a partial read destructive rather
 // than merely incomplete, and both ways of getting one are refused here.
-func (m *Manager) pushBest() {
+//
+// It returns the time spent reading and collecting the table, the work the
+// coalescer rests in proportion to; not the time onBest waits for the engine.
+func (m *Manager) pushBest() time.Duration {
+	start := time.Now()
 	var routes []Route
 	multipath := m.multipath
 	// The per-neighbor answers come from one snapshot, so a neighbor change
@@ -269,35 +249,37 @@ func (m *Manager) pushBest() {
 		}
 		routes = m.collectPaths(pfx, paths, multipath, routes, look)
 	}
-	for _, fam := range []bgp.RouteFamily{bgp.RF_IPv4_UC, bgp.RF_IPv6_UC} {
+	for _, fam := range bestFamilies {
 		if err := m.s.WalkGlobalRib(m.ctx, fam, collect); err != nil {
 			// Publishing what we did read would withdraw every route we did
 			// not -- an entire address family, on one failed read. The table
 			// stays as it was until the next change re-pushes it, which is the
-			// only safe answer to "I could not see the table".
-			m.log.Warn("bgp: could not read the best-path table; not pushing a partial one",
-				"family", fam.String(), "err", err)
-			return
+			// only safe answer to "I could not see the table". A speaker
+			// that is stopping ends its walk this way too: nothing to report.
+			if m.ctx.Err() == nil {
+				m.log.Warn("bgp: could not read the best-path table; not pushing a partial one",
+					"family", fam.String(), "err", err)
+			}
+			return time.Since(start)
 		}
 	}
+	work := time.Since(start)
 	if m.ctx.Err() != nil {
-		// The other way to get a partial read, and the quiet one: gobgp stops
-		// calling the callback as soon as the context is done and returns NIL,
-		// so a cancelled read is indistinguishable from a table that shrank.
-		// This speaker is going away; it must not withdraw its own routes on
-		// the way out.
-		return
+		// A speaker that is going away must not withdraw its own routes on
+		// the way out, even if its last walk happened to complete.
+		return work
 	}
 	m.onBest(routes)
-	// AFTER the RIB has the routes: this is advisory logging and the count it
-	// reads is a walk of the peer's adj-rib-in, so it must not delay forwarding.
+	// AFTER the RIB has the routes: this is advisory logging, so it must not
+	// delay forwarding.
 	m.checkPrefixLimits()
+	return work
 }
 
 // pathCompare is the slice of a path's attributes that decides whether two
 // paths from DIFFERENT neighbours are equally good.
 //
-// gobgp's ListPath cannot answer this for us: it marks a second path Best only
+// gobgp's own Best flag cannot answer this for us: it marks a second path Best only
 // when Path.Equal says so, and Path.Equal requires the same source peer, so two
 // upstreams announcing the same prefix are never both flagged. The paths in a
 // destination ARE already sorted by gobgp's full decision process, so the first
@@ -353,16 +335,13 @@ func nlriPrefix(nlri bgp.AddrPrefixInterface) (netip.Prefix, bool) {
 	return pfx, err == nil
 }
 
-// pathFromView reads a path off the speaker's own table (no API message), to
-// the same answers collectDest reads off an API path.
+// pathFromView reads a path off the speaker's own table. An IPv4 peer or
+// next hop held in 16 bytes is unmapped, so it compares equal to the same
+// address held in 4.
 func pathFromView(v *server.PathView, multipath bool) pathIn {
 	in := pathIn{}
-	// The API renders the peer address with net.IP.String and collectDest
-	// parses that back: an IPv4 peer is an IPv4 address either way.
 	if from, ok := netip.AddrFromSlice(v.Neighbor); ok {
-		in.from = from.Unmap()
-	} else {
-		in.fromErr = errNoPeer
+		in.from, in.hasPeer = from.Unmap(), true
 	}
 	if nh, ok := netip.AddrFromSlice(v.NextHop); ok {
 		in.nh, in.nhOK = nh.Unmap(), true
@@ -376,8 +355,6 @@ func pathFromView(v *server.PathView, multipath bool) pathIn {
 	return in
 }
 
-var errNoPeer = errors.New("path has no peer")
-
 // asPathLen counts the hops of an AS path as the tie rule does.
 func asPathLen(v *bgp.PathAttributeAsPath) int {
 	n := 0
@@ -390,52 +367,4 @@ func asPathLen(v *bgp.PathAttributeAsPath) int {
 		}
 	}
 	return n
-}
-
-// attrsOf reads the comparable attributes off a path.
-func attrsOf(p *api.Path) pathCompare {
-	out := pathCompare{localPref: 100} // the default when the attribute is absent
-	if p == nil {
-		return out
-	}
-	attrs, err := apiutil.GetNativePathAttributes(p)
-	if err != nil {
-		return out
-	}
-	for _, a := range attrs {
-		switch v := a.(type) {
-		case *bgp.PathAttributeLocalPref:
-			out.localPref = v.Value
-		case *bgp.PathAttributeAsPath:
-			out.asPathLen = asPathLen(v)
-		case *bgp.PathAttributeOrigin:
-			out.origin = v.Value
-		case *bgp.PathAttributeMultiExitDisc:
-			out.med, out.hasMED = v.Value, true
-		}
-	}
-	return out
-}
-
-// nextHop extracts the IPv4 next-hop from a path's attributes.
-func nextHop(p *api.Path) (netip.Addr, bool) {
-	attrs, err := apiutil.GetNativePathAttributes(p)
-	if err != nil {
-		return netip.Addr{}, false
-	}
-	for _, a := range attrs {
-		switch v := a.(type) {
-		case *bgp.PathAttributeNextHop:
-			if addr, ok := netip.AddrFromSlice(v.Value); ok {
-				return addr.Unmap(), true
-			}
-		case *bgp.PathAttributeMpReachNLRI:
-			if len(v.Nexthop) > 0 {
-				if addr, ok := netip.AddrFromSlice(v.Nexthop); ok {
-					return addr.Unmap(), true
-				}
-			}
-		}
-	}
-	return netip.Addr{}, false
 }

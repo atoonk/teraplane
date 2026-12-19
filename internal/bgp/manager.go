@@ -62,6 +62,11 @@ type Manager struct {
 	// signals it; it owns the calls to pushBest, one at a time.
 	pushes *coalescer
 
+	// peerUp is whether each peer's session was last reported ESTABLISHED,
+	// so the watch can tell a lost session from a new peer (onWatchEvent).
+	peerMu sync.Mutex
+	peerUp map[string]bool
+
 	// policyHealth is what the installed filters are actually doing (guarded by
 	// mu, like the neighbor maps). Written on every policy sync, read by the
 	// engine for `show bgp` and the metrics.
@@ -219,6 +224,7 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 		prefixLimitWarned: map[netip.Addr]limitLevel{},
 		multipath:         cfg.Multipath,
 	}
+	m.peerUp = map[string]bool{}
 	m.pushes = newCoalescer(bgpQuietWindow, bgpMaxPushDelay, m.pushBest)
 	m.pushes.rest = bgpPushRest
 	// POLICIES FIRST, then peers. gobgp boots with no policy and a default of
@@ -385,7 +391,9 @@ func familyOf(ip netip.Addr) *api.Family {
 	return &api.Family{Afi: afi, Safi: api.Family_SAFI_UNICAST}
 }
 
-// bgpFamilies is the set of address families the speaker reads best paths for.
+// bgpFamilies is the set of address families read through gobgp's API (a
+// peer's received and advertised routes). The best-path table is read
+// natively, over bestFamilies.
 var bgpFamilies = []*api.Family{
 	{Afi: api.Family_AFI_IP, Safi: api.Family_SAFI_UNICAST},
 	{Afi: api.Family_AFI_IP6, Safi: api.Family_SAFI_UNICAST},
@@ -565,6 +573,7 @@ func (m *Manager) deletePeer(ip netip.Addr) error {
 	}
 	// gobgp drops the peer's paths inside DeletePeer but reports no state
 	// change for it: the routes leave the RIB as urgently as a lost session's.
+	m.forgetPeer(ip.String())
 	if m.pushes != nil {
 		m.pushes.urgent()
 	}

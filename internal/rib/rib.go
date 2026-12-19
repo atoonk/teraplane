@@ -350,7 +350,7 @@ func (b bySource) get(source string) *Entry {
 }
 
 type table struct {
-	// candidates: prefix -> source -> entry
+	// candidates: prefix -> its entries, at most one per source
 	cands map[netip.Prefix]bySource
 	// what we've told the FIB (non-mirror winners only)
 	installed map[netip.Prefix]installed
@@ -589,7 +589,9 @@ func (r *RIB) deleteEntry(tableName string, pfx netip.Prefix, source string) []O
 	if len(bySrc) == 1 {
 		delete(t.cands, pfx)
 	} else {
-		// A fresh slice: a caller ranging over the old one is not disturbed.
+		// A fresh slice, not a delete in place: SyncConnected ranges over a
+		// prefix's slice and deletes two sources from it in turn, and must
+		// still see the second after the first is gone.
 		rest := make(bySource, 0, len(bySrc)-1)
 		for _, e := range bySrc {
 			if e != old {
