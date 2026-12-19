@@ -69,7 +69,7 @@ vlan_move() {
 }
 # Whole output first, then the match: grep -q exits at the first hit, and
 # under pipefail the writer's SIGPIPE would fail the pipe.
-has_vlan() { o=$(rc "$SOCK" show config 2>/dev/null); printf '%s\n' "$o" | grep -E "vlan $1( |\$)" >/dev/null; }
+has_vlan() { local o; o=$(rc "$SOCK" show config 2>/dev/null); printf '%s\n' "$o" | grep -E "vlan $1( |\$)" >/dev/null; }
 
 section "before"
 check "before"

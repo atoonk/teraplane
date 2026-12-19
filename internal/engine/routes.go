@@ -98,7 +98,9 @@ func (e *Engine) mirrorsLocked(eff *config.Config) []rib.Entry {
 	// commit has yet to create; at any time, an irb unit no bridge domain
 	// names. Resolving onto it took a route out of the FIB that had a usable
 	// path (and, before that, left it on an adjacency the commit then freed).
-	// The commit syncs again once its interfaces exist (commitLocked).
+	// A commit syncs once its interfaces exist and again after its last step
+	// (applyAll, commitLocked). So every caller (DHCP, VRRP, tailscale, the
+	// BFD candidates, boot and port restart) sees only present interfaces.
 	run := e.run.Load()
 	if run == nil {
 		return out

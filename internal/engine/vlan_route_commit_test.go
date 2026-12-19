@@ -8,12 +8,12 @@ import (
 )
 
 // A route whose next hop is on a sub-interface's subnet follows the subnet
-// when a commit moves it to another sub-interface, and follows it back. The
-// RIB resolves the route onto the new sub-interface before the commit has
-// created it: the route has to reach the FIB once it exists. A multipath
-// route with one path there is in the configuration too. The state shows one
-// path of a route: the count of adjacencies in use is what shows the multipath
-// route and the adjacencies a commit frees.
+// when a commit moves it to another sub-interface, and follows it back. Once
+// the RIB resolved the route onto the new sub-interface before the commit
+// had created it, and the route never reached the FIB. A multipath
+// route with one path there is in the configuration too. state() prints one
+// path per route, so the multipath route, and the adjacencies a commit frees,
+// show only in its "adjacencies in use" line.
 func TestCommitRouteFollowsItsSubinterface(t *testing.T) {
 	testCommitRouteFollowsItsSubinterface(t, "main")
 }

@@ -3455,20 +3455,21 @@ func (r *Runner) Graph() []dataplane.NodeStats {
 // ApplyRoutes programs a RIB delta: the whole batch resolves to concrete
 // dataplane identifiers on the control plane, then applies in ONE mailbox
 // fan-out per worker (docs/DESIGN-RIB.md: coalescing — a 10k-route flap
-// is one command, not 10k). An op for an unknown table is skipped. Two ops
-// name an interface that is not mapped in normal running:
+// is one command, not 10k). An op for an unknown table is skipped.
 //
-// A route into a GRE tunnel the same commit has yet to create: route changes
-// are applied before tunnel changes. The op is skipped, and the engine asks
-// for the route again once SetGRE has made the tunnel (rib.InstalledVia).
+// A route into a GRE tunnel the same commit has yet to create names an
+// interface that is not mapped yet: route changes are applied before tunnel
+// changes. The op is skipped, and the engine asks for the route again once
+// SetGRE has made the tunnel (rib.InstalledVia).
 //
-// A route the RIB resolved onto a subinterface the same commit has yet to
-// create: the connected routes are synced before the commit's changes are
-// applied. Such a path is left out, and a route with no path left is taken
-// out of the FIB. missed is the prefixes of the adds that lost a path that
-// way, for the engine to ask for again once the interfaces exist
-// (rib.InstalledAt).
-func (r *Runner) ApplyRoutes(ops []rib.Op) (missed []netip.Prefix) {
+// A next-hop path whose interface is not mapped should not reach here: the
+// RIB resolves next hops only onto interfaces the dataplane has (the engine's
+// mirrorsLocked). A link-local next hop on its own interface is the exception
+// (rib.Entry.NextHopIf), when a commit removes that interface. Such a path is
+// left out and counted in a warning; a route left with no path is taken out
+// of the FIB rather than left on paths whose interface may have been removed,
+// which frees its adjacencies.
+func (r *Runner) ApplyRoutes(ops []rib.Op) {
 	// The first call after Start is the engine installing the whole RIB
 	// selection; until then the FIB holds nothing and would answer "no route"
 	// for every destination with complete confidence. resolveLocalUDPEgress
@@ -3514,6 +3515,7 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) (missed []netip.Prefix) {
 		yieldTun bool
 	}
 	cmds := make([]routeCmd, 0, len(ops))
+	unmapped := 0 // next-hop paths left out: their interface is not mapped
 	for _, o := range ops {
 		fib, ok := r.FibID(o.Table)
 		if !ok {
@@ -3579,11 +3581,7 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) (missed []netip.Prefix) {
 			for _, p := range paths {
 				ifID, ok := r.IfID(p.If)
 				if !ok {
-					// The interface is not mapped: the path is left out and
-					// the prefix reported.
-					if n := len(missed); n == 0 || missed[n-1] != o.Prefix {
-						missed = append(missed, o.Prefix)
-					}
+					unmapped++ // left out: no interface to send it by
 					continue
 				}
 				c.ifIDs = append(c.ifIDs, ifID)
@@ -3605,10 +3603,12 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) (missed []netip.Prefix) {
 				}
 			}
 			if len(c.ifIDs) == 0 {
-				// No usable path. The slot does not keep what it held: that is
-				// the route's old paths, and the interface they leave by may
-				// be the one this commit removes (RemoveInterface frees its
-				// adjacencies on the word that no route holds one).
+				// No usable path. The slot does not keep what it held: those
+				// are the route's old paths, and the interface they leave by
+				// may be one a commit removes, whose adjacencies
+				// RemoveInterface frees on the understanding that no route
+				// holds them. A plain delete, never a yield: the RIB does not
+				// install over an address's own route.
 				c.add = false
 				cmds = append(cmds, c)
 				continue
@@ -3681,7 +3681,11 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) (missed []netip.Prefix) {
 		slog.Warn("route: a tunnel route was not installed: its interface is not a tunnel on a worker",
 			"refusals", n)
 	}
-	return missed
+	if unmapped != 0 {
+		// The RIB believes these paths are installed (see the doc above).
+		slog.Warn("route: next-hop paths were left out: their interface is not in the dataplane",
+			"paths", unmapped)
+	}
 }
 
 // SetNeighbor / DeleteNeighbor are the live neighbor command
