@@ -691,10 +691,18 @@ type NATPoolEvent struct {
 
 // RouteEvent reports FIB changes from a dynamic source (best-path
 // changes: install/withdraw/replace, human-rendered ops).
+//
+// Ops lists at most the first RouteEventMaxOps changes; Total counts them all.
+// A full-table change (a transit session lost) would otherwise put a million
+// lines into one event, and the replay ring keeps hundreds of events.
 type RouteEvent struct {
 	Source string   `json:"source"`
 	Ops    []string `json:"ops"`
+	Total  int      `json:"total"`
 }
+
+// RouteEventMaxOps is the most changes one RouteEvent lists.
+const RouteEventMaxOps = 256
 
 // CommitEvent is the payload of commit / auto-rollback events.
 type CommitEvent struct {
