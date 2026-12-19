@@ -52,8 +52,18 @@ info() { printf '  .... %s\n' "$*"; }
 # `make`; this covers `bash NN/run.sh`). Started BEFORE the lock fd is opened so the
 # watchdog subshell never inherits — and holds — the lock. On expiry it SIGTERMs the main
 # shell (whose trap runs _cleanup then exits), then SIGKILLs as a last resort.
+#
+# The limit is SCENARIO_TIMEOUT when the scenario sets one, else the budget its lab.env
+# gives the sweep (LAB_TIMEOUT, lib/runlab.sh), else 150s. lab.env only ever raises it:
+# a lab.env that raised the sweep's budget past 150s once left the watchdog at 150s, and
+# the scenario was killed half way through every sweep (532 did, for weeks).
 _watchdog_start() {
-	local main=$$ to="${SCENARIO_TIMEOUT:-150}"
+	local main=$$ to="${SCENARIO_TIMEOUT:-}"
+	if [ -z "$to" ]; then
+		to=$(LAB_TIMEOUT=""; f="$(dirname "$0")/lab.env"; [ -f "$f" ] && . "$f"; echo "${LAB_TIMEOUT:-}")
+		case "$to" in '' | *[!0-9]*) to=150 ;; esac
+		[ "$to" -lt 150 ] && to=150
+	fi
 	_WDPIDFILE="/tmp/teraplane-e2e-wd.$$"
 	# background sleep + record its PID so cleanup can kill the sleep too (killing only the
 	# subshell would orphan the sleep). `wait` blocks on the sleep; if it completes, the
