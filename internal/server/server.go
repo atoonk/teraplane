@@ -2118,7 +2118,26 @@ func (s *Server) gatherInterfaces() []api.Interface {
 			out = append(out, se)
 		}
 	}
+	withLinks(out, run.LinkState)
 	return out
+}
+
+// withLinks fills Link and LinkSince of each row from link (Runner.LinkState);
+// a VLAN unit (Parent set) has its port's.
+func withLinks(rows []api.Interface, link func(name string) (up bool, since time.Time, ok bool)) {
+	for k := range rows {
+		name := rows[k].Parent
+		if name == "" {
+			name = rows[k].Name
+		}
+		if up, since, ok := link(name); ok {
+			rows[k].Link = "down"
+			if up {
+				rows[k].Link = "up"
+			}
+			rows[k].LinkSince = since.UTC().Format(time.RFC3339)
+		}
+	}
 }
 
 // stateInterfaces serves GET /v1/state/interfaces[/{name}].

@@ -45,6 +45,27 @@ import (
 // prog is the name this binary was invoked as; hints name it.
 var prog = filepath.Base(os.Args[0])
 
+// ifaceState is the STATE column of show interfaces.
+func ifaceState(i api.Interface) string {
+	switch {
+	case i.Inactive:
+		return "inactive"
+	case i.Driver == "memif" && !i.MemifConnected:
+		return "down(no-peer)"
+	case i.Driver == "vhostuser" && !i.VhostConnected:
+		return "down(no-guest)"
+	case i.Driver == "dpdk" && i.DpdkDriver != "" && !i.DpdkLinkUp:
+		// The PMD reported no carrier when the port finished opening
+		// and is not polled again, so this is a fact about startup,
+		// not the link now; the wording keeps it from reading as a
+		// live "down".
+		return "up(no-link-at-open)"
+	case i.Link == "down":
+		return "down"
+	}
+	return "up"
+}
+
 // xskLost reports whether an AF_XDP socket's KERNEL counters show real loss.
 // The same struct also carries system-call counters, which are healthy activity
 // rather than loss, so they must not pull a clean port into the loss report.
@@ -1425,21 +1446,7 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 		}
 		fmt.Fprintln(tw, "NAME\tDRIVER\tMAC\tMTU\tQUEUES\tTABLE\tADDRESSES\tRX-PKTS\tRX-BYTES\tTX-PKTS\tTX-BYTES\tSTATE")
 		for _, i := range ifs {
-			state := "up"
-			switch {
-			case i.Inactive:
-				state = "inactive"
-			case i.Driver == "memif" && !i.MemifConnected:
-				state = "down(no-peer)"
-			case i.Driver == "vhostuser" && !i.VhostConnected:
-				state = "down(no-guest)"
-			case i.Driver == "dpdk" && i.DpdkDriver != "" && !i.DpdkLinkUp:
-				// The PMD reported no carrier when the port finished opening
-				// and is not polled again, so this is a fact about startup,
-				// not the link now; the wording keeps it from reading as a
-				// live "down".
-				state = "up(no-link-at-open)"
-			}
+			state := ifaceState(i)
 			addrs := strings.Join(i.Addresses, ",")
 			if i.Bridge != "" {
 				addrs = "(bridge: " + i.Bridge + ")"
@@ -1450,6 +1457,21 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\t%s\t%d\t%d\t%d\t%d\t%s\n", i.Name, i.Driver, mac,
 				i.MTU, i.Queues, i.Table, addrs, i.RxPackets, i.RxBytes, i.TxPackets, i.TxBytes, state)
+		}
+		// Naming an interface also says since when its link has been as it is.
+		if detail {
+			first := true
+			for _, i := range ifs {
+				if i.LinkSince == "" {
+					continue
+				}
+				if first {
+					tw.Flush()
+					fmt.Println()
+					first = false
+				}
+				fmt.Printf("%s link %s since %s\n", i.Name, i.Link, i.LinkSince)
+			}
 		}
 		// Kernel receive-ring drops. Shown only when non-zero, because when it is
 		// non-zero it is usually the answer: packets the kernel threw away before
