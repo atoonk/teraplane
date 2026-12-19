@@ -350,8 +350,10 @@ func TestForgottenPeerIgnoresItsQueuedEvents(t *testing.T) {
 	m := &Manager{pushes: c, peerUp: map[string]bool{}, peerGone: map[string]peerTomb{}}
 	m.onWatchEvent(peerInit("10.0.0.2", api.PeerState_ESTABLISHED))
 	m.forgetPeer("10.0.0.2")
-	m.onWatchEvent(peerEvent("10.0.0.2", api.PeerState_ESTABLISHED)) // queued before the delete
 	m.readdPeer("10.0.0.2")
+	// Queued before the delete, processed after the re-add.
+	m.onWatchEvent(peerEvent("10.0.0.2", api.PeerState_OPENCONFIRM))
+	m.onWatchEvent(peerEvent("10.0.0.2", api.PeerState_ESTABLISHED))
 	m.onWatchEvent(peerEvent("10.0.0.2", api.PeerState_IDLE)) // the re-add's own IDLE
 	if n := c.urgents.Load(); n != 0 {
 		t.Fatalf("a re-added peer's IDLE asked for %d urgent pushes after a stale ESTABLISHED", n)

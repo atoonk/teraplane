@@ -95,8 +95,11 @@ func (m *Manager) onWatchEvent(r *api.WatchEventResponse) {
 	m.peerMu.Lock()
 	if tomb, gone := m.peerGone[peer]; gone {
 		// A removed peer: what is still queued is from its old session. Its
-		// next life starts at the IDLE gobgp reports when it is added again.
-		if tomb == tombReadded && !established && pe.Type == api.WatchEventResponse_PeerEvent_STATE {
+		// next life starts at the IDLE gobgp reports when it is added again,
+		// so only an IDLE ends the tombstone: an old session's OPENCONFIRM
+		// must not. (An old IDLE still queued behind the re-add can; that
+		// costs at most one extra urgent push, never a missed withdrawal.)
+		if tomb == tombReadded && pe.Peer.State.SessionState == api.PeerState_IDLE && pe.Type == api.WatchEventResponse_PeerEvent_STATE {
 			delete(m.peerGone, peer)
 			m.peerUp[peer] = false
 		}
