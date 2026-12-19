@@ -823,10 +823,15 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 		// deletes only what it wrote, and a RIB delete that gives a prefix
 		// back to an address says so (rib.Op.Yield); docs/DESIGN-RIB.md,
 		// "Who may delete a FIB slot".
-		e.run.Load().ApplyRoutes(e.rib.SyncConnected(e.mirrorsLocked(eff)))
+		missed := e.run.Load().ApplyRoutes(e.rib.SyncConnected(e.mirrorsLocked(eff)))
 		if err := e.applyAll(changes, eff, old); err != nil {
 			return Result{}, err
 		}
+		// A route that sync moved onto a subinterface this commit creates
+		// could not be programmed then, and the RIB, which has selected it,
+		// has no delta to report for it: it is asked for again now that the
+		// interface exists.
+		e.run.Load().ApplyRoutes(e.rib.InstalledAt(missed))
 		// The routes into tailscale interfaces follow from the config too:
 		// the table an interface is bound to is where they are. After the
 		// apply, which is what creates a table this commit added. (A change
