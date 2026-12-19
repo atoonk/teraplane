@@ -1344,6 +1344,17 @@ func (e *Engine) applyAll(changes []config.Change, cfg, old *config.Config) erro
 		}
 	}
 	defer release()
+	// The routes follow the connected subnets once the commit's ports,
+	// tables and subinterfaces exist, before any other step (syncMirrors).
+	//
+	// Known limit: an irb unit is bound by a later step, so a subnet the
+	// commit moves onto one has no interface between this sync and the final
+	// one in commitLocked, and routes through it resolve over a covering
+	// route (the default gateway) for those steps. The end state is right.
+	// Holding the subnet on the interface it leaves was tried, and each
+	// version broke a neighboring case (dynamic addresses, tables, removed
+	// sources): the fix is a handover that switches each route from its old
+	// path to its new one, a change of its own.
 	synced := false
 	for i := 0; i < len(changes); {
 		c := changes[i]
