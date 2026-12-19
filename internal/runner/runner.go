@@ -3442,13 +3442,20 @@ func (r *Runner) Graph() []dataplane.NodeStats {
 // ApplyRoutes programs a RIB delta: the whole batch resolves to concrete
 // dataplane identifiers on the control plane, then applies in ONE mailbox
 // fan-out per worker (docs/DESIGN-RIB.md: coalescing — a 10k-route flap
-// is one command, not 10k). Ops referencing unknown interfaces/tables are
-// skipped (the RIB resolves against the same config, so this is a
-// should-not-happen guard, not a code path). The one op that is skipped in
-// normal running is a route into a GRE tunnel the same commit has yet to
-// create: route changes are applied before tunnel changes, and the engine asks
+// is one command, not 10k). An op for an unknown table is skipped. Two ops
+// name an interface that is not mapped in normal running:
+//
+// A route into a GRE tunnel the same commit has yet to create: route changes
+// are applied before tunnel changes. The op is skipped, and the engine asks
 // for the route again once SetGRE has made the tunnel (rib.InstalledVia).
-func (r *Runner) ApplyRoutes(ops []rib.Op) {
+//
+// A route the RIB resolved onto a subinterface the same commit has yet to
+// create: the connected routes are synced before the commit's changes are
+// applied. Such a path is left out, and a route with no path left is taken
+// out of the FIB. missed is the prefixes of the adds that lost a path that
+// way, for the engine to ask for again once the interfaces exist
+// (rib.InstalledAt).
+func (r *Runner) ApplyRoutes(ops []rib.Op) (missed []netip.Prefix) {
 	// The first call after Start is the engine installing the whole RIB
 	// selection; until then the FIB holds nothing and would answer "no route"
 	// for every destination with complete confidence. resolveLocalUDPEgress
@@ -3559,7 +3566,12 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) {
 			for _, p := range paths {
 				ifID, ok := r.IfID(p.If)
 				if !ok {
-					continue // a path whose interface isn't mapped: drop that path
+					// The interface is not mapped: the path is left out and
+					// the prefix reported.
+					if n := len(missed); n == 0 || missed[n-1] != o.Prefix {
+						missed = append(missed, o.Prefix)
+					}
+					continue
 				}
 				c.ifIDs = append(c.ifIDs, ifID)
 				w := p.Weight
@@ -3580,7 +3592,13 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) {
 				}
 			}
 			if len(c.ifIDs) == 0 {
-				continue // no usable path
+				// No usable path. The slot does not keep what it held: that is
+				// the route's old paths, and the interface they leave by may
+				// be the one this commit removes (RemoveInterface frees its
+				// adjacencies on the word that no route holds one).
+				c.add = false
+				cmds = append(cmds, c)
+				continue
 			}
 			if !weighted {
 				c.weights = nil // equal-cost: let the dataplane use the round-robin fast path
@@ -3650,6 +3668,7 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) {
 		slog.Warn("route: a tunnel route was not installed: its interface is not a tunnel on a worker",
 			"refusals", n)
 	}
+	return missed
 }
 
 // SetNeighbor / DeleteNeighbor are the live neighbor command
