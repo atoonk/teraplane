@@ -266,7 +266,8 @@ type Engine struct {
 	fwdLastRT map[runner.FwdMemberRef]runner.FwdMemberRuntime
 
 	// commit-confirmed: unless confirmed before the deadline, the engine
-	// re-commits prev (the pre-commit config) automatically.
+	// re-commits prev (the configuration that was running before any commit
+	// still waiting to be confirmed) automatically.
 	confirm struct {
 		timer    *time.Timer
 		prev     *config.Config
@@ -682,8 +683,9 @@ func (e *Engine) validateLocked() ([]config.Change, error) {
 type CommitOpts struct {
 	Comment string
 	// ConfirmSeconds arms the auto-rollback timer: unless a confirming
-	// commit (or Confirm) arrives before it expires, the previous config
-	// is re-applied automatically (Junos "commit confirmed").
+	// commit (or Confirm) arrives before it expires, the last configuration
+	// that was not waiting to be confirmed is re-applied automatically (Junos
+	// "commit confirmed").
 	ConfirmSeconds int
 	// Expect, when set, refuses the commit unless the active generation is
 	// still the one named. Nil for the daemon's own commits, which are not
@@ -937,10 +939,17 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	}
 
 	// any successful commit disarms a pending confirm; a new ConfirmSeconds
-	// arms the timer against THIS commit's predecessor
+	// arms the timer against THIS commit's predecessor. Unless that one is
+	// itself waiting to be confirmed: then the timer keeps the configuration
+	// that one would have gone back to, the last one nobody has to confirm.
+	// Going back to the predecessor made an unconfirmed commit permanent.
+	back := prev.Config
+	if e.confirm.timer != nil {
+		back = e.confirm.prev
+	}
 	e.disarmConfirmLocked()
 	if opts.ConfirmSeconds > 0 {
-		e.armConfirmLocked(prev.Config, newActive.Generation,
+		e.armConfirmLocked(back, newActive.Generation,
 			time.Duration(opts.ConfirmSeconds)*time.Second)
 	}
 
@@ -1136,8 +1145,9 @@ func (e *Engine) PendingConfirmDetail() (deadline time.Time, generation uint64, 
 	return e.confirm.deadline, e.confirm.generation, true
 }
 
-// autoRollback fires when a confirmed commit's timer expires: the
-// pre-commit config re-commits through the ordinary path.
+// autoRollback fires when a confirmed commit's timer expires: the last
+// configuration that was not waiting to be confirmed re-commits through the
+// ordinary path.
 func (e *Engine) autoRollback(deadline time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()

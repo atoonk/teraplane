@@ -117,7 +117,7 @@ type Change struct {
 type CommitRequest struct {
 	Comment string `json:"comment,omitempty"`
 	// ConfirmSeconds arms auto-rollback: unless POST /v1/config/commit/confirm
-	// (or another commit) arrives in time, the previous config re-applies.
+	// (or another commit) arrives in time, the last confirmed config re-applies.
 	ConfirmSeconds int `json:"confirmSeconds,omitempty"`
 }
 
