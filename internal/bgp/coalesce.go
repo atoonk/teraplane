@@ -123,6 +123,7 @@ func (c *coalescer) urgent() {
 // run is the coalescing loop. Returns when ctx is done.
 func (c *coalescer) run(ctx context.Context) {
 	now := false // an urgent push is owed
+	early := 0   // rests ended early in a row
 	for {
 		if !now {
 			select {
@@ -155,10 +156,15 @@ func (c *coalescer) run(ctx context.Context) {
 			}
 		}
 		now = false
-		// The push reads everything, so a signal pending from before it
-		// starts is answered by it.
+		// The push reads everything, so a signal or an urgent request
+		// pending from before it starts is answered by it: left queued, a
+		// second urgent request would start a second walk for nothing.
 		select {
 		case <-c.sig:
+		default:
+		}
+		select {
+		case <-c.hurry:
 		default:
 		}
 		c.fired++
@@ -177,13 +183,18 @@ func (c *coalescer) run(ctx context.Context) {
 					return
 				case <-c.hurry:
 					now = true
-					if c.takeSkip(time.Now()) {
+					// At most burst early ends in a row, whatever the
+					// time budget says: a push longer than the refill
+					// interval earns back the early end it spent.
+					if early < c.burst && c.takeSkip(time.Now()) {
+						early++
 						t.Stop()
 						break rest
 					}
 					// Out of early ends: the urgent push waits the rest
 					// out, then goes without the quiet window.
 				case <-t.C:
+					early = 0
 					break rest
 				}
 			}
