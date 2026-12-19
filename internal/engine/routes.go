@@ -92,7 +92,26 @@ func (e *Engine) mirrorsLocked(eff *config.Config) []rib.Entry {
 	// of a VRRP virtual router (vrrp.go): run-time state of the same kind.
 	// And the leased addresses of DHCP clients (dhcp.go).
 	out = append(out, e.vrrpMirrors(eff)...)
-	return append(out, e.dhcpMirrors(eff)...)
+	out = append(out, e.dhcpMirrors(eff)...)
+	// Only the interfaces the dataplane has. A next hop resolved onto one it
+	// does not have cannot be programmed: during a commit, a subinterface the
+	// commit has yet to create; at any time, an irb unit no bridge domain
+	// names. Resolving onto it took a route out of the FIB that had a usable
+	// path (and, before that, left it on an adjacency the commit then freed).
+	// A commit syncs once its interfaces exist and again after its last step
+	// (applyAll, commitLocked). So every caller (DHCP, VRRP, tailscale, the
+	// BFD candidates, boot and port restart) sees only present interfaces.
+	run := e.run.Load()
+	if run == nil {
+		return out
+	}
+	present := out[:0]
+	for _, m := range out {
+		if run.IfPresent(m.If) {
+			present = append(present, m)
+		}
+	}
+	return present
 }
 
 // staticsOf derives the static-source candidate set from an effective

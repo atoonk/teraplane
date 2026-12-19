@@ -813,20 +813,27 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 		// link can be dark for seconds after that.
 		e.announce(announcements(changes, eff, old), eff, true)
 	} else {
-		// mirrors reflect the post-commit world BEFORE per-change apply:
-		// route ops then resolve immediately, and routes that lose their
-		// resolution withdraw from the FIB before interface teardown
-		// (make-before-break ordering falls out of the sync).
+		// The connected and local routes follow the post-commit world in the
+		// middle of applyAll (syncMirrorsLocked): after the steps that add
+		// ports, tables and subinterfaces, before every other step. The
+		// mirrors are those of interfaces the dataplane has (mirrorsLocked),
+		// so a route moves onto a subinterface the commit created in one
+		// step, and off one it removes before its adjacencies are freed
+		// (deletes run last).
 		// It also means a FIB slot can change hands in the middle of a
-		// commit: the RIB already believes an address gone (or back) that
-		// the per-change apply below has yet to remove (or add). Each side
-		// deletes only what it wrote, and a RIB delete that gives a prefix
-		// back to an address says so (rib.Op.Yield); docs/DESIGN-RIB.md,
-		// "Who may delete a FIB slot".
-		e.run.Load().ApplyRoutes(e.rib.SyncConnected(e.mirrorsLocked(eff)))
+		// commit: the RIB already believes an address gone (or back) that a
+		// later step has yet to remove (or add). Each side deletes only what
+		// it wrote, and a RIB delete that gives a prefix back to an address
+		// says so (rib.Op.Yield); docs/DESIGN-RIB.md, "Who may delete a FIB
+		// slot".
 		if err := e.applyAll(changes, eff, old); err != nil {
 			return Result{}, err
 		}
+		// And once more after the whole commit, for what the later steps
+		// made present or took away (an irb unit a bridge domain now names,
+		// or no longer does). With nothing changed it is a walk of the RIB
+		// that finds no delta.
+		e.syncMirrorsLocked(eff)
 		// The routes into tailscale interfaces follow from the config too:
 		// the table an interface is bound to is where they are. After the
 		// apply, which is what creates a table this commit added. (A change
@@ -1332,8 +1339,30 @@ func (e *Engine) applyAll(changes []config.Change, cfg, old *config.Config) erro
 		}
 	}
 	defer release()
+	// The routes follow the connected subnets once the commit's ports,
+	// tables and subinterfaces exist, before any other step
+	// (syncMirrorsLocked). The diff orders the adds of those three kinds
+	// first (config.Diff: adds by rank, then deletes), which is what makes
+	// "the first step that is not one of them" the right moment.
+	//
+	// Known limit: an interface that a later step makes present or takes
+	// away (an irb unit a bridge domain starts or stops naming) changes only
+	// at the final sync in commitLocked. A subnet the commit moves onto such
+	// a unit has no interface between the two syncs, and routes through it
+	// resolve over a covering route (the default gateway) for those steps;
+	// routes through a unit the commit unbinds keep its detached gateway
+	// until then. The end state is right.
+	// Holding the subnet on the interface it leaves was tried, and each
+	// version broke a neighboring case (dynamic addresses, tables, removed
+	// sources): the fix is a handover that switches each route from its old
+	// path to its new one, a change of its own.
+	synced := false
 	for i := 0; i < len(changes); {
 		c := changes[i]
+		if !synced && !createsInterface(c) {
+			e.syncMirrorsLocked(cfg)
+			synced = true
+		}
 		if c.Kind == config.KindRoute {
 			// The diff sorts by kind, so a commit's route changes arrive as
 			// runs. A run is applied as one batch.
@@ -1353,6 +1382,9 @@ func (e *Engine) applyAll(changes []config.Change, cfg, old *config.Config) erro
 			return fmt.Errorf("apply %s: %w", c.Path, err)
 		}
 		i++
+	}
+	if !synced {
+		e.syncMirrorsLocked(cfg)
 	}
 	settleVRRPAddrs(e.run.Load(), changes, cfg, old)
 	// Every step stood, so the addresses this commit added are the router's
@@ -1697,8 +1729,19 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 	run := e.run.Load()
 	var remade []string // GRE tunnels the revert created or recreated
 	vrrpMoved := false  // a step that was applied gave the runner the candidate's virtual routers
+	synced := false     // routes are off the candidate's interfaces (syncMirrorsLocked)
 	for i := len(applied) - 1; i >= 0; i-- {
 		c := applied[i]
+		// Before the first interface the candidate created goes: routes the
+		// sync in applyAll moved onto it go back first, as they left the
+		// interfaces the candidate removed (which are back by now: the undo
+		// runs in reverse, deletes first). Defensive in part: a failure after
+		// the sync is also put right by the resync below; this one keeps
+		// routes off a subinterface while RemoveVLAN frees its adjacencies.
+		if !synced && createsInterface(c) {
+			e.syncMirrorsLocked(old)
+			synced = true
+		}
 		switch c.Kind {
 		case config.KindVLAN:
 			if c.Verb == config.Delete {
@@ -1826,7 +1869,17 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 	// The RIB has no delta for the ones the failed config left alone, and
 	// asking again for one the delta already holds installs it twice, which
 	// is one install.
-	run.ApplyRoutes(append(ops, e.rib.InstalledVia(remade)...))
+	ops = append(ops, e.rib.InstalledVia(remade)...)
+	// And the slots the candidate's addresses took: an interface it created
+	// or bound programmed its connected and local routes over routes the
+	// RIB never stopped selecting (the sync had not run yet, or the unit was
+	// not present when it did), and undoing it left those slots empty. The
+	// RIB's winners there go back. The candidate's whole address list, not
+	// what the dataplane has: the interfaces it created are gone by now.
+	// Defensive for a failure before applyAll's sync; after it, the resync
+	// above already has these in its delta.
+	ops = append(ops, e.rib.InstalledAt(addressPrefixes(cfg))...)
+	run.ApplyRoutes(ops)
 	// And the BFD sessions: a DHCP step may have handed the runner the
 	// rejected configuration's (dhcpSyncLocked).
 	e.bfdSyncLocked(old)
@@ -2182,4 +2235,40 @@ func ribVerifier(dest string) func(prefixes int, mismatch string) {
 		}
 		fmt.Fprintf(f, "ok pid=%d n=%d\n", pid, prefixes)
 	}
+}
+
+// createsInterface says whether c is one of the steps applyAll runs before
+// routes move: an add of a port, table or subinterface. (A port change always
+// restarts the ports and never reaches applyAll; tables and subinterfaces are
+// only ever added or deleted.)
+func createsInterface(c config.Change) bool {
+	if c.Verb == config.Delete {
+		return false
+	}
+	switch c.Kind {
+	case config.KindPort, config.KindTable, config.KindVLAN:
+		return true
+	}
+	return false
+}
+
+// syncMirrorsLocked aligns the RIB's connected and local entries with eff's,
+// for the interfaces the dataplane has, and programs the delta. Caller holds
+// e.mu.
+func (e *Engine) syncMirrorsLocked(eff *config.Config) {
+	e.run.Load().ApplyRoutes(e.rib.SyncConnected(e.mirrorsLocked(eff)))
+}
+
+// addressPrefixes is every connected and local prefix eff's interface
+// addresses give, each once, whether the dataplane has the interface or not.
+func addressPrefixes(eff *config.Config) []netip.Prefix {
+	seen := map[netip.Prefix]bool{}
+	var out []netip.Prefix
+	for _, m := range mirrorsOf(eff) {
+		if !seen[m.Prefix] {
+			seen[m.Prefix] = true
+			out = append(out, m.Prefix)
+		}
+	}
+	return out
 }

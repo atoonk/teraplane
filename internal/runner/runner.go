@@ -560,6 +560,19 @@ func (r *Runner) IfID(lif config.LogicalIf) (uint16, bool) {
 	return id, ok
 }
 
+// IfPresent reports whether lif is an interface of this runner. A runner with
+// no interface map (the bare Runner some engine tests use, which programs
+// nothing) has every interface.
+func (r *Runner) IfPresent(lif config.LogicalIf) bool {
+	r.mapMu.RLock()
+	defer r.mapMu.RUnlock()
+	if r.IfIDs == nil {
+		return true
+	}
+	_, ok := r.IfIDs[lif]
+	return ok
+}
+
 // IfNames returns ifID → display name.
 func (r *Runner) IfNames() map[uint16]string {
 	r.mapMu.RLock()
@@ -3442,12 +3455,20 @@ func (r *Runner) Graph() []dataplane.NodeStats {
 // ApplyRoutes programs a RIB delta: the whole batch resolves to concrete
 // dataplane identifiers on the control plane, then applies in ONE mailbox
 // fan-out per worker (docs/DESIGN-RIB.md: coalescing — a 10k-route flap
-// is one command, not 10k). Ops referencing unknown interfaces/tables are
-// skipped (the RIB resolves against the same config, so this is a
-// should-not-happen guard, not a code path). The one op that is skipped in
-// normal running is a route into a GRE tunnel the same commit has yet to
-// create: route changes are applied before tunnel changes, and the engine asks
-// for the route again once SetGRE has made the tunnel (rib.InstalledVia).
+// is one command, not 10k). An op for an unknown table is skipped.
+//
+// A route into a GRE tunnel the same commit has yet to create names an
+// interface that is not mapped yet: route changes are applied before tunnel
+// changes. The op is skipped, and the engine asks for the route again once
+// SetGRE has made the tunnel (rib.InstalledVia).
+//
+// A next-hop path whose interface is not mapped should not reach here: the
+// RIB resolves next hops only onto interfaces the dataplane has (the engine's
+// mirrorsLocked). A link-local next hop on its own interface is the exception
+// (rib.Entry.NextHopIf), when a commit removes that interface. Such a path is
+// left out and counted in a warning; a route left with no path is taken out
+// of the FIB rather than left on paths whose interface may have been removed,
+// which frees its adjacencies.
 func (r *Runner) ApplyRoutes(ops []rib.Op) {
 	// The first call after Start is the engine installing the whole RIB
 	// selection; until then the FIB holds nothing and would answer "no route"
@@ -3494,6 +3515,7 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) {
 		yieldTun bool
 	}
 	cmds := make([]routeCmd, 0, len(ops))
+	unmapped := 0 // next-hop paths left out: their interface is not mapped
 	for _, o := range ops {
 		fib, ok := r.FibID(o.Table)
 		if !ok {
@@ -3559,7 +3581,8 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) {
 			for _, p := range paths {
 				ifID, ok := r.IfID(p.If)
 				if !ok {
-					continue // a path whose interface isn't mapped: drop that path
+					unmapped++ // left out: no interface to send it by
+					continue
 				}
 				c.ifIDs = append(c.ifIDs, ifID)
 				w := p.Weight
@@ -3580,7 +3603,15 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) {
 				}
 			}
 			if len(c.ifIDs) == 0 {
-				continue // no usable path
+				// No usable path. The slot does not keep what it held: those
+				// are the route's old paths, and the interface they leave by
+				// may be one a commit removes, whose adjacencies
+				// RemoveInterface frees on the understanding that no route
+				// holds them. A plain delete, never a yield: the RIB does not
+				// install over an address's own route.
+				c.add = false
+				cmds = append(cmds, c)
+				continue
 			}
 			if !weighted {
 				c.weights = nil // equal-cost: let the dataplane use the round-robin fast path
@@ -3649,6 +3680,11 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) {
 		// removed under the same engine lock route changes are applied under.
 		slog.Warn("route: a tunnel route was not installed: its interface is not a tunnel on a worker",
 			"refusals", n)
+	}
+	if unmapped != 0 {
+		// The RIB believes these paths are installed (see the doc above).
+		slog.Warn("route: next-hop paths were left out: their interface is not in the dataplane",
+			"paths", unmapped)
 	}
 }
 
