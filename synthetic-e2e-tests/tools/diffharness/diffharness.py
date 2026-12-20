@@ -92,7 +92,7 @@ DROP_KEYS = {
     "lastChange", "lastUpdate", "established", "establishedAt", "lastError",
     "lastEstablished", "downtime", "lastSeen", "expires", "expiresIn", "created",
     "updated", "timestamp", "ts", "elapsed", "ageMs", "idleSec", "lastRx",
-    "lastTx", "nextRetry", "uptimeMs", "timeSinceLast",
+    "lastTx", "nextRetry", "uptimeMs", "timeSinceLast", "linkSince",
     # kernel-assigned indices
     "ifindex", "ifIndex", "vif", "link_index", "fd",
     # traffic counters
