@@ -540,6 +540,9 @@ func (dp *Dataplane) rewriteIPv4(id BufferID, m *PacketBuffer, buf []byte) bool 
 	}
 
 	adj := &dp.Adj[m.NextHop]
+	if dp.hasTCPMSS {
+		dp.clampTCPMSS4(m, buf, l3, adj.IfID)
+	}
 	rw := adj.rw()
 	l2len := len(rw)
 	newOff := l3 - l2len // >= 0: Headroom (64) covers the ≤18B Eth/VLAN rewrite

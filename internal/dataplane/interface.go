@@ -36,6 +36,9 @@ type ifEntry struct {
 	// the egress check drops packets larger than this (ICMP Frag Needed /
 	// Packet Too Big for routed traffic).
 	mtu uint16
+	// tcpMSS caps the MSS of TCP SYNs routed in or out of this interface
+	// (tcpmss.go): 0 = off, TCPMSSFromMTU = derived from mtu.
+	tcpMSS uint16
 	// vxlanTun is non-nil when this logical interface is a VXLAN tunnel (B3):
 	// l2-output encapsulates to its remote VTEP instead of sending to a port.
 	vxlanTun *vxlanTunnel

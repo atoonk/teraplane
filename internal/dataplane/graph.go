@@ -192,6 +192,7 @@ type Dataplane struct {
 	hasBVI        bool // any bridge domain has a BVI: IRB is vector-mode only
 	ownMissing    bool // an own MAC found no room in the MAC table (restoreOwn)
 	hasBond       bool // any interface is a link bundle: gate the tx member-select
+	hasTCPMSS     bool // any interface clamps the TCP MSS: gate the per-packet check
 	// LACP (lacp.go): the consumer of slow-protocol frames, and per physical
 	// port what an LACP bond member may receive (lacpRx) and whether it may
 	// send anything but LACP (lacpTx: true = it may not). Both stay empty

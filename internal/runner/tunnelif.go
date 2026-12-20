@@ -306,7 +306,7 @@ func (r *Runner) programTailscale(dp *dataplane.Dataplane, cfg *config.Config) {
 		}
 		// No addresses: the tailnet assigns the node's address, and the engine
 		// programs it once the node registers.
-		r.programLogical(dp, ifID, logicalCfg{ifc.Table, nil, "", mtu})
+		r.programLogical(dp, ifID, logicalCfg{ifc.Table, nil, "", mtu, ifc.TCPMSS})
 	}
 }
 
@@ -349,7 +349,7 @@ func (r *Runner) programWireguard(dp *dataplane.Dataplane, cfg *config.Config) {
 		if mtu == 0 {
 			mtu = tundev.WireguardDefaultMTU
 		}
-		r.programLogical(dp, ifID, logicalCfg{ifc.Table, ifc.Addrs, "", mtu})
+		r.programLogical(dp, ifID, logicalCfg{ifc.Table, ifc.Addrs, "", mtu, ifc.TCPMSS})
 	}
 }
 

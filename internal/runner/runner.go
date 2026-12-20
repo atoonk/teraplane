@@ -2068,7 +2068,7 @@ func (r *Runner) program(dp *dataplane.Dataplane, cfg *config.Config) error {
 		// untagged main interface: id == port (pre-created by NewForwarder)
 		mainIf := port
 		r.IfIDs[config.LogicalIf{Device: name}] = mainIf
-		r.programLogical(dp, mainIf, logicalCfg{ifc.Table, ifc.Addrs, ifc.Bridge, ifc.MTU})
+		r.programLogical(dp, mainIf, logicalCfg{ifc.Table, ifc.Addrs, ifc.Bridge, ifc.MTU, ifc.TCPMSS})
 		if ifc.LinuxCP != nil { // Linux Control Plane: punt control traffic to the TAP
 			dp.SetInterfaceLCP(mainIf, true)
 		}
@@ -2081,7 +2081,7 @@ func (r *Runner) program(dp *dataplane.Dataplane, cfg *config.Config) error {
 			sub := ifc.VLANs[uint16(v)]
 			ifID := dp.AddInterface(port, uint16(v))
 			r.IfIDs[config.LogicalIf{Device: name, VLAN: uint16(v)}] = ifID
-			r.programLogical(dp, ifID, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, effMTU(sub.MTU, ifc.MTU)})
+			r.programLogical(dp, ifID, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, effMTU(sub.MTU, ifc.MTU), sub.TCPMSS})
 			// The LCP flag is per LOGICAL interface, and ethernet-input rewrites
 			// InputIf from the port to the subinterface before any punt site
 			// looks at it -- so flagging only the parent (above) meant tagged
@@ -2215,6 +2215,7 @@ type logicalCfg struct {
 	addrs  []netip.Prefix
 	bridge string
 	mtu    int
+	tcpMSS int // config.TCPMSS: 0 = off, config.TCPMSSFromMTU
 }
 
 func (r *Runner) programLogical(dp *dataplane.Dataplane, ifID uint16, lc logicalCfg) {
@@ -2222,6 +2223,7 @@ func (r *Runner) programLogical(dp *dataplane.Dataplane, ifID uint16, lc logical
 	dp.BindInterfaceV4Fib(ifID, fib)
 	dp.BindInterfaceV6Fib(ifID, fib)
 	dp.SetInterfaceMTU(ifID, uint16(lc.mtu)) // 0 = default (1500)
+	dp.SetInterfaceTCPMSS(ifID, dpTCPMSS(lc.tcpMSS))
 	if lc.bridge != "" {
 		dp.SetInterfaceL2Bridge(ifID, r.BdIDs[lc.bridge])
 		return // bridged interfaces carry no addresses (validated)
@@ -2493,6 +2495,7 @@ func (r *Runner) programBVI(dp *dataplane.Dataplane, cfg *config.Config, name st
 	dp.BindInterfaceV4Fib(bvi, fib)
 	dp.BindInterfaceV6Fib(bvi, fib)
 	dp.SetInterfaceMTU(bvi, uint16(irbUnitMTU(cfg, sub))) // the unit's mtu is the BVI's egress MTU
+	dp.SetInterfaceTCPMSS(bvi, dpTCPMSS(sub.TCPMSS))
 	for _, a := range sub.Addrs {
 		r.addAddr(dp, bvi, a)
 	}
@@ -2602,6 +2605,7 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 		dp.BindInterfaceV4Fib(bvi, fib)
 		dp.BindInterfaceV6Fib(bvi, fib)
 		dp.SetInterfaceMTU(bvi, uint16(irbUnitMTU(cfg, sub)))
+		dp.SetInterfaceTCPMSS(bvi, dpTCPMSS(sub.TCPMSS))
 		for _, a := range sub.Addrs { // idempotent add of the unit's addresses
 			r.addAddr(dp, bvi, a)
 		}
@@ -3808,7 +3812,7 @@ func (r *Runner) AddVLAN(cfg *config.Config, dev string, vid uint16) {
 		if i == 0 {
 			id0, made = id, true
 		}
-		r.programLogical(dp, id, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, effMTU(sub.MTU, ifc.MTU)})
+		r.programLogical(dp, id, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, effMTU(sub.MTU, ifc.MTU), sub.TCPMSS})
 	})
 	if !made {
 		return
@@ -3932,6 +3936,22 @@ func (r *Runner) noteBVIAddr(bvi uint16, a netip.Prefix, add bool) {
 		kept = append(kept, a)
 	}
 	r.bviAddrs[bvi] = kept
+}
+
+// dpTCPMSS translates a config tcp-mss value for the dataplane.
+func dpTCPMSS(v int) uint16 {
+	if v == config.TCPMSSFromMTU {
+		return dataplane.TCPMSSFromMTU
+	}
+	return uint16(v)
+}
+
+// SetTCPMSS updates a logical interface's TCP MSS clamp live (0 = off).
+func (r *Runner) SetTCPMSS(dev string, vid uint16, v int) error {
+	if ifID, ok := r.IfID(config.LogicalIf{Device: dev, VLAN: vid}); ok {
+		r.Exec(func(dp *dataplane.Dataplane) { dp.SetInterfaceTCPMSS(ifID, dpTCPMSS(v)) })
+	}
+	return nil
 }
 
 // SetMTU updates a logical interface's egress MTU live (0 = default).
@@ -4520,6 +4540,7 @@ func addGRETun(dp *dataplane.Dataplane, ifc *config.Interface, opt dataplane.GRE
 	if ifc.MTU != 0 {
 		dp.SetInterfaceMTU(ifID, uint16(ifc.MTU))
 	}
+	dp.SetInterfaceTCPMSS(ifID, dpTCPMSS(ifc.TCPMSS))
 	return ifID
 }
 
@@ -4724,8 +4745,8 @@ func (r *Runner) programLoopbacks(dp *dataplane.Dataplane, cfg *config.Config) {
 		a, b := dp.AddLoopbackPair(macA, macB)
 		r.IfIDs[config.LogicalIf{Device: aName}] = a
 		r.IfIDs[config.LogicalIf{Device: bName}] = b
-		r.programLogical(dp, a, logicalCfg{cfg.Interfaces[aName].Table, cfg.Interfaces[aName].Addrs, "", cfg.Interfaces[aName].MTU})
-		r.programLogical(dp, b, logicalCfg{cfg.Interfaces[bName].Table, cfg.Interfaces[bName].Addrs, "", cfg.Interfaces[bName].MTU})
+		r.programLogical(dp, a, logicalCfg{cfg.Interfaces[aName].Table, cfg.Interfaces[aName].Addrs, "", cfg.Interfaces[aName].MTU, cfg.Interfaces[aName].TCPMSS})
+		r.programLogical(dp, b, logicalCfg{cfg.Interfaces[bName].Table, cfg.Interfaces[bName].Addrs, "", cfg.Interfaces[bName].MTU, cfg.Interfaces[bName].TCPMSS})
 		// A loopback pair is point-to-point: each end's only reachable neighbor is
 		// the other end. Resolve each peer's address(es) to the peer's MAC so a route
 		// whose next-hop is the peer address forwards over the loopback (RewriteNextLoop)
@@ -4782,7 +4803,7 @@ func (r *Runner) programBond(dp *dataplane.Dataplane, cfg *config.Config) {
 		// A bridged bond (bridge-domain set) is an L2 member: every member's
 		// untagged ingress bridges as the bond, and bridge egress hashes to a
 		// member (SetInterfaceL2Bridge is bond-aware). Otherwise it is routed.
-		r.programLogical(dp, ifID, logicalCfg{ifc.Table, ifc.Addrs, ifc.Bridge, ifc.MTU})
+		r.programLogical(dp, ifID, logicalCfg{ifc.Table, ifc.Addrs, ifc.Bridge, ifc.MTU, ifc.TCPMSS})
 		if ifc.LinuxCP != nil { // Linux Control Plane: punt control traffic to the bond's TAP
 			dp.SetInterfaceLCP(ifID, true)
 		}
@@ -4798,7 +4819,7 @@ func (r *Runner) programBond(dp *dataplane.Dataplane, cfg *config.Config) {
 			sub := ifc.VLANs[uint16(v)]
 			subID := dp.AddBondSubif(ifID, uint16(v))
 			r.IfIDs[config.LogicalIf{Device: name, VLAN: uint16(v)}] = subID
-			r.programLogical(dp, subID, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, effMTU(sub.MTU, ifc.MTU)})
+			r.programLogical(dp, subID, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, effMTU(sub.MTU, ifc.MTU), sub.TCPMSS})
 			if sub.LinuxCP != nil { // per logical interface, as on a port's VLANs
 				dp.SetInterfaceLCP(subID, true)
 			}

@@ -1090,6 +1090,9 @@ func printInterface(b *strings.Builder, name string, ifc *Interface) {
 	if ifc.MTU != 0 {
 		fmt.Fprintf(b, "        mtu %d;\n", ifc.MTU)
 	}
+	if ifc.TCPMSS != 0 {
+		fmt.Fprintf(b, "        tcp-mss %s;\n", tcpMSSWord(ifc.TCPMSS))
+	}
 	for _, a := range ifc.Addrs {
 		fmt.Fprintf(b, "        address %s;\n", a)
 	}
@@ -1128,6 +1131,9 @@ func printInterface(b *strings.Builder, name string, ifc *Interface) {
 		}
 		if sub.MTU != 0 {
 			fmt.Fprintf(b, "            mtu %d;\n", sub.MTU)
+		}
+		if sub.TCPMSS != 0 {
+			fmt.Fprintf(b, "            tcp-mss %s;\n", tcpMSSWord(sub.TCPMSS))
 		}
 		if sub.Table != "" && sub.Table != "main" {
 			fmt.Fprintf(b, "            table %s;\n", sub.Table)
@@ -1207,4 +1213,12 @@ func ReadsBack(text string) error {
 		}
 	}
 	return unwritable("it reads back with %d more lines", len(b)-len(a))
+}
+
+// tcpMSSWord spells a TCPMSS value the way the configuration does.
+func tcpMSSWord(v int) string {
+	if v == TCPMSSFromMTU {
+		return "mtu"
+	}
+	return strconv.Itoa(v)
 }

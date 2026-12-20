@@ -46,6 +46,7 @@ const (
 	KindNAT      Kind = "nat"          // rank 9 — live (rules/roles) or restart (enable/disable)
 	KindACL      Kind = "acl"          // rank 10 — live (filters/attach) or restart (direction on/off)
 	KindMTU      Kind = "mtu"          // rank 11 — live egress MTU
+	KindTCPMSS   Kind = "tcp-mss"      // rank 11 — live TCP MSS clamp
 	KindVXLAN    Kind = "vxlan"        // rank 12 — live VXLAN tunnel membership (after routes: underlay first)
 	KindTunnel   Kind = "tunnel"       // rank 13 — GRE tunnel interfaces (declarative reconcile); the routes into them are KindRoute
 	KindLB       Kind = "loadbalancer" // rank 14 — L4 load balancer (live; restart only when a feature node appears or goes)
@@ -166,7 +167,7 @@ func rank(k Kind) int {
 		return 20
 	case KindACL:
 		return 10
-	case KindMTU:
+	case KindMTU, KindTCPMSS:
 		return 11
 	case KindBGP, KindBMP, KindWeb, KindMetrics, KindSystem:
 		// Reconciled centrally in commitLocked rather than via applyOne, so the
@@ -249,6 +250,7 @@ type IfChange struct {
 	Table  string        `json:"table,omitempty"`  // KindBinding (new value)
 	Bridge string        `json:"bridge,omitempty"` // KindBridge  (new; "" = L3)
 	MTU    int           `json:"mtu,omitempty"`    // KindMTU (new value; 0 = default)
+	TCPMSS int           `json:"tcpMss,omitempty"` // KindTCPMSS (new value; 0 = off, TCPMSSFromMTU)
 }
 
 func lifName(dev string, vid uint16) string {
@@ -1278,6 +1280,7 @@ type logical struct {
 	Table  string
 	Bridge string
 	MTU    int
+	TCPMSS int
 	// The default an unset MTU stands for, and whether an MTU change restarts
 	// a wireguard node: both only for the plan's wording.
 	MTUDefault int
@@ -1285,7 +1288,7 @@ type logical struct {
 }
 
 func logicalOf(i *Interface) logical {
-	l := logical{Addrs: i.Addrs, Table: i.Table, Bridge: i.Bridge, MTU: i.MTU, MTUDefault: 1500}
+	l := logical{Addrs: i.Addrs, Table: i.Table, Bridge: i.Bridge, MTU: i.MTU, TCPMSS: i.TCPMSS, MTUDefault: 1500}
 	switch {
 	case i.Wireguard != nil:
 		l.MTUDefault, l.Wireguard = 1420, true // tundev.WireguardDefaultMTU
@@ -1304,7 +1307,7 @@ func logicalOfSub(s *Subinterface, parentMTU int) logical {
 	if mtu == 0 {
 		mtu = parentMTU
 	}
-	return logical{Addrs: s.Addrs, Table: s.Table, Bridge: s.Bridge, MTU: mtu}
+	return logical{Addrs: s.Addrs, Table: s.Table, Bridge: s.Bridge, MTU: mtu, TCPMSS: s.TCPMSS}
 }
 
 // diffLogical emits address/binding/bridge changes for one logical
@@ -1340,6 +1343,11 @@ func diffLogical(dev string, vid uint16, o, w logical, add, del func(Change)) {
 		add(Change{Kind: KindMTU, Verb: Modify, Path: "mtu " + name,
 			Old: mtuLabel(o), New: newMTU,
 			If: &IfChange{Device: dev, VID: vid, MTU: w.MTU}})
+	}
+	if o.TCPMSS != w.TCPMSS {
+		add(Change{Kind: KindTCPMSS, Verb: Modify, Path: "tcp-mss " + name,
+			Old: tcpMSSLabel(o.TCPMSS), New: tcpMSSLabel(w.TCPMSS),
+			If: &IfChange{Device: dev, VID: vid, TCPMSS: w.TCPMSS}})
 	}
 	oldSet := map[netip.Prefix]bool{}
 	for _, a := range o.Addrs {
@@ -1400,6 +1408,14 @@ func ifSummary(i *Interface) string {
 		parts = append(parts, fmt.Sprintf("vlan%d", vid))
 	}
 	return strings.Join(parts, " ")
+}
+
+// tcpMSSLabel renders an interface's tcp-mss for the plan.
+func tcpMSSLabel(v int) string {
+	if v == 0 {
+		return "(none)"
+	}
+	return tcpMSSWord(v)
 }
 
 // mtuLabel renders an interface's MTU for the plan. An unset MTU means the
