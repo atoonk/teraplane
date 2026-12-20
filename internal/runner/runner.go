@@ -413,7 +413,7 @@ type Runner struct {
 	linkMu      sync.Mutex
 	linkWatches map[int]*linkWatch     // ifindex the port was opened on -> the port
 	link        map[string]linkReading // interface -> its link, as last seen
-	linkCarry   map[string]linkReading // what the runner this one replaced last saw (StartCarrying)
+	linkCarry   map[string]linkCarried // what the runner this one replaced last saw and noted (StartCarrying)
 	linkNotes   map[string]*linkNotes  // interface -> its change logging (linkNoteGap)
 	linkStopped bool                   // Stop ran: no more notes
 	// bondStop/bondWG drive the bond monitor (bondsync.go): member link

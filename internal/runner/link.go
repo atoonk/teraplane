@@ -35,6 +35,15 @@ type linkReading struct {
 	since time.Time // when the change that made it so was seen
 }
 
+// linkCarried is what a runner stopping for a port restart hands the next one
+// of a port's link: the reading, and the state last noted (sent to the event
+// stream). A change whose note was still waiting (linkNoteGap) is owed: the
+// next runner notes it.
+type linkCarried struct {
+	linkReading
+	noted, hasNoted bool
+}
+
 // linkNoteGap is how often one port's link changes are logged and noted at
 // most. A port that flaps faster has the changes between counted into the
 // next line, and its last state is always noted: a flap storm must not drown
@@ -117,22 +126,25 @@ func (r *Runner) linkRecordLocked(w *linkWatch, up bool, now time.Time) {
 			return
 		}
 		if c.up == up {
-			r.link[w.name] = c
+			r.link[w.name] = c.linkReading
+			if c.hasNoted && c.noted != up {
+				r.linkNoteLocked(w, up, now) // owed: the last runner's note was still waiting
+			}
 			return
 		}
 	}
 	r.link[w.name] = linkReading{up: up, since: now}
+	// What must react to a link (routes following it) is to be told here, on
+	// every change and not only those noted: it runs on the monitor
+	// goroutine, which Stop waits for, and Stop runs under the engine's lock
+	// on a port restart, so it must not block or take engine locks. Ring a
+	// bell and return.
 	r.linkNoteLocked(w, up, now)
 }
 
 // linkNoteLocked logs and notes a change, at most once per linkNoteGap per
 // port; the state a port is left in after a burst is noted when the gap ends.
 // Caller holds linkMu (note takes only noteMu).
-//
-// This is where something that must react to a link (routes following it)
-// would be told. It runs on the monitor goroutine, which Stop waits for, and
-// Stop runs under the engine's lock on a port restart: a hook here must not
-// block or take engine locks. Ring a bell and return.
 func (r *Runner) linkNoteLocked(w *linkWatch, up bool, now time.Time) {
 	if r.linkNotes == nil {
 		r.linkNotes = map[string]*linkNotes{}
@@ -188,13 +200,18 @@ func (r *Runner) LinkState(name string) (up bool, since time.Time, ok bool) {
 }
 
 // linkHandOver is the link readings of a runner stopping for a port restart,
-// for the one that replaces it (DHCPCarry carries them).
-func (r *Runner) linkHandOver() map[string]linkReading {
+// and the states it last noted, for the one that replaces it (DHCPCarry
+// carries them).
+func (r *Runner) linkHandOver() map[string]linkCarried {
 	r.linkMu.Lock()
 	defer r.linkMu.Unlock()
-	out := make(map[string]linkReading, len(r.link))
+	out := make(map[string]linkCarried, len(r.link))
 	for k, v := range r.link {
-		out[k] = v
+		c := linkCarried{linkReading: v}
+		if n := r.linkNotes[k]; n != nil && n.has {
+			c.noted, c.hasNoted = n.noted, true
+		}
+		out[k] = c
 	}
 	return out
 }
@@ -250,6 +267,11 @@ func (r *Runner) stopLinkMonitor() {
 // port opened: at start and after every (re)subscription, which is how an
 // overflow is recovered. A device that is gone is deleted, as a notification
 // would have said.
+//
+// Known limit: a device deleted and created again with the same index while
+// the subscription was down (an overflow) reads as the port's: an index alone
+// cannot tell. The state is for display today; before routes follow it, that
+// gap needs a stronger check of the device or a rule for it.
 func (r *Runner) linkReadAll(now time.Time) {
 	r.linkMu.Lock()
 	idx := make([]int, 0, len(r.linkWatches))

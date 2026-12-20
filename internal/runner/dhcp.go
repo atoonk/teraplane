@@ -1394,7 +1394,7 @@ type DHCPCarry struct {
 	clients map[config.LogicalIf]*dhcpCarried
 	// links is the stopping runner's link readings (link.go): a change during
 	// the restart is still a change, and one that is not keeps its time.
-	links map[string]linkReading
+	links map[string]linkCarried
 	// pending is the RELEASEs that wait for their link: the next runner
 	// sends them, on the port it has for the device.
 	pending []*dhcpIf

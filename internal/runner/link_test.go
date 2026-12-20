@@ -1,7 +1,9 @@
 package runner
 
 import (
+	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -88,7 +90,7 @@ func TestLinkObserved(t *testing.T) {
 func TestLinkCarriedAcrossARestart(t *testing.T) {
 	t0 := time.Unix(1_700_000_000, 0)
 	r := linkRunner()
-	r.linkCarry = map[string]linkReading{"eth0": {up: true, since: t0}}
+	r.linkCarry = map[string]linkCarried{"eth0": {linkReading: linkReading{up: true, since: t0}, noted: true, hasNoted: true}}
 	r.linkObserved(7, true, false, t0.Add(time.Hour))
 	if _, since, _ := r.LinkState("eth0"); !since.Equal(t0) {
 		t.Fatalf("unchanged across the restart, since %v, want %v", since, t0)
@@ -97,11 +99,37 @@ func TestLinkCarriedAcrossARestart(t *testing.T) {
 		t.Fatalf("no change noted: %+v", n)
 	}
 	r = linkRunner()
-	r.linkCarry = map[string]linkReading{"eth0": {up: true, since: t0}}
+	r.linkCarry = map[string]linkCarried{"eth0": {linkReading: linkReading{up: true, since: t0}, noted: true, hasNoted: true}}
 	r.linkObserved(7, false, false, t0.Add(time.Hour))
 	if n := r.DrainNotices(); len(n) != 1 || n[0] != (LinkChange{"eth0", "afpacket", false}) {
 		t.Fatalf("down during the restart: notes %+v", n)
 	}
+}
+
+// A change still waiting to be noted when the runner stops for a port restart
+// is owed, and the next runner notes it: down noted, up within the gap, then
+// the restart, leaves no subscriber believing the port is down.
+func TestLinkPendingNoteCarried(t *testing.T) {
+	r := linkRunner()
+	now := time.Now()
+	r.linkObserved(7, true, false, now)
+	r.linkObserved(7, false, false, now.Add(time.Millisecond))  // noted at once
+	r.linkObserved(7, true, false, now.Add(2*time.Millisecond)) // waits for the gap
+	if n := r.DrainNotices(); len(n) != 1 || n[0] != (LinkChange{"eth0", "afpacket", false}) {
+		t.Fatalf("before the restart: %+v", n)
+	}
+	carry := r.linkHandOver()
+	r.stopLinkMonitor() // cancels the waiting note
+	next := linkRunner()
+	next.linkCarry = carry
+	next.linkObserved(7, true, false, now.Add(3*time.Millisecond))
+	if n := next.DrainNotices(); len(n) != 1 || n[0] != (LinkChange{"eth0", "afpacket", true}) {
+		t.Fatalf("after the restart: %+v, want the owed up", n)
+	}
+	if _, since, _ := next.LinkState("eth0"); !since.Equal(now.Add(2 * time.Millisecond)) {
+		t.Fatalf("since %v, want the time of the change", since)
+	}
+	next.stopLinkMonitor()
 }
 
 // A port flapping faster than linkNoteGap has its first change noted at once
@@ -156,12 +184,30 @@ func TestLinkMonitorKernel(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root (creates a veth)")
 	}
-	const a, b, renamed, br = "tlnk0", "tlnk1", "tlnkx", "tlnkbr"
-	del := func(n string) { _ = netlink.LinkDel(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: n}}) }
-	for _, n := range []string{a, renamed, br} {
-		del(n)
+	// Names of this process's own, and never a device that was there before.
+	tag := fmt.Sprintf("%x", os.Getpid()&0xffff)
+	a, b, renamed, br := "tla"+tag, "tlb"+tag, "tlx"+tag, "tlr"+tag
+	for _, n := range []string{a, b, renamed, br} {
+		if _, err := netlink.LinkByName(n); err == nil {
+			t.Skipf("%s exists: not ours to touch", n)
+		}
 	}
-	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: a}, PeerName: b}); err != nil {
+	var made []int // ifindexes of the devices this test created
+	del := func(n string) {
+		if l, err := netlink.LinkByName(n); err == nil && slices.Contains(made, l.Attrs().Index) {
+			_ = netlink.LinkDel(l)
+		}
+	}
+	add := func(l netlink.Link, n string) error {
+		if err := netlink.LinkAdd(l); err != nil {
+			return err
+		}
+		if got, err := netlink.LinkByName(n); err == nil {
+			made = append(made, got.Attrs().Index)
+		}
+		return nil
+	}
+	if err := add(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: a}, PeerName: b}, a); err != nil {
 		t.Skipf("veth: %v", err)
 	}
 	t.Cleanup(func() {
@@ -230,7 +276,7 @@ func TestLinkMonitorKernel(t *testing.T) {
 	want("peer up after a rename", true)
 
 	// Into a bridge and out again: the bridge's RTM_DELLINK is not a deletion.
-	if err := netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: br}}); err != nil {
+	if err := add(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: br}}, br); err != nil {
 		t.Fatal(err)
 	}
 	set(br, true)
@@ -245,7 +291,7 @@ func TestLinkMonitorKernel(t *testing.T) {
 	// Deleted, then a device under the same name and index: not the port's.
 	del(renamed)
 	want("deleted", false)
-	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: a, Index: idx}, PeerName: b}); err != nil {
+	if err := add(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: a, Index: idx}, PeerName: b}, a); err != nil {
 		t.Fatalf("re-create with index %d: %v", idx, err)
 	}
 	if got := link(a).Attrs().Index; got != idx {
