@@ -2127,14 +2127,25 @@ func (s *Server) gatherInterfaces() []api.Interface {
 }
 
 // withLinks fills Link and LinkSince of each row from link (Runner.LinkState);
-// a VLAN unit (Parent set) has its port's.
+// a VLAN unit (Parent set) has its port's. Each port is read once, so a port
+// and its units agree within one answer even while the link changes.
 func withLinks(rows []api.Interface, link func(name string) (up bool, since time.Time, ok bool)) {
+	type reading struct {
+		up, ok bool
+		since  time.Time
+	}
+	read := map[string]reading{}
 	for k := range rows {
 		name := rows[k].Parent
 		if name == "" {
 			name = rows[k].Name
 		}
-		if up, since, ok := link(name); ok {
+		s, seen := read[name]
+		if !seen {
+			s.up, s.since, s.ok = link(name)
+			read[name] = s
+		}
+		if up, since, ok := s.up, s.since, s.ok; ok {
 			rows[k].Link = "down"
 			if up {
 				rows[k].Link = "up"

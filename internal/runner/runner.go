@@ -1589,6 +1589,9 @@ func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner
 	r.startBondMonitor()
 	if carry != nil {
 		r.linkCarry = carry.links // read, never written: a failed Start leaves it for the restore
+		for _, n := range carry.linkNotes {
+			r.note(n) // owed by the runner this one replaces; before any of this one's own
+		}
 	}
 	r.startLinkMonitor(cfg)
 	r.startVRRP(cfg)

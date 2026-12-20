@@ -200,11 +200,28 @@ func (r *Runner) LinkState(name string) (up bool, since time.Time, ok bool) {
 }
 
 // linkHandOver is the link readings of a runner stopping for a port restart,
-// and the states it last noted, for the one that replaces it (DHCPCarry
-// carries them).
-func (r *Runner) linkHandOver() map[string]linkCarried {
+// the states it last noted, and the link notes not yet drained, for the one
+// that replaces it (DHCPCarry carries them). The notes are taken out of this
+// runner's queue under the same lock DrainNotices takes, so each is delivered
+// once: by the sampler from this runner, or from the next, which queues them
+// again first thing (StartCarrying). Without that, a change noted after the
+// sampler's last drain went with this runner, and the next one, finding it
+// already noted, said nothing.
+func (r *Runner) linkHandOver() (map[string]linkCarried, []LinkChange) {
 	r.linkMu.Lock()
 	defer r.linkMu.Unlock()
+	var owed []LinkChange
+	r.noteMu.Lock()
+	kept := r.notes[:0]
+	for _, n := range r.notes {
+		if c, ok := n.(LinkChange); ok {
+			owed = append(owed, c)
+			continue
+		}
+		kept = append(kept, n)
+	}
+	r.notes = kept
+	r.noteMu.Unlock()
 	out := make(map[string]linkCarried, len(r.link))
 	for k, v := range r.link {
 		c := linkCarried{linkReading: v}
@@ -213,7 +230,7 @@ func (r *Runner) linkHandOver() map[string]linkCarried {
 		}
 		out[k] = c
 	}
-	return out
+	return out, owed
 }
 
 // startLinkMonitor reads every port's link now, so the state is there when

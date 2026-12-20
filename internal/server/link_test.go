@@ -26,3 +26,22 @@ func TestWithLinks(t *testing.T) {
 		t.Fatalf("up: %q", rows[0].Link)
 	}
 }
+
+// A port and its VLAN units agree within one answer, even if the link
+// changes while the rows are filled: each port is read once.
+func TestWithLinksOneReadingPerPort(t *testing.T) {
+	rows := []api.Interface{{Name: "p"}, {Name: "p.10", Parent: "p"}, {Name: "p.20", Parent: "p"}}
+	calls := 0
+	withLinks(rows, func(string) (bool, time.Time, bool) {
+		calls++
+		return calls == 1, time.Unix(int64(calls), 0), true // changes on every read
+	})
+	for _, r := range rows {
+		if r.Link != "up" || r.LinkSince != rows[0].LinkSince {
+			t.Fatalf("%s: %s since %s, want %s's", r.Name, r.Link, r.LinkSince, rows[0].Name)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("%d reads for one port", calls)
+	}
+}

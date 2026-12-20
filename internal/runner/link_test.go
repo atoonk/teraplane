@@ -118,8 +118,11 @@ func TestLinkPendingNoteCarried(t *testing.T) {
 	if n := r.DrainNotices(); len(n) != 1 || n[0] != (LinkChange{"eth0", "afpacket", false}) {
 		t.Fatalf("before the restart: %+v", n)
 	}
-	carry := r.linkHandOver()
+	carry, owed := r.linkHandOver()
 	r.stopLinkMonitor() // cancels the waiting note
+	if len(owed) != 0 {
+		t.Fatalf("owed %+v: everything noted was drained", owed)
+	}
 	next := linkRunner()
 	next.linkCarry = carry
 	next.linkObserved(7, true, false, now.Add(3*time.Millisecond))
@@ -130,6 +133,32 @@ func TestLinkPendingNoteCarried(t *testing.T) {
 		t.Fatalf("since %v, want the time of the change", since)
 	}
 	next.stopLinkMonitor()
+}
+
+// A change noted but not yet drained when the runner stops for a port restart
+// goes to the next runner's queue, once, ahead of its own notes; other
+// notices stay where they were.
+func TestLinkUndrainedNoteCarried(t *testing.T) {
+	r := linkRunner()
+	now := time.Now()
+	r.linkObserved(7, true, false, now)
+	r.note("other")
+	r.linkObserved(7, false, false, now.Add(time.Millisecond)) // noted, not drained
+	carry, owed := r.linkHandOver()
+	r.stopLinkMonitor()
+	if n := r.DrainNotices(); len(n) != 1 || n[0] != "other" {
+		t.Fatalf("left in the stopping runner: %+v", n)
+	}
+	nr := linkRunner() // as StartCarrying sets it up
+	nr.linkCarry = carry
+	for _, c := range owed {
+		nr.note(c)
+	}
+	nr.linkObserved(7, false, false, now.Add(2*time.Millisecond)) // still down: nothing new
+	if n := nr.DrainNotices(); len(n) != 1 || n[0] != (LinkChange{"eth0", "afpacket", false}) {
+		t.Fatalf("next runner: %+v, want the down once", n)
+	}
+	nr.stopLinkMonitor()
 }
 
 // A port flapping faster than linkNoteGap has its first change noted at once

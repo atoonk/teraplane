@@ -1395,6 +1395,9 @@ type DHCPCarry struct {
 	// links is the stopping runner's link readings (link.go): a change during
 	// the restart is still a change, and one that is not keeps its time.
 	links map[string]linkCarried
+	// linkNotes is the link changes the stopping runner noted that were not
+	// drained yet: the next runner queues them again.
+	linkNotes []LinkChange
 	// pending is the RELEASEs that wait for their link: the next runner
 	// sends them, on the port it has for the device.
 	pending []*dhcpIf
@@ -1421,7 +1424,8 @@ type DHCPCarry struct {
 func (r *Runner) DHCPHandOver() *DHCPCarry {
 	r.dhcpMu.Lock()
 	clients, pending, wait := r.dhcpEnd()
-	carry := &DHCPCarry{clients: map[config.LogicalIf]*dhcpCarried{}, pending: pending, links: r.linkHandOver()}
+	carry := &DHCPCarry{clients: map[config.LogicalIf]*dhcpCarried{}, pending: pending}
+	carry.links, carry.linkNotes = r.linkHandOver()
 	for _, d := range clients {
 		carry.clients[d.lif] = &dhcpCarried{c: d.c, seen: d.seen, id: d.id, held: d.held, heldUntil: d.heldUntil,
 			used: d.addr.IsValid(), via: r.dhcpViaNow(d), unstarted: d.unstarted, members: d.members}
