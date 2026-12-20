@@ -133,12 +133,12 @@ func vrrpRunner(t *testing.T, cfg *config.Config) *Runner {
 				continue
 			}
 			r.IfIDs[config.LogicalIf{Device: name}] = port
-			r.programLogical(dp, port, logicalCfg{ifc.Table, ifc.Addrs, ifc.Bridge, ifc.MTU})
+			r.programLogical(dp, port, logicalCfg{ifc.Table, ifc.Addrs, ifc.Bridge, ifc.MTU, 0})
 			for _, v := range sortedVIDsOf(ifc) {
 				sub := ifc.VLANs[v]
 				ifID := dp.AddInterface(port, v)
 				r.IfIDs[config.LogicalIf{Device: name, VLAN: v}] = ifID
-				r.programLogical(dp, ifID, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, sub.MTU})
+				r.programLogical(dp, ifID, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, sub.MTU, 0})
 			}
 		}
 		r.programBond(dp, cfg)

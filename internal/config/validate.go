@@ -254,6 +254,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 	validateVRRP(c, addf)
 	validateDHCP(c, addf)
 	validateBFD(c, addf)
+	validateTCPMSS(c, addf)
 
 	// interfaces
 	driver := ""
@@ -430,9 +431,9 @@ func validate(c *Config) (probs, bootTolerable []string) {
 				case mi.Inactive:
 					addf("interface %s: bond member %q must not be deactivated (remove it from the bond instead)", name, m)
 				default:
-					if len(mi.Addrs) > 0 || mi.Mac != "" || mi.MTU != 0 || mi.Bridge != "" || mi.NAT != "" ||
+					if len(mi.Addrs) > 0 || mi.Mac != "" || mi.MTU != 0 || mi.TCPMSS != 0 || mi.Bridge != "" || mi.NAT != "" ||
 						len(mi.IngressACL) > 0 || len(mi.EgressACL) > 0 || mi.Table != "" || len(mi.VLANs) > 0 {
-						addf("interface %s: bond member %q must not carry its own address, mac, mtu, table, bridge, nat, acl, or subinterfaces (the bond owns all L3 config)", name, m)
+						addf("interface %s: bond member %q must not carry its own address, mac, mtu, tcp-mss, table, bridge, nat, acl, or subinterfaces (the bond owns all L3 config)", name, m)
 					}
 				}
 			}
@@ -3294,6 +3295,29 @@ func LinuxCPHasAddr(c *Config, want netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+// validateTCPMSS checks every `tcp-mss`: a value in range (the parser's rule,
+// repeated for configs that arrive as JSON), on a routed interface. A bridged
+// one switches frames and never reaches the routing nodes that clamp.
+func validateTCPMSS(c *Config, addf func(string, ...any)) {
+	check := func(where string, v int, bridge string) {
+		if v == 0 {
+			return
+		}
+		if v != TCPMSSFromMTU && (v < 536 || v > MaxMTU-40) {
+			addf("%s: tcp-mss %d out of range (536-%d, or mtu)", where, v, MaxMTU-40)
+		}
+		if bridge != "" {
+			addf("%s: tcp-mss needs a routed interface (it is in bridge-domain %q)", where, bridge)
+		}
+	}
+	for name, ifc := range c.Interfaces {
+		check("interface "+name, ifc.TCPMSS, ifc.Bridge)
+		for vid, sub := range ifc.VLANs {
+			check(fmt.Sprintf("interface %s vlan %d", name, vid), sub.TCPMSS, sub.Bridge)
+		}
+	}
 }
 
 // MaxMasqueradeFrom is the most `from` one masquerade rule takes. Each is a

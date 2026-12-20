@@ -376,7 +376,7 @@ func pathInterfaces(cfg *Config, p []string, o op) error {
 		return setPortAttr(ifc, rest, o)
 	}
 	return setLogicalLeaf(logicalLeaf{Addrs: &ifc.Addrs, Table: &ifc.Table, Bridge: &ifc.Bridge,
-		NAT: &ifc.NAT, MTU: &ifc.MTU, IngressACL: &ifc.IngressACL, EgressACL: &ifc.EgressACL,
+		NAT: &ifc.NAT, MTU: &ifc.MTU, TCPMSS: &ifc.TCPMSS, IngressACL: &ifc.IngressACL, EgressACL: &ifc.EgressACL,
 		FwdPolicy: &ifc.ForwardingPolicy, LinuxCP: &ifc.LinuxCP, VRRP: &ifc.VRRP, DHCP: &ifc.DHCP}, rest, o)
 }
 
@@ -749,7 +749,7 @@ func pathVLAN(ifc *Interface, dev, kw string, p []string, o op) error {
 		return nil
 	}
 	return setLogicalLeaf(logicalLeaf{Addrs: &sub.Addrs, Table: &sub.Table, Bridge: &sub.Bridge,
-		NAT: &sub.NAT, MTU: &sub.MTU, IngressACL: &sub.IngressACL, EgressACL: &sub.EgressACL,
+		NAT: &sub.NAT, MTU: &sub.MTU, TCPMSS: &sub.TCPMSS, IngressACL: &sub.IngressACL, EgressACL: &sub.EgressACL,
 		FwdPolicy: &sub.ForwardingPolicy, LinuxCP: &sub.LinuxCP, VRRP: &sub.VRRP, DHCP: &sub.DHCP}, rest, o)
 }
 
@@ -761,7 +761,7 @@ type logicalLeaf struct {
 	Addrs                 *[]netip.Prefix
 	Table, Bridge, NAT    *string
 	FwdPolicy             *string
-	MTU                   *int
+	MTU, TCPMSS           *int
 	IngressACL, EgressACL *[]string
 	LinuxCP               **LinuxCPConfig
 	VRRP                  *map[uint8]*VRRPGroup
@@ -821,6 +821,20 @@ func setLogicalLeaf(l logicalLeaf, rest []string, o op) error {
 			return fmt.Errorf("bad mtu %q", rest[1])
 		}
 		*mtu = n
+		return nil
+	case "tcp-mss":
+		if o == opDelete {
+			*l.TCPMSS = 0
+			return nil
+		}
+		if len(rest) != 2 {
+			return fmt.Errorf("usage: ... tcp-mss <n>|mtu")
+		}
+		n, err := parseTCPMSS(rest[1])
+		if err != nil {
+			return err
+		}
+		*l.TCPMSS = n
 		return nil
 	case "nat":
 		if o == opDelete {

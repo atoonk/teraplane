@@ -37,8 +37,8 @@ policers {
     spare { rate-limit 10k pps; }
 }
 interfaces {
-    wan0 { driver afpacket; mtu 1600; address 203.0.113.1/30; ingress-acl [ scrub ];
-        vlan 10 { address 10.10.0.1/24; mtu 1500; }
+    wan0 { driver afpacket; mtu 1600; tcp-mss 1452; address 203.0.113.1/30; ingress-acl [ scrub ];
+        vlan 10 { address 10.10.0.1/24; mtu 1500; tcp-mss mtu; }
         vlan 11 { address 10.11.0.1/24; mtu 1600;
             vrrp 11 { address 10.11.0.254; version 2; advertise-interval 3; }
         }
