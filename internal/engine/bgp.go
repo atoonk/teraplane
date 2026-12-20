@@ -504,7 +504,7 @@ func (e *Engine) clearBGPTableLocked(table string) {
 	if r := e.run.Load(); r != nil {
 		r.ApplyRoutes(ops)
 	}
-	e.floatBell() // a floating route the learned routes shadowed may win now
+	e.requestFloatCheck() // a floating route the learned routes shadowed may win now
 }
 
 // redistributeRoutes computes the routes a table's speaker originates into BGP,
@@ -532,6 +532,10 @@ func (e *Engine) clearBGPTableLocked(table string) {
 // (usable, Engine.bfdUsable; nil: every one is), as it is installed
 // (staticEntry): announced with none, it would draw traffic this router
 // drops. bfdSyncLocked announces again when that changes.
+//
+// A static route with a configured distance is announced while it wins its
+// prefix (floating, Engine.floatingActiveLocked; nil: always), since it can
+// lose it to another source (floating.go).
 func redistributeRoutes(full *config.Config, table string, listenNets, held []netip.Prefix,
 	usable func(table string, nh netip.Addr) bool, floating func(table string, pfx netip.Prefix) bool) []bgp.Route {
 	bg := full.Routing.BGP
@@ -595,9 +599,9 @@ func redistributeRoutes(full *config.Config, table string, listenNets, held []ne
 							continue
 						}
 					}
-					// A floating route only while it wins its prefix
+					// A route with a distance only while it wins its prefix
 					// (floating.go).
-					if floating != nil && floatingRoute(rt) && !floating(table, pfx) {
+					if floating != nil && announcedWhileWinning(rt) && !floating(table, pfx) {
 						continue
 					}
 					add(pfx)
@@ -740,7 +744,7 @@ func (e *Engine) bgpOnBest(table string, epoch uint64) func([]bgp.Route) {
 			}
 		}
 		e.pushEligibility(table, routes)
-		e.floatBell() // after both halves: a floating route may have won or lost
+		e.requestFloatCheck() // after both halves: a floating route may have won or lost
 	}
 }
 

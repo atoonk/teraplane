@@ -2,23 +2,25 @@ package engine
 
 // Floating static routes and BGP redistribution.
 //
-// A static route whose next-hops have more than one distance floats: the RIB
-// uses its first group with a next hop on a connected subnet, at that group's
-// distance (rib.StaticGroups), and it may lose the prefix to a route of another
-// source meanwhile (a backup at 30 to eBGP's 20). `redistribute static`
-// announces such a route only while the RIB has it as the prefix's winner: a
-// floating route exists to stand in for another, and announcing it while that
-// other is used, or while it has no usable next hop, would announce a path
-// this router does not use.
+// A static route with a configured distance can lose its prefix to a route of
+// another source: one whose next-hops have more than one distance floats from
+// group to group (the RIB uses its first group with a next hop on a connected
+// subnet, at that group's distance, rib.StaticGroups), and one of a single
+// distance above 1 stands behind any source below it (a default at 250 behind
+// BGP). `redistribute static` announces such a route only while the RIB has it
+// as the prefix's winner: announcing it while another route is used, or while
+// it has no usable next hop, announces a path this router does not use, and two
+// routers announcing their stand-in defaults to each other would send each
+// other the traffic. A static route at distance 1 everywhere is announced from
+// the configuration, as it always was.
 //
 // Which floating routes win changes with the RIB, not with the configuration:
 // a BGP push, a lease, BFD, a connected subnet. Every such change rings a bell
-// (floatBell); one check at a time then compares the winners with those last
+// (requestFloatCheck); one check at a time then compares the winners with those last
 // announced and re-originates when they differ (floatCheckLocked). The check
 // takes the engine lock itself, so it sees the end of whatever sequence of RIB
 // changes was running (a BGP push's eBGP and iBGP halves, a lease's connected
-// and default routes). Routes with one distance are announced from the
-// configuration, as they always were.
+// and default routes).
 
 import (
 	"net/netip"
@@ -30,11 +32,16 @@ import (
 )
 
 // floatingRoute says whether rt is a floating static route: next-hops of more
-// than one distance.
+// than one distance, held as groups (floatingEntry).
 func floatingRoute(rt config.Route) bool {
 	ds := rt.HopDistances()
 	return ds != nil && slices.Min(ds) != slices.Max(ds)
 }
+
+// announcedWhileWinning says whether `redistribute static` announces rt only
+// while it wins its prefix: any route with a configured distance (not 1), so
+// one that can lose to another source.
+func announcedWhileWinning(rt config.Route) bool { return rt.HopDistances() != nil }
 
 // floatingActiveLocked says whether table's floating static route at pfx is
 // the RIB's winner there. Caller holds e.mu.
@@ -72,7 +79,7 @@ func (e *Engine) floatWinnersInLocked(eff *config.Config, table string) []netip.
 	}
 	var out []netip.Prefix
 	for pfx, rt := range t.Routes {
-		if floatingRoute(rt) && e.floatingActiveLocked(table, pfx) {
+		if announcedWhileWinning(rt) && e.floatingActiveLocked(table, pfx) {
 			out = append(out, pfx)
 		}
 	}
@@ -90,11 +97,16 @@ func (e *Engine) floatWinnersInLocked(eff *config.Config, table string) []netip.
 // them: every origination goes through here, so floatCheckLocked compares
 // with what each speaker really has. Caller holds e.mu.
 func (e *Engine) originateLocked(eff *config.Config, table string, m *bgp.Manager, listenNets []netip.Prefix) {
-	m.SetOriginated(redistributeRoutes(eff, table, listenNets, e.vrrpSubnets(eff, table), e.bfdUsable, e.floatingActiveLocked))
-	if e.floatOn == nil {
-		e.floatOn = map[string][]netip.Prefix{}
+	routes := redistributeRoutes(eff, table, listenNets, e.vrrpSubnets(eff, table), e.bfdUsable, e.floatingActiveLocked)
+	if e.originateHook != nil {
+		e.originateHook(table, routes) // tests: what the speaker would be handed
+	} else {
+		m.SetOriginated(routes)
 	}
-	e.floatOn[tableKey(table)] = e.floatWinnersInLocked(eff, table)
+	if e.floatAnnounced == nil {
+		e.floatAnnounced = map[string][]netip.Prefix{}
+	}
+	e.floatAnnounced[tableKey(table)] = e.floatWinnersInLocked(eff, table)
 }
 
 // floatWatched says whether eff has anything floatCheckLocked would announce.
@@ -105,7 +117,7 @@ func floatWatched(eff *config.Config) bool {
 	}
 	for _, t := range eff.Routing.Tables {
 		for _, rt := range t.Routes {
-			if floatingRoute(rt) {
+			if announcedWhileWinning(rt) {
 				return true
 			}
 		}
@@ -113,9 +125,9 @@ func floatWatched(eff *config.Config) bool {
 	return false
 }
 
-// floatBell asks for a check of the floating winners, once: a check already
+// requestFloatCheck asks for a check of the floating winners, once: a check already
 // waiting covers this change too. Free when nothing floats.
-func (e *Engine) floatBell() {
+func (e *Engine) requestFloatCheck() {
 	if !e.floatWatch.Load() || !e.floatPending.CompareAndSwap(false, true) {
 		return
 	}
@@ -140,7 +152,7 @@ func (e *Engine) floatCheckLocked(eff *config.Config) {
 		if m == nil {
 			continue
 		}
-		if slices.Equal(e.floatWinnersInLocked(eff, t), e.floatOn[tableKey(t)]) {
+		if slices.Equal(e.floatWinnersInLocked(eff, t), e.floatAnnounced[tableKey(t)]) {
 			continue
 		}
 		e.originateLocked(eff, t, m, inst.listenNets)

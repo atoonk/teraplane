@@ -547,7 +547,7 @@ func Diff(old, new *Config) []Change {
 			case !sameHops(o.Hops(), w.Hops()) || o.Discard != w.Discard || o.NextTable != w.NextTable ||
 				o.Tunnel != w.Tunnel ||
 				!sameHopWeights(o.HopWeights(), w.HopWeights()) || !sameHopLabels(o.HopLabels(), w.HopLabels()) ||
-				!sameHopWeights(o.HopDistances(), w.HopDistances()):
+				!sameHopDistances(o.HopDistances(), w.HopDistances()):
 				add(Change{Kind: KindRoute, Verb: Modify, Path: path,
 					Old: routeActionStr(o), New: routeActionStr(w),
 					Route: &RouteChange{Table: tn, Prefix: p, NextHop: w.NextHop}})
@@ -1675,6 +1675,9 @@ func sameHopLabels(a, b [][]uint32) bool {
 
 // routeActionStr renders a route's action for diff display: "via <hops>",
 // "discard", "next-table <name>" or "tunnel <interface>".
+// sameHopDistances compares two routes' per-next-hop distances (HopDistances).
+func sameHopDistances(a, b []uint16) bool { return sameHopWeights(a, b) }
+
 func routeActionStr(r Route) string {
 	switch {
 	case r.Discard:
@@ -1699,7 +1702,7 @@ func routeActionStr(r Route) string {
 				parts[i] += fmt.Sprintf(" weight %d", w[i])
 			}
 			if i < len(d) && d[i] != 1 {
-				parts[i] += fmt.Sprintf(" distance %d", d[i])
+				parts[i] += fmt.Sprintf(" (distance %d)", d[i])
 			}
 			if i < len(l) && len(l[i]) > 0 {
 				parts[i] += fmt.Sprintf(" labels %v", l[i])

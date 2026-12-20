@@ -60,7 +60,7 @@ func (e *Engine) registerEphemeralLocked(name string, distance uint8, ttlSeconds
 	s.ttl = time.Duration(ttlSeconds) * time.Second
 	e.touchLocked(s)
 	e.run.Load().ApplyRoutes(e.rib.RegisterSource(name, distance))
-	e.floatBell() // a new distance can hand a floating route's prefix to another source
+	e.requestFloatCheck() // a new distance can hand a floating route's prefix to another source
 	e.ensureLeaseLoopLocked()
 	return nil
 }
@@ -466,7 +466,7 @@ func (e *Engine) publishRouteEvent(source string, ops []rib.Op) {
 	// A floating static route may have won or lost its prefix. A BGP push
 	// rings after both of its halves (bgpOnBest).
 	if source != ebgpSource && source != ibgpSource {
-		e.floatBell()
+		e.requestFloatCheck()
 	}
 	ev := api.RouteEvent{Source: source, Total: len(ops)}
 	for _, o := range ops[:min(len(ops), api.RouteEventMaxOps)] {

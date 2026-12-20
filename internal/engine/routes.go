@@ -143,8 +143,8 @@ func staticsOf(c *config.Config, usable func(table string, nh netip.Addr) bool) 
 // floating route (floatingEntry); one with a single distance other than 1
 // takes that distance.
 func staticEntry(table string, pfx netip.Prefix, rt config.Route, usable func(table string, nh netip.Addr) bool) (rib.Entry, bool) {
-	if ds := rt.HopDistances(); ds != nil && slices.Min(ds) != slices.Max(ds) {
-		return floatingEntry(table, pfx, rt, ds, usable)
+	if floatingRoute(rt) {
+		return floatingEntry(table, pfx, rt, rt.HopDistances(), usable)
 	}
 	if rt.BFD != nil {
 		var ok bool
@@ -175,14 +175,15 @@ func staticEntry(table string, pfx netip.Prefix, rt config.Route, usable func(ta
 // floatingEntry is a route whose next hops have more than one distance, as the
 // RIB holds it: one group of next hops per distance, lowest first, and the
 // RIB uses the first group with a next hop on a connected subnet
-// (rib.StaticGroups). It is decided on the configured distances, before BFD:
-// a route BFD leaves one group of keeps the groups' rule. With bfd, a next hop
+// (rib.StaticGroups). It is decided on the configured distances, before BFD, so
+// a route whose other groups BFD took away is still a floating route, held to
+// the same rule. With bfd, a next hop
 // whose session is not usable is left out, and a group left empty with it;
 // with no next hop left the route is not held (false).
 func floatingEntry(table string, pfx netip.Prefix, rt config.Route, ds []uint16, usable func(table string, nh netip.Addr) bool) (rib.Entry, bool) {
 	hops := rt.Hops()
 	weights, labels := rt.HopWeights(), rt.HopLabels()
-	order := slices.Sorted(slices.Values(slices.Compact(slices.Sorted(slices.Values(ds)))))
+	order := slices.Compact(slices.Sorted(slices.Values(ds))) // the distances, lowest first
 	var groups []rib.StaticGroup
 	for _, d := range order {
 		g := rib.StaticGroup{Distance: uint8(d)}

@@ -97,7 +97,7 @@ BIRDC() { innns $T-q birdc -s "$RUNDIR/bird.ctl" "$@" 2>/dev/null; }
 fib_via() {
 	local o
 	o=$(rc "$SOCK" show routes 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -E "^${P//./\\.} ") || return 1
-	grep -F " $1" <<<"$o" >/dev/null
+	grep -E " ${1//./\\.}( |,|\$)" <<<"$o" >/dev/null
 }
 # rib_static: "<distance> <next-hop> <status>" of the static candidate
 rib_static() {
@@ -132,7 +132,7 @@ pings_to() {
 		[ "$x" = "$1" ] && want=$i
 		i=$((i + 1))
 	done
-	local ok=1 got=""
+	local ok=1 got="" d
 	for i in 0 1 2; do
 		d=$((after[i] - before[i]))
 		got+=" $d"
@@ -151,6 +151,9 @@ expect_eventually "q is sent $P" 15 q_has
 section "q announces $P (eBGP 20): the primary (1) still wins"
 BIRDC enable announce >/dev/null
 expect_eventually "the eBGP route reaches the RIB" 15 rib_has_bgp
+# The announcement follows the RIB asynchronously: give a wrong withdrawal the
+# time to happen before checking that none did.
+sleep 3
 fib_via 10.0.0.2 && pass "$P still via 10.0.0.2" || fail "$P moved off the primary"
 q_has && pass "q is still sent $P" || fail "q is no longer sent $P"
 

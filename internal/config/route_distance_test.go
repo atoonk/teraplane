@@ -119,7 +119,7 @@ func TestRouteDistanceDiff(t *testing.T) {
 	if len(ch) != 1 || ch[0].Kind != KindRoute || ch[0].Verb != Modify {
 		t.Fatalf("want one route modify, got %+v", ch)
 	}
-	if !strings.Contains(ch[0].Old, "192.0.2.6 distance 10") || !strings.Contains(ch[0].New, "192.0.2.6 distance 20") {
+	if !strings.Contains(ch[0].Old, "192.0.2.6 (distance 10)") || !strings.Contains(ch[0].New, "192.0.2.6 (distance 20)") {
 		t.Fatalf("plan shows %q -> %q", ch[0].Old, ch[0].New)
 	}
 	if ch := Diff(mk(""), mk(" distance 10")); len(ch) != 1 || ch[0].Kind != KindRoute {

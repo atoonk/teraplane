@@ -217,9 +217,15 @@ func (e *Entry) group() *StaticGroup {
 
 // EffectiveDistance is the distance the entry competes with: the selected
 // group's for a floating static route, its own for every other.
-func (e Entry) EffectiveDistance() uint8 {
-	if e.Static != nil && e.sel > 0 && e.sel <= len(e.Static.Groups) {
-		return e.Static.Groups[e.sel-1].Distance
+//
+// A floating route no group of which is usable shows its first group's: the
+// distance it would compete with first.
+func (e *Entry) EffectiveDistance() uint8 {
+	if g := e.group(); g != nil {
+		return g.Distance
+	}
+	if e.Static != nil && len(e.Static.Groups) > 0 {
+		return e.Static.Groups[0].Distance
 	}
 	return e.Distance
 }
@@ -583,7 +589,7 @@ func (r *RIB) check(e Entry) error {
 		for i, g := range e.Static.Groups {
 			if len(g.NextHops) == 0 || g.Distance == 0 ||
 				(i > 0 && g.Distance <= e.Static.Groups[i-1].Distance) {
-				return fmt.Errorf("route %s: next-hop group %d is empty or out of distance order", e.Prefix, i)
+				return fmt.Errorf("route %s: next-hop group %d is empty, at distance 0, or out of distance order", e.Prefix, i+1)
 			}
 		}
 	}
@@ -668,18 +674,14 @@ type Change struct {
 	Entry  Entry
 }
 
-// Apply makes a batch of edits in order and settles ONCE, returning the FIB
-// delta of the whole batch. errs[i] is changes[i]'s error (nil when applied);
-// a failed edit does not stop the rest, as it would not have stopped the next
-// of the equivalent sequence of Set and Delete calls.
-//
 // resolvePaths resolves the next hops the entry uses now into its path set:
 // the resolvable subset, recursion flattened, weights composed. firstVia is the
 // prefix that resolved the first path; discardVia the first discard route a
 // next hop fell into, stopVia the first next-table or tunnel route one stopped
-// at. With onLink, only next hops on a connected subnet count (a floating
-// static route's group).
-func (r *RIB) resolvePaths(tableName string, t *table, e *Entry, pfx netip.Prefix, onLink bool) (paths []Path, firstVia, discardVia, stopVia netip.Prefix) {
+// at. With a group (a floating static route's), its next hops are resolved
+// instead of the entry's, and only on-link (onLinkAt): discardVia and stopVia
+// stay empty then.
+func (r *RIB) resolvePaths(tableName string, t *table, e *Entry, pfx netip.Prefix, g *StaticGroup) (paths []Path, firstVia, discardVia, stopVia netip.Prefix) {
 	// resolve every next hop; the resolvable subset is the path set.
 	type pathKey struct {
 		nh  netip.Addr
@@ -690,6 +692,16 @@ func (r *RIB) resolvePaths(tableName string, t *table, e *Entry, pfx netip.Prefi
 	nhs := e.effectiveNextHops()
 	weights := e.effectiveWeights()
 	nhLabels := e.effectiveLabels()
+	onLink := g != nil
+	if onLink {
+		nhs, weights, nhLabels = g.NextHops, nil, nil
+		if len(g.NextHops) > 1 && len(g.Weights) == len(g.NextHops) {
+			weights = g.Weights
+		}
+		if len(g.Labels) != 0 {
+			nhLabels = g.Labels
+		}
+	}
 	for i, nh := range nhs {
 		var pp []Path
 		var via netip.Prefix
@@ -759,7 +771,9 @@ func (r *RIB) resolvePaths(tableName string, t *table, e *Entry, pfx netip.Prefi
 }
 
 // onLinkAt resolves a floating static route's next hop on-link: the longest
-// connected subnet that holds it. It reads only the candidates as given, never
+// connected subnet that holds it. The connected candidates are those of
+// interfaces the dataplane has (the engine's mirrorsLocked filters the
+// others out), so an interface that is gone takes its subnet with it. It reads only the candidates as given, never
 // what selection made of them, so a group's eligibility cannot depend on the
 // floating route itself: a more specific route that forwards towards the
 // gateway is looked past (one that went through the floating route would
@@ -793,6 +807,11 @@ func (t *table) onLinkAt(nh netip.Addr, self netip.Prefix) (paths []Path, via ne
 	return nil, netip.Prefix{}, false
 }
 
+// Apply makes a batch of edits in order and settles ONCE, returning the FIB
+// delta of the whole batch. errs[i] is changes[i]'s error (nil when applied);
+// a failed edit does not stop the rest, as it would not have stopped the next
+// of the equivalent sequence of Set and Delete calls.
+//
 // settle recomputes every table from scratch, so it costs the size of the RIB
 // however small the change. Set and Delete pay that per call, and a source
 // that feeds routes one at a time is quadratic: linux-cp importing a 200k
@@ -1138,7 +1157,7 @@ func (r *RIB) score(tableName string, t *table, pfx netip.Prefix, incumbent stri
 			var paths []Path
 			var firstVia, discardVia, stopVia netip.Prefix
 			if e.Static == nil {
-				paths, firstVia, discardVia, stopVia = r.resolvePaths(tableName, t, e, pfx, false)
+				paths, firstVia, discardVia, stopVia = r.resolvePaths(tableName, t, e, pfx, nil)
 			} else {
 				// A floating static route: the first group (lowest distance)
 				// with a next hop on a connected subnet is the route. With
@@ -1147,15 +1166,18 @@ func (r *RIB) score(tableName string, t *table, pfx netip.Prefix, incumbent stri
 				// back to.
 				e.sel = 0
 				for g := range e.Static.Groups {
-					e.sel = g + 1
-					if paths, firstVia, _, _ = r.resolvePaths(tableName, t, e, pfx, true); len(paths) > 0 {
+					if paths, firstVia, _, _ = r.resolvePaths(tableName, t, e, pfx, &e.Static.Groups[g]); len(paths) > 0 {
+						e.sel = g + 1 // the group selection chose (EffectiveDistance, effectiveNextHops)
 						break
 					}
 				}
 				if len(paths) == 0 {
-					e.sel = 0
 					e.Status, e.ShadowedBy = StatusUnresolved, ""
-					e.Reason = fmt.Sprintf("none of %d next-hop groups has a next hop on a connected subnet", len(e.Static.Groups))
+					what := fmt.Sprintf("none of %d next-hop groups has", len(e.Static.Groups))
+					if len(e.Static.Groups) == 1 {
+						what = "the next-hop group has"
+					}
+					e.Reason = what + " a next hop on a connected subnet of an interface in the dataplane, not covered by a discard, next-table or tunnel route"
 					e.Drop = false
 					e.If, e.Immediate, e.ViaPrefix, e.Paths = config.LogicalIf{}, netip.Addr{}, netip.Prefix{}, nil
 					continue

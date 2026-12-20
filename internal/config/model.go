@@ -1280,10 +1280,11 @@ type Route struct {
 	// an unlabelled path within a mixed ECMP set.
 	Labels [][]uint32 `json:"labels,omitempty"`
 	// Distances are per-next-hop administrative distances, parallel to Hops()
-	// (`next-hop <ip> distance <n>;`): only the usable next-hops of the lowest
-	// distance are installed, and that distance is the route's in the RIB.
-	// nil = every next-hop at the static default (1). 1..255; not []uint8,
-	// which JSON writes as base64.
+	// (`next-hop <ip> distance <n>;`). Next-hops of more than one distance
+	// make a floating route: the RIB uses the next-hops of the lowest distance
+	// that can be used, at that distance (rib.StaticGroups). nil = every
+	// next-hop at the static default (1). 1..255; not []uint8, which JSON
+	// writes as base64.
 	Distances []uint16 `json:"distances,omitempty"`
 	// BFD watches each next-hop with a BFD session (bfd.go); nil = no bfd.
 	BFD      *BFDConfig `json:"bfd,omitempty"`

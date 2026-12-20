@@ -79,6 +79,8 @@ func sgStatic(r *RIB) Entry {
 	return Entry{}
 }
 
+func sgDist(r *RIB) uint8 { e := sgStatic(r); return e.EffectiveDistance() }
+
 func sgWant(t *testing.T, r *RIB, when, want string) {
 	t.Helper()
 	if got := sgVia(r); got != want {
@@ -103,12 +105,12 @@ func TestStaticGroupsFailOverAndBack(t *testing.T) {
 	r.SyncConnected(sgConn(true))
 	sgSet(t, r, sgEntry(1, 30))
 	sgWant(t, r, "both groups usable", "static 192.0.2.2 a")
-	if d := sgStatic(r).EffectiveDistance(); d != 1 {
+	if d := sgDist(r); d != 1 {
 		t.Fatalf("effective distance %d, want 1", d)
 	}
 	r.SyncConnected(sgConn(false))
 	sgWant(t, r, "primary subnet gone", "static 10.2.0.2 b")
-	if d := sgStatic(r).EffectiveDistance(); d != 30 {
+	if d := sgDist(r); d != 30 {
 		t.Fatalf("effective distance %d, want the backup's 30", d)
 	}
 	r.SyncConnected(sgConn(true))
@@ -172,7 +174,7 @@ func TestStaticGroupsNoneUsable(t *testing.T) {
 	sgSet(t, r, sgEntry(1, 30))
 	sgWant(t, r, "no subnet at all", "none")
 	e := sgStatic(r)
-	if e.Status != StatusUnresolved || !strings.Contains(e.Reason, "next-hop groups") || e.EffectiveDistance() != e.Distance {
+	if e.Status != StatusUnresolved || !strings.Contains(e.Reason, "next-hop groups") || e.EffectiveDistance() != 1 {
 		t.Fatalf("the static candidate: %s %q distance %d", e.Status, e.Reason, e.EffectiveDistance())
 	}
 	if m, ok := r.Lookup("main", netip.MustParseAddr("203.0.113.9")); !ok || m.Prefix.Bits() != 16 {
@@ -230,7 +232,7 @@ func TestStaticGroupsEquality(t *testing.T) {
 	if ops, _ := r.Set(sgEntry(1, 40)); len(ops) != 0 {
 		t.Fatalf("a new backup distance changes no path: %v", ops)
 	}
-	if d := sgStatic(r).EffectiveDistance(); d != 40 {
+	if d := sgDist(r); d != 40 {
 		t.Fatalf("effective distance %d, want 40", d)
 	}
 	if _, err := r.Set(Entry{Table: "main", Prefix: sgFloat, Source: SourceStatic,
