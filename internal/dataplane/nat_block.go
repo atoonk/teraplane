@@ -503,6 +503,12 @@ func (st *cgStore) releaseDrainedBlocks(sub *cgSubscriber, nowSec uint32) int {
 // the same reason releaseAllBlocks does it: the records go through the bounded
 // buffer, and a full table's worth would overflow it.
 func (st *cgStore) releaseClearedBlocks(inside uint32, flush func()) int {
+	return st.releaseClearedBlocksWhere(func(in, _, _ uint32) bool { return inside == 0 || in == inside }, flush)
+}
+
+// releaseClearedBlocksWhere is releaseClearedBlocks for the drained
+// subscribers for which take(inside address, table, block address) is true.
+func (st *cgStore) releaseClearedBlocksWhere(take func(inAddr, vrf, blkAddr uint32) bool, flush func()) int {
 	limit := st.subs.watermark()
 	nowSec := st.nowSec(time.Now().UnixNano())
 	batch := st.teardownBatch()
@@ -512,7 +518,7 @@ func (st *cgStore) releaseClearedBlocks(inside uint32, flush func()) int {
 		if sub == nil || sub.nblocks.Load() == 0 {
 			continue
 		}
-		if inside != 0 && sub.inAddr.Load() != inside {
+		if !take(sub.inAddr.Load(), sub.vrf.Load(), sub.blkAddr.Load()) {
 			continue
 		}
 		if n := st.releaseDrainedBlocks(sub, nowSec); n > 0 {

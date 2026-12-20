@@ -944,6 +944,9 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	}
 	e.active.Store(newActive)
 	e.candidate = newActive.Config.Clone()
+	// The commit stands: NAT sessions the new rules no longer cover end now,
+	// not in the NAT step, which a later step's failure would have undone.
+	e.Runner().EndUncoveredNAT(prev.Effective)
 	// Now that the new config is the active one, recompute forwarding runtime
 	// state against it: the members a commit just added have no measured health
 	// yet, and an operator drain set before the commit must still apply.

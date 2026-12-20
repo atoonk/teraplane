@@ -429,6 +429,22 @@ func (st *cgStore) wheelInsert(idx uint32, nowSec uint32) {
 	sh.mu.Unlock()
 }
 
+// wheelInsertFromLocked files a session for its deadline counted from base
+// (its last use) rather than now; never in the slot the clock is in or behind
+// it, where it would wait for the wheel to come round.
+func (st *cgStore) wheelInsertFromLocked(shard, idx, base, nowSec uint32) {
+	se := st.sessions.at(idx)
+	timeout := st.timeouts.forState(se.state.Load())
+	if timeout > cgRevisitSec {
+		timeout = cgRevisitSec
+	}
+	slot := (base + timeout) / cgTickSec
+	if cur := nowSec / cgTickSec; slot <= cur {
+		slot = cur + 1
+	}
+	st.wheelLinkLocked(shard, slot&cgWheelMask, idx)
+}
+
 func (st *cgStore) wheelInsertLocked(shard, idx, nowSec uint32) {
 	se := st.sessions.at(idx)
 	timeout := st.timeouts.forState(se.state.Load())
@@ -593,8 +609,10 @@ func (st *cgStore) sweepSlotN(shard, slot, nowSec, budget uint32, clear cgClearS
 	// A stack array, not a slice literal: sweepSlot runs on every worker on
 	// every frame via sweepBudget, and `var dead []uint32` allocates as soon as
 	// one session expires — a per-frame heap allocation under steady churn, and
-	// 256 of them a tick on the new control-plane path. The walk is bounded by
-	// cgSweepSessionBudget by construction, so the array can never overflow.
+	// 256 of them a tick on the new control-plane path. A packet-path walk is
+	// bounded by cgSweepSessionBudget, so it stays in the array; a clear's
+	// walk is not, and its dead list moves to the heap (an administrative
+	// path).
 	var deadBuf [cgSweepSessionBudget]uint32
 	dead := deadBuf[:0]
 	idx := head
@@ -612,7 +630,11 @@ func (st *cgStore) sweepSlotN(shard, slot, nowSec, budget uint32, clear cgClearS
 			idx = next
 			continue
 		}
-		doomed := nowSec-se.lastSeen.Load() >= st.timeouts.forState(state)
+		// A worker can touch the session after nowSec was sampled; then
+		// lastSeen is ahead of it, and the unsigned difference wraps to some
+		// four billion seconds: a session just used would read as expired.
+		ls := se.lastSeen.Load()
+		doomed := nowSec >= ls && nowSec-ls >= st.timeouts.forState(state)
 		if !doomed && clear.takes(se) {
 			// An operator clear, killing a live session on demand. It runs
 			// through the SAME claim as expiry rather than beside it: the
@@ -625,7 +647,15 @@ func (st *cgStore) sweepSlotN(shard, slot, nowSec, budget uint32, clear cgClearS
 			se.wheelSlot = cgNil // claimed and unlinked: filed nowhere now
 			dead = append(dead, idx)
 		} else {
-			st.wheelInsertLocked(shard, idx, nowSec) // still alive: re-file
+			if clear.on {
+				// A clear visits every slot whenever it runs: re-filed from
+				// now, a session it keeps would have its idle deadline moved
+				// out by up to a whole timeout (holding its port and its
+				// subscriber's quota). From when it was last used instead.
+				st.wheelInsertFromLocked(shard, idx, min(ls, nowSec), nowSec)
+			} else {
+				st.wheelInsertLocked(shard, idx, nowSec) // still alive: re-file
+			}
 		}
 		idx = next
 	}
@@ -818,6 +848,9 @@ func (st *cgStore) expedite(idx uint32, nowSec uint32) {
 type cgClearSpec struct {
 	on     bool
 	inAddr uint32 // 0 with on: every session, whatever its inside address
+	// uncovered, when set, takes the sessions it says the rules no longer
+	// translate as they are (ClearUncovered); inAddr is not looked at then.
+	uncovered func(inAddr, vrf, ext uint32) bool
 	// ext narrows the clear to sessions translated behind one of these
 	// external (address, port) pairs, keyed by cgExtKey. nil: no such filter.
 	ext map[uint64]bool
@@ -832,6 +865,9 @@ func (c *cgClearSpec) takes(se *cgSession) bool {
 	}
 	if c.ext != nil {
 		return c.ext[cgExtKey(se.extAddr, se.extPort)]
+	}
+	if c.uncovered != nil {
+		return c.uncovered(se.inAddr, se.vrf, se.extAddr)
 	}
 	return c.inAddr == 0 || se.inAddr == c.inAddr
 }
@@ -866,12 +902,15 @@ func (st *cgStore) clearMatching(spec cgClearSpec, nowSec uint32) int {
 	// packet path, which is the point.
 	for shard := uint32(0); shard < cgIndexShards; shard++ {
 		for slot := uint32(0); slot < cgWheelSlots; slot++ {
-			// Repeat until a visit finds nothing left to take: one pass is
-			// bounded by the session budget, and a slot may hold more than that.
-			// An empty or already-drained slot returns 0 on the first call, so
-			// the common case costs one visit.
+			// One visit walks the slot's whole chain: unbounded, unlike the
+			// control plane's sweep. A budgeted visit that reached only sessions
+			// the clear keeps returned 0 and ended the clear for the slot, with
+			// whatever lay past the budget never looked at. It repeats only
+			// while a visit takes something (a session it keeps and re-files
+			// into this same slot is looked at again then, and kept again), so
+			// an empty slot, the common case, costs one visit.
 			for {
-				got := st.sweepSlotN(shard, slot, nowSec, cgCPSweepSessionBudget, spec)
+				got := st.sweepSlotN(shard, slot, nowSec, ^uint32(0), spec)
 				if got == 0 {
 					break
 				}
@@ -1015,7 +1054,7 @@ func (h *CGStoreHandle) SnapshotFiltered(f NATSessionFilter, ruleName func(ext, 
 			ExtAddr: se.extAddr, ExtPort: se.extPort,
 			Pkts:  uint64(se.pkts.Load()),
 			Bytes: se.bytes.Load(),
-			AgeNs: int64(nowSec-se.lastSeen.Load()) * int64(time.Second),
+			AgeNs: int64(cgIdle(nowSec, se.lastSeen.Load())) * int64(time.Second),
 			Rule:  ruleName(se.extAddr, se.vrf),
 			State: cgTCPStateName(state),
 		})
@@ -1104,7 +1143,7 @@ func (h *CGStoreHandle) Lookup(proto uint8, src uint32, sport uint16, dst uint32
 		out.RemAddr, out.RemPort = se.remAddr, se.remPort
 		out.VRF = se.vrf
 		out.State = cgTCPStateName(state)
-		out.IdleSec = now - se.lastSeen.Load()
+		out.IdleSec = cgIdle(now, se.lastSeen.Load())
 		out.TimeoutS = st.timeouts.forState(state)
 		out.Pkts, out.Bytes = uint64(se.pkts.Load()), se.bytes.Load()
 		if sub, ok := h.Subscriber(se.inAddr); ok {
@@ -1167,4 +1206,14 @@ func (h *CGStoreHandle) Lookup(proto uint8, src uint32, sport uint16, dst uint32
 	}
 	out.Note = "no session, no mapping, and this inside address has never been seen"
 	return out
+}
+
+// cgIdle is how long a session has been idle at now: 0 when a worker touched
+// it after now was read (lastSeen ahead of now), where the unsigned
+// difference would wrap to some 136 years.
+func cgIdle(now, lastSeen uint32) uint32 {
+	if lastSeen > now {
+		return 0
+	}
+	return now - lastSeen
 }

@@ -102,6 +102,10 @@ type natTable struct {
 	// static-only NAT.
 	masq []natMasq // inside-source prefixes → external address
 	cg   *cgStore
+	// exts is the externals of masq, each once: a rule with several `from`
+	// is several masq entries with one external, and isExternal runs for
+	// every packet from an inside interface.
+	exts natExternals
 
 	// frags is where a datagram's later fragments find what its first fragment
 	// was translated to (nat_frag.go). Shared by all workers; never nil.
@@ -171,6 +175,12 @@ type NatStats struct {
 	// nonzero value means fragment reordering across workers — the case the
 	// virtual-reassembly stage is meant to close.
 	FragNoSession uint64
+	// StaleReturn is a packet refused because the inside host it would reach
+	// is covered by no rule any more (its range was taken out of a rule): a
+	// return to its session, an ICMP error about it, or a new remote under
+	// endpoint-independent filtering. Not translated; the session itself is
+	// ended when the commit that uncovered it succeeds.
+	StaleReturn uint64
 }
 
 // --- configuration (compiled by SetNAT, called via the worker mailbox) ------
@@ -305,6 +315,51 @@ func (h *CGStoreHandle) Clear(inside uint32, flush func()) int {
 	return n
 }
 
+// ClearUncovered ends the sessions covered says the rules in force no longer
+// cover, and returns their ports, as Clear does: an inside host no rule
+// matches (its range was taken out of a rule), or one whose rule now
+// translates it behind another external (the range moved to another rule).
+// For after the commit that changed the rules has succeeded: the packet path
+// only refuses to translate back to a host no rule covers, since a worker can
+// be a configuration behind another. The port blocks released with them are
+// those of drained subscribers whose block address covered rejects; a
+// covered subscriber's block keeps its hold-down.
+func (h *CGStoreHandle) ClearUncovered(covered func(inAddr, vrf, ext uint32) bool, flush func()) int {
+	if h == nil || h.st == nil {
+		return 0
+	}
+	n := h.st.clearMatching(cgClearSpec{on: true, uncovered: func(in, vrf, ext uint32) bool { return !covered(in, vrf, ext) }},
+		h.st.nowSec(time.Now().UnixNano()))
+	// Whether or not a session was ended here: a subscriber whose last session
+	// expired before the change still holds its block in hold-down, and would
+	// take its next one from it, behind an external its rule no longer has.
+	if h.st.blocks.on() {
+		h.st.releaseClearedBlocksWhere(func(in, vrf, blk uint32) bool { return !covered(in, vrf, blk) }, flush)
+	}
+	return n
+}
+
+// NATCovers reports whether the rules of c translate an inside host in a
+// table behind ext: the first rule that matches the host (as the dataplane's
+// masqFor finds it) has ext as its external, or in its pool.
+func NATCovers(c NATConfig) func(inAddr, vrf, ext uint32) bool {
+	return func(in, vrf, ext uint32) bool {
+		r := MasqRuleFor(c.Masquerade, in, FibID(vrf))
+		if r == nil {
+			return false
+		}
+		if r.ExtAddr == ext {
+			return true
+		}
+		for _, p := range r.Pool {
+			if ext >= p.Lo && ext <= p.Hi {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 // AddReserved reserves the ports static rules own on the store's external
 // addresses (port-forwards, and UDP ports the dataplane listens on), keeping
 // every session. It is called BEFORE the rules reach the workers; ports no
@@ -414,6 +469,7 @@ func (dp *Dataplane) SetNAT(c NATConfig) {
 				pool: r.Pool, poolAddr: r.PoolAddr(), table: uint32(r.Table), scoped: r.Scoped, outIf: r.OutIf,
 				steerFwd: r.HasOutIf, rule: ri})
 		}
+		t.exts = natExternalsOf(t.masq)
 		if c.CGStore != nil {
 			t.cg = c.CGStore
 		} else {
@@ -618,8 +674,8 @@ func (dp *Dataplane) natTranslate(id BufferID, m *PacketBuffer, role uint8, t *n
 		// fresh outbound flow and masqueraded, and the hairpin would half
 		// work: the request arrives, the answer never does.
 		//
-		// Guarded by isExternal, a one- or two-element scan of the masquerade
-		// rule list, so ordinary outbound traffic pays nothing measurable.
+		// Guarded by isExternal, a scan of the externals (each once, usually
+		// one or two), so ordinary outbound traffic pays nothing measurable.
 		//
 		// The destination is restored here but the packet is NOT returned yet:
 		// a hairpinned reply needs BOTH halves undone. The session restores the
@@ -835,25 +891,53 @@ func (dp *Dataplane) natTranslate(id BufferID, m *PacketBuffer, role uint8, t *n
 }
 
 // isExternal reports whether addr is one of this NAT's masquerade externals.
-// The rule list is one or two entries in practice and is already hot (masqFor
-// walks it), so this is cheaper than any index would be.
+// The externals are kept once each (natExternalsOf), one or two in practice,
+// so this is cheaper than any index would be.
 //
 // A cgnat rule has no single external — its addresses come from a pool — so
 // testing ExtAddr alone answered "no" for every packet in the flagship
 // configuration, and the hairpin REPLY path below it was dead code there.
 func (t *natTable) isExternal(addr uint32) bool {
-	for i := range t.masq {
-		m := &t.masq[i]
-		if m.ExtAddr == addr {
+	for _, a := range t.exts.addrs {
+		if a == addr {
 			return true
 		}
-		for _, r := range m.pool {
-			if addr >= r.Lo && addr <= r.Hi {
-				return true
-			}
+	}
+	for _, r := range t.exts.pools {
+		if addr >= r.Lo && addr <= r.Hi {
+			return true
 		}
 	}
 	return false
+}
+
+// natExternals is the addresses NAT translates behind, each once.
+type natExternals struct {
+	addrs []uint32
+	pools []NATExtRange
+}
+
+// natExternalsOf collects the externals of rules, each once. Sets while
+// collecting: a fragmented pool behind several from is long, and this runs
+// in the worker's update.
+func natExternalsOf(rules []natMasq) natExternals {
+	var e natExternals
+	seenA := map[uint32]bool{}
+	seenP := map[NATExtRange]bool{}
+	for i := range rules {
+		m := &rules[i]
+		if m.ExtAddr != 0 && !seenA[m.ExtAddr] {
+			seenA[m.ExtAddr] = true
+			e.addrs = append(e.addrs, m.ExtAddr)
+		}
+		for _, r := range m.pool {
+			if !seenP[r] {
+				seenP[r] = true
+				e.pools = append(e.pools, r)
+			}
+		}
+	}
+	return e
 }
 
 // masqFor returns the masquerade rule whose prefix contains src and whose
@@ -877,7 +961,7 @@ func (t *natTable) hairpinsOntoMapping(proto uint8, src, dst uint32, dport uint1
 		return false
 	}
 	hp, ok := t.cg.mappingByExternal(proto, dst, dport)
-	return ok && hp.inAddr != src
+	return ok && hp.inAddr != src && t.masqFor(hp.inAddr, hp.vrf) != nil // not onto a host no rule covers
 }
 
 // dstIsLocalV4 reports whether dst resolves to one of the router's own

@@ -466,8 +466,8 @@ func (s *Server) gatherNAT() api.NATState {
 	st := run.NATStats()
 	out := api.NATState{SNAT: st.SNAT, DNAT: st.DNAT, Passthrough: st.Passthrough,
 		SessCreated: st.SessCreated, SessExpired: st.SessExpired, OutOfPorts: st.OutOfPorts,
-		FragDrops: st.FragNoSession,
-		Hairpin:   st.Hairpin}
+		FragDrops: st.FragNoSession, StaleReturns: st.StaleReturn,
+		Hairpin: st.Hairpin}
 	if ss, ok := run.NATStoreStats(); ok {
 		out.SessActive = ss.Active
 		sum := &api.NATSessionSummary{TCP: ss.TCP, UDP: ss.UDP, ICMP: ss.ICMP, Other: ss.Other}

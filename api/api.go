@@ -1528,8 +1528,12 @@ type NATState struct {
 	OutOfPorts  uint64 `json:"outOfPorts,omitempty"`  // PAT drops (pool exhausted)
 	Exhausted   bool   `json:"exhausted,omitempty"`   // OutOfPorts grew within the last second (the sampler's reading)
 	FragDrops   uint64 `json:"fragDrops,omitempty"`   // non-first fragments dropped: unknown subscriber
-	Hairpin     uint64 `json:"hairpin,omitempty"`     // inside host reached an inside external
-	Mappings    int    `json:"mappings,omitempty"`    // live endpoint-independent mappings
+	// StaleReturns is packets refused because the inside host they would reach
+	// is covered by no rule any more (its range was taken out of a rule). The
+	// sessions themselves end when the commit that removed the range succeeds.
+	StaleReturns uint64 `json:"staleReturns,omitempty"`
+	Hairpin      uint64 `json:"hairpin,omitempty"`  // inside host reached an inside external
+	Mappings     int    `json:"mappings,omitempty"` // live endpoint-independent mappings
 	// Subscribers is the live subscriber count, O(1). NOT omitempty: a soak
 	// uses this for leak and steady-state claims, and "field absent" must never
 	// be indistinguishable from "no subscribers". `show nat subscribers`

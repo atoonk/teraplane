@@ -140,10 +140,18 @@ func main() {
 		log.Error("read config", "err", err)
 		os.Exit(1)
 	}
-	cfg, err := config.Parse(*confPath, string(text))
+	cfg, notes, err := config.ParseBoot(*confPath, string(text))
 	if err != nil {
 		log.Error("parse config", "err", err)
 		os.Exit(1)
+	}
+	for _, n := range notes {
+		// A statement given twice that a release before took (the last one
+		// used). The config works as it did. Loading this file's text as a
+		// candidate is refused; any change that is saved writes the file
+		// without the repeat, and so does deleting the line by hand.
+		log.Warn("configuration file: taken as earlier releases took it; fix the line it names "+
+			"(saving any change also rewrites the file without the repeat)", "detail", n)
 	}
 	warnLooseSecrets(*confPath, cfg.Effective(), log)
 	// -kubeconfig enables the runtime-workloads capability: the lb4 and

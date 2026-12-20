@@ -48,7 +48,10 @@ func (dp *Dataplane) natPATcg(data []byte, l3, ihl int, proto uint8, src uint32,
 		// host before routing; the source is still translated below, so the
 		// target sees the sender's external address (REQ-12) rather than a
 		// private one whose reply would bypass the NAT.
-		if hp, hok := st.mappingByExternal(proto, dst, dport); hok && hp.inAddr != src {
+		// (Not onto a host no rule covers any more: the mapping is a leftover
+		// of a range taken out of a rule, kept only by a PCP lease or until
+		// the commit ends it.)
+		if hp, hok := st.mappingByExternal(proto, dst, dport); hok && hp.inAddr != src && t.masqFor(hp.inAddr, hp.vrf) != nil {
 			// To the host it is addressed to, this is an inbound packet from
 			// the sender's public address, and under address-dependent
 			// filtering it is admitted on the same terms as one from the
@@ -200,6 +203,13 @@ func (dp *Dataplane) natReturnCg(data []byte, l3, ihl int, proto uint8, src uint
 		// to it (RFC 4787 REQ-8). That is what lets a peer reach a client
 		// through an address it learned from a third party — the STUN premise,
 		// and every peer-to-peer protocol built on it.
+		// Not onto a mapping no rule covers any more: that would open a
+		// session, for each new remote, for a host that is no longer behind
+		// this NAT.
+		if hp, ok := st.mappingByExternal(proto, dst, dport); ok && t.masqFor(hp.inAddr, hp.vrf) == nil {
+			dp.Nat.StaleReturn++
+			return natPass
+		}
 		var accepted bool
 		se, idx, accepted = st.acceptInbound(proto, src, sport, dst, dport, nowSec)
 		if !accepted {
@@ -209,6 +219,21 @@ func (dp *Dataplane) natReturnCg(data []byte, l3, ihl int, proto uint8, src uint
 		if !ok {
 			return natPass
 		}
+	}
+	// A session no rule covers any more (its range was taken out of a rule,
+	// or the rule deleted, while another rule keeps the external) is not
+	// translated back: its host is no longer behind this NAT, and under
+	// endpoint-independent filtering the mapping would admit any remote, with
+	// each packet keeping it alive. Its host's own packets already leave
+	// untranslated (masqFor finds no rule for them). Nothing is changed here:
+	// a worker can be a configuration behind another, so the session is ended
+	// by the control plane once the commit that uncovered it has succeeded
+	// (Runner.EndUncoveredNAT, CGStoreHandle.ClearUncovered).
+	cover := t.masqFor(se.inAddr, se.vrf)
+	if cover == nil {
+		release(sh)
+		dp.Nat.StaleReturn++
+		return natPass
 	}
 	state := se.state.Load()
 	dp.natHairpinSess = state&cgStateHairpin != 0
@@ -227,36 +252,12 @@ func (dp *Dataplane) natReturnCg(data []byte, l3, ihl int, proto uint8, src uint
 	if proto == protoTCP {
 		closed = dp.cgTrackTCP(st, se, idx, data, l3, ihl, true, nowSec)
 	}
-	dp.natCount(t, natRuleOf(se, t), m, false)
+	dp.natCount(t, cover.rule, m, false)
 	release(sh)
 	if closed {
 		st.expedite(idx, nowSec)
 	}
 	return natDone
-}
-
-// natRuleOf maps a session back to a rule index for the per-rule counters.
-// The CGNAT store does not carry a rule index per session (rules are matched
-// per packet on the way in, and a session outlives an edit of the rule that
-// created it), so the rule is re-derived from what the session does record.
-//
-// It re-derives from the INSIDE address and VRF — the same match masqFor made
-// on the way out — rather than from the external address. A cgnat rule has no
-// external address of its own (its addresses come from a pool, and two rules
-// may share one pool), so matching on the external credited every return
-// packet on the box to rule 0.
-func natRuleOf(se *cgSession, t *natTable) int {
-	if m := t.masqFor(se.inAddr, se.vrf); m != nil {
-		return m.rule
-	}
-	// The rule that created this session has since been edited away. Fall back
-	// to the external address, which still identifies a plain masquerade rule.
-	for i := range t.masq {
-		if t.masq[i].ExtAddr != 0 && t.masq[i].ExtAddr == se.extAddr {
-			return t.masq[i].rule
-		}
-	}
-	return 0
 }
 
 // cgTrackTCP advances the session's TCP state from the flags of a packet. No
