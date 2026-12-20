@@ -425,8 +425,28 @@ type Masquerade struct {
 	InTable string `json:"in-table,omitempty"`
 }
 
+// MarshalJSON writes `from` as one prefix when there is one, the shape it had
+// before it became a list, so a client that reads it as a string goes on
+// working; as an array when there are several, or none (never null).
+func (m Masquerade) MarshalJSON() ([]byte, error) {
+	type plain Masquerade
+	aux := struct {
+		From any `json:"from"` // first, where it was
+		plain
+	}{plain: plain(m)}
+	switch len(m.From) {
+	case 0:
+		aux.From = []netip.Prefix{}
+	case 1:
+		aux.From = m.From[0]
+	default:
+		aux.From = m.From
+	}
+	return json.Marshal(aux)
+}
+
 // UnmarshalJSON reads `from` as either one prefix (the form before it became a
-// list) or an array of prefixes; it is always written as an array.
+// list) or an array of prefixes (MarshalJSON).
 func (m *Masquerade) UnmarshalJSON(b []byte) error {
 	type plain Masquerade
 	aux := struct {

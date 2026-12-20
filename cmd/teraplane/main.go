@@ -140,10 +140,16 @@ func main() {
 		log.Error("read config", "err", err)
 		os.Exit(1)
 	}
-	cfg, err := config.Parse(*confPath, string(text))
+	cfg, notes, err := config.ParseBoot(*confPath, string(text))
 	if err != nil {
 		log.Error("parse config", "err", err)
 		os.Exit(1)
+	}
+	for _, n := range notes {
+		// A statement given twice that a release before took (the last one
+		// used). The config works as it did; a commit of this text is refused,
+		// and the next saved change writes the file without the repeat.
+		log.Warn("configuration statement given twice: starting with it as before", "detail", n)
 	}
 	warnLooseSecrets(*confPath, cfg.Effective(), log)
 	// -kubeconfig enables the runtime-workloads capability: the lb4 and

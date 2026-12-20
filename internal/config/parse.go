@@ -44,7 +44,26 @@ func Parse(name, text string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return bind(name, root)
+	return bind(&binder{name: name}, root)
+}
+
+// ParseBoot is Parse for the configuration file the daemon starts from. A
+// statement given twice where one is allowed (a NAT rule's `to`, say), which
+// Parse refuses, is taken as every release before the refusal took it: the
+// last one is used, and the masquerade `from` that is the same prefix twice
+// once. Each is returned as a note for the log: a file that booted before
+// still boots. Anything else Parse refuses, ParseBoot refuses too. The notes
+// are not kept in the Config: printed, it no longer has the repeats, so the
+// next saved change writes the file without them.
+func ParseBoot(name, text string) (*Config, []string, error) {
+	p := &parser{src: text, line: 1, name: name}
+	root, err := p.parseBlock(true)
+	if err != nil {
+		return nil, nil, err
+	}
+	b := &binder{name: name, lenient: true}
+	cfg, err := bind(b, root)
+	return cfg, b.notes, err
 }
 
 func (p *parser) errf(line int, format string, args ...any) error {
@@ -259,9 +278,8 @@ func (p *parser) parseStmt() (*stmt, error) {
 
 // --- binding: statement tree -> typed model -------------------------------
 
-func bind(name string, root []*stmt) (*Config, error) {
+func bind(b *binder, root []*stmt) (*Config, error) {
 	cfg := New()
-	b := binder{name: name}
 	if err := b.checkInactive(root); err != nil {
 		return nil, err
 	}
@@ -314,7 +332,36 @@ func bind(name string, root []*stmt) (*Config, error) {
 	return cfg, nil
 }
 
-type binder struct{ name string }
+type binder struct {
+	name string
+	// lenient is ParseBoot: a statement given twice is a note, not an error.
+	lenient bool
+	notes   []string
+	// natSaid is the nat statements given once across every nat block:
+	// max-sessions and each timeout.
+	natSaid map[string]bool
+}
+
+// repeat is a statement given twice where one is allowed. Parse refuses it.
+// ParseBoot notes it and goes on: the caller then does what the parser always
+// did with a second value, so the last one is used.
+func (b *binder) repeat(s *stmt, format string, args ...any) error {
+	msg := fmt.Sprintf(format, args...)
+	if !b.lenient {
+		return b.errf(s, "%s", msg)
+	}
+	b.notes = append(b.notes, fmt.Sprintf("%s:%d: %s; the last one is used", b.name, s.line, msg))
+	return nil
+}
+
+// once records that key was given in s; a second time is a repeat.
+func (b *binder) once(said map[string]bool, key string, s *stmt, format string, args ...any) error {
+	if said[key] {
+		return b.repeat(s, format, args...)
+	}
+	said[key] = true
+	return nil
+}
 
 func (b *binder) errf(s *stmt, format string, args ...any) error {
 	return fmt.Errorf("%s:%d: %s", b.name, s.line, fmt.Sprintf(format, args...))
@@ -1901,10 +1948,9 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 			r := &StaticNAT{}
 			said := map[string]bool{}
 			for _, c := range s.children {
-				if k := c.words[0]; said[k] {
-					return b.errf(c, "%s: given twice in static-nat %s", k, name)
+				if err := b.once(said, c.words[0], c, "%s: given twice in static-nat %s", c.words[0], name); err != nil {
+					return err
 				}
-				said[c.words[0]] = true
 				ip, err := b.natAddr(c)
 				if err != nil {
 					return err
@@ -1936,10 +1982,9 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 			r := &PortForward{}
 			said := map[string]bool{}
 			for _, c := range s.children {
-				if k := c.words[0]; said[k] {
-					return b.errf(c, "%s: given twice in port-forward %s", k, name)
+				if err := b.once(said, c.words[0], c, "%s: given twice in port-forward %s", c.words[0], name); err != nil {
+					return err
 				}
-				said[c.words[0]] = true
 				switch c.words[0] {
 				case "protocol":
 					v, err := b.leafValue(c)
@@ -1982,13 +2027,15 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 			}
 			r := &Masquerade{}
 			said := map[string]bool{}
+			fromAt := map[netip.Prefix]string{} // masked prefix -> as written
 			for _, c := range s.children {
 				// A second value used to replace the first without a word;
 				// from is a list, as in cgnat.
-				if k := c.words[0]; k != "from" && said[k] {
-					return b.errf(c, "%s: given twice in masquerade %s", k, name)
+				if k := c.words[0]; k != "from" {
+					if err := b.once(said, k, c, "%s: given twice in masquerade %s", k, name); err != nil {
+						return err
+					}
 				}
-				said[c.words[0]] = true
 				switch c.words[0] {
 				case "from":
 					if c.block || len(c.words) != 2 {
@@ -1998,6 +2045,19 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 					if err != nil || !pfx.Addr().Is4() {
 						return b.errf(c, "bad IPv4 prefix %q", c.words[1])
 					}
+					if first, dup := fromAt[pfx.Masked()]; dup {
+						// The same prefix twice (perhaps written with host
+						// bits: 10.0.0.1/24 is 10.0.0.0/24). Before from was
+						// a list the second replaced the first; it is one
+						// prefix, so it is translated once either way.
+						if !b.lenient {
+							return b.errf(c, "from %s: given twice in masquerade %s (as %s)", c.words[1], name, first)
+						}
+						b.notes = append(b.notes, fmt.Sprintf("%s:%d: from %s: given twice in masquerade %s (as %s); it is used once",
+							b.name, c.line, c.words[1], name, first))
+						continue
+					}
+					fromAt[pfx.Masked()] = c.words[1]
 					r.From = append(r.From, pfx.Masked())
 				case "to":
 					ip, err := b.natAddr(c)
@@ -2030,6 +2090,7 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 				return b.errf(s, "duplicate pool %q", name)
 			}
 			p := &NATPool{}
+			poolSaid := map[string]bool{}
 			for _, c := range s.children {
 				switch c.words[0] {
 				case "prefix", "exclude":
@@ -2070,6 +2131,9 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 					if c.block || len(c.words) != 2 {
 						return b.errf(c, "port-range takes one <lo>-<hi>")
 					}
+					if err := b.once(poolSaid, "port-range", c, "port-range: given twice in pool %s", name); err != nil {
+						return err
+					}
 					lo, hi, ok := strings.Cut(c.words[1], "-")
 					l, err1 := strconv.Atoi(strings.TrimSpace(lo))
 					h, err2 := strconv.Atoi(strings.TrimSpace(hi))
@@ -2099,10 +2163,11 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 			r := &CGNATRule{}
 			said := map[string]bool{}
 			for _, c := range s.children {
-				if k := c.words[0]; k != "from" && said[k] {
-					return b.errf(c, "%s: given twice in cgnat %s", k, name)
+				if k := c.words[0]; k != "from" {
+					if err := b.once(said, k, c, "%s: given twice in cgnat %s", k, name); err != nil {
+						return err
+					}
 				}
-				said[c.words[0]] = true
 				switch c.words[0] {
 				case "from":
 					if c.block || len(c.words) != 2 {
@@ -2287,6 +2352,9 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 			if err != nil {
 				return err
 			}
+			if err := b.once(b.natSaidMap(), "max-sessions", s, "max-sessions: given twice in nat"); err != nil {
+				return err
+			}
 			if n < 1024 {
 				return b.errf(s, "max-sessions %d is too small to be useful", n)
 			}
@@ -2307,6 +2375,14 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 				}
 				if v <= 0 {
 					return b.errf(c, "%s must be a positive number of seconds", c.words[0])
+				}
+				switch c.words[0] {
+				case "tcp-established", "tcp-transitory", "tcp-closed", "udp", "icmp":
+					// Several timeouts blocks are one: a timer given in two
+					// of them is the repeat, two timers are not.
+					if err := b.once(b.natSaidMap(), "timeouts "+c.words[0], c, "timeouts %s: given twice in nat", c.words[0]); err != nil {
+						return err
+					}
 				}
 				switch c.words[0] {
 				case "tcp-established":
@@ -3469,4 +3545,12 @@ func (b *binder) web(s *stmt) (*WebConfig, error) {
 		}
 	}
 	return w, nil
+}
+
+// natSaidMap is natSaid, made on first use.
+func (b *binder) natSaidMap() map[string]bool {
+	if b.natSaid == nil {
+		b.natSaid = map[string]bool{}
+	}
+	return b.natSaid
 }

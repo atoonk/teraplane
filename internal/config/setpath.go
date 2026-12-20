@@ -1667,7 +1667,12 @@ func pathNAT(cfg *Config, p []string, o op) error {
 			return nil
 		}
 		r := cfg.NAT.Masquerade[name]
-		if o == opDelete && r != nil && len(rest) == 2 && rest[0] == "from" {
+		if o == opDelete && !(len(rest) == 2 && rest[0] == "from") {
+			// to and in-table are not taken away on their own: the rule
+			// needs a to, and a rule's in-table goes with the rule.
+			return fmt.Errorf("delete nat masquerade %s takes nothing, or from <prefix>", name)
+		}
+		if o == opDelete && r != nil {
 			pfx, err := netip.ParsePrefix(rest[1])
 			if err != nil || !pfx.Addr().Is4() {
 				return fmt.Errorf("bad IPv4 prefix %q", rest[1])

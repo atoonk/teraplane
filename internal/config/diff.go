@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -1005,16 +1006,26 @@ func diffACL(old, new *Config) *Change {
 
 func diffNAT(old, new *Config) *Change {
 	oldOn, newOn := !old.NAT.empty(), !new.NAT.empty()
-	rulesEqual := reflect.DeepEqual(old.NAT, new.NAT)
+	rulesEqual := reflect.DeepEqual(natCompared(old.NAT), natCompared(new.NAT))
 	rolesEqual := reflect.DeepEqual(natRoles(old), natRoles(new))
 	if rulesEqual && rolesEqual {
 		return nil
 	}
+	froms := masqFromChanges(old.NAT, new.NAT)
 	summary := func(c *Config) string {
 		roles := len(natRoles(c))
 		return fmt.Sprintf("%d rules, %d pools, %d interface roles",
 			len(c.NAT.Static)+len(c.NAT.PortForward)+len(c.NAT.Masquerade)+len(c.NAT.CGNAT),
 			len(c.NAT.Pools), roles)
+	}
+	if froms != "" {
+		inner := summary
+		summary = func(c *Config) string {
+			if c == new {
+				return inner(c) + "; " + froms
+			}
+			return inner(c)
+		}
 	}
 	// Live, all of it. nat44 is in every worker's graph and the runner puts
 	// it on the input arc with the first rule and takes it off with the last,
@@ -1874,4 +1885,51 @@ func wgSummary(c *Config) string {
 		b.WriteString(";")
 	}
 	return b.String()
+}
+
+// natCompared is n for telling whether NAT changed: a masquerade's from list
+// in another order is the same rule (each prefix is its own dataplane rule,
+// with the same name, external and table, so the order does not change what
+// any packet gets). n itself is not touched.
+func natCompared(n NAT) NAT {
+	if len(n.Masquerade) == 0 {
+		return n
+	}
+	m := make(map[string]*Masquerade, len(n.Masquerade))
+	for k, r := range n.Masquerade {
+		c := *r
+		c.From = slices.Clone(r.From)
+		slices.SortFunc(c.From, func(a, b netip.Prefix) int { return a.Compare(b) })
+		m[k] = &c
+	}
+	n.Masquerade = m
+	return n
+}
+
+// masqFromChanges says which prefixes a masquerade rule present on both sides
+// gained and lost: the rule count alone does not show that `set ... from`
+// added one.
+func masqFromChanges(old, new NAT) string {
+	var out []string
+	for _, name := range sortedKeys(new.Masquerade) {
+		o := old.Masquerade[name]
+		if o == nil {
+			continue
+		}
+		var d []string
+		for _, p := range new.Masquerade[name].From {
+			if !slices.Contains(o.From, p) {
+				d = append(d, "+"+p.String())
+			}
+		}
+		for _, p := range o.From {
+			if !slices.Contains(new.Masquerade[name].From, p) {
+				d = append(d, "-"+p.String())
+			}
+		}
+		if len(d) > 0 {
+			out = append(out, "masquerade "+name+" from "+strings.Join(d, " "))
+		}
+	}
+	return strings.Join(out, "; ")
 }

@@ -40,10 +40,17 @@ func TestNATMasqueradeSeveralFrom(t *testing.T) {
 }
 
 func TestNATMasqueradeFromRefusals(t *testing.T) {
-	cfg, err := Parse("t", masqFromBase+"nat { masquerade m { from 10.0.0.0/24; from 10.0.0.0/24; to 203.0.113.1; } }")
+	// In the text, the parser refuses it, with the line.
+	if _, err := Parse("t", masqFromBase+"nat { masquerade m { from 10.0.0.0/24; from 10.0.0.1/24; to 203.0.113.1; } }"); err == nil ||
+		!strings.Contains(err.Error(), "from 10.0.0.1/24: given twice in masquerade m (as 10.0.0.0/24)") {
+		t.Fatalf("same prefix twice in the text: %v", err)
+	}
+	// Built another way (JSON, a program), validation does.
+	cfg, err := Parse("t", masqFromBase+"nat { masquerade m { from 10.0.0.0/24; to 203.0.113.1; } }")
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.NAT.Masquerade["m"].From = append(cfg.NAT.Masquerade["m"].From, cfg.NAT.Masquerade["m"].From[0])
 	if err := Validate(cfg); err == nil || !strings.Contains(err.Error(), "from 10.0.0.0/24 given twice") {
 		t.Fatalf("same prefix twice: %v", err)
 	}
