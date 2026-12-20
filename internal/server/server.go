@@ -2145,12 +2145,12 @@ func withLinks(rows []api.Interface, link func(name string) (up bool, since time
 			s.up, s.since, s.ok = link(name)
 			read[name] = s
 		}
-		if up, since, ok := s.up, s.since, s.ok; ok {
+		if s.ok {
 			rows[k].Link = "down"
-			if up {
+			if s.up {
 				rows[k].Link = "up"
 			}
-			rows[k].LinkSince = since.UTC().Format(time.RFC3339)
+			rows[k].LinkSince = s.since.UTC().Format(time.RFC3339)
 		}
 	}
 }

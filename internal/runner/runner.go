@@ -407,15 +407,16 @@ type Runner struct {
 	neighRefresh chan dataplane.NeighborEvent
 	neighStop    chan struct{}
 	neighWG      sync.WaitGroup
-	// linkStop/linkWG drive the link monitor (link.go); linkMu guards linkWatches and link.
+	// The link monitor (link.go). linkWG is its goroutine; linkMu guards
+	// every other field here. Lock order: linkMu, then noteMu.
 	linkStop    chan struct{}
 	linkWG      sync.WaitGroup
 	linkMu      sync.Mutex
 	linkWatches map[int]*linkWatch     // ifindex the port was opened on -> the port
 	link        map[string]linkReading // interface -> its link, as last seen
 	linkCarry   map[string]linkCarried // what the runner this one replaced last saw and noted (StartCarrying)
-	linkNotes   map[string]*linkNotes  // interface -> its change logging (linkNoteGap)
-	linkStopped bool                   // Stop ran: no more notes
+	linkNoters  map[string]*linkNoter  // interface -> its change logging (linkNoteGap)
+	linkStopped bool                   // the monitor stopped: no more notes, no link known
 	// bondStop/bondWG drive the bond monitor (bondsync.go): member link
 	// state, and LACP for the bonds that run it. bondMu serializes everything
 	// that works out a bond's member state and writes it to the workers, and
@@ -1588,10 +1589,7 @@ func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner
 	// member state to all of them.
 	r.startBondMonitor()
 	if carry != nil {
-		r.linkCarry = carry.links // read, never written: a failed Start leaves it for the restore
-		for _, n := range carry.linkNotes {
-			r.note(n) // owed by the runner this one replaces; before any of this one's own
-		}
+		r.takeLinkCarry(carry.links, carry.linkOwed)
 	}
 	r.startLinkMonitor(cfg)
 	r.startVRRP(cfg)

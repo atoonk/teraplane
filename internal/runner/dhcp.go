@@ -1387,17 +1387,19 @@ type dhcpCarried struct {
 	members   []dhcpMember // an irb unit's: the LAN its lease came from
 }
 
-// DHCPCarry is the DHCP clients of a runner that is stopping for a port
-// restart, for the runner that replaces it: StartCarrying. The runner that
-// starts with it takes the clients; it is not to be used twice.
+// DHCPCarry is what a runner that is stopping for a port restart hands the
+// runner that replaces it (StartCarrying): its DHCP clients, and its ports'
+// link state (link.go). The runner that starts with it takes the clients; it
+// is not to be used twice.
 type DHCPCarry struct {
 	clients map[config.LogicalIf]*dhcpCarried
-	// links is the stopping runner's link readings (link.go): a change during
-	// the restart is still a change, and one that is not keeps its time.
+	// links is the stopping runner's link readings and what it last noted of
+	// each (linkHandOver): a change during the restart is still a change, and
+	// one that is not keeps its time.
 	links map[string]linkCarried
-	// linkNotes is the link changes the stopping runner noted that were not
+	// linkOwed is the link changes the stopping runner noted that were not
 	// drained yet: the next runner queues them again.
-	linkNotes []LinkChange
+	linkOwed []LinkChange
 	// pending is the RELEASEs that wait for their link: the next runner
 	// sends them, on the port it has for the device.
 	pending []*dhcpIf
@@ -1421,11 +1423,14 @@ type DHCPCarry struct {
 //
 // The address a lease put on the interface goes with this runner's workers;
 // the next runner writes it to its own when it takes the client.
+//
+// It also stops the link monitor and hands over the ports' link state
+// (linkHandOver), so the next runner's link events follow on from this one's.
 func (r *Runner) DHCPHandOver() *DHCPCarry {
+	links, owed := r.linkHandOver()
 	r.dhcpMu.Lock()
 	clients, pending, wait := r.dhcpEnd()
-	carry := &DHCPCarry{clients: map[config.LogicalIf]*dhcpCarried{}, pending: pending}
-	carry.links, carry.linkNotes = r.linkHandOver()
+	carry := &DHCPCarry{clients: map[config.LogicalIf]*dhcpCarried{}, pending: pending, links: links, linkOwed: owed}
 	for _, d := range clients {
 		carry.clients[d.lif] = &dhcpCarried{c: d.c, seen: d.seen, id: d.id, held: d.held, heldUntil: d.heldUntil,
 			used: d.addr.IsValid(), via: r.dhcpViaNow(d), unstarted: d.unstarted, members: d.members}

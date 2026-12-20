@@ -119,7 +119,7 @@ func TestLinkPendingNoteCarried(t *testing.T) {
 		t.Fatalf("before the restart: %+v", n)
 	}
 	carry, owed := r.linkHandOver()
-	r.stopLinkMonitor() // cancels the waiting note
+	// linkHandOver stopped the monitor and cancelled the waiting note.
 	if len(owed) != 0 {
 		t.Fatalf("owed %+v: everything noted was drained", owed)
 	}
@@ -145,15 +145,11 @@ func TestLinkUndrainedNoteCarried(t *testing.T) {
 	r.note("other")
 	r.linkObserved(7, false, false, now.Add(time.Millisecond)) // noted, not drained
 	carry, owed := r.linkHandOver()
-	r.stopLinkMonitor()
 	if n := r.DrainNotices(); len(n) != 1 || n[0] != "other" {
 		t.Fatalf("left in the stopping runner: %+v", n)
 	}
-	nr := linkRunner() // as StartCarrying sets it up
-	nr.linkCarry = carry
-	for _, c := range owed {
-		nr.note(c)
-	}
+	nr := linkRunner()
+	nr.takeLinkCarry(carry, owed)
 	nr.linkObserved(7, false, false, now.Add(2*time.Millisecond)) // still down: nothing new
 	if n := nr.DrainNotices(); len(n) != 1 || n[0] != (LinkChange{"eth0", "afpacket", false}) {
 		t.Fatalf("next runner: %+v, want the down once", n)
@@ -168,7 +164,7 @@ func TestLinkNotesCoalesce(t *testing.T) {
 	now := time.Now()
 	r.linkObserved(7, true, false, now)
 	for i := 1; i <= 49; i++ { // ends up
-		r.linkObserved(7, i%2 == 1, false, now.Add(time.Duration(i)*time.Millisecond)) // down, up, down, ...
+		r.linkObserved(7, i%2 == 1, false, now.Add(time.Duration(i)*time.Millisecond)) // up (no change), down, up, ...: 48 changes
 	}
 	if n := r.DrainNotices(); len(n) != 1 || n[0] != (LinkChange{"eth0", "afpacket", false}) {
 		t.Fatalf("during the burst: notes %+v, want the first change only", n)
@@ -197,7 +193,7 @@ func TestLinkStateConcurrent(t *testing.T) {
 	wg.Wait()
 	r.linkMu.Lock()
 	r.linkStopped = true
-	for _, n := range r.linkNotes {
+	for _, n := range r.linkNoters {
 		if n.timer != nil {
 			n.timer.Stop()
 		}
@@ -336,5 +332,39 @@ func TestLinkMonitorKernel(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("Stop did not return")
+	}
+}
+
+// The next runner notes its first reading against what the event stream was
+// last given, not against the stopping runner's reading: down noted, up
+// waiting (not noted), the restart, down again is no change to a subscriber.
+func TestLinkCarryAgainstNoted(t *testing.T) {
+	r := linkRunner()
+	now := time.Now()
+	r.linkObserved(7, true, false, now)
+	r.linkObserved(7, false, false, now.Add(time.Millisecond))  // noted
+	r.linkObserved(7, true, false, now.Add(2*time.Millisecond)) // waits
+	r.DrainNotices()
+	carry, owed := r.linkHandOver()
+	nr := linkRunner()
+	nr.takeLinkCarry(carry, owed)
+	nr.linkObserved(7, false, false, now.Add(3*time.Millisecond))
+	if n := nr.DrainNotices(); len(n) != 0 {
+		t.Fatalf("notes %+v: the stream already has down", n)
+	}
+	if up, _, _ := nr.LinkState("eth0"); up {
+		t.Fatal("reads up")
+	}
+	nr.stopLinkMonitor()
+}
+
+// A runner whose monitor stopped (a port restart in progress, a restore that
+// failed) has no link to report: not the frozen last reading.
+func TestLinkStateAfterStop(t *testing.T) {
+	r := linkRunner()
+	r.linkObserved(7, true, false, time.Now())
+	r.linkHandOver()
+	if _, _, ok := r.LinkState("eth0"); ok {
+		t.Fatal("a stopped monitor answered")
 	}
 }
