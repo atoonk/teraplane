@@ -407,6 +407,12 @@ type Runner struct {
 	neighRefresh chan dataplane.NeighborEvent
 	neighStop    chan struct{}
 	neighWG      sync.WaitGroup
+	// linkStop/linkWG drive the link monitor (link.go); linkMu guards linkWatches and link.
+	linkStop    chan struct{}
+	linkWG      sync.WaitGroup
+	linkMu      sync.Mutex
+	linkWatches map[string]linkWatch // netdev -> the port it is the link of
+	link        map[string]linkSeen  // interface -> its link, as last seen
 	// bondStop/bondWG drive the bond monitor (bondsync.go): member link
 	// state, and LACP for the bonds that run it. bondMu serializes everything
 	// that works out a bond's member state and writes it to the workers, and
@@ -1578,6 +1584,7 @@ func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner
 	// After the workers: the monitor's first act is to write each bond's
 	// member state to all of them.
 	r.startBondMonitor()
+	r.startLinkMonitor(cfg)
 	r.startVRRP(cfg)
 	if carry != nil {
 		// SetDHCP, the last step, takes them: a Start that failed before it
@@ -4056,6 +4063,10 @@ func (r *Runner) Stop() {
 		if r.bondStop != nil {
 			close(r.bondStop)
 			r.bondWG.Wait()
+		}
+		if r.linkStop != nil {
+			close(r.linkStop)
+			r.linkWG.Wait()
 		}
 		// DHCP and VRRP say goodbye before LACP does: their frames need the
 		// bundle to leave on. BFD stops silently (see bfdStop).
