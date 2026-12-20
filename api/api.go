@@ -201,7 +201,7 @@ type Interface struct {
 	Parent    string   `json:"parent,omitempty"`
 	MAC       string   `json:"mac"`
 	Queues    int      `json:"queues"`
-	MTU       int      `json:"mtu"` // effective egress L3 MTU (1500 if unset)
+	MTU       int      `json:"mtu"` // effective egress L3 MTU (unset: 1500, or a tunnel's own)
 	Addresses []string `json:"addresses,omitempty"`
 	VLANs     []int    `json:"vlans,omitempty"`
 	Bridge    string   `json:"bridge,omitempty"` // L2 bridge-domain membership; "" = routed
@@ -1873,6 +1873,9 @@ type Counters struct {
 	// L3-only (no ports present). A high rate can indicate fragment-based
 	// ACL evasion.
 	FragNoL4 uint64 `json:"fragNoL4,omitempty"`
+	// TCPMSSClamped counts the forwarded TCP SYNs whose MSS option an
+	// interface's tcp-mss lowered.
+	TCPMSSClamped uint64 `json:"tcpMssClamped,omitempty"`
 }
 
 // IcmpGenerated counts ICMP error/control messages the router originated.

@@ -479,7 +479,8 @@ func (dp *Dataplane) RemoveInterface(ifID uint16) {
 	if int(ifID) < len(dp.ifMpls) {
 		dp.ifMpls[ifID] = false // a retired interface stops accepting labels
 	}
-	*e = ifEntry{port: 0xffff} // tombstone
+	dp.SetInterfaceTCPMSS(ifID, 0) // through the setter: it counts the interfaces that clamp
+	*e = ifEntry{port: 0xffff}     // tombstone
 }
 
 // AdjInUse reports pool occupancy (tests/observability).

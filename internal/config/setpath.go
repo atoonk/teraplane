@@ -823,9 +823,16 @@ func setLogicalLeaf(l logicalLeaf, rest []string, o op) error {
 		*mtu = n
 		return nil
 	case "tcp-mss":
+		// set with one value, delete with none; nothing else.
 		if o == opDelete {
+			if len(rest) != 1 {
+				return fmt.Errorf("delete ... tcp-mss takes no value")
+			}
 			*l.TCPMSS = 0
 			return nil
+		}
+		if o != opSet {
+			return fmt.Errorf("tcp-mss takes set and delete only")
 		}
 		if len(rest) != 2 {
 			return fmt.Errorf("usage: ... tcp-mss <n>|mtu")

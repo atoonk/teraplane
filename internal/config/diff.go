@@ -338,7 +338,16 @@ func Diff(old, new *Config) []Change {
 				add(Change{Kind: KindWireguard, Verb: Modify, Path: "wireguard " + n,
 					Old: oldS, New: newS + " (the wireguard node restarts: peers re-handshake)"})
 			}
-			diffLogical(n, 0, logicalOf(o), logicalOf(w), add, del)
+			// The bare irb's mtu is not an interface's: it is what its units
+			// inherit, and a unit's own diff below carries an inherited change.
+			// Diffed here, a change of it went live to (irb, 0), which is unit
+			// 0, over that unit's own mtu. Only the mtu: the rest of the bare
+			// irb is diffed as it always was.
+			lo, lw := logicalOf(o), logicalOf(w)
+			if n == IRBDevice {
+				lo.MTU, lw.MTU = 0, 0
+			}
+			diffLogical(n, 0, lo, lw, add, del)
 			for _, vid := range unionVIDs(o.VLANs, w.VLANs) {
 				os, hasO := o.VLANs[vid]
 				ws, hasW := w.VLANs[vid]
@@ -1300,6 +1309,10 @@ func logicalOf(i *Interface) logical {
 		l.MTUDefault, l.Wireguard = 1420, true // tundev.WireguardDefaultMTU
 	case i.Tailscale != nil:
 		l.MTUDefault = 1280 // tundev.DefaultMTU
+	case i.Tunnel != nil:
+		// 1500 less the encapsulation, which the dataplane works out where
+		// it builds the tunnel (1476 for plain GRE over IPv4).
+		l.MTUDefault = mtuDefaultTunnel
 	}
 	return l
 }
@@ -1425,12 +1438,15 @@ func tcpMSSLabel(v int) string {
 }
 
 // mtuLabel renders an interface's MTU for the plan. An unset MTU means the
-// kind's own default, which is not 1500 for the two userspace tunnels.
+// kind's own default, which is not 1500 for a tunnel.
 func mtuLabel(l logical) string {
 	if l.MTU != 0 {
 		return fmt.Sprintf("%d", l.MTU)
 	}
 	d := l.MTUDefault
+	if d == mtuDefaultTunnel {
+		return "default(1500 less the tunnel's encapsulation)"
+	}
 	if d == 0 {
 		d = 1500
 	}
@@ -1547,6 +1563,9 @@ func subSummary(s *Subinterface) string {
 	}
 	if s.Bridge != "" {
 		parts = append(parts, "bd="+s.Bridge)
+	}
+	if s.TCPMSS != 0 {
+		parts = append(parts, "tcp-mss="+tcpMSSLabel(s.TCPMSS))
 	}
 	return strings.Join(parts, " ")
 }
@@ -1953,3 +1972,6 @@ func prefixSet(ps []netip.Prefix) map[netip.Prefix]bool {
 	}
 	return m
 }
+
+// mtuDefaultTunnel is logical.MTUDefault for a GRE tunnel: not one number.
+const mtuDefaultTunnel = -1

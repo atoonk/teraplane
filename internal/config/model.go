@@ -790,7 +790,7 @@ type Interface struct {
 	Tailscale  *TailscaleConfig `json:"tailscale,omitempty"` // driver tailscale: a tailnet node terminated in the dataplane
 	Wireguard  *WireguardConfig `json:"wireguard,omitempty"` // driver wireguard: a static WireGuard interface terminated in the dataplane
 	Mac        string           `json:"mac,omitempty"`       // interface MAC (required for memif/vhostuser, which have no kernel netdev; optional for dpdk, whose PMD reports the port's own)
-	MTU        int              `json:"mtu,omitempty"`       // egress L3 MTU; 0 = default (1500). Live-updatable.
+	MTU        int              `json:"mtu,omitempty"`       // egress L3 MTU; 0 = default (1500, or a tunnel's own). Live-updatable.
 	TCPMSS     int              `json:"tcpMss,omitempty"`    // TCP MSS clamp for SYNs routed in or out: 0 = off, TCPMSSFromMTU, else the value. Live-updatable.
 	Tunnel     *TunnelConfig    `json:"tunnel,omitempty"`    // GRE tunnel: a virtual routed interface (docs/DESIGN-GRE.md)
 	Loopback   *LoopbackConfig  `json:"loopback,omitempty"`  // loopback: a virtual interface paired with a peer (docs/DESIGN-LOOPBACK.md)

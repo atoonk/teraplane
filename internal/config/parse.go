@@ -544,6 +544,9 @@ func (b *binder) interfaces(cfg *Config, sec *stmt) error {
 				if err != nil {
 					return err
 				}
+				if ifc.TCPMSS != 0 {
+					return b.errf(c, "tcp-mss: given twice on interface %s", name)
+				}
 				if ifc.TCPMSS, err = parseTCPMSS(v); err != nil {
 					return b.errf(c, "%v", err)
 				}
@@ -1059,6 +1062,9 @@ func (b *binder) interfaces(cfg *Config, sec *stmt) error {
 						v, err := b.leafValue(cc)
 						if err != nil {
 							return err
+						}
+						if sub.TCPMSS != 0 {
+							return b.errf(cc, "tcp-mss: given twice on this unit")
 						}
 						if sub.TCPMSS, err = parseTCPMSS(v); err != nil {
 							return b.errf(cc, "%v", err)

@@ -99,6 +99,11 @@ out=$(rc "$SOCK" commit -comment "tcp-mss-off" 2>&1)
 case "$out" in *"omplete"*|*"ommitted"*) pass "the commit removed tcp-mss";; *) fail "commit rejected: $(echo "$out" | head -2 | tr '\n' ' ')";; esac
 expect "IPv4 LAN to WAN" "$(syn $T-a $T-b $AMAC 4 10.9.0.10 8010 1460)" "MSS 1460 CSUM ok"
 
-section "sanity"
-if rc "$SOCK" show counters 2>/dev/null | grep -qiE "panic.*[1-9]"; then fail "panics nonzero"; else pass "panics counter is zero"; fi
+section "the counter, and sanity"
+if c=$(rc "$SOCK" show counters 2>&1); then pass "show counters answers"; else fail "show counters failed"; fi
+n=$(echo "$c" | awk '/tcp-mss clamped/{print $3}')
+# Seven sends above were lowered (four IPv4, three IPv6), three segments each; the 1200, the ACK and
+# the one after the delete were not.
+[ "${n:-0}" -eq 21 ] && pass "tcp-mss clamped counts exactly the segments lowered, both families ($n)" || fail "tcp-mss clamped is '${n:-absent}', want 21"
+if echo "$c" | grep -qiE "panic.*[1-9]"; then fail "panics nonzero"; else pass "panics counter is zero"; fi
 finish

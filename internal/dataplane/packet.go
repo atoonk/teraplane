@@ -540,8 +540,8 @@ func (dp *Dataplane) rewriteIPv4(id BufferID, m *PacketBuffer, buf []byte) bool 
 	}
 
 	adj := &dp.Adj[m.NextHop]
-	if dp.hasTCPMSS {
-		dp.clampTCPMSS4(m, buf, l3, adj.IfID)
+	if dp.hasTCPMSS && dp.tcpMSSAsks(dp.Pool.rxIf(id, m), adj.IfID) {
+		dp.clampTCPMSS4(id, m, buf, l3, adj.IfID)
 	}
 	rw := adj.rw()
 	l2len := len(rw)

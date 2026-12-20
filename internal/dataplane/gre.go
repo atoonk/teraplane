@@ -118,7 +118,8 @@ func (dp *Dataplane) AddGRETunnel(localSrc, remoteDst uint32, opt GREOptions) ui
 	// this cannot be encapsulated, and the Frag Needed it draws must quote the
 	// size that WILL fit -- a 1476 with a key on drew Frag Needed at 1477 and
 	// then died at the egress MTU at 1476.
-	it.entries = append(it.entries, ifEntry{port: 0xffff, greTun: tun, mtu: DefaultMTU - uint16(dp.Adj[tun.adjV4].L2Len)})
+	it.entries = append(it.entries, ifEntry{port: 0xffff, greTun: tun, mtu: DefaultMTU - uint16(dp.Adj[tun.adjV4].L2Len),
+		mtuDefault: DefaultMTU - uint16(dp.Adj[tun.adjV4].L2Len)})
 	// grow the per-interface arrays (mirrors AddInterface, minus the port maps).
 	dp.V4FibIndex(0)
 	dp.V6FibIndex(0)
@@ -189,6 +190,7 @@ func (dp *Dataplane) RemoveGRETunnel(localSrc, remoteDst uint32) {
 	delete(dp.greDecap, greDecapKey(remoteDst, localSrc))
 	dp.handleRelease(tun.adjV4)
 	dp.handleRelease(tun.adjV6)
+	dp.SetInterfaceTCPMSS(tun.ifID, 0)               // through the setter: it counts the interfaces that clamp
 	dp.ifs.entries[tun.ifID] = ifEntry{port: 0xffff} // tombstone
 }
 

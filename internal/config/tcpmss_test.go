@@ -139,11 +139,85 @@ func TestTCPMSSDiffIsLive(t *testing.T) {
 			t.Fatalf("unexpected path %q", c.Path)
 		}
 	}
-	// and back: clearing it is a change to 0
+	// and back: clearing it is a change to 0, one per interface (a loop over
+	// no changes at all would pass a check of the values alone)
+	n := 0
 	for _, c := range Diff(edited.Effective(), base.Effective()) {
-		if c.Kind == KindTCPMSS && c.If.TCPMSS != 0 {
+		if c.Kind != KindTCPMSS {
+			continue
+		}
+		n++
+		if c.If.TCPMSS != 0 {
 			t.Fatalf("clearing carries %d", c.If.TCPMSS)
 		}
+	}
+	if n != 2 {
+		t.Fatalf("%d tcp-mss changes clearing two interfaces, want 2", n)
+	}
+}
+
+// set takes one value and delete none; activate and deactivate are not for it
+// (they fell through to the set); a refused line changes nothing.
+func TestTCPMSSSetForms(t *testing.T) {
+	cfg, err := Parse("t", tcpMSSSample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := Print(cfg)
+	for _, l := range []string{
+		"deactivate interfaces wan0 tcp-mss 1300",
+		"activate interfaces wan0 tcp-mss 1250",
+		"delete interfaces wan0 tcp-mss 1000",
+		"set interfaces wan0 tcp-mss",
+		"set interfaces wan0 tcp-mss 1300 1400",
+	} {
+		if err := ApplySet(cfg, l); err == nil {
+			t.Errorf("%q accepted", l)
+		}
+	}
+	if Print(cfg) != before {
+		t.Fatalf("a refused line changed the config:\n%s", Print(cfg))
+	}
+	if err := ApplySet(cfg, "delete interfaces wan0 tcp-mss"); err != nil || cfg.Interfaces["wan0"].TCPMSS != 0 {
+		t.Fatalf("delete: %v %d", err, cfg.Interfaces["wan0"].TCPMSS)
+	}
+}
+
+// Given twice it is refused, on an interface and on a unit.
+func TestTCPMSSGivenTwice(t *testing.T) {
+	for _, text := range []string{
+		"interfaces { a { driver afpacket; tcp-mss 1400; tcp-mss mtu; address 10.0.0.1/24; } }\nrouting { table main { } }\n",
+		"interfaces { a { driver afpacket; vlan 5 { tcp-mss mtu; tcp-mss 1400; address 10.0.0.1/24; } } }\nrouting { table main { } }\n",
+	} {
+		if _, err := Parse("t", text); err == nil || !strings.Contains(err.Error(), "tcp-mss: given twice") {
+			t.Errorf("%v", err)
+		}
+	}
+}
+
+// tcp-mss goes on an irb unit, not on the bare irb (applied live it landed on
+// irb.0); and the bare irb's mtu, which its units inherit, has a range.
+func TestTCPMSSOnIRB(t *testing.T) {
+	const base = "interfaces { p0 { driver afpacket; bridge-domain lan; } irb { %s unit 0 { address 10.0.0.1/24; %s } } }\nbridge-domains { lan { l3-interface irb.0; } }\nrouting { table main { } }\n"
+	mk := func(top, unit string) *Config {
+		c, err := Parse("t", strings.Replace(strings.Replace(base, "%s", top, 1), "%s", unit, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	if err := Validate(mk("", "tcp-mss 1350;")); err != nil {
+		t.Fatalf("on the unit: %v", err)
+	}
+	if err := Validate(mk("tcp-mss 1200;", "")); err == nil || !strings.Contains(err.Error(), "tcp-mss goes on a unit") {
+		t.Fatalf("on the bare irb: %v", err)
+	}
+	c := mk("mtu 32;", "")
+	if err := Validate(c); err == nil || !strings.Contains(err.Error(), "interface irb: mtu 32 out of range") {
+		t.Fatalf("irb mtu 32 at commit: %v", err)
+	}
+	if warn, err := ValidateBoot(c.Effective()); err != nil || len(warn) == 0 {
+		t.Fatalf("irb mtu 32 at boot: %q %v, want a warning and a boot", warn, err)
 	}
 }
 
@@ -154,5 +228,78 @@ func TestTCPMSSDiffNoChangeOnMTUOnly(t *testing.T) {
 	cs := Diff(base.Effective(), edited.Effective())
 	if findKind(cs, KindTCPMSS) != nil || findKind(cs, KindMTU) == nil {
 		t.Fatalf("an mtu-only edit: %+v", cs)
+	}
+}
+
+// The bare irb is no interface: its mtu is what its units inherit. A change of
+// it reaches a unit that has no mtu of its own, as that unit's change, and
+// never one that has (diffed as an interface it went live to (irb, 0), which
+// is unit 0, over that unit's 1300).
+func TestIRBParentMTUChangeLeavesAUnitsOwn(t *testing.T) {
+	mk := func(parent, unit string) *Config {
+		c, err := Parse("t", "interfaces { p0 { driver afpacket; bridge-domain lan; } irb { mtu "+parent+"; unit 0 { address 10.0.0.1/24; "+unit+" tcp-mss mtu; } } }\nbridge-domains { lan { l3-interface irb.0; } }\nrouting { table main { } }\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	mtus := func(a, b *Config) (out []string) {
+		for _, c := range Diff(a.Effective(), b.Effective()) {
+			if c.Kind == KindMTU {
+				out = append(out, c.Path+": "+c.Old+" -> "+c.New)
+			}
+		}
+		return out
+	}
+	if got := mtus(mk("1500", "mtu 1300;"), mk("1450", "mtu 1300;")); len(got) != 0 {
+		t.Fatalf("the unit has its own mtu, the parent's change is not its: %q", got)
+	}
+	got := mtus(mk("1500", ""), mk("1450", ""))
+	if len(got) != 1 || !strings.Contains(got[0], "1500 -> 1450") {
+		t.Fatalf("a unit that inherits: %q, want its one change", got)
+	}
+}
+
+// A GRE tunnel's unset mtu is not 1500, and the plan does not say it is.
+func TestGREMTUDefaultInThePlan(t *testing.T) {
+	mk := func(mtu string) *Config {
+		c, err := Parse("t", "interfaces { a { driver afpacket; address 192.0.2.1/24; } g { tunnel { source 192.0.2.1; destination 192.0.2.2; } "+mtu+" } }\nrouting { table main { } }\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	c := findKind(Diff(mk("mtu 1380;").Effective(), mk("").Effective()), KindMTU)
+	if c == nil || c.Old != "1380" || strings.Contains(c.New, "default(1500)") || !strings.Contains(c.New, "encapsulation") {
+		t.Fatalf("%+v", c)
+	}
+}
+
+// A unit added with a tcp-mss says so in the plan.
+func TestTCPMSSInANewUnitsPlanLine(t *testing.T) {
+	base, _ := Parse("t", "interfaces { a { driver afpacket; address 10.0.0.1/24; } }\nrouting { table main { } }\n")
+	with, err := Parse("t", "interfaces { a { driver afpacket; address 10.0.0.1/24; vlan 20 { address 10.20.0.1/24; tcp-mss mtu; } } }\nrouting { table main { } }\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := findKind(Diff(base.Effective(), with.Effective()), KindVLAN)
+	if c == nil || !strings.Contains(c.New, "tcp-mss=mtu") {
+		t.Fatalf("%+v", c)
+	}
+}
+
+// Only the mtu of the bare irb is kept out of its diff. A table set there is
+// diffed as it was before (it must not vanish from the plan); what a table on
+// the bare irb should mean is its own open question, not settled here.
+func TestIRBParentTableChangeIsStillAChange(t *testing.T) {
+	mk := func(top string) *Config {
+		c, err := Parse("t", "interfaces { p0 { driver afpacket; bridge-domain lan; } irb { "+top+" unit 0 { address 10.0.0.1/24; } } }\nbridge-domains { lan { l3-interface irb.0; } }\nrouting { table main { } table blue { } }\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	if cs := Diff(mk("").Effective(), mk("table blue;").Effective()); len(cs) == 0 {
+		t.Fatal("a table on the bare irb: no change in the plan")
 	}
 }

@@ -129,7 +129,8 @@ func (dp *Dataplane) AddGRETunnel6(localSrc6, remoteDst6 IP6, opt GREOptions) ui
 	dp.Adj[tun.adjV6].IfID = ifID
 	dp.handleRetain(tun.adjV4)
 	dp.handleRetain(tun.adjV6)
-	it.entries = append(it.entries, ifEntry{port: 0xffff, greTun: tun, mtu: DefaultMTU - uint16(dp.Adj[tun.adjV4].L2Len)}) // whole encap, options included
+	it.entries = append(it.entries, ifEntry{port: 0xffff, greTun: tun, mtu: DefaultMTU - uint16(dp.Adj[tun.adjV4].L2Len), // whole encap, options included
+		mtuDefault: DefaultMTU - uint16(dp.Adj[tun.adjV4].L2Len)})
 	dp.V4FibIndex(0)
 	dp.V6FibIndex(0)
 	for int(ifID) >= len(dp.ifV4Fib) {
@@ -202,6 +203,7 @@ func (dp *Dataplane) RemoveGRETunnel6(localSrc6, remoteDst6 IP6) {
 	delete(dp.greDecap6, k)
 	dp.handleRelease(tun.adjV4)
 	dp.handleRelease(tun.adjV6)
+	dp.SetInterfaceTCPMSS(tun.ifID, 0)               // through the setter: it counts the interfaces that clamp
 	dp.ifs.entries[tun.ifID] = ifEntry{port: 0xffff} // tombstone
 }
 

@@ -559,6 +559,31 @@ var afpacketRxTimeout = func() time.Duration {
 	return afpacket.DefaultPollTimeout
 }()
 
+// InterfaceMTUs reads back the L3 MTU worker 0's dataplane holds for each of
+// the logical interfaces given: for one with no mtu set, its default (a
+// tunnel's is not 1500). One round-trip for all of them, as LinkLocals6: the
+// interface listing is sampled every second.
+func (r *Runner) InterfaceMTUs(lifs []config.LogicalIf) map[config.LogicalIf]int {
+	out := make(map[config.LogicalIf]int, len(lifs))
+	if len(lifs) == 0 {
+		return out
+	}
+	r.mapMu.RLock()
+	ids := make(map[config.LogicalIf]uint16, len(lifs))
+	for _, lif := range lifs {
+		if id, ok := r.IfIDs[lif]; ok {
+			ids[lif] = id
+		}
+	}
+	r.mapMu.RUnlock()
+	r.execWorker0(func(dp *dataplane.Dataplane) {
+		for lif, id := range ids {
+			out[lif] = int(dp.InterfaceMTU(id))
+		}
+	})
+	return out
+}
+
 // FrameSize returns the batch size (a restart reuses it).
 func (r *Runner) FrameSize() int { return r.frameSize }
 
@@ -2236,7 +2261,7 @@ func (r *Runner) programLogical(dp *dataplane.Dataplane, ifID uint16, lc logical
 	fib := r.FibIDs[tableOr(lc.table)]
 	dp.BindInterfaceV4Fib(ifID, fib)
 	dp.BindInterfaceV6Fib(ifID, fib)
-	dp.SetInterfaceMTU(ifID, uint16(lc.mtu)) // 0 = default (1500)
+	dp.SetInterfaceMTU(ifID, uint16(lc.mtu)) // 0 = the interface's default (1500, or a tunnel's inner MTU)
 	dp.SetInterfaceTCPMSS(ifID, dpTCPMSS(lc.tcpMSS))
 	if lc.bridge != "" {
 		dp.SetInterfaceL2Bridge(ifID, r.BdIDs[lc.bridge])
@@ -2956,6 +2981,7 @@ type WorkerStats struct {
 	TimeExceeded    uint64 // ICMP/ICMPv6 Time Exceeded generated
 	PacketTooBig    uint64 // ICMP Frag Needed / ICMPv6 Packet Too Big generated
 	FragNoL4        uint64 // non-first fragments matched L3-only by an L4 ACL/NAT term
+	TCPMSSClamped   uint64 // SYNs whose MSS option tcp-mss lowered (IPv4 + IPv6)
 }
 
 // Stats snapshots every worker's counters.
@@ -2983,6 +3009,7 @@ func (r *Runner) Stats() []WorkerStats {
 			TimeExceeded:    dp.TimeExceeded,
 			PacketTooBig:    dp.PacketTooBig,
 			FragNoL4:        dp.FragNoL4,
+			TCPMSSClamped:   dp.TCPMSSClamped4 + dp.TCPMSSClamped6,
 			Drops:           map[string]uint64{}}
 		for e, n := range dp.Drops {
 			if n > 0 {

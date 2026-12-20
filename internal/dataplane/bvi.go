@@ -140,6 +140,7 @@ func (dp *Dataplane) DetachBVI(id BdID) {
 	ifID := bd.bvi - 1
 	dp.vrrpBridgeMACs(ifID, dp.ifs.entries[ifID].vrrp, false)
 	dp.l2fib.delete(l2Key(idx, macU64(dp.ifs.entries[ifID].mac[:])))
+	dp.SetInterfaceTCPMSS(ifID, 0) // the unit's clamp goes with the gateway; the next AddBVI's unit sets its own
 	bd.bviIdle, bd.bvi = bd.bvi, 0
 	dp.hasBVI = false
 	for _, o := range dp.bds {

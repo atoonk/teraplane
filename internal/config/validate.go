@@ -643,6 +643,13 @@ func validate(c *Config) (probs, bootTolerable []string) {
 		}
 		// the irb interface is virtual: no driver, port, or queues (its
 		// per-unit rules are checked in the bridge-domain section below)
+		if name == IRBDevice {
+			// Its units inherit this mtu, and no per-interface check sees
+			// the bare irb. addBoot: a file that has a bad one still boots.
+			if m := ifc.MTU; m != 0 && (m < 68 || m > MaxMTU) {
+				addBoot("interface irb: mtu %d out of range (68-%d)", m, MaxMTU)
+			}
+		}
 		if name != IRBDevice {
 			if !validDrivers[ifc.Driver] {
 				addf("interface %s: unknown driver %q (afpacket | afxdp | dpdk | memif | mlx5 | vhostuser)", name, ifc.Driver)
@@ -3313,6 +3320,12 @@ func validateTCPMSS(c *Config, addf func(string, ...any)) {
 		}
 	}
 	for name, ifc := range c.Interfaces {
+		if name == IRBDevice && ifc.TCPMSS != 0 {
+			// The bare irb holds the units' defaults, and is not an interface;
+			// (irb, 0) at runtime is unit 0, which has its own tcp-mss.
+			addf("interface irb: tcp-mss goes on a unit (irb { unit N { tcp-mss ...; } })")
+			continue
+		}
 		check("interface "+name, ifc.TCPMSS, ifc.Bridge)
 		for vid, sub := range ifc.VLANs {
 			check(fmt.Sprintf("interface %s vlan %d", name, vid), sub.TCPMSS, sub.Bridge)

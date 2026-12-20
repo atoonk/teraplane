@@ -3251,6 +3251,9 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 		if cs.FragNoL4 > 0 {
 			fmt.Fprintf(tw, "frag no-l4\t%d\tnon-first fragments matched L3-only\n", cs.FragNoL4)
 		}
+		if cs.TCPMSSClamped > 0 {
+			fmt.Fprintf(tw, "tcp-mss clamped\t%d\tSYNs whose MSS was lowered\n", cs.TCPMSSClamped)
+		}
 		if g := cs.Segmentation; g != nil {
 			fmt.Fprintf(tw, "gso segmented\t%d\tsuper-frames -> %d packets\n", g.FramesSegmented, g.SegmentsOut)
 			if g.DropNoBuffer > 0 {

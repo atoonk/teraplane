@@ -300,13 +300,13 @@ func (r *Runner) programTailscale(dp *dataplane.Dataplane, cfg *config.Config) {
 			r.tunnelPorts = map[uint16]bool{}
 		}
 		r.tunnelPorts[ifID] = true // a tunnel interface's port == its ifID
-		mtu := ifc.MTU
-		if mtu == 0 {
-			mtu = tundev.DefaultMTU
-		}
+		// The default is the interface's own in the dataplane, so an mtu taken
+		// out of the config live, or put back by a revert, is this again and
+		// not 1500.
+		dp.SetInterfaceDefaultMTU(ifID, tundev.DefaultMTU)
 		// No addresses: the tailnet assigns the node's address, and the engine
 		// programs it once the node registers.
-		r.programLogical(dp, ifID, logicalCfg{ifc.Table, nil, "", mtu, ifc.TCPMSS})
+		r.programLogical(dp, ifID, logicalCfg{ifc.Table, nil, "", ifc.MTU, ifc.TCPMSS})
 	}
 }
 
@@ -344,12 +344,9 @@ func (r *Runner) programWireguard(dp *dataplane.Dataplane, cfg *config.Config) {
 		if r.tunnelPorts == nil {
 			r.tunnelPorts = map[uint16]bool{}
 		}
-		r.tunnelPorts[ifID] = true // a tunnel interface's port == its ifID
-		mtu := ifc.MTU
-		if mtu == 0 {
-			mtu = tundev.WireguardDefaultMTU
-		}
-		r.programLogical(dp, ifID, logicalCfg{ifc.Table, ifc.Addrs, "", mtu, ifc.TCPMSS})
+		r.tunnelPorts[ifID] = true                                  // a tunnel interface's port == its ifID
+		dp.SetInterfaceDefaultMTU(ifID, tundev.WireguardDefaultMTU) // as for tailscale above
+		r.programLogical(dp, ifID, logicalCfg{ifc.Table, ifc.Addrs, "", ifc.MTU, ifc.TCPMSS})
 	}
 }
 

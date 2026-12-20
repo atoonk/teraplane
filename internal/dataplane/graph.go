@@ -193,6 +193,7 @@ type Dataplane struct {
 	ownMissing    bool // an own MAC found no room in the MAC table (restoreOwn)
 	hasBond       bool // any interface is a link bundle: gate the tx member-select
 	hasTCPMSS     bool // any interface clamps the TCP MSS: gate the per-packet check
+	tcpMSSIfs     int  // how many do (SetInterfaceTCPMSS)
 	// LACP (lacp.go): the consumer of slow-protocol frames, and per physical
 	// port what an LACP bond member may receive (lacpRx) and whether it may
 	// send anything but LACP (lacpTx: true = it may not). Both stay empty
@@ -308,6 +309,8 @@ type Dataplane struct {
 	// packets whose L4 header isn't present. A high rate can indicate a
 	// fragment-based ACL-evasion attempt. See docs/DESIGN-ROBUSTNESS.md.
 	FragNoL4 uint64
+	// TCPMSSClamped4/6 count the SYNs whose MSS option tcp-mss lowered.
+	TCPMSSClamped4, TCPMSSClamped6 uint64
 
 	// NAT (nat.go): per-worker role table + compiled rule set + counters.
 	// Present only when NAT is configured; nat == nil = no rules.
