@@ -1332,15 +1332,29 @@ func validate(c *Config) (probs, bootTolerable []string) {
 		for _, name := range sortedKeys(c.NAT.Masquerade) {
 			r := c.NAT.Masquerade[name]
 			if len(r.From) == 0 {
-				addf("masquerade %s: from is required", name)
+				addf("masquerade %s: from is required (delete nat masquerade %s removes the rule)", name, name)
 				continue
 			}
+			if !r.To.IsValid() {
+				addf("masquerade %s: to is required", name)
+				continue
+			}
+			if len(r.From) > MaxMasqueradeFrom {
+				// addBoot: a file written before the cap boots with every
+				// range in force (nothing it says is dropped); a commit is
+				// refused until the rule is brought under the cap.
+				addBoot("masquerade %s: %d from, at most %d: aggregate the ranges", name, len(r.From), MaxMasqueradeFrom)
+			}
 			v4 := r.To.Is4()
-			for i, p := range r.From {
+			seen := make(map[netip.Prefix]bool, len(r.From))
+			for _, p := range r.From {
 				v4 = v4 && p.Addr().Is4()
-				if slices.Contains(r.From[:i], p) {
+				if seen[p] {
+					// The text, set and the JSON path all refuse it first;
+					// this is for a config built another way.
 					addf("masquerade %s: from %s given twice", name, p)
 				}
+				seen[p] = true
 			}
 			if !v4 {
 				addf("masquerade %s: from and to must be IPv4", name)
@@ -3281,3 +3295,8 @@ func LinuxCPHasAddr(c *Config, want netip.Addr) bool {
 	}
 	return false
 }
+
+// MaxMasqueradeFrom is the most `from` one masquerade rule takes. Each is a
+// rule of its own in the dataplane, matched one by one, first match wins,
+// for every packet from an inside interface.
+const MaxMasqueradeFrom = 64

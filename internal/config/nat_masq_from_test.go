@@ -42,7 +42,7 @@ func TestNATMasqueradeSeveralFrom(t *testing.T) {
 func TestNATMasqueradeFromRefusals(t *testing.T) {
 	// In the text, the parser refuses it, with the line.
 	if _, err := Parse("t", masqFromBase+"nat { masquerade m { from 10.0.0.0/24; from 10.0.0.1/24; to 203.0.113.1; } }"); err == nil ||
-		!strings.Contains(err.Error(), "from 10.0.0.1/24: given twice in masquerade m (as 10.0.0.0/24)") {
+		!strings.Contains(err.Error(), "from 10.0.0.1/24: given twice in masquerade m (first on line 6, as 10.0.0.0/24)") {
 		t.Fatalf("same prefix twice in the text: %v", err)
 	}
 	// Built another way (JSON, a program), validation does.

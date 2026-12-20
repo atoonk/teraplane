@@ -1580,6 +1580,13 @@ func pathNATTimeouts(cfg *Config, p []string, o op) error {
 }
 
 func pathNAT(cfg *Config, p []string, o op) error {
+	// NAT has no inactive: form (checkInactive refuses it in the text), and
+	// the code below knows set and delete only: an activate or deactivate
+	// used to fall through to the set and change the rule (deactivating a
+	// masquerade's from ADDED the prefix).
+	if o != opSet && o != opDelete {
+		return fmt.Errorf("nat: activate/deactivate applies to interface, vlan, and route paths")
+	}
 	if len(p) < 2 {
 		return fmt.Errorf("usage: ... nat static-nat|port-forward|masquerade <name> ... | nat timeouts <name> <sec>")
 	}
@@ -1595,6 +1602,11 @@ func pathNAT(cfg *Config, p []string, o op) error {
 		if o == opDelete && len(rest) == 0 {
 			delete(cfg.NAT.Static, name)
 			return nil
+		}
+		if o == opDelete {
+			// internal and external make the rule; neither goes on its own
+			// (this used to fall through and SET the value).
+			return fmt.Errorf("a static-nat rule is deleted whole: delete nat static-nat %s", name)
 		}
 		r := cfg.NAT.Static[name]
 		if r == nil {
@@ -1626,6 +1638,9 @@ func pathNAT(cfg *Config, p []string, o op) error {
 		if o == opDelete && len(rest) == 0 {
 			delete(cfg.NAT.PortForward, name)
 			return nil
+		}
+		if o == opDelete {
+			return fmt.Errorf("a port-forward rule is deleted whole: delete nat port-forward %s", name)
 		}
 		r := cfg.NAT.PortForward[name]
 		if r == nil {

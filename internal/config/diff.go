@@ -1011,21 +1011,11 @@ func diffNAT(old, new *Config) *Change {
 	if rulesEqual && rolesEqual {
 		return nil
 	}
-	froms := masqFromChanges(old.NAT, new.NAT)
 	summary := func(c *Config) string {
 		roles := len(natRoles(c))
 		return fmt.Sprintf("%d rules, %d pools, %d interface roles",
 			len(c.NAT.Static)+len(c.NAT.PortForward)+len(c.NAT.Masquerade)+len(c.NAT.CGNAT),
 			len(c.NAT.Pools), roles)
-	}
-	if froms != "" {
-		inner := summary
-		summary = func(c *Config) string {
-			if c == new {
-				return inner(c) + "; " + froms
-			}
-			return inner(c)
-		}
 	}
 	// Live, all of it. nat44 is in every worker's graph and the runner puts
 	// it on the input arc with the first rule and takes it off with the last,
@@ -1037,9 +1027,14 @@ func diffNAT(old, new *Config) *Change {
 	case oldOn && !newOn:
 		return &Change{Kind: KindNAT, Verb: Delete, Path: "nat", Old: summary(old)}
 	default:
-		// both present, or only roles changed with no rules
+		// both present, or only roles changed with no rules. The counts do
+		// not show that `set ... from` added a range to a rule; say which.
+		now := summary(new)
+		if froms := masqFromChanges(old.NAT, new.NAT); froms != "" {
+			now += "; " + froms
+		}
 		return &Change{Kind: KindNAT, Verb: Modify, Path: "nat",
-			Old: summary(old), New: summary(new)}
+			Old: summary(old), New: now}
 	}
 }
 
@@ -1916,14 +1911,15 @@ func masqFromChanges(old, new NAT) string {
 		if o == nil {
 			continue
 		}
+		was, is := prefixSet(o.From), prefixSet(new.Masquerade[name].From)
 		var d []string
 		for _, p := range new.Masquerade[name].From {
-			if !slices.Contains(o.From, p) {
+			if !was[p] {
 				d = append(d, "+"+p.String())
 			}
 		}
 		for _, p := range o.From {
-			if !slices.Contains(new.Masquerade[name].From, p) {
+			if !is[p] {
 				d = append(d, "-"+p.String())
 			}
 		}
@@ -1932,4 +1928,12 @@ func masqFromChanges(old, new NAT) string {
 		}
 	}
 	return strings.Join(out, "; ")
+}
+
+func prefixSet(ps []netip.Prefix) map[netip.Prefix]bool {
+	m := make(map[netip.Prefix]bool, len(ps))
+	for _, p := range ps {
+		m[p] = true
+	}
+	return m
 }

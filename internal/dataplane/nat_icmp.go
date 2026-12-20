@@ -108,6 +108,12 @@ func (dp *Dataplane) natICMPErrorIn(data []byte, l3, ihl int, m *PacketBuffer, t
 		return natPass
 	}
 	defer release(sh)
+	// Not to a host no rule covers any more (its range was taken out of a
+	// rule): as natReturnCg, the packet is not translated back.
+	if t.masqFor(se.inAddr, se.vrf) == nil {
+		dp.Nat.StaleReturn++
+		return natPass
+	}
 	dp.natHairpinSess = se.state.Load()&cgStateHairpin != 0
 
 	// Outer destination: the public address -> the inside host.

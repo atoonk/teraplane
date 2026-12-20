@@ -15,12 +15,14 @@
 #   - A and B are translated to 203.0.113.1, C (not in the rule) is not.
 #   - `set ... from 10.2.0.0/24` and a commit: the plan names the prefix, C is
 #     translated from then on, and A's mapping keeps its external port.
-#   - `delete ... from 10.1.0.0/24` and a commit: B's packets leave untranslated
-#     from then on; a reply to B's old mapping still reaches B while its session
-#     lives (the documented behaviour of a removed prefix).
+#   - A hairpin between the two ranges: A reaches B at B's external mapping.
+#   - `delete ... from 10.1.0.0/24` and a commit: B's sessions end with the
+#     commit, its packets leave untranslated from then on, and a packet to its
+#     old mapping, from the remote it was for or any other, does not reach B.
 #   - The same prefixes in another order: no NAT change in the plan.
-#   - A candidate with `to` twice is refused; a config file with it boots, logs
-#     the repeat, and uses the last `to`.
+#   - A candidate with `to` twice is refused (400) and the candidate stays as
+#     it was; a config file with it boots, logs the repeat with its line, and
+#     uses the last `to`.
 #   - The typed JSON has `from` as a string for one prefix, an array for several.
 source "$(dirname "$0")/../lib/common.sh"
 T=e557
@@ -78,8 +80,29 @@ except OSError:
     print("none")
 ' "$2" 2>/dev/null
 }
-# seen <n> : the source the WAN logged for the n-th datagram from the end (1 = last).
+# lastseen : the source the WAN logged for the last datagram.
 lastseen() { tail -n 1 "$WANLOG"; }
+# listen_b <log> : B waits 3 s on 10.1.0.10:5000 and logs "got <src> <sport>" or "none".
+listen_b() {
+	innns $T-b python3 -u -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("10.1.0.10", 5000)); s.settimeout(3.0)
+try:
+    d, a = s.recvfrom(64); print("got", a[0], a[1], flush=True)
+except OSError:
+    print("none", flush=True)
+' >"$1" 2>&1 &
+	BL=$!; sleep 0.3
+}
+# udpto <ns> <src> <sport> <dst> <dport> : one datagram.
+udpto() {
+	innns "$1" python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((sys.argv[1], int(sys.argv[2]))); s.sendto(b"x", (sys.argv[3], int(sys.argv[4])))
+' "$2" "$3" "$4" "$5" 2>/dev/null
+}
 # sendseen <ns> <src> : send, and print what the WAN saw.
 sendseen() { local r; r=$(send "$1" "$2"); echo "$(lastseen) $r"; }
 
@@ -105,29 +128,32 @@ info "WAN saw: B [$b1]  C [$c1]  A [$a1]"
 [[ "$c1" == "203.0.113.1 "*" echo" ]] && pass "C is translated after the commit" || fail "C: $c1"
 [ "$a1" = "203.0.113.1 $pa echo" ] && pass "A keeps its external port ($pa)" || fail "A: $a1, had port $pa"
 
-section "delete ... from 10.1.0.0/24: B leaves as itself; a reply to its old mapping still reaches it"
-# B listens on its mapped port's inside end, to see a reply to the old mapping.
-BLOG="$RUNDIR/b.log"; : >"$BLOG"
+section "a hairpin between the two ranges: A reaches B at B's mapping"
+listen_b "$RUNDIR/hairpin.log"
+udpto $T-a 10.0.0.10 5000 203.0.113.1 "$pb"
+wait $BL 2>/dev/null
+if grep -q "^got 203.0.113.1 $pa\$" "$RUNDIR/hairpin.log"; then pass "A (10.0.0.0/24) reached B (10.1.0.0/24) at 203.0.113.1:$pb, seen as A's external 203.0.113.1:$pa"
+else fail "hairpin from A to B's mapping: $(cat "$RUNDIR/hairpin.log")"; fi
+
+section "delete ... from 10.1.0.0/24: B's sessions end, B leaves as itself, its old mapping is closed"
+bsess() { api "$SOCK" http://x/v1/state/nat/sessions | python3 -c "
+import json,sys
+r=json.load(sys.stdin)['result']; ss=r if isinstance(r,list) else (r.get('sessions') or [])
+print(sum(1 for x in ss if x.get('inside','').startswith('10.1.0.10:')))"; }  # B as the inside host (A's hairpin has B as its remote)
+n0=$(bsess)
+[ "${n0:-0}" -ge 1 ] && pass "B has $n0 session(s) before the commit" || fail "B has no session to end ($n0)"
 expect_ok "removed with delete ... from" rc "$SOCK" delete nat masquerade lan from 10.1.0.0/24
 expect_ok "committed" rc "$SOCK" commit
-innns $T-b python3 -u -c '
-import socket
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("10.1.0.10", 5000)); s.settimeout(3.0)
-try:
-    d, a = s.recvfrom(64); print("got", a[0], a[1], flush=True)
-except OSError:
-    print("none", flush=True)
-' >"$BLOG" 2>&1 & BL=$!
-sleep 0.3
-innns $T-w python3 -c '
-import socket, sys
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("203.0.113.2", 6000)); s.sendto(b"late reply", ("203.0.113.1", int(sys.argv[1])))
-' "$pb" 2>/dev/null
-wait $BL 2>/dev/null
-if grep -q '^got 203.0.113.2 6000' "$BLOG"; then pass "a reply to B's old mapping (203.0.113.1:$pb) is translated back to B while the session lives"
-else fail "a reply to B's old mapping did not reach B: $(cat "$BLOG")"; fi
+n1=$(bsess)
+[ "$n1" = 0 ] && pass "the commit ended B's sessions" || fail "B still has $n1 session(s) after the commit"
+# The remote B's session was for, then another: neither reaches B.
+for rp in 6000 6001; do
+	listen_b "$RUNDIR/b-$rp.log"
+	udpto $T-w 203.0.113.2 $rp 203.0.113.1 "$pb"
+	wait $BL 2>/dev/null
+	if grep -q '^none$' "$RUNDIR/b-$rp.log"; then pass "a packet from 203.0.113.2:$rp to B's old mapping (203.0.113.1:$pb) does not reach B"
+	else fail "203.0.113.2:$rp reached B through its removed range's mapping: $(cat "$RUNDIR/b-$rp.log")"; fi
+done
 b2=$(sendseen $T-b 10.1.0.10)
 info "WAN saw: B [$b2]"
 [[ "$b2" == "10.1.0.10 5000"* ]] && pass "B's new packets leave as itself once its prefix is removed" || fail "B: $b2"
@@ -135,13 +161,19 @@ a2=$(sendseen $T-a 10.0.0.10)
 [ "$a2" = "203.0.113.1 $pa echo" ] && pass "A still has its port ($pa)" || fail "A: $a2, had $pa"
 
 section "the same prefixes in another order: no NAT change"
-rc "$SOCK" delete nat masquerade lan >/dev/null 2>&1
-rc "$SOCK" set nat masquerade lan from 10.2.0.0/24 >/dev/null 2>&1
-rc "$SOCK" set nat masquerade lan from 10.0.0.0/24 >/dev/null 2>&1
-rc "$SOCK" set nat masquerade lan to 203.0.113.1 >/dev/null 2>&1
-rc "$SOCK" show diff >"$RUNDIR/plan-reorder.out" 2>&1
-if grep -qiE '(^|[^a-z])nat' "$RUNDIR/plan-reorder.out"; then fail "a reorder shows a NAT change: $(tr '\n' ' ' <"$RUNDIR/plan-reorder.out" | head -c 300)"
-else pass "a reorder of the from list is no NAT change in the plan"; fi
+cand() { api "$SOCK" http://x/v1/config/candidate | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['text'])"; }
+expect_ok "deleted the rule in the candidate" rc "$SOCK" delete nat masquerade lan
+expect_ok "set from 10.2.0.0/24 first" rc "$SOCK" set nat masquerade lan from 10.2.0.0/24
+expect_ok "set from 10.0.0.0/24 second" rc "$SOCK" set nat masquerade lan from 10.0.0.0/24
+expect_ok "set the to" rc "$SOCK" set nat masquerade lan to 203.0.113.1
+cand | grep -q "from 10.2.0.0/24; from 10.0.0.0/24;" && pass "the candidate has the two prefixes in the other order" ||
+	fail "the candidate is not reordered: $(cand | grep masquerade)"
+if rc "$SOCK" show diff >"$RUNDIR/plan-reorder.out" 2>&1 && [ -s "$RUNDIR/plan-reorder.out" ]; then
+	if grep -qiE '(^|[^a-z])nat' "$RUNDIR/plan-reorder.out"; then fail "a reorder shows a NAT change: $(tr '\n' ' ' <"$RUNDIR/plan-reorder.out" | head -c 300)"
+	else pass "a reorder of the from list is no NAT change in the plan"; fi
+else
+	fail "show diff failed or said nothing: $(head -c 200 "$RUNDIR/plan-reorder.out")"
+fi
 rc "$SOCK" discard >/dev/null 2>&1
 
 section "the typed JSON: from is a string for one prefix, an array for several"
@@ -155,11 +187,16 @@ jf=$(jfrom); info "from now: $jf"
 [ "$jf" = '"10.0.0.0/24"' ] && pass "one prefix: a string, as before from was a list" || fail "one prefix: $jf"
 
 section "to given twice: refused at commit, tolerated at boot"
+# The candidate's last to differs from the one in force, so a last-wins
+# acceptance would show; the candidate is compared whole, before and after.
+mkconf "from 10.0.0.0/24; to 203.0.113.1; to 203.0.113.9;" >"$RUNDIR/twice-put.conf"
+c0=$(cand)
+code=$(api "$SOCK" -o "$RUNDIR/put.out" -w '%{http_code}' -X PUT --data-binary @"$RUNDIR/twice-put.conf" "http://x/v1/config/candidate")
+[ "$code" = 400 ] && grep -q "to: given twice in masquerade lan (first on line" "$RUNDIR/put.out" &&
+	pass "a candidate with to twice is refused (400), naming both lines" || fail "candidate with to twice: $code $(head -c 300 "$RUNDIR/put.out")"
+c1=$(cand)
+[ -n "$c0" ] && [ "$c0" = "$c1" ] && pass "the candidate is as it was" || fail "the refused PUT changed the candidate"
 mkconf "from 10.0.0.0/24; to 203.0.113.9; to 203.0.113.1;" >"$RUNDIR/twice.conf"
-api "$SOCK" -X PUT --data-binary @"$RUNDIR/twice.conf" "http://x/v1/config/candidate" >"$RUNDIR/put.out" 2>&1
-grep -q "to: given twice in masquerade lan" "$RUNDIR/put.out" && pass "a candidate with to twice is refused, and says so" ||
-	fail "candidate with to twice: $(head -c 300 "$RUNDIR/put.out")"
-rc "$SOCK" show config 2>/dev/null | grep -q "203.0.113.9" && fail "the refused candidate leaked into the config" || pass "the config is as it was"
 # Boot: a second daemon from the file, on its own socket. It must start, say
 # which line, and translate behind the last to.
 kill "$LASTPID" 2>/dev/null; wait "$LASTPID" 2>/dev/null

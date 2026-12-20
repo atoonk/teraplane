@@ -812,3 +812,26 @@ func TestMapLookupRefPinsMappingForInboundSession(t *testing.T) {
 		t.Fatal("the inbound session's reference did not retire the mapping")
 	}
 }
+
+// A session touched after the sweep sampled its clock has lastSeen ahead of
+// the sweep's now. It is not expired: the unsigned difference used to wrap to
+// some four billion seconds and end a session that had just been used.
+func TestCGStoreSweepTouchedAfterNow(t *testing.T) {
+	st := newTestStore(t, 1024)
+	st.SetTimeouts(NATTimeoutSet{UDP: 30})
+	se, _ := st.create(mkReq(protoUDP, lanHost, 2222, wanHost, 53, 0))
+	if se == nil {
+		t.Fatal("create failed")
+	}
+	se.lastSeen.Store(10) // a worker's touch at t=10 ...
+	sweepAll(st, 9)       // ... and a sweep whose clock was sampled at t=9
+	if st.Active() != 1 {
+		t.Fatal("a session used after the sweep's clock was read was expired")
+	}
+}
+
+func TestCGIdle(t *testing.T) {
+	if cgIdle(9, 10) != 0 || cgIdle(10, 4) != 6 {
+		t.Fatal("cgIdle")
+	}
+}

@@ -39,29 +39,38 @@ type parser struct {
 
 // Parse parses config text into the typed model.
 func Parse(name, text string) (*Config, error) {
-	p := &parser{src: text, line: 1, name: name}
-	root, err := p.parseBlock(true)
-	if err != nil {
-		return nil, err
-	}
-	return bind(&binder{name: name}, root)
+	cfg, _, err := parseWith(name, text, false)
+	return cfg, err
 }
 
-// ParseBoot is Parse for the configuration file the daemon starts from. A
-// statement given twice where one is allowed (a NAT rule's `to`, say), which
-// Parse refuses, is taken as every release before the refusal took it: the
-// last one is used, and the masquerade `from` that is the same prefix twice
-// once. Each is returned as a note for the log: a file that booted before
-// still boots. Anything else Parse refuses, ParseBoot refuses too. The notes
-// are not kept in the Config: printed, it no longer has the repeats, so the
-// next saved change writes the file without them.
+// ParseBoot is Parse for the configuration file the daemon starts from, which
+// may have been written by hand for a release that took more than Parse does
+// now. A statement given twice where one is allowed (a NAT rule's `to`, say)
+// is refused by Parse. ParseBoot takes it as those releases did, the last one
+// used, and so a file that booted before still boots. The same masquerade
+// `from` twice is taken once. Each such case is returned as a note for the
+// log. Anything else Parse refuses, ParseBoot refuses too.
+//
+// One thing is not as before: a masquerade with several different `from`
+// translates all of them, where those releases translated only the last.
+// That is the change itself, said in the documentation and the change's
+// notes; it is not noted here, where it would be said again at every boot of
+// a file written for it. A rule with more `from` than it takes boots with all
+// of them (ValidateBoot tolerates it) and a commit is refused until fixed.
+//
+// The notes are not kept in the Config: printed, it no longer has the
+// repeats, so the next change that is saved writes the file without them.
 func ParseBoot(name, text string) (*Config, []string, error) {
+	return parseWith(name, text, true)
+}
+
+func parseWith(name, text string, lenient bool) (*Config, []string, error) {
 	p := &parser{src: text, line: 1, name: name}
 	root, err := p.parseBlock(true)
 	if err != nil {
 		return nil, nil, err
 	}
-	b := &binder{name: name, lenient: true}
+	b := &binder{name: name, lenient: lenient, natSaid: map[string]int{}}
 	cfg, err := bind(b, root)
 	return cfg, b.notes, err
 }
@@ -337,29 +346,31 @@ type binder struct {
 	// lenient is ParseBoot: a statement given twice is a note, not an error.
 	lenient bool
 	notes   []string
-	// natSaid is the nat statements given once across every nat block:
-	// max-sessions and each timeout.
-	natSaid map[string]bool
+	// natSaid is the nat statements given once across every nat block
+	// (max-sessions and each timeout), by the line each was first given on.
+	natSaid map[string]int
 }
 
-// repeat is a statement given twice where one is allowed. Parse refuses it.
-// ParseBoot notes it and goes on: the caller then does what the parser always
-// did with a second value, so the last one is used.
-func (b *binder) repeat(s *stmt, format string, args ...any) error {
-	msg := fmt.Sprintf(format, args...)
+// note records something ParseBoot took that Parse refuses, for the log.
+func (b *binder) note(s *stmt, format string, args ...any) {
+	b.notes = append(b.notes, fmt.Sprintf("%s:%d: %s", b.name, s.line, fmt.Sprintf(format, args...)))
+}
+
+// once records that key was given in s, keyed to its line; a second time is
+// a statement given twice where one is allowed. Parse refuses it. ParseBoot
+// notes it and goes on: the caller then does what the parser always did with
+// a second value, so the last one is used.
+func (b *binder) once(said map[string]int, key string, s *stmt, format string, args ...any) error {
+	first, seen := said[key]
+	if !seen {
+		said[key] = s.line
+		return nil
+	}
+	msg := fmt.Sprintf(format, args...) + fmt.Sprintf(" (first on line %d)", first)
 	if !b.lenient {
 		return b.errf(s, "%s", msg)
 	}
-	b.notes = append(b.notes, fmt.Sprintf("%s:%d: %s; the last one is used", b.name, s.line, msg))
-	return nil
-}
-
-// once records that key was given in s; a second time is a repeat.
-func (b *binder) once(said map[string]bool, key string, s *stmt, format string, args ...any) error {
-	if said[key] {
-		return b.repeat(s, format, args...)
-	}
-	said[key] = true
+	b.note(s, "%s; the last one is used", msg)
 	return nil
 }
 
@@ -1946,10 +1957,12 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 				return b.errf(s, "duplicate static-nat %q", name)
 			}
 			r := &StaticNAT{}
-			said := map[string]bool{}
+			said := map[string]int{}
 			for _, c := range s.children {
-				if err := b.once(said, c.words[0], c, "%s: given twice in static-nat %s", c.words[0], name); err != nil {
-					return err
+				if k := c.words[0]; k == "internal" || k == "external" { // others are refused below as unknown
+					if err := b.once(said, k, c, "%s: given twice in static-nat %s", k, name); err != nil {
+						return err
+					}
 				}
 				ip, err := b.natAddr(c)
 				if err != nil {
@@ -1980,10 +1993,12 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 				return b.errf(s, "duplicate port-forward %q", name)
 			}
 			r := &PortForward{}
-			said := map[string]bool{}
+			said := map[string]int{}
 			for _, c := range s.children {
-				if err := b.once(said, c.words[0], c, "%s: given twice in port-forward %s", c.words[0], name); err != nil {
-					return err
+				if k := c.words[0]; k == "protocol" || k == "external" || k == "internal" { // others are refused below as unknown
+					if err := b.once(said, k, c, "%s: given twice in port-forward %s", k, name); err != nil {
+						return err
+					}
 				}
 				switch c.words[0] {
 				case "protocol":
@@ -2026,8 +2041,8 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 				return b.errf(s, "duplicate masquerade %q", name)
 			}
 			r := &Masquerade{}
-			said := map[string]bool{}
-			fromAt := map[netip.Prefix]string{} // masked prefix -> as written
+			said := map[string]int{}
+			fromAt := map[netip.Prefix]*stmt{} // masked prefix -> where it was first given
 			for _, c := range s.children {
 				// A second value used to replace the first without a word;
 				// from is a list, as in cgnat.
@@ -2050,14 +2065,18 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 						// bits: 10.0.0.1/24 is 10.0.0.0/24). Before from was
 						// a list the second replaced the first; it is one
 						// prefix, so it is translated once either way.
-						if !b.lenient {
-							return b.errf(c, "from %s: given twice in masquerade %s (as %s)", c.words[1], name, first)
+						msg := fmt.Sprintf("from %s: given twice in masquerade %s (first on line %d", c.words[1], name, first.line)
+						if first.words[1] != c.words[1] {
+							msg += ", as " + first.words[1]
 						}
-						b.notes = append(b.notes, fmt.Sprintf("%s:%d: from %s: given twice in masquerade %s (as %s); it is used once",
-							b.name, c.line, c.words[1], name, first))
+						msg += ")"
+						if !b.lenient {
+							return b.errf(c, "%s", msg)
+						}
+						b.note(c, "%s; it is used once", msg)
 						continue
 					}
-					fromAt[pfx.Masked()] = c.words[1]
+					fromAt[pfx.Masked()] = c
 					r.From = append(r.From, pfx.Masked())
 				case "to":
 					ip, err := b.natAddr(c)
@@ -2077,6 +2096,7 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 			if len(r.From) == 0 || !r.To.IsValid() {
 				return b.errf(s, "masquerade %s: from prefix and to address are required", name)
 			}
+
 			cfg.NAT.Masquerade[name] = r
 		case "pool":
 			if !s.block || len(s.words) != 2 {
@@ -2090,7 +2110,7 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 				return b.errf(s, "duplicate pool %q", name)
 			}
 			p := &NATPool{}
-			poolSaid := map[string]bool{}
+			said := map[string]int{}
 			for _, c := range s.children {
 				switch c.words[0] {
 				case "prefix", "exclude":
@@ -2131,7 +2151,7 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 					if c.block || len(c.words) != 2 {
 						return b.errf(c, "port-range takes one <lo>-<hi>")
 					}
-					if err := b.once(poolSaid, "port-range", c, "port-range: given twice in pool %s", name); err != nil {
+					if err := b.once(said, "port-range", c, "port-range: given twice in pool %s", name); err != nil {
 						return err
 					}
 					lo, hi, ok := strings.Cut(c.words[1], "-")
@@ -2161,7 +2181,7 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 				return b.errf(s, "duplicate cgnat %q", name)
 			}
 			r := &CGNATRule{}
-			said := map[string]bool{}
+			said := map[string]int{}
 			for _, c := range s.children {
 				if k := c.words[0]; k != "from" {
 					if err := b.once(said, k, c, "%s: given twice in cgnat %s", k, name); err != nil {
@@ -2352,7 +2372,7 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 			if err != nil {
 				return err
 			}
-			if err := b.once(b.natSaidMap(), "max-sessions", s, "max-sessions: given twice in nat"); err != nil {
+			if err := b.once(b.natSaid, "max-sessions", s, "max-sessions: given twice in nat"); err != nil {
 				return err
 			}
 			if n < 1024 {
@@ -2380,7 +2400,7 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 				case "tcp-established", "tcp-transitory", "tcp-closed", "udp", "icmp":
 					// Several timeouts blocks are one: a timer given in two
 					// of them is the repeat, two timers are not.
-					if err := b.once(b.natSaidMap(), "timeouts "+c.words[0], c, "timeouts %s: given twice in nat", c.words[0]); err != nil {
+					if err := b.once(b.natSaid, "timeouts "+c.words[0], c, "timeouts %s: given twice in nat", c.words[0]); err != nil {
 						return err
 					}
 				}
@@ -3545,12 +3565,4 @@ func (b *binder) web(s *stmt) (*WebConfig, error) {
 		}
 	}
 	return w, nil
-}
-
-// natSaidMap is natSaid, made on first use.
-func (b *binder) natSaidMap() map[string]bool {
-	if b.natSaid == nil {
-		b.natSaid = map[string]bool{}
-	}
-	return b.natSaid
 }

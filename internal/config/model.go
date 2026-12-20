@@ -470,6 +470,9 @@ func (m *Masquerade) UnmarshalJSON(b []byte) error {
 			return fmt.Errorf("masquerade from: want a prefix or an array of prefixes: %w", err)
 		}
 	}
+	for i, p := range m.From {
+		m.From[i] = p.Masked() // as the text and set paths take it: 10.0.0.1/24 is 10.0.0.0/24
+	}
 	return nil
 }
 

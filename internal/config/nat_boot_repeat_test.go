@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -24,7 +25,7 @@ func TestNATRepeatStrictAndBoot(t *testing.T) {
 			"to: given twice in masquerade m",
 			func(c *Config) bool { return c.NAT.Masquerade["m"].To == netip.MustParseAddr("203.0.113.2") }},
 		{"masquerade from", `masquerade m { from 10.0.0.0/24; from 10.0.0.1/24; to 203.0.113.1; }`,
-			"from 10.0.0.1/24: given twice in masquerade m (as 10.0.0.0/24)",
+			"from 10.0.0.1/24: given twice in masquerade m (first on line 6, as 10.0.0.0/24)",
 			func(c *Config) bool { return len(c.NAT.Masquerade["m"].From) == 1 }},
 		{"pool port-range", `pool p { prefix 203.0.113.0/28; port-range 1024-2047; port-range 2048-4095; }`,
 			"port-range: given twice in pool p",
@@ -120,8 +121,16 @@ func TestDiffMasqueradeFrom(t *testing.T) {
 		return c
 	}
 	a := mk(`masquerade m { from 10.0.0.0/24; from 10.1.0.0/24; to 203.0.113.1; }`)
-	if ch := diffNAT(a, mk(`masquerade m { from 10.1.0.0/24; from 10.0.0.0/24; to 203.0.113.1; }`)); ch != nil {
+	reordered := mk(`masquerade m { from 10.1.0.0/24; from 10.0.0.0/24; to 203.0.113.1; }`)
+	if ch := diffNAT(a, reordered); ch != nil {
 		t.Fatalf("a reorder is a change: %+v", ch)
+	}
+	if ch := diffNAT(reordered, a); ch != nil {
+		t.Fatalf("a reorder is a change: %+v", ch)
+	}
+	// The comparison sorts copies: the configs keep the order they were written in.
+	if !reflectEqualFrom(reordered.NAT.Masquerade["m"].From, "10.1.0.0/24", "10.0.0.0/24") {
+		t.Fatalf("the diff reordered the config: %v", reordered.NAT.Masquerade["m"].From)
 	}
 	if ch := diffNAT(a, mk(`masquerade m { from 10.1.0.0/24; from 10.0.0.0/24; to 203.0.113.2; }`)); ch == nil {
 		t.Fatal("a reorder hid a new to")
@@ -129,9 +138,6 @@ func TestDiffMasqueradeFrom(t *testing.T) {
 	ch := diffNAT(a, mk(`masquerade m { from 10.0.0.0/24; from 10.2.0.0/24; to 203.0.113.1; }`))
 	if ch == nil || !strings.Contains(ch.New, "masquerade m from +10.2.0.0/24 -10.1.0.0/24") || strings.Contains(ch.Old, "+") {
 		t.Fatalf("plan: %+v", ch)
-	}
-	if !reflectEqualFrom(a.NAT.Masquerade["m"].From, "10.0.0.0/24", "10.1.0.0/24") {
-		t.Fatalf("the diff reordered the config: %v", a.NAT.Masquerade["m"].From)
 	}
 }
 
@@ -182,5 +188,86 @@ func TestMasqueradeJSONShapes(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(`{"from":"10.0.0.0/24","to":"203.0.113.1","bogus":1}`), &m); err == nil {
 		t.Fatal("unknown field accepted")
+	}
+}
+
+// activate and deactivate have no NAT meaning: they are refused, where they
+// used to fall through to set (deactivating a from ADDED the prefix).
+func TestNATActivateDeactivateRefused(t *testing.T) {
+	cfg, err := Parse("t", masqFromBase+"nat { masquerade m { from 10.0.0.0/24; to 203.0.113.1; } static-nat s { internal 10.0.0.5; external 203.0.113.5; } }")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := Print(cfg)
+	for _, l := range []string{
+		"deactivate nat masquerade m from 10.250.0.0/24",
+		"activate nat masquerade m to 203.0.113.99",
+		"deactivate nat static-nat s external 203.0.113.6",
+		"deactivate nat timeouts udp 30",
+		"delete nat static-nat s external 203.0.113.6",
+		"delete nat port-forward p protocol udp",
+	} {
+		if err := ApplySet(cfg, l); err == nil {
+			t.Errorf("%q accepted", l)
+		}
+	}
+	if Print(cfg) != before {
+		t.Fatalf("a refused line changed the config:\n%s", Print(cfg))
+	}
+}
+
+// A rule takes at most MaxMasqueradeFrom ranges.
+func TestMasqueradeFromCap(t *testing.T) {
+	var b strings.Builder
+	for i := range MaxMasqueradeFrom + 1 {
+		fmt.Fprintf(&b, "from 10.%d.%d.0/24; ", i/256, i%256)
+	}
+	cfg, err := Parse("t", masqFromBase+"nat { masquerade m { "+b.String()+"to 203.0.113.1; } }")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(cfg); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("at most %d", MaxMasqueradeFrom)) {
+		t.Fatalf("over the cap: %v", err)
+	}
+	cfg.NAT.Masquerade["m"].From = cfg.NAT.Masquerade["m"].From[:MaxMasqueradeFrom]
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("at the cap: %v", err)
+	}
+}
+
+// An unknown statement is reported as unknown, even when it is repeated.
+func TestNATUnknownBeforeRepeat(t *testing.T) {
+	for _, nat := range []string{
+		`static-nat s { bogus 1; bogus 1; internal 10.0.0.5; external 203.0.113.5; }`,
+		`port-forward p { bogus 1; bogus 1; }`,
+	} {
+		if _, err := Parse("t", masqFromBase+"nat { "+nat+" }"); err == nil || strings.Contains(err.Error(), "given twice") {
+			t.Errorf("%s: %v", nat, err)
+		}
+	}
+}
+
+// A file with more from than a rule takes boots with all of them, nothing
+// dropped (ValidateBoot warns); a commit is refused until the rule is brought
+// under the cap.
+func TestMasqueradeFromCapAtBoot(t *testing.T) {
+	var b strings.Builder
+	for i := range MaxMasqueradeFrom + 1 {
+		fmt.Fprintf(&b, "from 10.%d.%d.0/24; ", i/256, i%256)
+	}
+	text := masqFromBase + "nat { masquerade m { " + b.String() + "to 203.0.113.1; } }"
+	cfg, notes, err := ParseBoot("f", text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(cfg.NAT.Masquerade["m"].From); n != MaxMasqueradeFrom+1 || len(notes) != 0 {
+		t.Fatalf("booted with %d from and notes %q, want all %d and none", n, notes, MaxMasqueradeFrom+1)
+	}
+	warn, err := ValidateBoot(cfg.Effective())
+	if err != nil || len(warn) != 1 || !strings.Contains(warn[0], "at most 64") {
+		t.Fatalf("ValidateBoot: %q %v, want one warning", warn, err)
+	}
+	if err := Validate(cfg); err == nil {
+		t.Fatal("a commit of it is not refused")
 	}
 }

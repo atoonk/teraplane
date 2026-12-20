@@ -6,6 +6,7 @@ package runner
 
 import (
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"slices"
 	"strings"
@@ -381,6 +382,75 @@ func (r *Runner) SetNAT(cfg *config.Config) {
 	r.trimNATReservations()
 }
 
+// EndUncoveredNAT ends the sessions the NAT rules in force no longer
+// translate as they were, ports and all: a range taken out of a rule, a rule
+// deleted while another keeps its external, or a range moved to a rule with
+// another external. (A host that holds a PCP lease keeps its pinned mapping,
+// and its pairing with the old external, until the lease ends.) Until then a return to them is
+// only refused (the packet path changes nothing, since a worker can be a
+// configuration behind another). For after a commit has SUCCEEDED, with the
+// active configuration before it: a commit that fails after its NAT step is
+// undone, and the sessions it would have ended belong to the configuration
+// that is restored. Walks the store only when coverage shrank.
+func (r *Runner) EndUncoveredNAT(before *config.Config) int {
+	cur := r.lastNATConfig
+	if r.natCGStore == nil || before == nil || cur == nil || !natSourcesChanged(before, cur) {
+		return 0
+	}
+	n := r.natCGStore.ClearUncovered(dataplane.NATCovers(r.natConfigFor(cur)), r.natLogFlush())
+	if n > 0 {
+		slog.Info("nat: ended the sessions the rules no longer translate as they were (a range removed or moved)", "sessions", n)
+	}
+	return n
+}
+
+// natSourcesChanged reports whether the (prefix, table, rule, external or
+// pool) of the masquerade and cgnat rules differ between prev and cur, in
+// either direction: a range removed, moved, or ADDED (an added range can win
+// the first match for hosts another rule translated), or a rule renamed (the
+// first match is in name order). Any such change runs the
+// walk, which ends only the sessions the rules in force no longer translate as
+// they are; a NAT change that touches no source (a timeout, a role) does not.
+func natSourcesChanged(prev, cur *config.Config) bool {
+	type src struct {
+		p     netip.Prefix
+		table string
+	}
+	// Sets of (source, target) pairs, not a map from source to target: two
+	// rules may name one prefix, and a map would keep one of them at random.
+	type pair struct {
+		s      src
+		target string
+	}
+	pairs := func(c *config.Config) map[pair]bool {
+		m := map[pair]bool{}
+		// The rule's name is part of the target: rules are matched in name
+		// order, so a rename (or two rules swapping externals) changes which
+		// one wins for a host without changing any (prefix, external) pair.
+		for name, r := range c.NAT.Masquerade {
+			for _, p := range r.From {
+				m[pair{src{p, r.InTable}, "masquerade " + name + " to " + r.To.String()}] = true
+			}
+		}
+		for name, r := range c.NAT.CGNAT {
+			for _, p := range r.From {
+				m[pair{src{p, r.InTable}, "cgnat " + name + " pool " + r.Pool}] = true
+			}
+		}
+		return m
+	}
+	was, now := pairs(prev), pairs(cur)
+	if len(was) != len(now) {
+		return true
+	}
+	for p := range was {
+		if !now[p] {
+			return true
+		}
+	}
+	return false
+}
+
 // trimNATReservations returns to the dynamic range the ports the last config
 // stopped reserving (a removed port-forward, a listener that went away). It
 // runs after the workers have the new rules: while a worker still held the old
@@ -464,6 +534,7 @@ func (r *Runner) NATStats() dataplane.NatStats {
 		agg.ICMPErrTranslated += s.ICMPErrTranslated
 		agg.ICMPErrNoSession += s.ICMPErrNoSession
 		agg.FragNoSession += s.FragNoSession
+		agg.StaleReturn += s.StaleReturn
 	}
 	// Expiry comes from the STORE, not from the per-worker counters.
 	//

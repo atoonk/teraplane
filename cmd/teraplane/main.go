@@ -147,9 +147,11 @@ func main() {
 	}
 	for _, n := range notes {
 		// A statement given twice that a release before took (the last one
-		// used). The config works as it did; a commit of this text is refused,
-		// and the next saved change writes the file without the repeat.
-		log.Warn("configuration statement given twice: starting with it as before", "detail", n)
+		// used). The config works as it did. Loading this file's text as a
+		// candidate is refused; any change that is saved writes the file
+		// without the repeat, and so does deleting the line by hand.
+		log.Warn("configuration file: taken as earlier releases took it; fix the line it names "+
+			"(saving any change also rewrites the file without the repeat)", "detail", n)
 	}
 	warnLooseSecrets(*confPath, cfg.Effective(), log)
 	// -kubeconfig enables the runtime-workloads capability: the lb4 and
