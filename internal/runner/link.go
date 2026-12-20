@@ -3,10 +3,12 @@ package runner
 import (
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/atoonk/teraplane/internal/config"
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 )
 
@@ -18,16 +20,48 @@ import (
 //
 // A port is the device it was opened on, and that is an ifindex: AF_PACKET and
 // AF_XDP sockets stay bound to it through a rename, and lose it for good when
-// it is deleted (or moved to another namespace and back, which keeps the
-// index). So the monitor follows each port by the ifindex it opened, not by
-// name, and once that device is deleted the port is down until it is opened
-// again (a port restart), whatever appears under its name or index later.
+// it is deleted. Moving it to another namespace is a deletion here too (the
+// kernel says RTM_DELLINK), even if it comes back with the same index. So the
+// monitor follows each port by the ifindex it opened, not by name, and once
+// that device is deleted the port is down until it is opened again (a port
+// restart), whatever appears under its name or index later.
+
+// LinkState is a port's link as the monitor reports it (Runner.Link).
+type LinkState uint8
+
+const (
+	// LinkStateUnknown is a link that is not known: the ports are not open, or
+	// the netdev cannot be read (LinkStatus.Reason says which).
+	LinkStateUnknown LinkState = iota
+	LinkStateUp
+	LinkStateDown
+)
+
+// LinkReason is why a port's link is down or unknown when it is not its
+// carrier.
+type LinkReason uint8
+
+const (
+	LinkReasonNone       LinkReason = iota
+	LinkReasonGone                  // down: the netdev the port opened was deleted
+	LinkReasonNotOpen               // unknown: the ports are not open
+	LinkReasonUnreadable            // unknown: the netdev cannot be read now
+)
+
+// LinkStatus is a port's link: its state, since when (zero when unknown), and
+// why, when that is not the carrier.
+type LinkStatus struct {
+	State  LinkState
+	Since  time.Time
+	Reason LinkReason
+}
 
 // linkWatch is the port a followed device (the ifindex it is keyed by) was
 // opened for.
 type linkWatch struct {
 	name, driver string // the configured interface
 	gone         bool   // the device was deleted: down until the port is opened again
+	unreadable   bool   // the last read of it failed: unknown until one works
 }
 
 // linkReading is a port's link as last seen.
@@ -37,11 +71,12 @@ type linkReading struct {
 }
 
 // linkCarried is what a runner stopping for a port restart hands the next one
-// of a port's link: the reading, and the state last noted (sent to the event
-// stream), which is what the next runner's first reading is noted against.
+// of a port's link: the reading, and the state the event stream was last given
+// (queued for it, by this runner or one before), which is what the next
+// runner's first reading is noted against.
 type linkCarried struct {
 	linkReading
-	noted, hasNoted bool
+	noted bool
 }
 
 // linkNoteGap is how often one port's link changes are logged and noted at
@@ -51,11 +86,11 @@ type linkCarried struct {
 // subsystem's notices out of the shared queue.
 const linkNoteGap = time.Second
 
-// linkNoter is one port's logging and noting of changes (linkNoteGap).
+// linkNoter is one port's logging and noting of changes (linkNoteGap). A port
+// has one once a change of it was noted.
 type linkNoter struct {
 	last       time.Time   // when a change was last logged and noted
 	noted      bool        // the state last noted
-	hasNoted   bool        // something was noted
 	suppressed int         // changes since then, not logged
 	timer      *time.Timer // the pending note of the last state, if any
 }
@@ -84,9 +119,10 @@ func linkWatchOf(cfg *config.Config, ports map[string]uint16, pif []int) map[int
 }
 
 // operUp reads a netdev's operational state the way VRRP and the forwarding
-// monitor read operstate: up, or unknown (a driver that does not report
-// carrier). The bond monitor reads only "up" as up (runner.go linkUp): a
-// member whose driver reports unknown is down to the bond and up here.
+// monitor read operstate: up, or the kernel's "unknown" (a driver that does
+// not report carrier). The bond monitor reads only "up" as up (runner.go
+// linkUp): a member whose driver reports unknown is down to the bond and up
+// here.
 func operUp(s netlink.LinkOperState) bool {
 	return s == netlink.OperUp || s == netlink.OperUnknown
 }
@@ -101,19 +137,30 @@ func (r *Runner) linkObserved(index int, up, deleted bool, now time.Time) {
 	if w == nil {
 		return
 	}
+	w.unreadable = false
 	if deleted {
 		w.gone = true
 	}
 	r.linkRecordLocked(w, up && !w.gone, now)
 }
 
+// linkUnreadable records that the device at ifindex index could not be read:
+// its link is unknown until a read works. Not knowing is not a change, so
+// nothing is noted, and the reading it had is kept for when it is known
+// again.
+func (r *Runner) linkUnreadable(index int) {
+	r.linkMu.Lock()
+	defer r.linkMu.Unlock()
+	if w := r.linkWatches[index]; w != nil && !w.gone {
+		w.unreadable = true
+	}
+}
+
 // linkRecordLocked sets a port's link. A runner's first reading of a port
 // follows on from the runner it replaced (linkCarry): a reading that did not
 // change keeps when it last did, and it is noted when it differs from the
-// state the event stream was last given, whichever runner gave it (a change
-// during the restart, or one whose note was still waiting when the last
-// runner stopped). With nothing carried, the first reading is where the
-// stream starts. Caller holds linkMu.
+// state the event stream was last given. With nothing carried, the first
+// reading is where the stream starts. Caller holds linkMu.
 func (r *Runner) linkRecordLocked(w *linkWatch, up bool, now time.Time) {
 	was, seen := r.link[w.name]
 	if seen && was.up == up {
@@ -128,7 +175,7 @@ func (r *Runner) linkRecordLocked(w *linkWatch, up bool, now time.Time) {
 		if carried && c.up == up {
 			r.link[w.name] = c.linkReading
 		}
-		if carried && ((c.hasNoted && c.noted != up) || (!c.hasNoted && c.up != up)) {
+		if carried && c.noted != up {
 			r.linkNoteLocked(w, up, now)
 		}
 		return
@@ -150,13 +197,13 @@ func (r *Runner) linkNoteLocked(w *linkWatch, up bool, now time.Time) {
 		r.linkNoters[w.name] = n
 	}
 	if n.timer == nil && now.Sub(n.last) >= linkNoteGap {
-		n.last, n.noted, n.hasNoted = now, up, true
+		n.last, n.noted = now, up
 		slog.Info("link changed", "interface", w.name, "driver", w.driver, "up", up)
 		r.note(LinkChange{Interface: w.name, Driver: w.driver, Up: up})
 		return
 	}
 	n.suppressed++
-	if n.timer == nil && !r.linkStopped {
+	if n.timer == nil {
 		wait := max(linkNoteGap-now.Sub(n.last), 0)
 		name, driver := w.name, w.driver
 		n.timer = time.AfterFunc(wait, func() { r.linkNoteFlush(name, driver) })
@@ -169,17 +216,13 @@ func (r *Runner) linkNoteFlush(name, driver string) {
 	r.linkMu.Lock()
 	defer r.linkMu.Unlock()
 	n := r.linkNoters[name]
-	if n == nil || r.linkStopped {
+	if r.linkStopped { // Stop cancelled this timer, but it had already fired
 		return
 	}
 	n.timer = nil
-	cur, ok := r.link[name]
-	if !ok {
-		return
-	}
-	if !n.hasNoted || cur.up != n.noted {
-		now := time.Now()
-		n.last, n.noted, n.hasNoted = now, cur.up, true
+	cur := r.link[name] // a port with a noter has a reading
+	if cur.up != n.noted {
+		n.last, n.noted = time.Now(), cur.up
 		slog.Info("link changed", "interface", name, "driver", driver, "up", cur.up, "changes", n.suppressed)
 		r.note(LinkChange{Interface: name, Driver: driver, Up: cur.up})
 	} else if n.suppressed > 0 {
@@ -188,77 +231,104 @@ func (r *Runner) linkNoteFlush(name, driver string) {
 	n.suppressed = 0
 }
 
-// LinkState is the link of a configured interface as the link monitor last
-// saw it: "up" or "down", with when it became so; ok is false for one it does
-// not follow. Once the monitor has stopped (a port restart in progress, or a
-// restart whose restore failed and left this runner with no port open) a port
-// it followed is "unknown", with no time: neither the last reading nor down,
-// which a stop in the middle of a restart is not either.
-func (r *Runner) LinkState(name string) (state string, since time.Time, ok bool) {
+// Link is the link of a configured interface as the link monitor last saw it;
+// ok is false for one it does not follow. Once the monitor has stopped (a
+// port restart in progress, or a restart whose restore also failed and left
+// this runner with no port open) a port it followed is unknown: its last
+// reading is no longer a fact, and the port is not down either.
+func (r *Runner) Link(name string) (s LinkStatus, ok bool) {
 	r.linkMu.Lock()
 	defer r.linkMu.Unlock()
-	s, ok := r.link[name]
-	switch {
-	case !ok:
-		return "", time.Time{}, false
-	case r.linkStopped:
-		return "unknown", time.Time{}, true
-	case s.up:
-		return "up", s.since, true
+	var w *linkWatch
+	for _, x := range r.linkWatches {
+		if x.name == name {
+			w = x
+			break
+		}
 	}
-	return "down", s.since, true
+	reading, seen := r.link[name]
+	switch {
+	case w == nil:
+		return LinkStatus{}, false
+	case r.linkStopped:
+		return LinkStatus{State: LinkStateUnknown, Reason: LinkReasonNotOpen}, true
+	case w.unreadable || !seen:
+		return LinkStatus{State: LinkStateUnknown, Reason: LinkReasonUnreadable}, true
+	case reading.up:
+		return LinkStatus{State: LinkStateUp, Since: reading.since}, true
+	case w.gone:
+		return LinkStatus{State: LinkStateDown, Since: reading.since, Reason: LinkReasonGone}, true
+	}
+	return LinkStatus{State: LinkStateDown, Since: reading.since}, true
 }
 
 // linkHandOver stops this runner's link monitor and returns, for the runner
 // that replaces it on a port restart (DHCPCarry carries them), its link
-// readings, the states it last noted, and the link notes not yet drained.
+// readings with the state the event stream was last given of each, and the
+// link notes not yet drained.
 //
 // The monitor stops first, so nothing is seen or noted after the snapshot: a
 // change from here on is the next runner's to find, against the snapshot. The
 // notes are taken out of this runner's queue under the lock DrainNotices
 // takes, so each is delivered once: by the sampler from this runner, or by the
 // next, which queues them again first thing (takeLinkCarry). Other subsystems'
-// notices are left where they are.
+// notices are left where they are. If no runner starts (the restart and its
+// restore both failed), KeepLinkNotes puts them back.
 //
 // Known limit: a link that goes down and comes back while no monitor runs
 // (from here until the next runner's first reading, a commit's port restart)
 // leaves no event.
 func (r *Runner) linkHandOver() (map[string]linkCarried, []LinkChange) {
 	r.stopLinkMonitor()
+	var owed []LinkChange
+	for _, n := range r.takeNotes(func(n any) bool { _, ok := n.(LinkChange); return ok }) {
+		owed = append(owed, n.(LinkChange))
+	}
 	r.linkMu.Lock()
 	defer r.linkMu.Unlock()
-	var owed []LinkChange
-	r.noteMu.Lock()
-	kept := r.notes[:0]
-	for _, n := range r.notes {
-		if c, ok := n.(LinkChange); ok {
-			owed = append(owed, c)
-			continue
-		}
-		kept = append(kept, n)
-	}
-	r.notes = kept
-	r.noteMu.Unlock()
 	out := make(map[string]linkCarried, len(r.link))
 	for k, v := range r.link {
-		c := linkCarried{linkReading: v}
-		if n := r.linkNoters[k]; n != nil && n.hasNoted {
-			c.noted, c.hasNoted = n.noted, true
+		c := linkCarried{linkReading: v, noted: v.up}
+		if n := r.linkNoters[k]; n != nil {
+			c.noted = n.noted
+		} else if old, ok := r.linkCarry[k]; ok {
+			c.noted = old.noted // nothing noted here: the stream has what the last runner gave it
 		}
 		out[k] = c
+	}
+	// A port this runner never read (unreadable throughout) keeps what the
+	// runner before it handed on.
+	for k, c := range r.linkCarry {
+		if _, ok := out[k]; !ok {
+			out[k] = c
+		}
 	}
 	return out, owed
 }
 
 // takeLinkCarry is StartCarrying's part of the link hand-over: what the
-// stopping runner saw and noted, and its undrained notes queued here before any
-// of this runner's own. The carry is read, never written: a Start that fails
-// leaves it whole for the restore.
+// stopping runner saw and noted, and its undrained notes queued here ahead of
+// this runner's own (StartCarrying calls it before any monitor starts). The
+// carry is read, never written: a Start that fails leaves it whole for the
+// restore.
 func (r *Runner) takeLinkCarry(links map[string]linkCarried, owed []LinkChange) {
 	r.linkMu.Lock()
 	r.linkCarry = links
 	r.linkMu.Unlock()
 	for _, n := range owed {
+		r.note(n)
+	}
+}
+
+// KeepLinkNotes queues again the link notes this runner handed over
+// (DHCPHandOver), for a port restart that started no runner: the restart and
+// the restore of the previous configuration both failed, and the sampler goes
+// on draining this one.
+func (r *Runner) KeepLinkNotes(c *DHCPCarry) {
+	if c == nil {
+		return
+	}
+	for _, n := range c.linkOwed {
 		r.note(n)
 	}
 }
@@ -280,13 +350,15 @@ func (r *Runner) runLinkMonitor(w map[int]*linkWatch) {
 	if len(w) == 0 {
 		return
 	}
-	stop := make(chan struct{})
 	r.linkMu.Lock()
 	r.linkWatches = w
-	r.linkStop = stop
 	r.linkMu.Unlock()
 	r.linkReadAll(time.Now())
+	stop := make(chan struct{})
 	r.linkWG.Add(1)
+	r.linkMu.Lock()
+	r.linkStop = stop
+	r.linkMu.Unlock()
 	go r.monitorLinks(stop)
 }
 
@@ -315,22 +387,24 @@ func (r *Runner) stopLinkMonitor() {
 // linkReadAll reads every followed device from the kernel by the ifindex its
 // port opened: at start and after every (re)subscription, which is how an
 // overflow is recovered. A device that is gone is deleted, as a notification
-// would have said. One that cannot be read is down: a link not known to be up
-// is not reported up. (A device can be made unreadable on purpose: enough
-// altnames overflow the library's receive buffer, which also kills every
-// subscription a notification about it reaches.) It reports whether a read
-// failed, for the monitor to read again (monitorLinks): a failure can pass
-// (out of file descriptors) with nothing to say so.
+// would have said. One that cannot be read is unknown (linkUnreadable), not
+// down and not its last reading: a failure to read (out of file descriptors,
+// a reply the library cannot take) says nothing about the carrier. It reports
+// whether a read failed, for the monitor to read again (monitorLinks): a
+// failure can pass with nothing to say so.
 //
-// Known limit: a device deleted and created again with the same index while
-// no subscription saw it (before the first, during the second between a
-// subscription failing and the next, after an overflow) reads as the port's:
-// an index alone cannot tell. Re-creating at an index takes `ip link add ...
-// index N` or a move into the namespace. The state is for display today;
-// before routes follow it, that gap needs a stronger check of the device or a
-// rule for it. So does the order of a resubscription: updates queued between
-// subscribing and the re-read are older than it, and can note a change the
-// re-read already undid, for a moment.
+// Known limits:
+//   - A device deleted and created again with the same index while no
+//     subscription saw it reads as the port's: an index alone cannot tell.
+//     The windows are the start, before the first subscription; a
+//     subscription that failed, until the next one; and an overflow, until
+//     the resubscription. Re-creating at an index takes `ip link add ...
+//     index N` or a move into the namespace.
+//   - After a re-read, updates the subscription queued before it are older
+//     than it, and can note a change the re-read already undid, for a moment.
+//
+// The state is for display today; before routes follow it, both need a
+// stronger check of the device or a rule for them.
 func (r *Runner) linkReadAll(now time.Time) (failed bool) {
 	r.linkMu.Lock()
 	idx := make([]int, 0, len(r.linkWatches))
@@ -341,26 +415,50 @@ func (r *Runner) linkReadAll(now time.Time) (failed bool) {
 	}
 	r.linkMu.Unlock()
 	for _, i := range idx {
-		a, err := linkByIndex(i)
-		var gone netlink.LinkNotFoundError
-		if errors.As(err, &gone) {
+		oper, gone, err := readOper(i)
+		switch {
+		case gone:
 			r.linkObserved(i, false, true, now)
-			continue
-		}
-		if err != nil {
-			// Not knowing is not the device being gone (no latch), and not up either.
-			slog.Warn("link monitor: cannot read a port's netdev, taking its link as down", "ifindex", i, "err", err)
-			r.linkObserved(i, false, false, now)
+		case err != nil:
+			slog.Warn("link monitor: cannot read a port's netdev, its link is unknown until a read works", "ifindex", i, "err", err)
+			r.linkUnreadable(i)
 			failed = true
-			continue
+		default:
+			r.linkObserved(i, operUp(oper), false, now)
 		}
-		r.linkObserved(i, operUp(a.Attrs().OperState), false, now)
 	}
 	return failed
 }
 
-// linkByIndex reads a device; a variable for the tests to make it fail.
-var linkByIndex = netlink.LinkByIndex
+// readOper is the operational state of the device at ifindex index, or gone
+// when there is none; a variable for the tests to make it fail.
+var readOper = readLinkOper
+
+// readLinkOper asks the kernel for one device, as netlink.LinkByIndex does
+// but without the VF list: LinkByIndex asks for it (RTEXT_FILTER_VF), and the
+// reply of a physical function with a couple of hundred VFs outgrows the
+// library's 64 KiB receive buffer and cannot be read at all.
+func readLinkOper(index int) (oper netlink.LinkOperState, gone bool, err error) {
+	req := nl.NewNetlinkRequest(unix.RTM_GETLINK, unix.NLM_F_ACK)
+	msg := nl.NewIfInfomsg(unix.AF_UNSPEC)
+	msg.Index = int32(index)
+	req.AddData(msg)
+	msgs, err := req.Execute(unix.NETLINK_ROUTE, 0)
+	if errors.Is(err, unix.ENODEV) {
+		return 0, true, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if len(msgs) != 1 {
+		return 0, len(msgs) == 0, nil
+	}
+	l, err := netlink.LinkDeserialize(nil, msgs[0])
+	if err != nil {
+		return 0, false, err
+	}
+	return l.Attrs().OperState, false, nil
+}
 
 // Reading again after a read failed: first after linkRetryMin, then twice as
 // long each time up to linkRetryMax, until a read works.
@@ -368,6 +466,13 @@ const (
 	linkRetryMin = time.Second
 	linkRetryMax = 30 * time.Second
 )
+
+// linkNoForcedBuffer is set once SO_RCVBUFFORCE was refused (EPERM): it needs
+// CAP_NET_ADMIN in the initial user namespace, which a daemon in a
+// user-namespaced container does not have. Process-wide, because every
+// runner (one per port restart) would ask again, and the library leaks the
+// socket each time setting the buffer fails.
+var linkNoForcedBuffer atomic.Bool
 
 // monitorLinks subscribes, re-reads everything, applies each update, and when
 // the channel closes (the socket died: ENOBUFS) subscribes again after a
@@ -393,14 +498,11 @@ func (r *Runner) monitorLinks(stop <-chan struct{}) {
 		for range ch {
 		}
 	}
-	// SO_RCVBUFFORCE needs CAP_NET_ADMIN in the initial user namespace, which a
-	// daemon in a user-namespaced container does not have. The library leaks the
-	// socket when setting the buffer fails, so it is tried forced once, then
-	// only as far as net.core.rmem_max allows.
-	force, warned := true, false
+	warned := false
 	for {
 		ch := make(chan netlink.LinkUpdate, 256)
 		done := make(chan struct{})
+		force := !linkNoForcedBuffer.Load()
 		err := netlink.LinkSubscribeWithOptions(ch, done, netlink.LinkSubscribeOptions{
 			// The library reports messages it skips (another sender) and a
 			// socket that died; the second also closes the channel, which
@@ -413,8 +515,8 @@ func (r *Runner) monitorLinks(stop <-chan struct{}) {
 		})
 		if err != nil {
 			close(done)
-			if force {
-				force = false
+			if force && errors.Is(err, unix.EPERM) {
+				linkNoForcedBuffer.Store(true)
 				slog.Debug("link monitor: no forced receive buffer, using the default limit", "err", err)
 				continue
 			}

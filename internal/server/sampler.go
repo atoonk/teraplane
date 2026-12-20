@@ -350,7 +350,7 @@ func (sm *sampler) edges(first bool, ifs []api.Interface, flows api.FlowState, n
 		case "dpdk":
 			up = i.DpdkLinkUp
 		default:
-			continue // no backend-reported carrier on this driver
+			continue // carrier not polled here: afpacket and afxdp ports report theirs as runner notices (LinkChange)
 		}
 		seen[i.Name] = true
 		if was, ok := sm.link[i.Name]; ok && was != up {

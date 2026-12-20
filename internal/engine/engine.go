@@ -1274,6 +1274,7 @@ func (e *Engine) restartRunner(old *config.Config) error {
 			}
 			return fmt.Errorf("port restart failed (previous config restored): %w", err)
 		}
+		cur.KeepLinkNotes(leases) // no runner took them, and the sampler drains this one
 		slog.Error("port restart failed and the previous config could not be restored: "+
 			"the dataplane is down, restart "+DaemonName, "restart", err, "restore", err2)
 		return fmt.Errorf("port restart failed AND restore failed, dataplane down: %w", err)

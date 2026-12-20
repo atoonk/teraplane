@@ -1587,10 +1587,10 @@ func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner
 	}
 	// After the workers: the monitor's first act is to write each bond's
 	// member state to all of them.
-	r.startBondMonitor()
 	if carry != nil {
-		r.takeLinkCarry(carry.links, carry.linkOwed)
+		r.takeLinkCarry(carry.links, carry.linkOwed) // before any monitor notes something of its own
 	}
+	r.startBondMonitor()
 	r.startLinkMonitor(cfg)
 	r.startVRRP(cfg)
 	if carry != nil {

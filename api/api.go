@@ -239,19 +239,19 @@ type Interface struct {
 	DpdkCoexists  bool   `json:"dpdkCoexists,omitempty"`
 	DpdkLinkUp    bool   `json:"dpdkLinkUp,omitempty"`
 	DpdkSpeedMbps uint32 `json:"dpdkSpeedMbps,omitempty"`
-	// Link is the operational state of the port's link, "up" or "down": the
-	// carrier of the kernel netdev an afpacket, afpacketmmap, afxdp or mlx5 port
-	// is opened on, followed by netlink notifications (an operstate of
-	// "unknown" counts as up; a netdev deleted, or re-created as another
-	// device, or that cannot be read, is down). "unknown" while the ports are
-	// not open: during a port restart, or after one whose restore failed. A
-	// VLAN unit has its port's. Empty on other interfaces: memif, vhost-user
-	// and dpdk have the fields above, a bond has show bonds.
-	Link string `json:"link,omitempty"`
-	// LinkSince is when the daemon saw Link become what it is, RFC 3339 UTC;
-	// the port's opening when it has not changed since. Empty when Link is
-	// "unknown".
+	// Link is the operational state of the port's link: the carrier of the
+	// kernel netdev an afpacket, afpacketmmap, afxdp or mlx5 port is opened
+	// on, followed by netlink notifications (a driver that reports no carrier
+	// reads up). A VLAN unit has its port's. Empty on other interfaces:
+	// memif, vhost-user and dpdk have the fields above, a bond has show bonds.
+	Link LinkState `json:"link,omitempty"`
+	// LinkSince is when the daemon saw Link become what it is, RFC 3339 UTC:
+	// when it first saw it, kept across port restarts while it does not
+	// change. Empty when Link is unknown.
 	LinkSince string `json:"linkSince,omitempty"`
+	// LinkReason says why Link is down or unknown when that is not the
+	// carrier; empty otherwise.
+	LinkReason LinkReason `json:"linkReason,omitempty"`
 	// GSO passthrough counters (driver vhostuser); present only when non-zero,
 	// i.e. when GSO passthrough is enabled and has seen super-frames.
 	GSO *GSOStats `json:"gso,omitempty"`
@@ -2660,3 +2660,31 @@ type BFDInfo struct {
 	Clients     []string `json:"clients"` // "static [table ]prefix", "bgp peer"
 	Reason      string   `json:"reason,omitempty"`
 }
+
+// LinkState is a port's link (Interface.Link).
+type LinkState string
+
+const (
+	LinkUp   LinkState = "up"
+	LinkDown LinkState = "down"
+	// LinkUnknown is a link that is not known (Interface.LinkReason says why).
+	LinkUnknown LinkState = "unknown"
+)
+
+// LinkReason is why a port's link is down or unknown when that is not its
+// carrier (Interface.LinkReason).
+type LinkReason string
+
+const (
+	// LinkReasonNetdevGone: down. The netdev the port opened was deleted (or
+	// moved to another namespace); a device of the same name is not the
+	// port's. A commit that restarts the ports opens it again.
+	LinkReasonNetdevGone LinkReason = "netdev-gone"
+	// LinkReasonPortsNotOpen: unknown. The ports are not open: a port restart
+	// is in progress, or one failed and so did the restore of the previous
+	// configuration (the dataplane is down).
+	LinkReasonPortsNotOpen LinkReason = "ports-not-open"
+	// LinkReasonNetdevUnreadable: unknown. The netdev cannot be read now; it is
+	// read again until it can.
+	LinkReasonNetdevUnreadable LinkReason = "netdev-unreadable"
+)

@@ -1389,8 +1389,9 @@ type dhcpCarried struct {
 
 // DHCPCarry is what a runner that is stopping for a port restart hands the
 // runner that replaces it (StartCarrying): its DHCP clients, and its ports'
-// link state (link.go). The runner that starts with it takes the clients; it
-// is not to be used twice.
+// link state (link.go). A Start that fails leaves it whole, so the restore of
+// the previous configuration starts with it too; once a runner started with
+// it, it is used up.
 type DHCPCarry struct {
 	clients map[config.LogicalIf]*dhcpCarried
 	// links is the stopping runner's link readings and what it last noted of

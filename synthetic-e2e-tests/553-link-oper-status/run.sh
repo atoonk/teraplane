@@ -99,14 +99,24 @@ for spec in "${T}a:$T-a:100:afpacket:192.0.2.1" "${T}b:$T-b:200:afxdp:198.51.100
 done
 
 section "${T}c: a port added by a commit (a port restart) is followed from its opening"
+# Across the restart: ${T}b is down going into it and stays down, ${T}a is up;
+# both keep the time they last changed, since nothing changed.
+if flip $T-b down ${T}b; then pass "${T}b is down before the restart"; else fail "${T}b: the API still reads up after 2 s"; fi
+since_a=$(iff ${T}a linkSince); since_b=$(iff ${T}b linkSince)
 rc "$SOCK" set interfaces ${T}c driver afpacket >/dev/null
 rc "$SOCK" set interfaces ${T}c address 198.18.53.1/24 >/dev/null
 rc "$SOCK" show diff >"$RUNDIR/plan.out" 2>&1
 rc "$SOCK" commit >"$RUNDIR/commit.out" 2>&1 && pass "committed" || { fail "commit failed: $(head -3 "$RUNDIR/commit.out")"; rc "$SOCK" discard >/dev/null 2>&1; }
 grep -qi restart "$RUNDIR/plan.out" && pass "the plan names a port restart" || fail "the plan names no port restart"
-for p in ${T}a ${T}b ${T}c; do
+for p in ${T}a ${T}c; do
 	expect_eventually "after the restart $p reads link up" 5 link_is $p up
 done
+link_is ${T}b down && pass "${T}b is still down after the restart" || fail "${T}b reads $(iff ${T}b link) after the restart"
+[ -n "$since_a" ] && [ "$(iff ${T}a linkSince)" = "$since_a" ] && pass "${T}a keeps its time across the restart ($since_a)" ||
+	fail "${T}a since $(iff ${T}a linkSince), was $since_a before the restart"
+[ -n "$since_b" ] && [ "$(iff ${T}b linkSince)" = "$since_b" ] && pass "${T}b keeps its time across the restart ($since_b)" ||
+	fail "${T}b since $(iff ${T}b linkSince), was $since_b before the restart"
+if flip $T-b up ${T}b; then pass "${T}b comes up after the restart"; else fail "${T}b: the API still reads down after 2 s"; fi
 sleep 1.1
 if flip $T-c down ${T}c; then expect_lat "${T}c down"; else fail "${T}c: the API still reads the old state after 2 s"; fi
 link_is ${T}c down && pass "${T}c reads down" || fail "${T}c reads $(iff ${T}c link)"
@@ -117,6 +127,9 @@ if flip $T-c up ${T}c; then expect_lat "${T}c up"; else fail "${T}c: the API sti
 section "${T}a: its netdev is deleted and created again under the same name"
 ip link del ${T}a
 expect_eventually "the deleted netdev reads down" 2 link_is ${T}a down
+[ "$(iff ${T}a linkReason)" = netdev-gone ] && pass "the API says the netdev is gone" || fail "linkReason is '$(iff ${T}a linkReason)', want netdev-gone"
+rc "$SOCK" show interfaces ${T}a 2>/dev/null | grep -q "netdev this port opened was deleted" && pass "teractl says the netdev was deleted" ||
+	fail "teractl does not say the netdev was deleted"
 expect_ok "the netdev is created again" ip link add ${T}a type veth peer name eth0 netns $T-a
 expect_ok "its end is set up" ip link set ${T}a up
 expect_ok "the peer's end is set up" ip -n $T-a link set eth0 up

@@ -127,6 +127,24 @@ func (r *Runner) note(n any) {
 	r.noteMu.Unlock()
 }
 
+// takeNotes removes the queued notices take accepts and returns them, oldest
+// first, leaving the others queued in order.
+func (r *Runner) takeNotes(take func(any) bool) []any {
+	r.noteMu.Lock()
+	defer r.noteMu.Unlock()
+	var out []any
+	kept := r.notes[:0]
+	for _, n := range r.notes {
+		if take(n) {
+			out = append(out, n)
+			continue
+		}
+		kept = append(kept, n)
+	}
+	r.notes = kept
+	return out
+}
+
 // DrainNotices returns the state changes reported since the last call, oldest
 // first: BondChange, VRRPChange, BFDChange, DHCPChange and LinkChange values. The log has each of
 // them already; this is for the event stream.

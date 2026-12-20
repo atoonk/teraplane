@@ -60,12 +60,29 @@ func ifaceState(i api.Interface) string {
 		// not the link now; the wording keeps it from reading as a
 		// live "down".
 		return "up(no-link-at-open)"
-	case i.Link == "down":
+	case i.Link == api.LinkDown:
 		return "down"
-	case i.Link == "unknown":
+	case i.Link == api.LinkUnknown:
 		return "unknown"
 	}
 	return "up"
+}
+
+// linkLine is the detail line of a port's link for `show interfaces <name>`.
+func linkLine(i api.Interface) string {
+	line := fmt.Sprintf("%s link %s", i.Name, i.Link)
+	if i.LinkSince != "" {
+		line += " since " + i.LinkSince
+	}
+	switch i.LinkReason {
+	case api.LinkReasonNetdevGone:
+		line += ": the netdev this port opened was deleted; a commit that restarts the ports opens it again"
+	case api.LinkReasonPortsNotOpen:
+		line += ": the ports are not open (a port restart in progress, or one whose restore failed: then the dataplane is down)"
+	case api.LinkReasonNetdevUnreadable:
+		line += ": the netdev cannot be read now; it is read again until it can"
+	}
+	return line
 }
 
 // xskLost reports whether an AF_XDP socket's KERNEL counters show real loss.
@@ -1464,7 +1481,7 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 		if detail {
 			first := true
 			for _, i := range ifs {
-				if i.LinkSince == "" && i.Link != "unknown" {
+				if i.Link == "" {
 					continue
 				}
 				if first {
@@ -1472,11 +1489,7 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 					fmt.Println()
 					first = false
 				}
-				if i.Link == "unknown" {
-					fmt.Printf("%s link unknown: the ports are not open (a port restart in progress, or one that failed)\n", i.Name)
-					continue
-				}
-				fmt.Printf("%s link %s since %s\n", i.Name, i.Link, i.LinkSince)
+				fmt.Println(linkLine(i))
 			}
 		}
 		// Kernel receive-ring drops. Shown only when non-zero, because when it is
