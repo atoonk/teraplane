@@ -84,6 +84,14 @@ for e in json.load(sys.stdin) or []:
         print(e["distance"], e.get("nextHop", ""), e["status"])' "$1"
 }
 rib_is() { [ "$(rib_static "$1")" = "$2" ]; }
+# fib_has <prefix> <next-hop>: the FIB holds the prefix itself through that
+# next hop. The floating defaults use the same next hops as the floating
+# /24 and /48, so pings alone would pass with those two missing from the FIB.
+fib_has() {
+	local o
+	o=$(rc "$SOCK" show routes 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g') || return 1
+	grep -E "^${1//./\\.} +${2//./\\.} " <<<"$o" >/dev/null
+}
 # icmp_on <dev> <ip|ipv6>: echo requests of that family in on dev so far.
 # "protocol ip " with its space: "protocol ip" alone matches ipv6 too.
 icmp_on() { innns $T-p tc -s filter show dev "$1" ingress | awk -v p="protocol $2 " 'index($0, p) { f = 1 } f && /Sent/ { print $4; exit }' | grep . || echo 0; }
@@ -102,6 +110,8 @@ check_all() { # check_all <primary link> <floating distance> <floating next hop 
 	expect_eventually "$6: $F6 is static at $2 via $4" 10 rib_is $F6 "$2 $4 active"
 	expect_eventually "$6: 0.0.0.0/0 is static at $5" 10 rib_is 0.0.0.0/0 "$5 $3 active"
 	expect_eventually "$6: ::/0 is static at $5" 10 rib_is ::/0 "$5 $4 active"
+	expect_eventually "$6: the FIB has $F4 via $3" 10 fib_has $F4 "$3"
+	expect_eventually "$6: the FIB has $F6 via $4" 10 fib_has $F6 "$4"
 	reaches 4 $IN4 "$1" "$6 v4 floating"
 	reaches 6 $IN6 "$1" "$6 v6 floating"
 	reaches 4 $SP4 eth1 "$6 v4 more specific"
