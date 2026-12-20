@@ -289,3 +289,18 @@ func TestStaticGroupsDeterministicWithDiscards(t *testing.T) {
 		})
 	}
 }
+
+// With one group left (BFD took the other) and that group's gateway blocked,
+// the route is unresolved and the reason says no next hop can be used.
+func TestStaticGroupsOneGroupUnresolvedReason(t *testing.T) {
+	r := sgRIB(t)
+	r.SyncConnected(sgConn(true))
+	sgSet(t, r, Entry{Table: "main", Prefix: netip.MustParsePrefix("192.0.2.2/32"), Source: "ebgp", Kind: KindDiscard})
+	e := sgEntry(1, 30)
+	e.Static.Groups = e.Static.Groups[:1] // BFD left the primary group only
+	sgSet(t, r, e)
+	got := sgStatic(r)
+	if got.Status != StatusUnresolved || !strings.Contains(got.Reason, "no next hop that can be used") {
+		t.Fatalf("one blocked group: %s %q", got.Status, got.Reason)
+	}
+}

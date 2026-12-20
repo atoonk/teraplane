@@ -1173,11 +1173,12 @@ func (r *RIB) score(tableName string, t *table, pfx netip.Prefix, incumbent stri
 				}
 				if len(paths) == 0 {
 					e.Status, e.ShadowedBy = StatusUnresolved, ""
-					what := fmt.Sprintf("none of %d next-hop groups has", len(e.Static.Groups))
+					const usable = "a next hop on a connected subnet of an interface in the dataplane, not covered by a discard, next-table or tunnel route"
 					if len(e.Static.Groups) == 1 {
-						what = "the next-hop group has"
+						e.Reason = "its next-hop group has no next hop that can be used: none is " + usable[len("a next hop "):]
+					} else {
+						e.Reason = fmt.Sprintf("none of its %d next-hop groups has %s", len(e.Static.Groups), usable)
 					}
-					e.Reason = what + " a next hop on a connected subnet of an interface in the dataplane, not covered by a discard, next-table or tunnel route"
 					e.Drop = false
 					e.If, e.Immediate, e.ViaPrefix, e.Paths = config.LogicalIf{}, netip.Addr{}, netip.Prefix{}, nil
 					continue
