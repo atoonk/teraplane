@@ -241,13 +241,16 @@ type Interface struct {
 	DpdkSpeedMbps uint32 `json:"dpdkSpeedMbps,omitempty"`
 	// Link is the operational state of the port's link, "up" or "down": the
 	// carrier of the kernel netdev an afpacket, afpacketmmap, afxdp or mlx5 port
-	// is opened on, followed by netlink notifications ("unknown" counts as up; a
-	// netdev deleted, or re-created as another device, is down). A VLAN unit has
-	// its port's. Empty on other interfaces: memif, vhost-user and dpdk have the
-	// fields above, a bond has show bonds.
+	// is opened on, followed by netlink notifications (an operstate of
+	// "unknown" counts as up; a netdev deleted, or re-created as another
+	// device, or that cannot be read, is down). "unknown" while the ports are
+	// not open: during a port restart, or after one whose restore failed. A
+	// VLAN unit has its port's. Empty on other interfaces: memif, vhost-user
+	// and dpdk have the fields above, a bond has show bonds.
 	Link string `json:"link,omitempty"`
 	// LinkSince is when the daemon saw Link become what it is, RFC 3339 UTC;
-	// the port's opening when it has not changed since.
+	// the port's opening when it has not changed since. Empty when Link is
+	// "unknown".
 	LinkSince string `json:"linkSince,omitempty"`
 	// GSO passthrough counters (driver vhostuser); present only when non-zero,
 	// i.e. when GSO passthrough is enabled and has seen super-frames.

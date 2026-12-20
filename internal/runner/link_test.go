@@ -5,6 +5,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -42,6 +43,13 @@ func TestOperUp(t *testing.T) {
 	}
 }
 
+func state(up bool) string {
+	if up {
+		return "up"
+	}
+	return "down"
+}
+
 func linkRunner() *Runner {
 	return &Runner{linkWatches: map[int]*linkWatch{7: {name: "eth0", driver: "afpacket"}}}
 }
@@ -52,8 +60,8 @@ func TestLinkObserved(t *testing.T) {
 	r := linkRunner()
 	t0 := time.Unix(1_700_000_000, 0)
 	r.linkObserved(7, true, false, t0) // first reading: state, no event
-	if up, since, ok := r.LinkState("eth0"); !ok || !up || !since.Equal(t0) {
-		t.Fatalf("first: %v %v %v", up, since, ok)
+	if st, since, ok := r.LinkState("eth0"); !ok || st != "up" || !since.Equal(t0) {
+		t.Fatalf("first: %v %v %v", st, since, ok)
 	}
 	if n := r.DrainNotices(); len(n) != 0 {
 		t.Fatalf("first reading noted: %+v", n)
@@ -63,8 +71,8 @@ func TestLinkObserved(t *testing.T) {
 		t.Fatalf("since moved without a change: %v", since)
 	}
 	r.linkObserved(7, false, false, t0.Add(2*time.Second)) // carrier lost
-	if up, since, _ := r.LinkState("eth0"); up || !since.Equal(t0.Add(2*time.Second)) {
-		t.Fatalf("down: %v %v", up, since)
+	if st, since, _ := r.LinkState("eth0"); st != "down" || !since.Equal(t0.Add(2*time.Second)) {
+		t.Fatalf("down: %v %v", st, since)
 	}
 	if n := r.DrainNotices(); len(n) != 1 || n[0] != (LinkChange{"eth0", "afpacket", false}) {
 		t.Fatalf("notes: %+v", n)
@@ -72,8 +80,8 @@ func TestLinkObserved(t *testing.T) {
 	r.linkObserved(7, true, false, t0.Add(3*time.Second))
 	r.linkObserved(7, false, true, t0.Add(4*time.Second)) // deleted
 	r.linkObserved(7, true, false, t0.Add(5*time.Second)) // the index again (namespace round trip, reuse)
-	if up, since, _ := r.LinkState("eth0"); up || !since.Equal(t0.Add(4*time.Second)) {
-		t.Fatalf("after the device was deleted: %v %v", up, since)
+	if st, since, _ := r.LinkState("eth0"); st != "down" || !since.Equal(t0.Add(4*time.Second)) {
+		t.Fatalf("after the device was deleted: %v %v", st, since)
 	}
 	r.linkObserved(3, false, false, t0) // not a port's device
 	if _, _, ok := r.LinkState("other0"); ok {
@@ -269,20 +277,20 @@ func TestLinkMonitorKernel(t *testing.T) {
 	want := func(what string, up bool) {
 		t.Helper()
 		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			if got, _, ok := r.LinkState("p0"); ok && got == up {
+			if got, _, _ := r.LinkState("p0"); got == state(up) {
 				return
 			}
 			if time.Now().After(deadline) {
 				got, _, ok := r.LinkState("p0")
-				t.Fatalf("%s: link %v (known %v), want %v", what, got, ok, up)
+				t.Fatalf("%s: link %q (known %v), want %q", what, got, ok, state(up))
 			}
 		}
 	}
 	stays := func(what string, up bool) {
 		t.Helper()
 		time.Sleep(300 * time.Millisecond)
-		if got, _, _ := r.LinkState("p0"); got != up {
-			t.Fatalf("%s: link %v, want it to stay %v", what, got, up)
+		if got, _, _ := r.LinkState("p0"); got != state(up) {
+			t.Fatalf("%s: link %q, want it to stay %q", what, got, state(up))
 		}
 	}
 	want("both ends up", true)
@@ -352,19 +360,85 @@ func TestLinkCarryAgainstNoted(t *testing.T) {
 	if n := nr.DrainNotices(); len(n) != 0 {
 		t.Fatalf("notes %+v: the stream already has down", n)
 	}
-	if up, _, _ := nr.LinkState("eth0"); up {
-		t.Fatal("reads up")
+	if st, _, _ := nr.LinkState("eth0"); st != "down" {
+		t.Fatalf("reads %s", st)
 	}
 	nr.stopLinkMonitor()
 }
 
 // A runner whose monitor stopped (a port restart in progress, a restore that
-// failed) has no link to report: not the frozen last reading.
+// failed) reports its ports' links unknown: not the frozen last reading.
 func TestLinkStateAfterStop(t *testing.T) {
 	r := linkRunner()
 	r.linkObserved(7, true, false, time.Now())
 	r.linkHandOver()
-	if _, _, ok := r.LinkState("eth0"); ok {
-		t.Fatal("a stopped monitor answered")
+	if st, since, ok := r.LinkState("eth0"); !ok || st != "unknown" || !since.IsZero() {
+		t.Fatalf("a stopped monitor: %q %v %v, want unknown with no time", st, since, ok)
+	}
+}
+
+// A read that fails reads down, and is read again until it works: a failure
+// that passes (out of file descriptors) leaves no notification to say so.
+func TestLinkReadRetried(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root (creates a veth)")
+	}
+	tag := fmt.Sprintf("%x", os.Getpid()&0xffff)
+	a, b := "tra"+tag, "trb"+tag
+	if _, err := netlink.LinkByName(a); err == nil {
+		t.Skipf("%s exists: not ours to touch", a)
+	}
+	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: a}, PeerName: b}); err != nil {
+		t.Skipf("veth: %v", err)
+	}
+	l, err := netlink.LinkByName(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = netlink.LinkDel(l) })
+	p, err := netlink.LinkByName(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(l); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(p); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if l2, _ := netlink.LinkByIndex(l.Attrs().Index); l2 != nil && operUp(l2.Attrs().OperState) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the veth never came up")
+		}
+	}
+	var mu sync.Mutex
+	fails := 2 // the first read and the first retry
+	linkByIndex = func(i int) (netlink.Link, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if fails > 0 {
+			fails--
+			return nil, syscall.EMFILE
+		}
+		return netlink.LinkByIndex(i)
+	}
+	t.Cleanup(func() { linkByIndex = netlink.LinkByIndex })
+	r := &Runner{}
+	r.runLinkMonitor(map[int]*linkWatch{l.Attrs().Index: {name: "p0", driver: "afpacket"}})
+	t.Cleanup(r.stopLinkMonitor)
+	if st, _, _ := r.LinkState("p0"); st != "down" {
+		t.Fatalf("after a failed read: %q, want down", st)
+	}
+	for deadline := time.Now().Add(6 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if st, _, _ := r.LinkState("p0"); st == "up" {
+			return
+		}
+		if time.Now().After(deadline) {
+			st, _, _ := r.LinkState("p0")
+			t.Fatalf("still %q: the failed read was not retried", st)
+		}
 	}
 }

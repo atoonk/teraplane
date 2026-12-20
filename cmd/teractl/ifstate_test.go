@@ -16,8 +16,9 @@ func TestIfaceState(t *testing.T) {
 		{api.Interface{Driver: "afxdp", Link: "down"}, "down"},
 		{api.Interface{Driver: "afpacket", Parent: "eth0", Link: "down"}, "down"},
 		{api.Interface{Driver: "afpacket", Link: "down", Inactive: true}, "inactive"},
-		{api.Interface{Driver: "memif", Link: "down"}, "down(no-peer)"},
-		{api.Interface{Driver: "vhostuser", Link: "down"}, "down(no-guest)"},
+		{api.Interface{Driver: "afxdp", Link: "unknown"}, "unknown"},
+		{api.Interface{Driver: "memif"}, "down(no-peer)"},
+		{api.Interface{Driver: "vhostuser"}, "down(no-guest)"},
 		{api.Interface{Driver: "dpdk", DpdkDriver: "net_mlx5"}, "up(no-link-at-open)"},
 	} {
 		if got := ifaceState(c.i); got != c.want {

@@ -416,7 +416,7 @@ type Runner struct {
 	link        map[string]linkReading // interface -> its link, as last seen
 	linkCarry   map[string]linkCarried // what the runner this one replaced last saw and noted (StartCarrying)
 	linkNoters  map[string]*linkNoter  // interface -> its change logging (linkNoteGap)
-	linkStopped bool                   // the monitor stopped: no more notes, no link known
+	linkStopped bool                   // the monitor stopped: no more notes, links unknown
 	// bondStop/bondWG drive the bond monitor (bondsync.go): member link
 	// state, and LACP for the bonds that run it. bondMu serializes everything
 	// that works out a bond's member state and writes it to the workers, and

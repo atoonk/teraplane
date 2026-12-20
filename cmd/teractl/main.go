@@ -62,6 +62,8 @@ func ifaceState(i api.Interface) string {
 		return "up(no-link-at-open)"
 	case i.Link == "down":
 		return "down"
+	case i.Link == "unknown":
+		return "unknown"
 	}
 	return "up"
 }
@@ -1462,13 +1464,17 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 		if detail {
 			first := true
 			for _, i := range ifs {
-				if i.LinkSince == "" {
+				if i.LinkSince == "" && i.Link != "unknown" {
 					continue
 				}
 				if first {
 					tw.Flush()
 					fmt.Println()
 					first = false
+				}
+				if i.Link == "unknown" {
+					fmt.Printf("%s link unknown: the ports are not open (a port restart in progress, or one that failed)\n", i.Name)
+					continue
 				}
 				fmt.Printf("%s link %s since %s\n", i.Name, i.Link, i.LinkSince)
 			}

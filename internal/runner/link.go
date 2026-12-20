@@ -189,17 +189,24 @@ func (r *Runner) linkNoteFlush(name, driver string) {
 }
 
 // LinkState is the link of a configured interface as the link monitor last
-// saw it; ok is false for one it does not follow, and for every one once the
-// monitor has stopped: a stopped runner (a port restart in progress, or one
-// whose restore failed) has no port open to have a link.
-func (r *Runner) LinkState(name string) (up bool, since time.Time, ok bool) {
+// saw it: "up" or "down", with when it became so; ok is false for one it does
+// not follow. Once the monitor has stopped (a port restart in progress, or a
+// restart whose restore failed and left this runner with no port open) a port
+// it followed is "unknown", with no time: neither the last reading nor down,
+// which a stop in the middle of a restart is not either.
+func (r *Runner) LinkState(name string) (state string, since time.Time, ok bool) {
 	r.linkMu.Lock()
 	defer r.linkMu.Unlock()
-	if r.linkStopped {
-		return false, time.Time{}, false
-	}
 	s, ok := r.link[name]
-	return s.up, s.since, ok
+	switch {
+	case !ok:
+		return "", time.Time{}, false
+	case r.linkStopped:
+		return "unknown", time.Time{}, true
+	case s.up:
+		return "up", s.since, true
+	}
+	return "down", s.since, true
 }
 
 // linkHandOver stops this runner's link monitor and returns, for the runner
@@ -311,7 +318,9 @@ func (r *Runner) stopLinkMonitor() {
 // would have said. One that cannot be read is down: a link not known to be up
 // is not reported up. (A device can be made unreadable on purpose: enough
 // altnames overflow the library's receive buffer, which also kills every
-// subscription a notification about it reaches.)
+// subscription a notification about it reaches.) It reports whether a read
+// failed, for the monitor to read again (monitorLinks): a failure can pass
+// (out of file descriptors) with nothing to say so.
 //
 // Known limit: a device deleted and created again with the same index while
 // no subscription saw it (before the first, during the second between a
@@ -322,7 +331,7 @@ func (r *Runner) stopLinkMonitor() {
 // rule for it. So does the order of a resubscription: updates queued between
 // subscribing and the re-read are older than it, and can note a change the
 // re-read already undid, for a moment.
-func (r *Runner) linkReadAll(now time.Time) {
+func (r *Runner) linkReadAll(now time.Time) (failed bool) {
 	r.linkMu.Lock()
 	idx := make([]int, 0, len(r.linkWatches))
 	for i, w := range r.linkWatches {
@@ -332,7 +341,7 @@ func (r *Runner) linkReadAll(now time.Time) {
 	}
 	r.linkMu.Unlock()
 	for _, i := range idx {
-		a, err := netlink.LinkByIndex(i)
+		a, err := linkByIndex(i)
 		var gone netlink.LinkNotFoundError
 		if errors.As(err, &gone) {
 			r.linkObserved(i, false, true, now)
@@ -342,11 +351,23 @@ func (r *Runner) linkReadAll(now time.Time) {
 			// Not knowing is not the device being gone (no latch), and not up either.
 			slog.Warn("link monitor: cannot read a port's netdev, taking its link as down", "ifindex", i, "err", err)
 			r.linkObserved(i, false, false, now)
+			failed = true
 			continue
 		}
 		r.linkObserved(i, operUp(a.Attrs().OperState), false, now)
 	}
+	return failed
 }
+
+// linkByIndex reads a device; a variable for the tests to make it fail.
+var linkByIndex = netlink.LinkByIndex
+
+// Reading again after a read failed: first after linkRetryMin, then twice as
+// long each time up to linkRetryMax, until a read works.
+const (
+	linkRetryMin = time.Second
+	linkRetryMax = 30 * time.Second
+)
 
 // monitorLinks subscribes, re-reads everything, applies each update, and when
 // the channel closes (the socket died: ENOBUFS) subscribes again after a
@@ -411,13 +432,25 @@ func (r *Runner) monitorLinks(stop <-chan struct{}) {
 			slog.Info("link monitor: subscribed to link changes")
 		}
 		// After subscribing: a change between the read and the first update is not lost.
-		r.linkReadAll(time.Now())
+		var retry <-chan time.Time
+		backoff := linkRetryMin
+		if r.linkReadAll(time.Now()) {
+			retry = time.After(backoff)
+		}
 	updates:
 		for {
 			select {
 			case <-stop:
 				end(done, ch)
 				return
+			case <-retry:
+				retry = nil
+				if r.linkReadAll(time.Now()) {
+					backoff = min(2*backoff, linkRetryMax)
+					retry = time.After(backoff)
+				} else {
+					backoff = linkRetryMin
+				}
 			case u, ok := <-ch:
 				if !ok {
 					break updates
