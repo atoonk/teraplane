@@ -6,6 +6,8 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"reflect"
@@ -409,18 +411,46 @@ type PortForward struct {
 	IntPort  uint16     `json:"internalPort"`
 }
 
-// Masquerade is a stateful PAT rule: many inside hosts (source in From)
+// Masquerade is a stateful PAT rule: many inside hosts (source in one of From)
 // share one external address To, distinguished on return by a
 // dynamically-allocated source port (like iptables MASQUERADE / SNAT-to-one).
 type Masquerade struct {
-	From netip.Prefix `json:"from"` // inside source prefix
-	To   netip.Addr   `json:"to"`   // external address
+	From []netip.Prefix `json:"from"` // inside source prefixes (repeatable)
+	To   netip.Addr     `json:"to"`   // external address
 	// InTable scopes the rule (and its PAT sessions) to one routing table.
 	// Empty means any ingress table. Scoping is required when several VRFs use
 	// the same private range (overlapping "VPCs"): without it, two inside hosts
 	// with the same address in different tables would share one PAT session and
 	// cross-wire. See docs/DESIGN-NAT.md.
 	InTable string `json:"in-table,omitempty"`
+}
+
+// UnmarshalJSON reads `from` as either one prefix (the form before it became a
+// list) or an array of prefixes; it is always written as an array.
+func (m *Masquerade) UnmarshalJSON(b []byte) error {
+	type plain Masquerade
+	aux := struct {
+		*plain
+		From json.RawMessage `json:"from"`
+	}{plain: (*plain)(m)}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields() // the API decodes configs strictly
+	if err := dec.Decode(&aux); err != nil {
+		return err
+	}
+	m.From = nil
+	if t := bytes.TrimSpace(aux.From); len(t) > 0 && t[0] == '"' {
+		var p netip.Prefix
+		if err := json.Unmarshal(t, &p); err != nil {
+			return fmt.Errorf("masquerade from: %w", err)
+		}
+		m.From = []netip.Prefix{p}
+	} else if len(t) > 0 {
+		if err := json.Unmarshal(t, &m.From); err != nil {
+			return fmt.Errorf("masquerade from: want a prefix or an array of prefixes: %w", err)
+		}
+	}
+	return nil
 }
 
 // empty reports whether NAT programs any rules. Timeouts alone do not count:
@@ -1828,6 +1858,7 @@ func (c *Config) Clone() *Config {
 		out.NAT.Masquerade = map[string]*Masquerade{}
 		for n, r := range c.NAT.Masquerade {
 			nr := *r
+			nr.From = append([]netip.Prefix(nil), r.From...)
 			out.NAT.Masquerade[n] = &nr
 		}
 	}

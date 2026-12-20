@@ -84,13 +84,15 @@ func TestNATCloneDoesNotAlias(t *testing.T) {
 	c.NAT.CGNAT["subs"].MaxSessions = 1
 	c.NAT.CGNAT["subs"].From[0] = netip.MustParsePrefix("10.0.0.0/8")
 	c.NAT.Masquerade["lan"].To = netip.MustParseAddr("10.0.0.1")
+	c.NAT.Masquerade["lan"].From[0] = netip.MustParsePrefix("10.9.0.0/16")
 
 	if cfg.NAT.MaxSessions != 5000000 || cfg.NAT.Timeouts.UDP != 120 ||
 		cfg.NAT.Pools["public"].PortLow != 2048 ||
 		cfg.NAT.Pools["public"].Prefixes[0].Bits() != 29 ||
 		cfg.NAT.CGNAT["subs"].MaxSessions != 4096 ||
 		cfg.NAT.CGNAT["subs"].From[0].Bits() != 10 ||
-		cfg.NAT.Masquerade["lan"].To.String() != "203.0.113.1" {
+		cfg.NAT.Masquerade["lan"].To.String() != "203.0.113.1" ||
+		cfg.NAT.Masquerade["lan"].From[0].Bits() == 16 {
 		t.Fatal("editing the clone changed the original: a candidate edit would mutate " +
 			"the running configuration in place")
 	}
