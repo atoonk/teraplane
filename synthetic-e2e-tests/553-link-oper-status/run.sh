@@ -2,7 +2,7 @@
 # 553 - the link of a port, and of its VLAN unit, follows the carrier, told by the kernel.
 #
 #   peer a 192.0.2.10 -- e553a (afpacket, vlan 100) Teraplane e553b (afxdp generic, vlan 200) -- peer b 198.51.100.10
-#                                                           e553c (afpacket, added by commit) -- peer c 203.0.113.250
+#                                                           e553c (afpacket, added by commit) -- peer c 198.18.53.10
 #
 # Setting the PEER's end of a veth down leaves our end administratively up but
 # without carrier. The daemon follows its ports' netdevs by netlink, so what it
@@ -27,7 +27,7 @@ nsadd $T-a; nsadd $T-b; nsadd $T-c
 vlink ${T}a $T-a eth0; vlink ${T}b $T-b eth0; vlink ${T}c $T-c eth0
 innns $T-a ip addr add 192.0.2.10/24 dev eth0
 innns $T-b ip addr add 198.51.100.10/24 dev eth0
-innns $T-c ip addr add 203.0.113.250/25 dev eth0
+innns $T-c ip addr add 198.18.53.10/24 dev eth0
 cat >"$RUNDIR/teraplane.conf" <<EOC
 system { hostname $T; }
 interfaces {
@@ -100,7 +100,7 @@ done
 
 section "${T}c: a port added by a commit (a port restart) is followed from its opening"
 rc "$SOCK" set interfaces ${T}c driver afpacket >/dev/null
-rc "$SOCK" set interfaces ${T}c address 203.0.113.129/25 >/dev/null
+rc "$SOCK" set interfaces ${T}c address 198.18.53.1/24 >/dev/null
 rc "$SOCK" show diff >"$RUNDIR/plan.out" 2>&1
 rc "$SOCK" commit >"$RUNDIR/commit.out" 2>&1 && pass "committed" || { fail "commit failed: $(head -3 "$RUNDIR/commit.out")"; rc "$SOCK" discard >/dev/null 2>&1; }
 grep -qi restart "$RUNDIR/plan.out" && pass "the plan names a port restart" || fail "the plan names no port restart"
@@ -117,8 +117,9 @@ if flip $T-c up ${T}c; then expect_lat "${T}c up"; else fail "${T}c: the API sti
 section "${T}a: its netdev is deleted and created again under the same name"
 ip link del ${T}a
 expect_eventually "the deleted netdev reads down" 2 link_is ${T}a down
-ip link add ${T}a type veth peer name eth0 netns $T-a
-ip link set ${T}a up; ip -n $T-a link set eth0 up
+expect_ok "the netdev is created again" ip link add ${T}a type veth peer name eth0 netns $T-a
+expect_ok "its end is set up" ip link set ${T}a up
+expect_ok "the peer's end is set up" ip -n $T-a link set eth0 up
 sleep 0.5
 link_is ${T}a down && pass "${T}a stays down: the port is bound to the device it opened" || fail "${T}a reads $(iff ${T}a link) over a device it did not open"
 rc "$SOCK" show interfaces >/dev/null 2>&1 && pass "the daemon still answers" || fail "the daemon does not answer"

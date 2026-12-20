@@ -15,17 +15,40 @@ import (
 // carrier lost or regained is known as it happens, not at the next poll, and
 // the state is here, in the runner, for whatever has to react to it. Nothing
 // on the packet path reads it.
+//
+// A port is the device it was opened on, and that is an ifindex: AF_PACKET and
+// AF_XDP sockets stay bound to it through a rename, and lose it for good when
+// it is deleted (or moved to another namespace and back, which keeps the
+// index). So the monitor follows each port by the ifindex it opened, not by
+// name, and once that device is deleted the port is down until it is opened
+// again (a port restart), whatever appears under its name or index later.
 
-// linkWatch is a netdev whose carrier is a port's link.
+// linkWatch is the device a port was opened on.
 type linkWatch struct {
 	name, driver string // the configured interface
-	index        int    // the ifindex the port was opened on
+	gone         bool   // the device was deleted: down until the port is opened again
 }
 
-// linkSeen is a port's link as last seen.
-type linkSeen struct {
+// linkReading is a port's link as last seen.
+type linkReading struct {
 	up    bool
 	since time.Time // when the change that made it so was seen
+}
+
+// linkNoteGap is how often one port's link changes are logged and noted at
+// most. A port that flaps faster has the changes between counted into the
+// next line, and its last state is always noted: a flap storm must not drown
+// the log (journald would drop everything of the daemon's) or push every other
+// subsystem's notices out of the shared queue.
+const linkNoteGap = time.Second
+
+// linkNotes is one port's logging and noting of changes (linkNoteGap).
+type linkNotes struct {
+	last       time.Time   // when a change was last logged and noted
+	noted      bool        // the state last noted
+	has        bool        // something was noted
+	suppressed int         // changes since then, not logged
+	timer      *time.Timer // the pending note of the last state, if any
 }
 
 // LinkChange is a port's link changing, for the event stream (DrainNotices).
@@ -34,56 +57,125 @@ type LinkChange struct {
 	Up                bool
 }
 
-// linkWatchOf is the netdevs to follow, by netdev name: every opened port that
-// config.LinkOf reads from a netdev, except dpdk (its link is the PMD's, read
-// at open). A port with no ifindex is not one that was opened on a netdev.
-func linkWatchOf(cfg *config.Config, ports map[string]uint16, pif []int) map[string]linkWatch {
-	out := map[string]linkWatch{}
+// linkWatchOf is the devices to follow, by the ifindex each port was opened on:
+// every opened port that config.LinkOf reads from a netdev, except dpdk (its
+// link is the PMD's, read at open). A port with no ifindex is not one that was
+// opened on a netdev.
+func linkWatchOf(cfg *config.Config, ports map[string]uint16, pif []int) map[int]*linkWatch {
+	out := map[int]*linkWatch{}
 	for name, ifc := range cfg.Interfaces {
 		_, dev := config.LinkOf(cfg, name)
 		port, ok := ports[name]
 		if dev == "" || ifc.Driver == "dpdk" || !ok || int(port) >= len(pif) || pif[port] == 0 {
 			continue
 		}
-		out[dev] = linkWatch{name: name, driver: ifc.Driver, index: pif[port]}
+		out[pif[port]] = &linkWatch{name: name, driver: ifc.Driver}
 	}
 	return out
 }
 
 // operUp reads a netdev's operational state the way VRRP and the forwarding
-// monitor read operstate: up, or unknown (a driver that does not report carrier).
+// monitor read operstate: up, or unknown (a driver that does not report
+// carrier). The bond monitor reads only "up" as up (runner.go linkUp): a
+// member whose driver reports unknown is down to the bond and up here.
 func operUp(s netlink.LinkOperState) bool {
 	return s == netlink.OperUp || s == netlink.OperUnknown
 }
 
-// linkSeen records what the kernel says of netdev dev: ifindex index (0 for a
-// device that is gone), up or not, at now. A device that is not the one the
-// port was opened on is down. The first reading of a port is its state, not a
-// change; a change is logged and noted.
-func (r *Runner) linkSeen(dev string, index int, up bool, now time.Time) {
+// linkObserved records what the kernel says of the device at ifindex index:
+// up or not, or deleted. A device that is not one a port was opened on is not
+// followed. Once deleted, a port's device stays down.
+func (r *Runner) linkObserved(index int, up, deleted bool, now time.Time) {
 	r.linkMu.Lock()
-	w, ok := r.linkWatches[dev]
-	if !ok {
-		r.linkMu.Unlock()
+	defer r.linkMu.Unlock()
+	w := r.linkWatches[index]
+	if w == nil {
 		return
 	}
-	up = up && index == w.index
+	if deleted {
+		w.gone = true
+	}
+	r.linkRecordLocked(w, up && !w.gone, now)
+}
+
+// linkRecordLocked sets a port's link. A runner's first reading of a port is a
+// change only against what the runner it replaced last saw (linkCarry), so a
+// link that went down during a port restart is still reported, and one that
+// did not change keeps when it last did. Caller holds linkMu.
+func (r *Runner) linkRecordLocked(w *linkWatch, up bool, now time.Time) {
 	was, seen := r.link[w.name]
 	if seen && was.up == up {
-		r.linkMu.Unlock()
 		return
 	}
 	if r.link == nil {
-		r.link = map[string]linkSeen{}
+		r.link = map[string]linkReading{}
 	}
-	r.link[w.name] = linkSeen{up: up, since: now}
-	r.linkMu.Unlock()
 	if !seen {
+		c, carried := r.linkCarry[w.name]
+		if !carried {
+			r.link[w.name] = linkReading{up: up, since: now}
+			return
+		}
+		if c.up == up {
+			r.link[w.name] = c
+			return
+		}
+	}
+	r.link[w.name] = linkReading{up: up, since: now}
+	r.linkNoteLocked(w, up, now)
+}
+
+// linkNoteLocked logs and notes a change, at most once per linkNoteGap per
+// port; the state a port is left in after a burst is noted when the gap ends.
+// Caller holds linkMu (note takes only noteMu).
+//
+// This is where something that must react to a link (routes following it)
+// would be told. It runs on the monitor goroutine, which Stop waits for, and
+// Stop runs under the engine's lock on a port restart: a hook here must not
+// block or take engine locks. Ring a bell and return.
+func (r *Runner) linkNoteLocked(w *linkWatch, up bool, now time.Time) {
+	if r.linkNotes == nil {
+		r.linkNotes = map[string]*linkNotes{}
+	}
+	n := r.linkNotes[w.name]
+	if n == nil {
+		n = &linkNotes{}
+		r.linkNotes[w.name] = n
+	}
+	if n.timer == nil && now.Sub(n.last) >= linkNoteGap {
+		n.last, n.noted, n.has = now, up, true
+		slog.Info("link changed", "interface", w.name, "driver", w.driver, "up", up)
+		r.note(LinkChange{Interface: w.name, Driver: w.driver, Up: up})
 		return
 	}
-	// The next change, routes following the link, rings its hook here.
-	slog.Info("link changed", "interface", w.name, "driver", w.driver, "up", up)
-	r.note(LinkChange{Interface: w.name, Driver: w.driver, Up: up})
+	n.suppressed++
+	if n.timer == nil && !r.linkStopped {
+		wait := max(linkNoteGap-now.Sub(n.last), 0)
+		name, driver := w.name, w.driver
+		n.timer = time.AfterFunc(wait, func() { r.linkNoteFlush(name, driver) })
+	}
+}
+
+// linkNoteFlush notes the state a port was left in after changes that came too
+// fast to note one by one, if it is not the one noted last.
+func (r *Runner) linkNoteFlush(name, driver string) {
+	r.linkMu.Lock()
+	defer r.linkMu.Unlock()
+	n := r.linkNotes[name]
+	if n == nil || r.linkStopped {
+		return
+	}
+	n.timer = nil
+	cur, ok := r.link[name]
+	if ok && (!n.has || cur.up != n.noted) {
+		now := time.Now()
+		n.last, n.noted, n.has = now, cur.up, true
+		slog.Info("link changed", "interface", name, "driver", driver, "up", cur.up, "changes", n.suppressed)
+		r.note(LinkChange{Interface: name, Driver: driver, Up: cur.up})
+	} else if n.suppressed > 0 {
+		slog.Info("link flapped", "interface", name, "driver", driver, "up", cur.up, "changes", n.suppressed)
+	}
+	n.suppressed = 0
 }
 
 // LinkState is the link of a configured interface as the link monitor last
@@ -95,14 +187,32 @@ func (r *Runner) LinkState(name string) (up bool, since time.Time, ok bool) {
 	return s.up, s.since, ok
 }
 
+// linkHandOver is the link readings of a runner stopping for a port restart,
+// for the one that replaces it (DHCPCarry carries them).
+func (r *Runner) linkHandOver() map[string]linkReading {
+	r.linkMu.Lock()
+	defer r.linkMu.Unlock()
+	out := make(map[string]linkReading, len(r.link))
+	for k, v := range r.link {
+		out[k] = v
+	}
+	return out
+}
+
 // startLinkMonitor reads every port's link now, so the state is there when
 // Start returns, then follows the kernel's link notifications. Nothing to do
-// on a runner without such a port. Start calls it after the workers; Stop ends it.
+// on a runner without such a port. Start calls it once, after the workers;
+// Stop ends it.
 func (r *Runner) startLinkMonitor(cfg *config.Config) {
 	r.mapMu.RLock()
 	w := linkWatchOf(cfg, r.Ports, r.portIfIndexes())
 	r.mapMu.RUnlock()
-	if len(w) == 0 || r.linkStop != nil {
+	r.runLinkMonitor(w)
+}
+
+// runLinkMonitor starts following the devices in w (startLinkMonitor).
+func (r *Runner) runLinkMonitor(w map[int]*linkWatch) {
+	if len(w) == 0 {
 		return
 	}
 	r.linkMu.Lock()
@@ -114,38 +224,66 @@ func (r *Runner) startLinkMonitor(cfg *config.Config) {
 	go r.monitorLinks(r.linkStop)
 }
 
-// linkReadAll reads every followed netdev from the kernel: at start and after
-// every (re)subscription, which is how an overflow is recovered.
-func (r *Runner) linkReadAll(now time.Time) {
+// stopLinkMonitor ends the monitor and any pending note (Stop). A second call
+// does nothing.
+func (r *Runner) stopLinkMonitor() {
 	r.linkMu.Lock()
-	devs := make([]string, 0, len(r.linkWatches))
-	for dev := range r.linkWatches {
-		devs = append(devs, dev)
+	stop := r.linkStop
+	r.linkStop = nil
+	r.linkMu.Unlock()
+	if stop != nil {
+		close(stop)
+		r.linkWG.Wait()
+	}
+	r.linkMu.Lock()
+	r.linkStopped = true
+	for _, n := range r.linkNotes {
+		if n.timer != nil {
+			n.timer.Stop()
+			n.timer = nil
+		}
 	}
 	r.linkMu.Unlock()
-	for _, dev := range devs {
-		a, err := netlink.LinkByName(dev)
+}
+
+// linkReadAll reads every followed device from the kernel by the ifindex its
+// port opened: at start and after every (re)subscription, which is how an
+// overflow is recovered. A device that is gone is deleted, as a notification
+// would have said.
+func (r *Runner) linkReadAll(now time.Time) {
+	r.linkMu.Lock()
+	idx := make([]int, 0, len(r.linkWatches))
+	for i, w := range r.linkWatches {
+		if !w.gone {
+			idx = append(idx, i)
+		}
+	}
+	r.linkMu.Unlock()
+	for _, i := range idx {
+		a, err := netlink.LinkByIndex(i)
 		var gone netlink.LinkNotFoundError
 		if errors.As(err, &gone) {
-			r.linkSeen(dev, 0, false, now)
+			r.linkObserved(i, false, true, now)
 			continue
 		}
 		if err != nil {
 			// Not knowing is not the device being gone: keep what was seen.
-			slog.Warn("link monitor: cannot read a port's netdev", "netdev", dev, "err", err)
+			slog.Warn("link monitor: cannot read a port's netdev", "ifindex", i, "err", err)
 			continue
 		}
-		at := a.Attrs()
-		r.linkSeen(dev, at.Index, operUp(at.OperState), now)
+		r.linkObserved(i, operUp(a.Attrs().OperState), false, now)
 	}
 }
 
 // monitorLinks subscribes, re-reads everything, applies each update, and when
 // the channel closes (the socket died: ENOBUFS) subscribes again after a
-// second; a refused subscription is retried every second. Each subscription has
-// its own done channel: the library closes a subscription's socket only when
-// that is closed, so a dead one must not be left to Stop. Returns when stop is
+// second; a refused subscription is retried every second. Returns when stop is
 // closed.
+//
+// Every subscription's done is closed, and its channel drained until the
+// library closes it: closing done closes the socket, and the library's reader
+// only exits (and closes the channel) once it is not blocked on a full
+// channel.
 func (r *Runner) monitorLinks(stop <-chan struct{}) {
 	defer r.linkWG.Done()
 	pause := func() bool { // false when stop was closed
@@ -156,17 +294,23 @@ func (r *Runner) monitorLinks(stop <-chan struct{}) {
 			return true
 		}
 	}
+	end := func(done chan struct{}, ch chan netlink.LinkUpdate) {
+		close(done)
+		for range ch {
+		}
+	}
 	for {
 		ch := make(chan netlink.LinkUpdate, 256)
 		done := make(chan struct{})
 		err := netlink.LinkSubscribeWithOptions(ch, done, netlink.LinkSubscribeOptions{
+			// The library reports messages it skips (another sender) and a
+			// socket that died; the second also closes the channel, which
+			// is handled below. As the linux-cp subscriptions do.
 			ErrorCallback: func(err error) {
-				select {
-				case <-stop: // the socket closed under it by Stop
-				default:
-					slog.Warn("link monitor: netlink", "err", err)
-				}
+				slog.Debug("link monitor: netlink", "err", err)
 			},
+			ReceiveBufferSize:      1 << 22,
+			ReceiveBufferForceSize: true,
 		})
 		if err != nil {
 			close(done)
@@ -182,24 +326,23 @@ func (r *Runner) monitorLinks(stop <-chan struct{}) {
 		for {
 			select {
 			case <-stop:
-				close(done)
+				end(done, ch)
 				return
 			case u, ok := <-ch:
 				if !ok {
 					break updates
 				}
-				if u.Link == nil {
+				// A bridge's notifications (AF_BRIDGE) are about the port's
+				// membership in it: leaving the bridge is an RTM_DELLINK
+				// there while the device lives on.
+				if u.Link == nil || u.IfInfomsg.Family == unix.AF_BRIDGE {
 					continue
 				}
 				at := u.Link.Attrs()
-				if u.Header.Type == unix.RTM_DELLINK {
-					r.linkSeen(at.Name, 0, false, time.Now())
-				} else {
-					r.linkSeen(at.Name, at.Index, operUp(at.OperState), time.Now())
-				}
+				r.linkObserved(at.Index, operUp(at.OperState), u.Header.Type == unix.RTM_DELLINK, time.Now())
 			}
 		}
-		close(done)
+		end(done, ch)
 		slog.Warn("link monitor: netlink subscription closed, resubscribing")
 		if !pause() {
 			return
