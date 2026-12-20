@@ -2122,8 +2122,50 @@ func (s *Server) gatherInterfaces() []api.Interface {
 			out = append(out, se)
 		}
 	}
+	withLinks(out, run.Link)
 	return out
 }
+
+// withLinks fills Link, LinkSince and LinkReason of each row from link
+// (Runner.Link); a VLAN unit (Parent set) has its port's. Each port is read
+// once, so a port and its units agree within one answer even while the link
+// changes. This is where the runner's link state becomes the API's.
+func withLinks(rows []api.Interface, link func(name string) (runner.LinkStatus, bool)) {
+	type reading struct {
+		s  runner.LinkStatus
+		ok bool
+	}
+	read := map[string]reading{}
+	for k := range rows {
+		name := rows[k].Parent
+		if name == "" {
+			name = rows[k].Name
+		}
+		s, seen := read[name]
+		if !seen {
+			s.s, s.ok = link(name)
+			read[name] = s
+		}
+		if !s.ok {
+			continue
+		}
+		rows[k].Link = apiLinkState[s.s.State]
+		rows[k].LinkReason = apiLinkReason[s.s.Reason]
+		if !s.s.Since.IsZero() {
+			rows[k].LinkSince = s.s.Since.UTC().Format(time.RFC3339)
+		}
+	}
+}
+
+var (
+	apiLinkState = map[runner.LinkState]api.LinkState{
+		runner.LinkStateUnknown: api.LinkUnknown, runner.LinkStateUp: api.LinkUp, runner.LinkStateDown: api.LinkDown,
+	}
+	apiLinkReason = map[runner.LinkReason]api.LinkReason{
+		runner.LinkReasonGone: api.LinkReasonNetdevGone, runner.LinkReasonNotOpen: api.LinkReasonPortsNotOpen,
+		runner.LinkReasonUnreadable: api.LinkReasonNetdevUnreadable,
+	}
+)
 
 // stateInterfaces serves GET /v1/state/interfaces[/{name}].
 func (s *Server) stateInterfaces(w http.ResponseWriter, r *http.Request) {

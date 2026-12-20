@@ -45,6 +45,46 @@ import (
 // prog is the name this binary was invoked as; hints name it.
 var prog = filepath.Base(os.Args[0])
 
+// ifaceState is the STATE column of show interfaces.
+func ifaceState(i api.Interface) string {
+	switch {
+	case i.Inactive:
+		return "inactive"
+	case i.Driver == "memif" && !i.MemifConnected:
+		return "down(no-peer)"
+	case i.Driver == "vhostuser" && !i.VhostConnected:
+		return "down(no-guest)"
+	case i.Driver == "dpdk" && i.DpdkDriver != "" && !i.DpdkLinkUp:
+		// The PMD reported no carrier when the port finished opening
+		// and is not polled again, so this is a fact about startup,
+		// not the link now; the wording keeps it from reading as a
+		// live "down".
+		return "up(no-link-at-open)"
+	case i.Link == api.LinkDown:
+		return "down"
+	case i.Link == api.LinkUnknown:
+		return "unknown"
+	}
+	return "up"
+}
+
+// linkLine is the detail line of a port's link for `show interfaces <name>`.
+func linkLine(i api.Interface) string {
+	line := fmt.Sprintf("%s link %s", i.Name, i.Link)
+	if i.LinkSince != "" {
+		line += " since " + i.LinkSince
+	}
+	switch i.LinkReason {
+	case api.LinkReasonNetdevGone:
+		line += ": the netdev this port opened was deleted; a commit that restarts the ports opens it again"
+	case api.LinkReasonPortsNotOpen:
+		line += ": the ports are not open (a port restart in progress, or one whose restore failed: then the dataplane is down)"
+	case api.LinkReasonNetdevUnreadable:
+		line += ": the netdev cannot be read now; it is read again until it can"
+	}
+	return line
+}
+
 // xskLost reports whether an AF_XDP socket's KERNEL counters show real loss.
 // The same struct also carries system-call counters, which are healthy activity
 // rather than loss, so they must not pull a clean port into the loss report.
@@ -1425,21 +1465,7 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 		}
 		fmt.Fprintln(tw, "NAME\tDRIVER\tMAC\tMTU\tQUEUES\tTABLE\tADDRESSES\tRX-PKTS\tRX-BYTES\tTX-PKTS\tTX-BYTES\tSTATE")
 		for _, i := range ifs {
-			state := "up"
-			switch {
-			case i.Inactive:
-				state = "inactive"
-			case i.Driver == "memif" && !i.MemifConnected:
-				state = "down(no-peer)"
-			case i.Driver == "vhostuser" && !i.VhostConnected:
-				state = "down(no-guest)"
-			case i.Driver == "dpdk" && i.DpdkDriver != "" && !i.DpdkLinkUp:
-				// The PMD reported no carrier when the port finished opening
-				// and is not polled again, so this is a fact about startup,
-				// not the link now; the wording keeps it from reading as a
-				// live "down".
-				state = "up(no-link-at-open)"
-			}
+			state := ifaceState(i)
 			addrs := strings.Join(i.Addresses, ",")
 			if i.Bridge != "" {
 				addrs = "(bridge: " + i.Bridge + ")"
@@ -1450,6 +1476,21 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%s\t%s\t%d\t%d\t%d\t%d\t%s\n", i.Name, i.Driver, mac,
 				i.MTU, i.Queues, i.Table, addrs, i.RxPackets, i.RxBytes, i.TxPackets, i.TxBytes, state)
+		}
+		// Naming an interface also says since when its link has been as it is.
+		if detail {
+			first := true
+			for _, i := range ifs {
+				if i.Link == "" {
+					continue
+				}
+				if first {
+					tw.Flush()
+					fmt.Println()
+					first = false
+				}
+				fmt.Println(linkLine(i))
+			}
 		}
 		// Kernel receive-ring drops. Shown only when non-zero, because when it is
 		// non-zero it is usually the answer: packets the kernel threw away before

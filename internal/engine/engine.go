@@ -1243,7 +1243,9 @@ func (e *Engine) restartRunner(old *config.Config) error {
 	want := e.candidate.Effective()
 	// The DHCP clients the new config still has go to the new runner with
 	// their leases: a port restart is no reason to give an address back and
-	// ask for another. Before Stop, which releases whatever is left.
+	// ask for another. Before Stop, which releases whatever is left. The
+	// ports' link state goes with them, so link events carry on across the
+	// restart.
 	leases := cur.DHCPHandOver()
 	cur.Stop()
 	next, err := runner.StartCarrying(want, fs, leases)
@@ -1272,6 +1274,7 @@ func (e *Engine) restartRunner(old *config.Config) error {
 			}
 			return fmt.Errorf("port restart failed (previous config restored): %w", err)
 		}
+		cur.KeepLinkNotes(leases) // no runner took them, and the sampler drains this one
 		slog.Error("port restart failed and the previous config could not be restored: "+
 			"the dataplane is down, restart "+DaemonName, "restart", err, "restore", err2)
 		return fmt.Errorf("port restart failed AND restore failed, dataplane down: %w", err)

@@ -286,6 +286,8 @@ func (sm *sampler) notices(run *runner.Runner) {
 		case runner.BFDChange:
 			sm.s.engine.Publish(api.EventBFD, api.BFDEvent{Interface: lifName(n.If), Peer: n.Peer.String(),
 				From: n.From.String(), To: n.To.String(), Diag: n.Diag.String()})
+		case runner.LinkChange:
+			sm.s.engine.Publish(api.EventLink, api.LinkEvent{Interface: n.Interface, Driver: n.Driver, Up: n.Up})
 		case runner.DHCPChange:
 			ev := api.DHCPEvent{Interface: lifName(n.If), From: string(n.From), To: string(n.To)}
 			if n.Addr.IsValid() {
@@ -348,7 +350,7 @@ func (sm *sampler) edges(first bool, ifs []api.Interface, flows api.FlowState, n
 		case "dpdk":
 			up = i.DpdkLinkUp
 		default:
-			continue // no backend-reported carrier on this driver
+			continue // carrier not polled here: afpacket and afxdp ports report theirs as runner notices (LinkChange)
 		}
 		seen[i.Name] = true
 		if was, ok := sm.link[i.Name]; ok && was != up {
