@@ -296,11 +296,16 @@ func (r *Runner) linkHandOver() (map[string]linkCarried, []LinkChange) {
 		}
 		out[k] = c
 	}
-	// A port this runner never read (unreadable throughout) keeps what the
-	// runner before it handed on.
-	for k, c := range r.linkCarry {
-		if _, ok := out[k]; !ok {
-			out[k] = c
+	// A port this runner followed but never read (unreadable throughout)
+	// keeps what the runner before it handed on. Only such a port: one the
+	// configuration no longer has is not followed, and its history ends
+	// here, or a port added again later on a new netdev would inherit it.
+	for _, w := range r.linkWatches {
+		if _, ok := out[w.name]; ok {
+			continue
+		}
+		if c, ok := r.linkCarry[w.name]; ok {
+			out[w.name] = c
 		}
 	}
 	return out, owed

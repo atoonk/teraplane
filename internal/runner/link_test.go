@@ -498,3 +498,23 @@ func TestTakeNotes(t *testing.T) {
 		t.Fatalf("left %v", left)
 	}
 }
+
+// The hand-over carries a port this runner followed, and nothing of a port the
+// configuration no longer has: re-added later on a new netdev, it starts
+// afresh rather than with the old device's time.
+func TestLinkCarryDropsRemovedPorts(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0)
+	r := linkRunner() // follows eth0 only
+	r.linkCarry = map[string]linkCarried{
+		"eth0": {linkReading: linkReading{up: true, since: t0}, noted: true},
+		"old0": {linkReading: linkReading{up: true, since: t0}, noted: true}, // removed by this runner's config
+	}
+	r.linkUnreadable(7) // eth0 never read: its carry goes on
+	carry, _ := r.linkHandOver()
+	if _, ok := carry["old0"]; ok {
+		t.Fatalf("a removed port's link was carried: %+v", carry)
+	}
+	if c, ok := carry["eth0"]; !ok || !c.since.Equal(t0) {
+		t.Fatalf("eth0, followed and unread, lost its carry: %+v", carry)
+	}
+}
