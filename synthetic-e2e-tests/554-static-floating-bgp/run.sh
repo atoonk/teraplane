@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# 553 - A floating static route against eBGP: its backup group stands in when
+# 554 - A floating static route against eBGP: its backup group stands in when
 # its primary cannot be reached, competes with eBGP at the backup's distance,
 # and `redistribute static` announces it only while it is the route.
 #
-#   [client 10.9.0.2] -- e553c 10.9.0.1/24
-#                        Teraplane  e553a (bridge bd, irb.10 10.0.0.1/24) -- eth0 10.0.0.2/24 [peer p,
-#                                   e553b 10.0.1.1/24 ----------------------- eth1 10.0.1.2/24  lo 203.0.113.1]
-#                                   e553g 10.0.2.1/24 ----------------------- eth0 10.0.2.2/24 [BIRD q, AS 65010,
+#   [client 10.9.0.2] -- e554c 10.9.0.1/24
+#                        Teraplane  e554a (bridge bd, irb.10 10.0.0.1/24) -- eth0 10.0.0.2/24 [peer p,
+#                                   e554b 10.0.1.1/24 ----------------------- eth1 10.0.1.2/24  lo 203.0.113.1]
+#                                   e554g 10.0.2.1/24 ----------------------- eth0 10.0.2.2/24 [BIRD q, AS 65010,
 #                                                                                               lo 203.0.113.1]
 #   route 203.0.113.0/24 { next-hop 10.0.0.2; next-hop 10.0.1.2 distance 30; }
 #
@@ -17,12 +17,12 @@
 #   - irb.10 unbound by a commit (its interface gone from the dataplane): the
 #     backup (30) loses to eBGP (20): traffic goes to q, and q is no longer
 #     sent the prefix;
-#   - q withdrawing: the backup is the route, out e553b, and q is sent the
+#   - q withdrawing: the backup is the route, out e554b, and q is sent the
 #     prefix again;
 #   - irb.10 bound again: the primary is the route again.
 source "$(dirname "$0")/../lib/common.sh"
 command -v bird >/dev/null 2>&1 || { echo "SKIP: bird not installed (apt install bird2)"; exit $E2E_SKIP; }
-T=e553
+T=e554
 SOCK="$RUNDIR/$T.sock"
 P=203.0.113.0/24
 DST=203.0.113.1
