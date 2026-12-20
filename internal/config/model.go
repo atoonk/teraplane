@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -1278,6 +1279,13 @@ type Route struct {
 	// [ ... ];`). nil = unlabelled; an individual path's nil/empty stack is
 	// an unlabelled path within a mixed ECMP set.
 	Labels [][]uint32 `json:"labels,omitempty"`
+	// Distances are per-next-hop administrative distances, parallel to Hops()
+	// (`next-hop <ip> distance <n>;`). Next-hops of more than one distance
+	// make a floating route: the RIB uses the next-hops of the lowest distance
+	// that can be used, at that distance (rib.StaticGroups). nil = every
+	// next-hop at the static default (1). 1..255; not []uint8, which JSON
+	// writes as base64.
+	Distances []uint16 `json:"distances,omitempty"`
 	// BFD watches each next-hop with a BFD session (bfd.go); nil = no bfd.
 	BFD      *BFDConfig `json:"bfd,omitempty"`
 	Inactive bool       `json:"inactive,omitempty"`
@@ -1300,6 +1308,21 @@ func (r Route) Hops() []netip.Addr {
 	}
 	if r.NextHop.IsValid() {
 		return []netip.Addr{r.NextHop}
+	}
+	return nil
+}
+
+// HopDistances returns the per-hop distance slice parallel to Hops(), or nil
+// when every next-hop is at the default (none given, all 1, or not matching
+// the hop count).
+func (r Route) HopDistances() []uint16 {
+	if len(r.Distances) != len(r.Hops()) {
+		return nil
+	}
+	for _, d := range r.Distances {
+		if d != 1 {
+			return r.Distances
+		}
 	}
 	return nil
 }
@@ -1740,6 +1763,7 @@ func (c *Config) Clone() *Config {
 				}
 				r.Labels = ls
 			}
+			r.Distances = slices.Clone(r.Distances)
 			r.BFD = cloneBFD(r.BFD)
 			nt.Routes[p] = r
 		}

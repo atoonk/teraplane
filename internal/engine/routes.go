@@ -6,6 +6,7 @@ package engine
 
 import (
 	"net/netip"
+	"slices"
 
 	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/rib"
@@ -138,8 +139,13 @@ func staticsOf(c *config.Config, usable func(table string, nh netip.Addr) bool) 
 //
 // A route with bfd keeps only its usable next-hops, their weights and labels
 // with them; with none it is not held (false), so the prefix falls through to
-// a covering route.
+// a covering route. A route whose next-hops have more than one distance is a
+// floating route (floatingEntry); one with a single distance other than 1
+// takes that distance.
 func staticEntry(table string, pfx netip.Prefix, rt config.Route, usable func(table string, nh netip.Addr) bool) (rib.Entry, bool) {
+	if floatingRoute(rt) {
+		return floatingEntry(table, pfx, rt, rt.HopDistances(), usable)
+	}
 	if rt.BFD != nil {
 		var ok bool
 		if rt, ok = bfdFilter(table, rt, usable); !ok {
@@ -157,14 +163,54 @@ func staticEntry(table string, pfx netip.Prefix, rt config.Route, usable func(ta
 		return rib.Entry{Table: table, Prefix: pfx, Kind: rib.KindDiscard,
 			Source: rib.SourceStatic}, true
 	}
+	var distance uint8 // 0: the static source's
+	if ds := rt.HopDistances(); ds != nil {
+		distance = uint8(ds[0]) // one distance for every next hop (validated 1..255)
+	}
 	return rib.Entry{Table: table, Prefix: pfx,
 		NextHop: rt.NextHop, NextHops: rt.NextHops, Weights: rt.HopWeights(),
-		Labels: rt.HopLabels(), Source: rib.SourceStatic}, true
+		Labels: rt.HopLabels(), Source: rib.SourceStatic, Distance: distance}, true
 }
 
-// bfdFilter is rt with only its usable next-hops, false when none is. Weights
-// and labels are parallel to the hops and filtered with them; one hop left is
-// a single-path route.
+// floatingEntry is a route whose next hops have more than one distance, as the
+// RIB holds it: one group of next hops per distance, lowest first, and the
+// RIB uses the first group with a next hop on a connected subnet
+// (rib.StaticGroups). It is decided on the configured distances, before BFD, so
+// a route whose other groups BFD took away is still a floating route, held to
+// the same rule. With bfd, a next hop
+// whose session is not usable is left out, and a group left empty with it;
+// with no next hop left the route is not held (false).
+func floatingEntry(table string, pfx netip.Prefix, rt config.Route, ds []uint16, usable func(table string, nh netip.Addr) bool) (rib.Entry, bool) {
+	hops := rt.Hops()
+	weights, labels := rt.HopWeights(), rt.HopLabels()
+	order := slices.Compact(slices.Sorted(slices.Values(ds))) // the distances, lowest first
+	var groups []rib.StaticGroup
+	for _, d := range order {
+		g := rib.StaticGroup{Distance: uint8(d)}
+		for i, h := range hops {
+			if ds[i] != d || (rt.BFD != nil && !usable(table, h)) {
+				continue
+			}
+			g.NextHops = append(g.NextHops, h)
+			if weights != nil {
+				g.Weights = append(g.Weights, weights[i])
+			}
+			if labels != nil {
+				g.Labels = append(g.Labels, labels[i])
+			}
+		}
+		if len(g.NextHops) > 0 {
+			groups = append(groups, g)
+		}
+	}
+	if len(groups) == 0 {
+		return rib.Entry{}, false
+	}
+	return rib.Entry{Table: table, Prefix: pfx, Source: rib.SourceStatic,
+		Static: &rib.StaticGroups{Groups: groups}}, true
+}
+
+// bfdFilter is rt with only its usable next-hops, false when none is.
 func bfdFilter(table string, rt config.Route, usable func(table string, nh netip.Addr) bool) (config.Route, bool) {
 	hops := rt.Hops()
 	keep := make([]int, 0, len(hops))
@@ -173,14 +219,19 @@ func bfdFilter(table string, rt config.Route, usable func(table string, nh netip
 			keep = append(keep, i)
 		}
 	}
-	switch {
-	case len(keep) == 0:
-		return rt, false
-	case len(keep) == len(hops):
-		return rt, true
+	return hopSubset(rt, keep), len(keep) != 0
+}
+
+// hopSubset is rt with only the next-hops at the indexes keep (of Hops(), in
+// order). Weights, labels and distances are parallel to the hops and go with
+// them; one hop left is a single-path route.
+func hopSubset(rt config.Route, keep []int) config.Route {
+	hops := rt.Hops()
+	if len(keep) == 0 || len(keep) == len(hops) {
+		return rt
 	}
 	out := rt
-	out.NextHop, out.NextHops, out.Weights, out.Labels = hops[keep[0]], nil, nil, nil
+	out.NextHop, out.NextHops, out.Weights, out.Labels, out.Distances = hops[keep[0]], nil, nil, nil, nil
 	for _, i := range keep {
 		if len(keep) > 1 {
 			out.NextHops = append(out.NextHops, hops[i])
@@ -191,8 +242,11 @@ func bfdFilter(table string, rt config.Route, usable func(table string, nh netip
 		if len(rt.Labels) == len(hops) {
 			out.Labels = append(out.Labels, rt.Labels[i])
 		}
+		if len(rt.Distances) == len(hops) {
+			out.Distances = append(out.Distances, rt.Distances[i])
+		}
 	}
-	return out, true
+	return out
 }
 
 // routeIn is the route configured for (table, prefix) in c.

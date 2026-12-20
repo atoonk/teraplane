@@ -184,6 +184,15 @@ type Engine struct {
 	// still be undone, so nothing that follows the connected networks ends a
 	// BFD session then (bfdFollowLocked). Under mu.
 	applying bool
+	// floatWatch/floatPending/floatAnnounced are the floating static routes' BGP
+	// announcement (floating.go): whether the config announces any, whether a
+	// check is waiting, and the winners announced last (under mu).
+	floatWatch     atomic.Bool
+	floatPending   atomic.Bool
+	floatAnnounced map[string][]netip.Prefix
+	// originateHook, set by tests, receives what a table's speaker would be
+	// handed instead of the speaker (originateLocked).
+	originateHook func(table string, routes []bgp.Route)
 	// wgNodes/wgFailed/wgLog are the static-wireguard twins of the tailscale
 	// trio above: one running node per `driver wireguard` interface, why a
 	// configured one could not start, and the logger captured at
@@ -854,6 +863,11 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	// branch — a BGP change coinciding with a port restart must not be dropped.
 	// Non-fatal by design (logs warnings; never aborts a commit).
 	bgpProblems := e.reconcileBGPLocked(old, eff)
+	// The floating static routes' announcement, against the RIB the commit
+	// left and the configuration it applies (not yet published): a table the
+	// reconcile above did not originate is re-originated if its winners moved
+	// (floating.go).
+	e.floatCheckLocked(eff)
 
 	// And the BMP receiver, which must run AFTER the forwarding apply above:
 	// what it needs to know is which peers this commit bound to forwarding
@@ -1308,6 +1322,7 @@ func (e *Engine) replayHostStack(r *runner.Runner) {
 func (e *Engine) reinstallRoutes(run *runner.Runner, eff *config.Config) {
 	_ = e.syncRoutesFromConfig(eff)
 	run.ApplyRoutes(e.rib.ReinstallOps())
+	e.requestFloatCheck() // a fresh runner, the same RIB: re-checked all the same
 	// re-push API-driven LB backends to the fresh runner (its program() set only
 	// the config seeds); e.run already points at `run`, so the recompute targets it.
 	if len(e.lbAgents) > 0 {
@@ -1880,6 +1895,7 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 	// above already has these in its delta.
 	ops = append(ops, e.rib.InstalledAt(addressPrefixes(cfg))...)
 	run.ApplyRoutes(ops)
+	e.requestFloatCheck() // the floating routes' winners as the undo left them
 	// And the BFD sessions: a DHCP step may have handed the runner the
 	// rejected configuration's (dhcpSyncLocked).
 	e.bfdSyncLocked(old)

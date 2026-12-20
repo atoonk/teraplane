@@ -966,6 +966,12 @@ func validate(c *Config) (probs, bootTolerable []string) {
 					continue
 				}
 			}
+			// A distance belongs to a next-hop: a route with none (discard,
+			// tunnel, next-table) has nowhere to keep one, and printing would
+			// drop it.
+			if len(rt.Distances) != 0 && (rt.Discard || rt.Tunnel != "" || rt.NextTable != "") {
+				addf("table %s route %s: a distance is set on a next-hop; this route has none", tname, pfx)
+			}
 			if rt.Discard { // discard (blackhole) route: no next-hop to resolve
 				continue
 			}
@@ -1002,6 +1008,14 @@ func validate(c *Config) (probs, bootTolerable []string) {
 					if w == 0 {
 						addf("table %s route %s: next-hop weight must be >= 1", tname, pfx)
 					}
+				}
+			}
+			if len(rt.Distances) != 0 {
+				if len(rt.Distances) != len(hops) {
+					addf("table %s route %s: %d distances for %d next-hops (must match)", tname, pfx, len(rt.Distances), len(hops))
+				}
+				if slices.Min(rt.Distances) < 1 || slices.Max(rt.Distances) > 255 {
+					addf("table %s route %s: next-hop distance must be 1..255", tname, pfx)
 				}
 			}
 			if len(rt.Labels) != 0 { // MPLS imposition stacks (labelled next hops)

@@ -22,6 +22,6 @@ func TestAddWithNoMappedPathEmptiesTheSlot(t *testing.T) {
 	gone := config.LogicalIf{Device: "eth9"} // not an interface of the runner
 	g.r.ApplyRoutes([]rib.Op{{Add: true, Table: "main", Prefix: far.Prefix, Source: rib.SourceStatic,
 		NextHop: netip.MustParseAddr("10.9.0.9"), If: gone,
-		Paths:   []rib.Path{{NextHop: netip.MustParseAddr("10.9.0.9"), If: gone}}}})
+		Paths: []rib.Path{{NextHop: netip.MustParseAddr("10.9.0.9"), If: gone}}}})
 	g.want("all paths unmapped", far.Prefix, "")
 }

@@ -539,13 +539,15 @@ func Diff(old, new *Config) []Change {
 			// comments don't reprogram the FIB; discard/next-table/tunnel flips
 			// do, even though both sides are hopless and sameHops alone would
 			// miss them (a route moved from one tunnel to another included).
-			// So do the weights and the label stacks: the same hops with other
-			// weights or labels are another forwarding decision, and with no
-			// change emitted the commit succeeded and the dataplane kept the
-			// old one until the next restart.
+			// So do the weights, the label stacks and the distances: the same
+			// hops with other weights, labels or distances are another
+			// forwarding decision, and with no change emitted the commit
+			// succeeded and the dataplane kept the old one until the next
+			// restart.
 			case !sameHops(o.Hops(), w.Hops()) || o.Discard != w.Discard || o.NextTable != w.NextTable ||
 				o.Tunnel != w.Tunnel ||
-				!sameHopWeights(o.HopWeights(), w.HopWeights()) || !sameHopLabels(o.HopLabels(), w.HopLabels()):
+				!sameHopWeights(o.HopWeights(), w.HopWeights()) || !sameHopLabels(o.HopLabels(), w.HopLabels()) ||
+				!sameHopDistances(o.HopDistances(), w.HopDistances()):
 				add(Change{Kind: KindRoute, Verb: Modify, Path: path,
 					Old: routeActionStr(o), New: routeActionStr(w),
 					Route: &RouteChange{Table: tn, Prefix: p, NextHop: w.NextHop}})
@@ -1673,6 +1675,9 @@ func sameHopLabels(a, b [][]uint32) bool {
 
 // routeActionStr renders a route's action for diff display: "via <hops>",
 // "discard", "next-table <name>" or "tunnel <interface>".
+// sameHopDistances compares two routes' per-next-hop distances (HopDistances).
+func sameHopDistances(a, b []uint16) bool { return sameHopWeights(a, b) }
+
 func routeActionStr(r Route) string {
 	switch {
 	case r.Discard:
@@ -1685,8 +1690,8 @@ func routeActionStr(r Route) string {
 		// Weights and labels are shown only when the route has them, so a
 		// plain route reads as before and a weight or label edit does not
 		// render as "via A, B" on both sides.
-		w, l := r.HopWeights(), r.HopLabels()
-		if w == nil && l == nil {
+		w, l, d := r.HopWeights(), r.HopLabels(), r.HopDistances()
+		if w == nil && l == nil && d == nil {
 			return "via " + hopsStr(r.Hops())
 		}
 		hops := r.Hops()
@@ -1695,6 +1700,9 @@ func routeActionStr(r Route) string {
 			parts[i] = h.String()
 			if i < len(w) {
 				parts[i] += fmt.Sprintf(" weight %d", w[i])
+			}
+			if i < len(d) && d[i] != 1 {
+				parts[i] += fmt.Sprintf(" (distance %d)", d[i])
 			}
 			if i < len(l) && len(l[i]) > 0 {
 				parts[i] += fmt.Sprintf(" labels %v", l[i])

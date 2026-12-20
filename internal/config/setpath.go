@@ -966,11 +966,11 @@ func pathRouting(cfg *Config, p []string, o op) error {
 		// braces grammar), so setting one clears the others.
 		clear := func() {
 			rt.NextHop = netip.Addr{}
-			rt.NextHops, rt.Weights = nil, nil
+			rt.NextHops, rt.Weights, rt.Distances, rt.Labels = nil, nil, nil, nil
 			rt.Tunnel, rt.NextTable = "", ""
 			rt.Discard = false
 		}
-		usage := fmt.Errorf("usage: set routing table %s route <prefix> {next-hop <ip>|tunnel <name>|next-table <table>|discard}", name)
+		usage := fmt.Errorf("usage: set routing table %s route <prefix> {next-hop <ip> [distance <n>]|tunnel <name>|next-table <table>|discard}", name)
 		switch {
 		case len(rest) == 4 && rest[2] == "tunnel":
 			clear()
@@ -981,13 +981,22 @@ func pathRouting(cfg *Config, p []string, o op) error {
 		case len(rest) == 3 && rest[2] == "discard": // discard (blackhole) route
 			clear()
 			rt.Discard = true
-		case len(rest) == 4 && rest[2] == "next-hop":
+		case (len(rest) == 4 || len(rest) == 6 && rest[4] == "distance") && rest[2] == "next-hop":
 			nh, err := netip.ParseAddr(rest[3])
 			if err != nil {
 				return fmt.Errorf("bad next-hop %q", rest[3])
 			}
+			dist := 1
+			if len(rest) == 6 {
+				if dist, err = strconv.Atoi(rest[5]); err != nil || dist < 1 || dist > 255 {
+					return fmt.Errorf("bad distance %q (want 1..255)", rest[5])
+				}
+			}
 			clear()
 			rt.NextHop = nh
+			if dist != 1 {
+				rt.Distances = []uint16{uint16(dist)}
+			}
 		default:
 			return usage
 		}
