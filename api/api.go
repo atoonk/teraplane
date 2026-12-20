@@ -241,8 +241,9 @@ type Interface struct {
 	DpdkSpeedMbps uint32 `json:"dpdkSpeedMbps,omitempty"`
 	// Link is the operational state of the port's link: the carrier of the
 	// kernel netdev an afpacket, afpacketmmap, afxdp or mlx5 port is opened
-	// on, followed by netlink notifications (a driver that reports no carrier
-	// reads up). A VLAN unit has its port's. Empty on other interfaces:
+	// on, followed by netlink notifications. A driver that does not report
+	// carrier at all (operstate "unknown") reads up; one that reports it lost
+	// (down, lower-layer-down) reads down. A VLAN unit has its port's. Empty on other interfaces:
 	// memif, vhost-user and dpdk have the fields above, a bond has show bonds.
 	Link LinkState `json:"link,omitempty"`
 	// LinkSince is when the daemon saw Link become what it is, RFC 3339 UTC:
