@@ -254,6 +254,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 	validateVRRP(c, addf)
 	validateDHCP(c, addf)
 	validateBFD(c, addf)
+	validateTCPMSS(c, addf)
 
 	// interfaces
 	driver := ""
@@ -430,9 +431,9 @@ func validate(c *Config) (probs, bootTolerable []string) {
 				case mi.Inactive:
 					addf("interface %s: bond member %q must not be deactivated (remove it from the bond instead)", name, m)
 				default:
-					if len(mi.Addrs) > 0 || mi.Mac != "" || mi.MTU != 0 || mi.Bridge != "" || mi.NAT != "" ||
+					if len(mi.Addrs) > 0 || mi.Mac != "" || mi.MTU != 0 || mi.TCPMSS != 0 || mi.Bridge != "" || mi.NAT != "" ||
 						len(mi.IngressACL) > 0 || len(mi.EgressACL) > 0 || mi.Table != "" || len(mi.VLANs) > 0 {
-						addf("interface %s: bond member %q must not carry its own address, mac, mtu, table, bridge, nat, acl, or subinterfaces (the bond owns all L3 config)", name, m)
+						addf("interface %s: bond member %q must not carry its own address, mac, mtu, tcp-mss, table, bridge, nat, acl, or subinterfaces (the bond owns all L3 config)", name, m)
 					}
 				}
 			}
@@ -642,6 +643,13 @@ func validate(c *Config) (probs, bootTolerable []string) {
 		}
 		// the irb interface is virtual: no driver, port, or queues (its
 		// per-unit rules are checked in the bridge-domain section below)
+		if name == IRBDevice {
+			// Its units inherit this mtu, and no per-interface check sees
+			// the bare irb. addBoot: a file that has a bad one still boots.
+			if m := ifc.MTU; m != 0 && (m < 68 || m > MaxMTU) {
+				addBoot("interface irb: mtu %d out of range (68-%d)", m, MaxMTU)
+			}
+		}
 		if name != IRBDevice {
 			if !validDrivers[ifc.Driver] {
 				addf("interface %s: unknown driver %q (afpacket | afxdp | dpdk | memif | mlx5 | vhostuser)", name, ifc.Driver)
@@ -3294,6 +3302,35 @@ func LinuxCPHasAddr(c *Config, want netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+// validateTCPMSS checks every `tcp-mss`: a value in range (the parser's rule,
+// repeated for configs that arrive as JSON), on a routed interface. A bridged
+// one switches frames and never reaches the routing nodes that clamp.
+func validateTCPMSS(c *Config, addf func(string, ...any)) {
+	check := func(where string, v int, bridge string) {
+		if v == 0 {
+			return
+		}
+		if v != TCPMSSFromMTU && (v < 536 || v > MaxMTU-40) {
+			addf("%s: tcp-mss %d out of range (536-%d, or mtu)", where, v, MaxMTU-40)
+		}
+		if bridge != "" {
+			addf("%s: tcp-mss needs a routed interface (it is in bridge-domain %q)", where, bridge)
+		}
+	}
+	for name, ifc := range c.Interfaces {
+		if name == IRBDevice && ifc.TCPMSS != 0 {
+			// The bare irb holds the units' defaults, and is not an interface;
+			// (irb, 0) at runtime is unit 0, which has its own tcp-mss.
+			addf("interface irb: tcp-mss goes on a unit (irb { unit N { tcp-mss ...; } })")
+			continue
+		}
+		check("interface "+name, ifc.TCPMSS, ifc.Bridge)
+		for vid, sub := range ifc.VLANs {
+			check(fmt.Sprintf("interface %s vlan %d", name, vid), sub.TCPMSS, sub.Bridge)
+		}
+	}
 }
 
 // MaxMasqueradeFrom is the most `from` one masquerade rule takes. Each is a

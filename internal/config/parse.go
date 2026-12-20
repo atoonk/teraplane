@@ -539,6 +539,17 @@ func (b *binder) interfaces(cfg *Config, sec *stmt) error {
 					return b.errf(c, "bad mtu %q", v)
 				}
 				ifc.MTU = n
+			case "tcp-mss":
+				v, err := b.leafValue(c)
+				if err != nil {
+					return err
+				}
+				if ifc.TCPMSS != 0 {
+					return b.errf(c, "tcp-mss: given twice on interface %s", name)
+				}
+				if ifc.TCPMSS, err = parseTCPMSS(v); err != nil {
+					return b.errf(c, "%v", err)
+				}
 			case "memif":
 				if !c.block {
 					return b.errf(c, "expected: memif { socket ...; id ...; }")
@@ -1047,6 +1058,17 @@ func (b *binder) interfaces(cfg *Config, sec *stmt) error {
 							return b.errf(cc, "bad mtu %q", v)
 						}
 						sub.MTU = n
+					case "tcp-mss":
+						v, err := b.leafValue(cc)
+						if err != nil {
+							return err
+						}
+						if sub.TCPMSS != 0 {
+							return b.errf(cc, "tcp-mss: given twice on this unit")
+						}
+						if sub.TCPMSS, err = parseTCPMSS(v); err != nil {
+							return b.errf(cc, "%v", err)
+						}
 					case "linux-cp":
 						lc, err := b.linuxCP(cc)
 						if err != nil {
@@ -3565,4 +3587,17 @@ func (b *binder) web(s *stmt) (*WebConfig, error) {
 		}
 	}
 	return w, nil
+}
+
+// parseTCPMSS reads the argument of `tcp-mss`: "mtu", or an MSS in
+// 536 (the IPv4 default MSS) to the largest MTU less the IPv4 and TCP headers.
+func parseTCPMSS(v string) (int, error) {
+	if v == "mtu" {
+		return TCPMSSFromMTU, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 536 || n > MaxMTU-40 {
+		return 0, fmt.Errorf("bad tcp-mss %q (536-%d, or mtu)", v, MaxMTU-40)
+	}
+	return n, nil
 }

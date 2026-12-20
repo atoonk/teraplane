@@ -1959,12 +1959,26 @@ func (s *Server) gatherInterfaces() []api.Interface {
 			txBytesLog[uint16(ifID)] += n
 		}
 	}
+	// The tunnels with no mtu set, read back in one round-trip (below).
+	var unsetTun []config.LogicalIf
+	for name, ifc := range a.Config.Interfaces {
+		if ifc.MTU == 0 && (ifc.Tunnel != nil || ifc.Wireguard != nil || ifc.Tailscale != nil) {
+			unsetTun = append(unsetTun, config.LogicalIf{Device: name})
+		}
+	}
+	tunMTU := run.InterfaceMTUs(unsetTun)
 	var out []api.Interface
 	for _, name := range sortedNames(a.Config.Interfaces) {
 		ifc := a.Config.Interfaces[name]
 		mtu := ifc.MTU
 		if mtu == 0 {
 			mtu = 1500
+			// A tunnel's unset mtu is not 1500: what the dataplane holds
+			// (1476 for plain GRE, 1420 for wireguard), which is also what
+			// `tcp-mss mtu` there follows.
+			if m := tunMTU[config.LogicalIf{Device: name}]; m != 0 {
+				mtu = m
+			}
 		}
 		mac := run.MACOf(name)
 		if name == config.IRBDevice {
@@ -2853,6 +2867,7 @@ func (s *Server) stateCounters(w http.ResponseWriter, r *http.Request) {
 		agg.TxBytes += ws.TxBytes
 		agg.Panics += ws.Panics
 		agg.FragNoL4 += ws.FragNoL4
+		agg.TCPMSSClamped += ws.TCPMSSClamped
 		for k, n := range ws.Drops {
 			agg.Drops[k] += n
 		}

@@ -1594,6 +1594,8 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 		}
 	case config.KindMTU:
 		return run.SetMTU(c.If.Device, c.If.VID, c.If.MTU)
+	case config.KindTCPMSS:
+		return run.SetTCPMSS(c.If.Device, c.If.VID, c.If.TCPMSS)
 	case config.KindNeighbor:
 		if c.Verb == config.Delete {
 			run.DeleteNeighbor(old, c.Neigh.IP)
@@ -1804,6 +1806,8 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 			// that identity for anything still holding the id.
 		case config.KindMTU:
 			_ = run.SetMTU(c.If.Device, c.If.VID, mtuAt(old, c.If.Device, c.If.VID)) // shrinking back never touches the netdev
+		case config.KindTCPMSS:
+			_ = run.SetTCPMSS(c.If.Device, c.If.VID, tcpMSSAt(old, c.If.Device, c.If.VID))
 		case config.KindVXLAN:
 			run.SetBridgeVXLAN(old, c.VXLAN.Bridge) // declarative, like the apply
 		case config.KindTunnel:
@@ -2117,6 +2121,22 @@ func mtuAt(c *config.Config, dev string, vid uint16) int {
 	}
 	if vid == 0 {
 		return ifc.MTU
+	}
+	return 0
+}
+
+// tcpMSSAt is the tcp-mss a logical interface has in c; a VLAN unit does not
+// inherit its parent's.
+func tcpMSSAt(c *config.Config, dev string, vid uint16) int {
+	ifc := c.Interfaces[dev]
+	if ifc == nil {
+		return 0
+	}
+	if sub := ifc.VLANs[vid]; sub != nil {
+		return sub.TCPMSS
+	}
+	if vid == 0 {
+		return ifc.TCPMSS
 	}
 	return 0
 }

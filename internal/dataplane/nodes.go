@@ -295,6 +295,14 @@ func ip4RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 			}
 			continue
 		}
+		// tcp-mss: before the tunnel arm, so a GRE egress is clamped too, and
+		// not for a TTL that ends here (the arms below drop that one, and it
+		// is quoted as it came; rewriteIPv4 clamps after its own TTL test).
+		if dp.hasTCPMSS && dp.tcpMSSAsks(dp.Pool.rxIf(id, m), adj.IfID) {
+			if b, l3 := p.Data(id), int(m.DataOff)+int(m.L3Off); b[l3+8] > 1 {
+				dp.clampTCPMSS4(id, m, b, l3, adj.tcpMSSOut(dp.Pool.rxIf(id, m)))
+			}
+		}
 		if adj.Midchain { // MIDCHAIN (B2/GRE): encapsulate, then re-lookup the outer dst
 			// Tunnel MTU: an inner packet larger than the tunnel's effective MTU
 			// (underlay - encap overhead) can't be encapsulated -> drop + ICMP Frag

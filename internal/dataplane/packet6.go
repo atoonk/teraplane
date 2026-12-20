@@ -331,6 +331,9 @@ func (dp *Dataplane) rewriteIPv6(id BufferID, m *PacketBuffer, buf []byte) bool 
 	}
 
 	adj := &dp.Adj[m.NextHop]
+	if dp.hasTCPMSS && dp.tcpMSSAsks(dp.Pool.rxIf(id, m), adj.IfID) {
+		dp.clampTCPMSS6(id, m, buf, l3, adj.IfID)
+	}
 	rw := adj.rw()
 	l2len := len(rw)
 	newOff := l3 - l2len
@@ -368,6 +371,12 @@ func ip6RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 				nexts[i] = RewriteNextArp // arc 2 -> ip6-nd
 			}
 			continue
+		}
+		// tcp-mss: as in ip4RewriteFn, and not for a hop limit that ends here.
+		if dp.hasTCPMSS && dp.tcpMSSAsks(dp.Pool.rxIf(id, m), adj.IfID) {
+			if b, l3 := p.Data(id), int(m.DataOff)+int(m.L3Off); b[l3+7] > 1 {
+				dp.clampTCPMSS6(id, m, b, l3, adj.tcpMSSOut(dp.Pool.rxIf(id, m)))
+			}
 		}
 		if adj.Midchain { // GRE v6 inner: encap in outer IPv4, re-lookup the outer dst
 			// IfID==0 (bare ipip) still takes the gate for a super-frame; see the

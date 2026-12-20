@@ -47,6 +47,7 @@ const (
 	KindNAT      Kind = "nat"          // rank 9 — live (rules/roles) or restart (enable/disable)
 	KindACL      Kind = "acl"          // rank 10 — live (filters/attach) or restart (direction on/off)
 	KindMTU      Kind = "mtu"          // rank 11 — live egress MTU
+	KindTCPMSS   Kind = "tcp-mss"      // rank 11 — live TCP MSS clamp
 	KindVXLAN    Kind = "vxlan"        // rank 12 — live VXLAN tunnel membership (after routes: underlay first)
 	KindTunnel   Kind = "tunnel"       // rank 13 — GRE tunnel interfaces (declarative reconcile); the routes into them are KindRoute
 	KindLB       Kind = "loadbalancer" // rank 14 — L4 load balancer (live; restart only when a feature node appears or goes)
@@ -167,7 +168,7 @@ func rank(k Kind) int {
 		return 20
 	case KindACL:
 		return 10
-	case KindMTU:
+	case KindMTU, KindTCPMSS:
 		return 11
 	case KindBGP, KindBMP, KindWeb, KindMetrics, KindSystem:
 		// Reconciled centrally in commitLocked rather than via applyOne, so the
@@ -250,6 +251,7 @@ type IfChange struct {
 	Table  string        `json:"table,omitempty"`  // KindBinding (new value)
 	Bridge string        `json:"bridge,omitempty"` // KindBridge  (new; "" = L3)
 	MTU    int           `json:"mtu,omitempty"`    // KindMTU (new value; 0 = default)
+	TCPMSS int           `json:"tcpMss,omitempty"` // KindTCPMSS (new value; 0 = off, TCPMSSFromMTU)
 }
 
 func lifName(dev string, vid uint16) string {
@@ -336,7 +338,16 @@ func Diff(old, new *Config) []Change {
 				add(Change{Kind: KindWireguard, Verb: Modify, Path: "wireguard " + n,
 					Old: oldS, New: newS + " (the wireguard node restarts: peers re-handshake)"})
 			}
-			diffLogical(n, 0, logicalOf(o), logicalOf(w), add, del)
+			// The bare irb's mtu is not an interface's: it is what its units
+			// inherit, and a unit's own diff below carries an inherited change.
+			// Diffed here, a change of it went live to (irb, 0), which is unit
+			// 0, over that unit's own mtu. Only the mtu: the rest of the bare
+			// irb is diffed as it always was.
+			lo, lw := logicalOf(o), logicalOf(w)
+			if n == IRBDevice {
+				lo.MTU, lw.MTU = 0, 0
+			}
+			diffLogical(n, 0, lo, lw, add, del)
 			for _, vid := range unionVIDs(o.VLANs, w.VLANs) {
 				os, hasO := o.VLANs[vid]
 				ws, hasW := w.VLANs[vid]
@@ -1284,6 +1295,7 @@ type logical struct {
 	Table  string
 	Bridge string
 	MTU    int
+	TCPMSS int
 	// The default an unset MTU stands for, and whether an MTU change restarts
 	// a wireguard node: both only for the plan's wording.
 	MTUDefault int
@@ -1291,12 +1303,16 @@ type logical struct {
 }
 
 func logicalOf(i *Interface) logical {
-	l := logical{Addrs: i.Addrs, Table: i.Table, Bridge: i.Bridge, MTU: i.MTU, MTUDefault: 1500}
+	l := logical{Addrs: i.Addrs, Table: i.Table, Bridge: i.Bridge, MTU: i.MTU, TCPMSS: i.TCPMSS, MTUDefault: 1500}
 	switch {
 	case i.Wireguard != nil:
 		l.MTUDefault, l.Wireguard = 1420, true // tundev.WireguardDefaultMTU
 	case i.Tailscale != nil:
 		l.MTUDefault = 1280 // tundev.DefaultMTU
+	case i.Tunnel != nil:
+		// 1500 less the encapsulation, which the dataplane works out where
+		// it builds the tunnel (1476 for plain GRE over IPv4).
+		l.MTUDefault = mtuDefaultTunnel
 	}
 	return l
 }
@@ -1310,7 +1326,7 @@ func logicalOfSub(s *Subinterface, parentMTU int) logical {
 	if mtu == 0 {
 		mtu = parentMTU
 	}
-	return logical{Addrs: s.Addrs, Table: s.Table, Bridge: s.Bridge, MTU: mtu}
+	return logical{Addrs: s.Addrs, Table: s.Table, Bridge: s.Bridge, MTU: mtu, TCPMSS: s.TCPMSS}
 }
 
 // diffLogical emits address/binding/bridge changes for one logical
@@ -1346,6 +1362,11 @@ func diffLogical(dev string, vid uint16, o, w logical, add, del func(Change)) {
 		add(Change{Kind: KindMTU, Verb: Modify, Path: "mtu " + name,
 			Old: mtuLabel(o), New: newMTU,
 			If: &IfChange{Device: dev, VID: vid, MTU: w.MTU}})
+	}
+	if o.TCPMSS != w.TCPMSS {
+		add(Change{Kind: KindTCPMSS, Verb: Modify, Path: "tcp-mss " + name,
+			Old: tcpMSSLabel(o.TCPMSS), New: tcpMSSLabel(w.TCPMSS),
+			If: &IfChange{Device: dev, VID: vid, TCPMSS: w.TCPMSS}})
 	}
 	oldSet := map[netip.Prefix]bool{}
 	for _, a := range o.Addrs {
@@ -1408,13 +1429,24 @@ func ifSummary(i *Interface) string {
 	return strings.Join(parts, " ")
 }
 
+// tcpMSSLabel renders an interface's tcp-mss for the plan.
+func tcpMSSLabel(v int) string {
+	if v == 0 {
+		return "(none)"
+	}
+	return tcpMSSWord(v)
+}
+
 // mtuLabel renders an interface's MTU for the plan. An unset MTU means the
-// kind's own default, which is not 1500 for the two userspace tunnels.
+// kind's own default, which is not 1500 for a tunnel.
 func mtuLabel(l logical) string {
 	if l.MTU != 0 {
 		return fmt.Sprintf("%d", l.MTU)
 	}
 	d := l.MTUDefault
+	if d == mtuDefaultTunnel {
+		return "default(1500 less the tunnel's encapsulation)"
+	}
 	if d == 0 {
 		d = 1500
 	}
@@ -1531,6 +1563,9 @@ func subSummary(s *Subinterface) string {
 	}
 	if s.Bridge != "" {
 		parts = append(parts, "bd="+s.Bridge)
+	}
+	if s.TCPMSS != 0 {
+		parts = append(parts, "tcp-mss="+tcpMSSLabel(s.TCPMSS))
 	}
 	return strings.Join(parts, " ")
 }
@@ -1937,3 +1972,6 @@ func prefixSet(ps []netip.Prefix) map[netip.Prefix]bool {
 	}
 	return m
 }
+
+// mtuDefaultTunnel is logical.MTUDefault for a GRE tunnel: not one number.
+const mtuDefaultTunnel = -1

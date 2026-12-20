@@ -36,6 +36,12 @@ type ifEntry struct {
 	// the egress check drops packets larger than this (ICMP Frag Needed /
 	// Packet Too Big for routed traffic).
 	mtu uint16
+	// mtuDefault is what an unset mtu means here (SetInterfaceMTU(id, 0)):
+	// 0 for DefaultMTU, a tunnel's inner MTU otherwise.
+	mtuDefault uint16
+	// tcpMSS caps the MSS of TCP SYNs routed in or out of this interface
+	// (tcpmss.go): 0 = off, TCPMSSFromMTU = derived from mtu.
+	tcpMSS uint16
 	// vxlanTun is non-nil when this logical interface is a VXLAN tunnel (B3):
 	// l2-output encapsulates to its remote VTEP instead of sending to a port.
 	vxlanTun *vxlanTunnel
@@ -80,10 +86,32 @@ type ifEntry struct {
 // DefaultMTU is the L3 MTU assumed for an interface with no explicit mtu set.
 const DefaultMTU = 1500
 
-// SetInterfaceMTU sets a logical interface's L3 MTU (0 restores the default).
+// SetInterfaceMTU sets a logical interface's L3 MTU. 0 restores the
+// interface's default: DefaultMTU, or what a tunnel carries (DefaultMTU less
+// its encapsulation; the GRE constructors set it, SetInterfaceDefaultMTU does
+// for wireguard and tailscale). Boot,
+// a live change and the undo of a failed commit all come through here, so an
+// mtu taken out of the config, or put back by a revert, lands on the same
+// value a boot of that config gives.
 func (dp *Dataplane) SetInterfaceMTU(ifID uint16, mtu uint16) {
 	if int(ifID) < len(dp.ifs.entries) {
-		dp.ifs.entries[ifID].mtu = mtu
+		e := &dp.ifs.entries[ifID]
+		if mtu == 0 {
+			mtu = e.mtuDefault
+		}
+		e.mtu = mtu
+	}
+}
+
+// SetInterfaceDefaultMTU says what an unset mtu means on this interface (a
+// tunnel's inner MTU), and applies it if no mtu is set.
+func (dp *Dataplane) SetInterfaceDefaultMTU(ifID uint16, mtu uint16) {
+	if int(ifID) < len(dp.ifs.entries) {
+		e := &dp.ifs.entries[ifID]
+		if e.mtu == 0 || e.mtu == e.mtuDefault {
+			e.mtu = mtu
+		}
+		e.mtuDefault = mtu
 	}
 }
 
@@ -196,11 +224,11 @@ func (dp *Dataplane) gsoEntryOK(e *ifEntry, gsoType uint8) bool {
 	return int(e.port) < len(dp.gsoPorts) && dp.gsoPorts[e.port]&want != 0
 }
 
-// InterfaceMTU returns a logical interface's effective L3 MTU (DefaultMTU when
-// unset); for a tunnel this is the inner MTU the encap check applies.
+// InterfaceMTU returns a logical interface's effective L3 MTU (its default
+// when unset); for a tunnel this is the inner MTU the encap check applies.
 func (dp *Dataplane) InterfaceMTU(ifID uint16) uint16 { return dp.ifMTU(ifID) }
 
-// ifMTU returns a logical interface's effective L3 MTU (DefaultMTU when unset).
+// ifMTU returns a logical interface's effective L3 MTU (its default when unset).
 func (dp *Dataplane) ifMTU(ifID uint16) uint16 {
 	if int(ifID) >= len(dp.ifs.entries) {
 		return DefaultMTU
