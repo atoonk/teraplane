@@ -164,7 +164,7 @@ func TestNATMasqueradeParseValidateRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := cfg.NAT.Masquerade["lan-out"]
-	if m == nil || m.From.String() != "10.0.0.0/24" || m.To.String() != "203.0.113.1" {
+	if m == nil || len(m.From) != 1 || m.From[0].String() != "10.0.0.0/24" || m.To.String() != "203.0.113.1" {
 		t.Fatalf("masquerade not parsed: %+v", m)
 	}
 	if err := Validate(cfg); err != nil {
@@ -315,7 +315,7 @@ func TestNATMasqueradeSetPathAndDiff(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := edited.NAT.Masquerade["office"]
-	if m == nil || m.From.String() != "192.168.0.0/16" || m.To.String() != "203.0.113.1" {
+	if m == nil || len(m.From) != 1 || m.From[0].String() != "192.168.0.0/16" || m.To.String() != "203.0.113.1" {
 		t.Fatalf("set-path masquerade wrong: %+v", m)
 	}
 	// adding a masquerade rule while NAT already on = live (no restart)

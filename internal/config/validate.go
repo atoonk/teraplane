@@ -1331,7 +1331,18 @@ func validate(c *Config) (probs, bootTolerable []string) {
 		masqExt := map[string]string{}
 		for _, name := range sortedKeys(c.NAT.Masquerade) {
 			r := c.NAT.Masquerade[name]
-			if !r.From.Addr().Is4() || !r.To.Is4() {
+			if len(r.From) == 0 {
+				addf("masquerade %s: from is required", name)
+				continue
+			}
+			v4 := r.To.Is4()
+			for i, p := range r.From {
+				v4 = v4 && p.Addr().Is4()
+				if slices.Contains(r.From[:i], p) {
+					addf("masquerade %s: from %s given twice", name, p)
+				}
+			}
+			if !v4 {
 				addf("masquerade %s: from and to must be IPv4", name)
 				continue
 			}

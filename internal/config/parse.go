@@ -1899,7 +1899,12 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 				return b.errf(s, "duplicate static-nat %q", name)
 			}
 			r := &StaticNAT{}
+			said := map[string]bool{}
 			for _, c := range s.children {
+				if k := c.words[0]; said[k] {
+					return b.errf(c, "%s: given twice in static-nat %s", k, name)
+				}
+				said[c.words[0]] = true
 				ip, err := b.natAddr(c)
 				if err != nil {
 					return err
@@ -1929,7 +1934,12 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 				return b.errf(s, "duplicate port-forward %q", name)
 			}
 			r := &PortForward{}
+			said := map[string]bool{}
 			for _, c := range s.children {
+				if k := c.words[0]; said[k] {
+					return b.errf(c, "%s: given twice in port-forward %s", k, name)
+				}
+				said[c.words[0]] = true
 				switch c.words[0] {
 				case "protocol":
 					v, err := b.leafValue(c)
@@ -1961,7 +1971,7 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 			cfg.NAT.PortForward[name] = r
 		case "masquerade":
 			if !s.block || len(s.words) != 2 {
-				return b.errf(s, "expected: masquerade <name> { from <prefix>; to <ip>; }")
+				return b.errf(s, "expected: masquerade <name> { from <prefix>; [from <prefix>; ...] to <ip>; }")
 			}
 			name := s.words[1]
 			if cfg.NAT.Masquerade == nil {
@@ -1971,7 +1981,14 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 				return b.errf(s, "duplicate masquerade %q", name)
 			}
 			r := &Masquerade{}
+			said := map[string]bool{}
 			for _, c := range s.children {
+				// A second value used to replace the first without a word;
+				// from is a list, as in cgnat.
+				if k := c.words[0]; k != "from" && said[k] {
+					return b.errf(c, "%s: given twice in masquerade %s", k, name)
+				}
+				said[c.words[0]] = true
 				switch c.words[0] {
 				case "from":
 					if c.block || len(c.words) != 2 {
@@ -1981,7 +1998,7 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 					if err != nil || !pfx.Addr().Is4() {
 						return b.errf(c, "bad IPv4 prefix %q", c.words[1])
 					}
-					r.From = pfx.Masked()
+					r.From = append(r.From, pfx.Masked())
 				case "to":
 					ip, err := b.natAddr(c)
 					if err != nil {
@@ -1997,7 +2014,7 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 					return b.errf(c, "unknown masquerade statement %q", c.words[0])
 				}
 			}
-			if !r.From.IsValid() || !r.To.IsValid() {
+			if len(r.From) == 0 || !r.To.IsValid() {
 				return b.errf(s, "masquerade %s: from prefix and to address are required", name)
 			}
 			cfg.NAT.Masquerade[name] = r
@@ -2080,7 +2097,12 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 				return b.errf(s, "duplicate cgnat %q", name)
 			}
 			r := &CGNATRule{}
+			said := map[string]bool{}
 			for _, c := range s.children {
+				if k := c.words[0]; k != "from" && said[k] {
+					return b.errf(c, "%s: given twice in cgnat %s", k, name)
+				}
+				said[c.words[0]] = true
 				switch c.words[0] {
 				case "from":
 					if c.block || len(c.words) != 2 {

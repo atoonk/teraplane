@@ -101,20 +101,22 @@ func (r *Runner) natConfigFor(cfg *config.Config) dataplane.NATConfig {
 	}
 	for _, name := range sortedRuleNames(cfg.NAT.Masquerade) {
 		rl := cfg.NAT.Masquerade[name]
-		mr := dataplane.NATMasqRule{
-			Name: name, Prefix: be32(rl.From.Addr()), Mask: mask32(rl.From.Bits()),
-			ExtAddr: be32(rl.To)}
-		if rl.InTable != "" {
-			if id, ok := r.FibID(rl.InTable); ok {
-				mr.Table, mr.Scoped = id, true
+		for _, from := range rl.From {
+			mr := dataplane.NATMasqRule{
+				Name: name, Prefix: be32(from.Addr()), Mask: mask32(from.Bits()),
+				ExtAddr: be32(rl.To)}
+			if rl.InTable != "" {
+				if id, ok := r.FibID(rl.InTable); ok {
+					mr.Table, mr.Scoped = id, true
+				}
 			}
+			// Cross-VRF egress is expressed explicitly with a `next-table` route leak
+			// (docs/DESIGN-NEXT-TABLE.md), not implicitly by NAT: a NAT rule must not
+			// silently bridge routing tables. The forward-steering dataplane path
+			// (NATMasqRule.OutIf) stays available for a future explicit `out-table`
+			// clause, but is not auto-enabled from the external's interface.
+			nc.Masquerade = append(nc.Masquerade, mr)
 		}
-		// Cross-VRF egress is expressed explicitly with a `next-table` route leak
-		// (docs/DESIGN-NEXT-TABLE.md), not implicitly by NAT: a NAT rule must not
-		// silently bridge routing tables. The forward-steering dataplane path
-		// (NATMasqRule.OutIf) stays available for a future explicit `out-table`
-		// clause, but is not auto-enabled from the external's interface.
-		nc.Masquerade = append(nc.Masquerade, mr)
 	}
 	// A cgnat rule is a masquerade rule with a pool behind it: same matcher
 	// (source prefix, optional VRF scope), and the dataplane picks the external

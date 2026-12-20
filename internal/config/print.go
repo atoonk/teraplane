@@ -331,11 +331,15 @@ func Print(c *Config) string {
 		}
 		for _, name := range sortedKeys(c.NAT.Masquerade) {
 			r := c.NAT.Masquerade[name]
-			if r.InTable != "" {
-				fmt.Fprintf(&b, "    masquerade %s { from %s; to %s; in-table %s; }\n", name, r.From, r.To, r.InTable)
-			} else {
-				fmt.Fprintf(&b, "    masquerade %s { from %s; to %s; }\n", name, r.From, r.To)
+			fmt.Fprintf(&b, "    masquerade %s {", name)
+			for _, f := range r.From {
+				fmt.Fprintf(&b, " from %s;", f)
 			}
+			fmt.Fprintf(&b, " to %s;", r.To)
+			if r.InTable != "" {
+				fmt.Fprintf(&b, " in-table %s;", r.InTable)
+			}
+			b.WriteString(" }\n")
 		}
 		for _, name := range sortedKeys(c.NAT.Pools) {
 			p := c.NAT.Pools[name]

@@ -18,6 +18,7 @@ package config
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1531,8 +1532,8 @@ func bgpFlatRule(w []string) (BGPFilterRule, error) {
 //
 //	set nat static-nat <name> internal <ip> | external <ip>
 //	set nat port-forward <name> protocol tcp|udp | external <ip> port <n> | internal <ip> port <n>
-//	set nat masquerade <name> from <prefix> | to <ip>
-//	delete nat static-nat <name> | port-forward <name> | masquerade <name>
+//	set nat masquerade <name> from <prefix> (adds one) | to <ip> | in-table <name>
+//	delete nat static-nat <name> | port-forward <name> | masquerade <name> [from <prefix>]
 //
 // pathNATTimeouts handles `set nat timeouts <name> <seconds>` and
 // `delete nat timeouts [<name>]`. Deleting a name restores its default rather
@@ -1666,6 +1667,19 @@ func pathNAT(cfg *Config, p []string, o op) error {
 			return nil
 		}
 		r := cfg.NAT.Masquerade[name]
+		if o == opDelete && r != nil && len(rest) == 2 && rest[0] == "from" {
+			pfx, err := netip.ParsePrefix(rest[1])
+			if err != nil || !pfx.Addr().Is4() {
+				return fmt.Errorf("bad IPv4 prefix %q", rest[1])
+			}
+			pfx = pfx.Masked()
+			i := slices.Index(r.From, pfx)
+			if i < 0 {
+				return fmt.Errorf("no from %s in masquerade %s", pfx, name)
+			}
+			r.From = slices.Delete(r.From, i, i+1)
+			return nil
+		}
 		if r == nil {
 			if o != opSet {
 				return fmt.Errorf("no masquerade %q", name)
@@ -1674,7 +1688,7 @@ func pathNAT(cfg *Config, p []string, o op) error {
 			cfg.NAT.Masquerade[name] = r
 		}
 		if len(rest) != 2 {
-			return fmt.Errorf("usage: set nat masquerade %s from <prefix> | to <ip> | in-table <name>", name)
+			return fmt.Errorf("usage: set nat masquerade %s from <prefix> | to <ip> | in-table <name> (delete ... from <prefix> removes one)", name)
 		}
 		switch rest[0] {
 		case "from":
@@ -1682,7 +1696,9 @@ func pathNAT(cfg *Config, p []string, o op) error {
 			if err != nil || !pfx.Addr().Is4() {
 				return fmt.Errorf("bad IPv4 prefix %q", rest[1])
 			}
-			r.From = pfx.Masked()
+			if pfx = pfx.Masked(); !slices.Contains(r.From, pfx) {
+				r.From = append(r.From, pfx)
+			}
 		case "to":
 			ip, err := netip.ParseAddr(rest[1])
 			if err != nil || !ip.Is4() {
