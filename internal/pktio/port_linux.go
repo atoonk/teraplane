@@ -127,6 +127,10 @@ type Port struct {
 	// TxDropped. Nonzero is normal under bursts: ixgbe frees descriptors 32
 	// at a time, so a ring that is full on one call has room on the next.
 	TxRingFull uint64
+	// TxRetry is what the retry policy did with those refusals: attempts per
+	// burst, waits for the wire, and why a burst was given up (see
+	// internal/txretry).
+	TxRetry txretry.Stats
 	// TxBadDescriptor counts packets refused before submission because their
 	// offload descriptor would have been rejected by the backend. Nonzero
 	// means the receive side built a descriptor the transmit side cannot use,
@@ -490,10 +494,7 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 	}
 	p.txPool = pool
 	sent := 0
-	for try := 0; sent < len(ids) && try < txretry.Attempts; try++ {
-		if try > 0 && !txretry.Again(p.txq) {
-			break // nothing in flight: the ring will not free anything, so stop
-		}
+	for b := txretry.Begin(&p.TxRetry); b.Next(p.txq, len(ids)-sent); {
 		rem := ids[sent:]
 		p.txRem = rem
 		n, err := p.txq.SendFunc(len(rem), p.txBuild)
@@ -508,6 +509,7 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 			p.TxRingFull += uint64(len(rem) - n)
 		}
 		sent += n
+		b.Took(n, err)
 	}
 	// Bytes are counted for what went out, not for what was built: a retried
 	// frame is copied again, and a dropped one was never on the wire.

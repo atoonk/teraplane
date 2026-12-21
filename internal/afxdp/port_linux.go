@@ -268,6 +268,12 @@ type Port struct {
 	TxErrors   uint64 // transmit calls that failed outright (the socket is closed); those packets are already in TxDropped
 	TxDropped  uint64 // packets dropped: no TX frame free, an unsendable chain, or a frame the UMEM chunk cannot hold (TxOversize)
 	TxRingFull uint64 // frames the TX ring refused on an attempt; retried (internal/txretry), so most went out later and the rest are in TxDropped
+
+	// TxRetry is what the retry policy did with those refusals:
+	// attempts per burst, waits for the wire, and why a burst was given
+	// up (internal/txretry).
+	TxRetry txretry.Stats
+
 	// TxOversize counts packets longer than one UMEM chunk, dropped whole
 	// rather than sent short. A pool buffer can be larger than the chunk
 	// (the pool is sized from the biggest MTU in the config, the chunk from
@@ -1057,15 +1063,13 @@ func (p *Port) writeIDsZC(ids []dataplane.BufferID) {
 	// A short transmit is offered again for its tail (internal/txretry):
 	// the ring being full on one call is not the packet's fault.
 	sent := 0
-	for try := 0; sent < len(p.zcTxScr) && try < txretry.Attempts; try++ {
-		if try > 0 && !txretry.Again(p.txq) {
-			break
-		}
+	for b := txretry.Begin(&p.TxRetry); b.Next(p.txq, len(p.zcTxScr)-sent); {
 		n := p.txq.Transmit(p.zcTxScr[sent:])
 		if n < len(p.zcTxScr)-sent {
 			p.TxRingFull += uint64(len(p.zcTxScr) - sent - n)
 		}
 		sent += n
+		b.Took(n, nil)
 	}
 	for _, d := range p.zcTxScr[:sent] {
 		p.TxBytes += uint64(d.Len)
@@ -1124,10 +1128,7 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 	p.txPool = pool
 	// A short send is offered again for its remainder (internal/txretry).
 	sent := 0
-	for try := 0; sent < len(ids) && try < txretry.Attempts; try++ {
-		if try > 0 && !txretry.Again(p.txq) {
-			break
-		}
+	for b := txretry.Begin(&p.TxRetry); b.Next(p.txq, len(ids)-sent); {
 		rem := ids[sent:]
 		p.txRem = rem
 		n, err := p.txq.SendFunc(len(rem), p.txBuild)
@@ -1143,6 +1144,7 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 			p.TxRingFull += uint64(len(rem) - n)
 		}
 		sent += n
+		b.Took(n, err)
 	}
 	// Bytes for what went out (padded to the wire minimum as the frame was),
 	// not for what was built: a retried copy is not counted twice.
