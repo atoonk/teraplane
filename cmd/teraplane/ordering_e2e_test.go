@@ -42,6 +42,14 @@ routing { table main { } }
 	cl := teraplane.New(apiSock)
 	ctx := context.Background()
 
+	// Routes follow the link, and a memif port's link is its peer: with none
+	// connected, nothing through memif1 or a VLAN unit of it is in the table,
+	// whatever the commit does. So memif1 has a peer, and routing uses it,
+	// before the commit: what is asked below is then the commit's ordering
+	// alone, with no hold time left to wait out.
+	dialPeer(t, filepath.Join(dir, "m1.sock"), 0)
+	waitPeer(t, eng, "memif1")
+
 	// ONE commit: new VLAN subinterface with its connected subnet, plus a static
 	// route whose next hop (10.0.100.9) is reachable only via that subnet.
 	if err := cl.ApplySet(ctx, "set interfaces memif1 vlan 100 address 10.0.100.1/24\nset routing table main route 10.9.0.0/16 next-hop 10.0.100.9"); err != nil {

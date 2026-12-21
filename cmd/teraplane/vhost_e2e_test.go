@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/engine"
 	"github.com/atoonk/teraplane/internal/vhostuser"
 )
@@ -22,6 +23,7 @@ func waitVhost(t *testing.T, eng *engine.Engine, dev string) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if c, ok := eng.Runner().VhostConnected(dev); ok && c {
+			waitRouting(t, eng, config.LogicalIf{Device: dev})
 			return
 		}
 		time.Sleep(2 * time.Millisecond)
