@@ -60,7 +60,7 @@ func (e *Engine) registerEphemeralLocked(name string, distance uint8, ttlSeconds
 	s.ttl = time.Duration(ttlSeconds) * time.Second
 	e.touchLocked(s)
 	e.run.Load().ApplyRoutes(e.rib.RegisterSource(name, distance))
-	e.requestFloatCheck() // a new distance can hand a floating route's prefix to another source
+	e.requestOriginCheck() // a new distance can hand a static route's prefix to another source
 	e.ensureLeaseLoopLocked()
 	return nil
 }
@@ -253,6 +253,13 @@ func (e *Engine) EphemeralApplyTable(name, table string, routes []EphemeralRoute
 func (e *Engine) ephemeralApplyTableGuarded(name, table string, routes []EphemeralRoute, guard func() bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.ephemeralApplyTableGuardedLocked(name, table, routes, guard)
+}
+
+// ephemeralApplyTableGuardedLocked is ephemeralApplyTableGuarded for a caller
+// that holds e.mu across more than one update (a BGP push's two halves,
+// bgpOnBest).
+func (e *Engine) ephemeralApplyTableGuardedLocked(name, table string, routes []EphemeralRoute, guard func() bool) error {
 	if guard != nil && !guard() {
 		return errStaleWriter
 	}
@@ -466,10 +473,10 @@ func (e *Engine) publishRouteEvent(source string, ops []rib.Op) {
 	if len(ops) == 0 {
 		return
 	}
-	// A floating static route may have won or lost its prefix. A BGP push
-	// rings after both of its halves (bgpOnBest).
+	// A redistributed static route may have won or lost its prefix. A BGP
+	// push rings after both of its halves (bgpOnBest).
 	if source != ebgpSource && source != ibgpSource {
-		e.requestFloatCheck()
+		e.requestOriginCheck()
 	}
 	ev := api.RouteEvent{Source: source, Total: len(ops)}
 	for _, o := range ops[:min(len(ops), api.RouteEventMaxOps)] {
@@ -489,7 +496,11 @@ func (e *Engine) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.vrrpClosed = true // a runner that stops after this rings for nobody
-	e.owed = nil        // and nothing is announced into a link that comes up later
+	if e.originRetry != nil {
+		e.originRetry.Stop() // the speakers stop below: nothing to retry
+		e.originRetry = nil
+	}
+	e.owed = nil // and nothing is announced into a link that comes up later
 	if e.leaseStop != nil {
 		close(e.leaseStop)
 		e.leaseStop = nil

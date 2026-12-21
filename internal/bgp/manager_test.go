@@ -1830,3 +1830,17 @@ func TestResetPeerHard(t *testing.T) {
 	wait("the session to drop", false)
 	wait("the session to come back", true)
 }
+
+// SetOriginated says when the speaker did not take the routes: a caller that
+// records them as originated regardless never hands them again.
+func TestSetOriginatedReportsARefusal(t *testing.T) {
+	a, _, _, _ := twoSpeakers(t, nil)
+	pfx := netip.MustParsePrefix("10.99.0.0/24")
+	if err := a.SetOriginated([]Route{{Prefix: pfx, NextHop: netip.IPv4Unspecified()}}); err != nil {
+		t.Fatalf("a speaker that runs: %v", err)
+	}
+	a.Stop() // every call into the speaker fails from here on
+	if err := a.SetOriginated([]Route{{Prefix: netip.MustParsePrefix("10.98.0.0/24"), NextHop: netip.IPv4Unspecified()}}); err == nil {
+		t.Fatal("neither the origination nor the withdrawal could be made, and SetOriginated said nothing")
+	}
+}

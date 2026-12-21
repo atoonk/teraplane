@@ -99,7 +99,7 @@ func (e *Engine) publishConnectedEvent(cause string, ifs []string, ops []rib.Op)
 		return
 	}
 	if len(ops) > 0 {
-		e.requestFloatCheck() // as publishRouteEvent: a floating route may have won or lost
+		e.requestOriginCheck() // as publishRouteEvent: a static route may have won or lost
 	}
 	ev := api.RouteEvent{Source: rib.SourceConnected, Cause: cause, Interfaces: ifs, Total: len(conn) + len(ops)}
 	for _, l := range conn {

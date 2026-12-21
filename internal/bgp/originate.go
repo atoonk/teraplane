@@ -2,6 +2,7 @@ package bgp
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 
 	api "github.com/osrg/gobgp/v3/api"
@@ -78,7 +79,16 @@ type originatedPath struct {
 // SetOriginated declaratively syncs the set of locally-originated (redistributed)
 // routes: newly-present prefixes are added to BGP, prefixes no longer in the set
 // are withdrawn. Both families. Serialized by the engine commit lock.
-func (m *Manager) SetOriginated(routes []Route) {
+//
+// It goes through the whole set whatever fails, and returns one error that
+// counts the failures and carries the first: a nil error is the speaker
+// holding exactly routes. A caller that got one has to call again; a
+// withdrawal that failed stays tracked for that. Each failure is logged at
+// debug only: a speaker that refuses refuses every route on every attempt,
+// and the caller logs the refusal once per retry.
+func (m *Manager) SetOriginated(routes []Route) error {
+	var errs []error
+	changes := 0
 	if m.originated == nil {
 		m.originated = map[netip.Prefix]originatedPath{}
 	}
@@ -104,14 +114,18 @@ func (m *Manager) SetOriginated(routes []Route) {
 			// the old one goes first; skipping the change instead would
 			// advertise a next-hop the config no longer says.
 			if err := m.withdraw(pfx, have); err != nil {
-				m.log.Warn("bgp: could not withdraw the old path for a changed next-hop",
+				m.log.Debug("bgp: could not withdraw the old path for a changed next-hop",
 					"prefix", pfx, "err", err)
+				changes++
+				errs = append(errs, fmt.Errorf("withdraw %s: %w", pfx, err))
 				continue
 			}
 			delete(m.originated, pfx)
 		}
+		changes++
 		if uuid, err := m.originate(pfx, nh); err != nil {
-			m.log.Warn("bgp: originate route", "prefix", pfx, "err", err)
+			m.log.Debug("bgp: originate route", "prefix", pfx, "err", err)
+			errs = append(errs, fmt.Errorf("originate %s: %w", pfx, err))
 		} else {
 			m.originated[pfx] = originatedPath{uuid: uuid, nextHop: nh}
 		}
@@ -120,6 +134,7 @@ func (m *Manager) SetOriginated(routes []Route) {
 		if _, keep := want[pfx]; keep {
 			continue
 		}
+		changes++
 		if err := m.withdraw(pfx, o); err != nil {
 			// STILL TRACKED. Forgetting a prefix whose withdrawal failed leaves
 			// it advertised to every peer with nothing left that will ever
@@ -127,30 +142,52 @@ func (m *Manager) SetOriginated(routes []Route) {
 			// has. Keeping it means the next SetOriginated (every commit)
 			// retries, and if it re-enters the wanted set meanwhile the state
 			// is already correct: the path is still in the speaker.
-			m.log.Warn("bgp: could not withdraw a redistributed route; will retry",
+			m.log.Debug("bgp: could not withdraw a redistributed route; will retry",
 				"prefix", pfx, "err", err)
+			errs = append(errs, fmt.Errorf("withdraw %s: %w", pfx, err))
 			continue
 		}
 		delete(m.originated, pfx)
 	}
-}
-
-// withdraw removes one locally-originated path: by its uuid, and -- because a
-// uuid gobgp no longer knows is an error ("can't find a specified path") while
-// the path itself is still in the table, still being advertised -- by rebuilding
-// the path as the fallback. Only when both fail is the route still out there.
-func (m *Manager) withdraw(prefix netip.Prefix, o originatedPath) error {
-	uerr := m.s.DeletePath(m.ctx, &api.DeletePathRequest{
-		Uuid: o.uuid, Family: familyOf(prefix.Addr())})
-	if uerr == nil {
+	if len(errs) == 0 {
 		return nil
 	}
-	path, err := localPath(prefix, o.nextHop)
-	if err != nil {
-		return errors.Join(uerr, err)
+	return fmt.Errorf("%d of %d changes refused, the first: %w", len(errs), changes, errs[0])
+}
+
+// Originated is the routes this speaker holds as originated by SetOriginated
+// now, in no particular order: what it added and has not withdrawn, a
+// withdrawal that failed included. After a SetOriginated that failed in part
+// this, not the set it was handed, is what the peers may be told. ok is false
+// for a Manager that never started (tests, nil too), which holds nothing to
+// report.
+func (m *Manager) Originated() (routes []Route, ok bool) {
+	if m == nil || m.s == nil {
+		return nil, false
 	}
-	if err := m.s.DeletePath(m.ctx, &api.DeletePathRequest{Path: path}); err != nil {
-		return errors.Join(uerr, err)
+	routes = make([]Route, 0, len(m.originated))
+	for pfx, o := range m.originated {
+		routes = append(routes, Route{Prefix: pfx, NextHop: o.nextHop})
+	}
+	return routes, true
+}
+
+// withdraw removes one locally-originated path: by the path itself, rebuilt
+// as it was originated (localPath), and by its uuid only if that fails. A
+// deletion by path withdraws this speaker's own path for the prefix and no
+// learned one, at a cost that does not depend on the table. The fork's
+// deletion by uuid walks the whole global table for each path, which with a
+// full feed held the engine for most of a second per hundred withdrawals.
+func (m *Manager) withdraw(prefix netip.Prefix, o originatedPath) error {
+	path, perr := localPath(prefix, o.nextHop)
+	if perr == nil {
+		if perr = m.s.DeletePath(m.ctx, &api.DeletePathRequest{Path: path}); perr == nil {
+			return nil
+		}
+	}
+	if err := m.s.DeletePath(m.ctx, &api.DeletePathRequest{
+		Uuid: o.uuid, Family: familyOf(prefix.Addr())}); err != nil {
+		return errors.Join(perr, err)
 	}
 	return nil
 }

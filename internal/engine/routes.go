@@ -115,6 +115,13 @@ func (e *Engine) mirrorsLocked(eff *config.Config) []rib.Entry {
 	return present
 }
 
+// floatingRoute says whether rt is a floating static route: next-hops of more
+// than one distance, held as groups (floatingEntry).
+func floatingRoute(rt config.Route) bool {
+	ds := rt.HopDistances()
+	return ds != nil && slices.Min(ds) != slices.Max(ds)
+}
+
 // staticsOf derives the static-source candidate set from an effective
 // config. usable says which next-hops of a route with bfd may be used
 // (Engine.bfdUsable); a route without bfd is not asked about.

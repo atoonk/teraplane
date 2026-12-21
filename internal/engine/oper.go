@@ -229,6 +229,13 @@ func (e *Engine) feedConnectedLocked(eff *config.Config, links rib.Links) []rib.
 	// overwrites it.
 	e.connChanged = connectedChanges(e.connSlots, slots)
 	e.connSlots = slots
+	e.connOwned = ownedOf(slots)
+	if len(e.connChanged) > 0 {
+		// A connected network that lost or found its owner changes what
+		// `redistribute connected` announces, and may move no route at all
+		// (origin.go): rung here, for every caller, not on the ops.
+		e.requestOriginCheck()
+	}
 	// The asking that is over ends before the workers are given the links:
 	// a question still on its way to them then finds its job ended, and
 	// does not follow the loss cleanup or the change of subnets this makes
@@ -260,14 +267,12 @@ var reconciledTestHook atomic.Pointer[func(*Engine)]
 // sessions are read again (bfdFollowLocked): one whose interface is back
 // answers again, once the network is back on it.
 //
+// Redistribution follows: a connected network that lost its owner, and a
+// static route that lost its prefix, are withdrawn from the BGP speakers and
+// announced again when they are back (origin.go, rung by feedConnectedLocked
+// and publishConnectedEvent).
+//
 // What a change of eligibility does NOT do yet, here or anywhere:
-//   - redistribution: `redistribute connected` still announces the subnet of
-//     an interface that is down, and `redistribute static` a route at the
-//     default distance whose next hop is behind it. Both sets are computed
-//     from the configuration (redistributeRoutes) and nothing originates
-//     them again here. Two kinds of static route do follow, each by its own
-//     mechanism: one with bfd (bfdSyncLocked) and one with a configured
-//     distance (requestFloatCheck, rung by publishRouteEvent);
 //   - DHCP: the default route of a lease is chosen among the leases without
 //     regard to their links (dhcpEntries), and no client is told its link
 //     came back;
