@@ -186,6 +186,34 @@ func TestWriteDoesNotWaitOnAnIdleRing(t *testing.T) {
 	}
 }
 
+// TestWriteRecoversAfterALinkDown models a link that goes down with the ring
+// full: the NIC holds every descriptor and frees none. Each burst then costs
+// at most Attempts calls and Attempts-1 waits, and is dropped as cap drops.
+// The policy keeps no state between bursts, so the first burst after the link
+// comes back goes out in one call.
+func TestWriteRecoversAfterALinkDown(t *testing.T) {
+	p, tx, dp := fakePort(t, 0)
+	tx.inFlight = 1024
+	for i := 0; i < 3; i++ {
+		start := time.Now()
+		p.writeIDs(dp, txBurst(t, dp, 32, 64))
+		if took, limit := time.Since(start), 20*txretry.Attempts*txretry.Wait; took > limit {
+			t.Fatalf("burst %d on a dead link held the worker for %v, more than %v", i, took, limit)
+		}
+	}
+	if tx.calls != 3*txretry.Attempts || p.TxDropped != 96 || p.TxRetry.CapDrops != 96 ||
+		p.TxRetry.Waits != 3*(txretry.Attempts-1) {
+		t.Fatalf("%d calls, %d dropped, stats %+v; want %d calls, 96 cap drops, %d waits",
+			tx.calls, p.TxDropped, p.TxRetry, 3*txretry.Attempts, 3*(txretry.Attempts-1))
+	}
+
+	tx.take, tx.inFlight, tx.calls = 64, 0, 0 // the link is back and the ring drained
+	p.writeIDs(dp, txBurst(t, dp, 32, 64))
+	if tx.calls != 1 || p.TxPackets != 32 {
+		t.Fatalf("first burst after the link came back: %d calls, %d sent; want 1 call, 32 sent", tx.calls, p.TxPackets)
+	}
+}
+
 // TestWriteStopsOnAQueueError: a closed queue is not congestion. The burst
 // ends on the first error even with frames in flight, and is counted as a
 // TX error, not retried for 150 us.
