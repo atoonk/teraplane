@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/engine"
 	"github.com/atoonk/teraplane/internal/memif"
+	"github.com/atoonk/teraplane/internal/rib"
 	"github.com/atoonk/teraplane/internal/runner"
 	"github.com/atoonk/teraplane/internal/server"
 )
@@ -99,11 +101,76 @@ func waitPeer(t *testing.T, eng *engine.Engine, dev string) {
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if c, ok := eng.Runner().MemifConnected(dev); ok && c {
+			waitRouting(t, eng, config.LogicalIf{Device: dev})
 			return
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
 	t.Fatalf("memif %s peer never connected", dev)
+}
+
+// waitRouting waits until routing uses lif: until the connected network of
+// each of its addresses is in the RIB through it. An interface with no
+// address of its own (a bridge member) has none to wait for.
+//
+// A memif or vhost-user port's link is its peer, and routes follow the link:
+// the port has no peer when the daemon starts, so its connected network and
+// every route through it are out of the table, and they return once the peer
+// has stayed connected for the up hold (a second by default). A frame sent
+// the moment the peer connects has no route and is dropped.
+//
+// The RIB is read under the engine's lock, and the sync that puts a link's
+// networks back hands the workers every route that changed before it lets
+// that lock go. So when the connected network is seen here, the routes that
+// resolve through it are in every worker's FIB.
+func waitRouting(t *testing.T, eng *engine.Engine, lif config.LogicalIf) {
+	t.Helper()
+	var missing netip.Prefix
+	// As generous as waitPeer's, and for its reason: this returns as soon as
+	// the routes are there.
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		var ok bool
+		if missing, ok = routingMissing(eng, lif); ok {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("routing never used %s: its connected network %s is not in the RIB (eligible=%v)",
+		lif.Device, missing, eng.Runner().OperEligible(lif))
+}
+
+// routingMissing reports whether every connected network of lif is in the RIB
+// through it, and the first that is not.
+func routingMissing(eng *engine.Engine, lif config.LogicalIf) (netip.Prefix, bool) {
+	ifc := eng.ActiveConfig().Effective.Interfaces[lif.Device]
+	if ifc == nil {
+		return netip.Prefix{}, false
+	}
+	table, addrs, bridged := ifc.Table, ifc.Addrs, ifc.Bridge != ""
+	if lif.VLAN != 0 {
+		sub := ifc.VLANs[lif.VLAN]
+		if sub == nil {
+			return netip.Prefix{}, false
+		}
+		table, addrs, bridged = sub.Table, sub.Addrs, sub.Bridge != ""
+	}
+	if bridged {
+		return netip.Prefix{}, true
+	}
+	if table == "" {
+		table = "main"
+	}
+	for _, a := range addrs {
+		if a.Bits() == a.Addr().BitLen() || a.Addr().IsLinkLocalUnicast() && a.Addr().Is6() {
+			continue // a host address or an IPv6 link-local one: no connected network
+		}
+		m, ok := eng.RIB().Lookup(table, a.Masked().Addr())
+		if !ok || m.Prefix != a.Masked() || m.Best.Source != rib.SourceConnected || m.Best.If != lif {
+			return a.Masked(), false
+		}
+	}
+	return netip.Prefix{}, true
 }
 
 func ifByName(ifs []api.Interface, name string) *api.Interface {
