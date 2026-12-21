@@ -103,7 +103,10 @@ var vrrpPortMAC = map[string][6]byte{"eth0": {2, 0, 0, 0, 0, 0xa0}, "eth1": {2, 
 // vrrpRunner is a two-worker runner booted the way Start boots one, as far as
 // VRRP is concerned: the physical interfaces and their VLANs, the bonds, and
 // then programVRRP.
-func vrrpRunner(t *testing.T, cfg *config.Config) *Runner {
+func vrrpRunner(t *testing.T, cfg *config.Config) *Runner { return vrrpRunnerF(t, cfg, nil) }
+
+// vrrpRunnerF is vrrpRunner with features in the workers' IPv4 graph (nat44).
+func vrrpRunnerF(t *testing.T, cfg *config.Config, feats []dataplane.Feature) *Runner {
 	t.Helper()
 	r := &Runner{
 		IfIDs:   map[config.LogicalIf]uint16{},
@@ -113,7 +116,7 @@ func vrrpRunner(t *testing.T, cfg *config.Config) *Runner {
 		bonds:   map[string]bondApplied{},
 	}
 	for i := 0; i < 2; i++ {
-		dp := dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 2})
+		dp := dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 2, IPv4Features: feats})
 		dp.V4FibIndex(1)
 		dp.V6FibIndex(1)
 		r.FibIDs["blue"] = 1

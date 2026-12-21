@@ -48,6 +48,17 @@ routing { table main { ` + routes + ` } table blue { } }`
 // that configures them, as on a router whose configuration gains `dhcp`.
 func dhBoot(t *testing.T, text string) *acRig {
 	t.Helper()
+	g, _ := dhBootLeases(t, text)
+	return g
+}
+
+// dhBootLeases is dhBoot with the server's answer for a port in the test's
+// hands: the returned function changes the lease the server gives there.
+// dhPause as a lease: the server answers nothing until another is set.
+var dhPause = netip.MustParsePrefix("0.0.0.0/0")
+
+func dhBootLeases(t *testing.T, text string) (*acRig, func(port uint16, lease netip.Prefix)) {
+	t.Helper()
 	g := acBoot(t, text)
 	g.r.PortMAC = map[string][6]byte{"a": {0x02, 0x0d, 0x57, 0, 0, 1}, "b": {0x02, 0x0d, 0x57, 0, 0, 2}}
 	var mu sync.Mutex
@@ -69,7 +80,17 @@ func dhBoot(t *testing.T, text string) *acRig {
 			for _, f := range frames {
 				// A frame out of an irb unit's gateway is answered as a
 				// host on interface a, a member of the unit's domain.
+				mu.Lock()
 				port, lease := f.Port, leases[f.Port]
+				mu.Unlock()
+				if lease == dhPause {
+					// The server is slow: the frame waits for the next
+					// setter call that gives an address.
+					mu.Lock()
+					sent = append(sent, f)
+					mu.Unlock()
+					continue
+				}
 				if !lease.IsValid() {
 					port, lease = 0, dhLeaseA
 				}
@@ -85,7 +106,11 @@ func dhBoot(t *testing.T, text string) *acRig {
 		}
 	}()
 	t.Cleanup(func() { close(done); <-ended })
-	return g
+	return g, func(port uint16, l netip.Prefix) {
+		mu.Lock()
+		leases[port] = l
+		mu.Unlock()
+	}
 }
 
 // dhAnswer is the server's answer to a frame the router sent: an OFFER for a

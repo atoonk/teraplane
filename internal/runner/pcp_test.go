@@ -338,3 +338,34 @@ nat {
 		t.Fatalf("external %s, want the router's own address", resp.ExternalIP)
 	}
 }
+
+// A masquerade that takes its address from an interface that has none grants
+// no mapping: there is nothing to pin behind. The store exists (the other rule
+// has an address), so only the rule's own refusal stops it.
+func TestPCPPinRefusedWithoutExternal(t *testing.T) {
+	r := pcpRunner(t, `interfaces {
+    eno1 { driver afpacket; address 100.64.0.1/10; address 10.50.0.1/16; nat inside; }
+    eno2 { driver afpacket; address 203.0.113.1/30; nat outside; }
+    eno3 { driver afpacket; nat outside; }
+}
+nat {
+    masquerade lan { from 100.64.0.0/10; to interface eno2; }
+    masquerade nope { from 10.50.0.0/16; to interface eno3; }
+    pcp { }
+}
+`)
+	if r.pcp.Load() == nil {
+		t.Fatal("a pcp block did not start the service")
+	}
+	resp, ok := pcpMap(t, r, netip.MustParseAddr("100.64.1.10"), 5000, 1, 600)
+	if !ok || resp.Result != pcp.ResultSuccess || resp.ExternalIP != netip.MustParseAddr("203.0.113.1") {
+		t.Fatalf("MAP behind the interface's address: ok=%v %+v", ok, resp)
+	}
+	resp, ok = pcpMap(t, r, netip.MustParseAddr("10.50.1.10"), 5000, 1, 600)
+	if !ok || resp.Result == pcp.ResultSuccess {
+		t.Fatalf("MAP behind a rule with no external: ok=%v %+v, want a refusal", ok, resp)
+	}
+	if n := r.natCGStore.PinnedMappings(); n != 1 {
+		t.Fatalf("%d pinned mappings, want only the one behind the address", n)
+	}
+}

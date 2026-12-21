@@ -28,6 +28,7 @@ package dataplane
 
 import (
 	"encoding/binary"
+	"reflect"
 	"time"
 )
 
@@ -110,6 +111,10 @@ type natTable struct {
 	// frags is where a datagram's later fragments find what its first fragment
 	// was translated to (nat_frag.go). Shared by all workers; never nil.
 	frags *NATFragTable
+
+	// specs is the rule each entry of rules was compiled from, to carry its
+	// counters over to the next program. Control plane only, so last.
+	specs []any
 }
 
 // natMasq is one compiled masquerade rule: inside sources matching
@@ -124,6 +129,7 @@ type natMasq struct {
 	scoped   bool          // false = matches any ingress table
 	outIf    uint16        // nat-outside interface owning ExtAddr (valid iff steerFwd)
 	steerFwd bool          // steer masqueraded packets into outIf's table (VPC uplink)
+	noExt    bool          // `to interface` with no address now: drop what would open a session
 	rule     int           // index into natTable.rules
 }
 
@@ -181,6 +187,10 @@ type NatStats struct {
 	// endpoint-independent filtering. Not translated; the session itself is
 	// ended when the commit that uncovered it succeeds.
 	StaleReturn uint64
+	// NoExternal is a packet dropped because the rule that translates its
+	// source has no external address (a `to interface` whose interface has
+	// none now).
+	NoExternal uint64
 }
 
 // --- configuration (compiled by SetNAT, called via the worker mailbox) ------
@@ -233,6 +243,11 @@ type NATMasqRule struct {
 	// the shared uplink without a loopback stitch. HasOutIf gates it.
 	OutIf    uint16
 	HasOutIf bool
+	// NoExternal is a `to interface` rule whose interface has no address now.
+	// The rule stays, with ExtAddr zero, so its hosts are not translated by
+	// another rule or sent out as themselves; what would open a session for
+	// them is dropped and counted (NatStats.NoExternal).
+	NoExternal bool
 }
 
 // NATConfig is the resolved (name→ifID, netip→uint32) NAT program the
@@ -442,6 +457,7 @@ func (dp *Dataplane) SetNAT(c NATConfig) {
 	for _, r := range c.Static {
 		ri := len(t.rules)
 		t.rules = append(t.rules, NATRuleStat{Name: r.Name, Kind: "static"})
+		t.specs = append(t.specs, r)
 		// outbound: inside src == internal → src := external
 		t.inAddr[r.Internal] = natTarget{addr: r.External, rule: ri}
 		// inbound: outside dst == external → dst := internal
@@ -450,6 +466,7 @@ func (dp *Dataplane) SetNAT(c NATConfig) {
 	for _, r := range c.PortForward {
 		ri := len(t.rules)
 		t.rules = append(t.rules, NATRuleStat{Name: r.Name, Kind: "port-forward"})
+		t.specs = append(t.specs, r)
 		// forward DNAT: outside (extAddr,extPort,proto) → (intAddr,intPort)
 		t.outPF[natL4Key{r.ExtAddr, r.ExtPort, r.Proto}] =
 			natTarget{addr: r.IntAddr, port: r.IntPort, hasPort: true, rule: ri}
@@ -465,9 +482,10 @@ func (dp *Dataplane) SetNAT(c NATConfig) {
 		for _, r := range c.Masquerade {
 			ri := len(t.rules)
 			t.rules = append(t.rules, NATRuleStat{Name: r.Name, Kind: "masquerade"})
+			t.specs = append(t.specs, r)
 			t.masq = append(t.masq, natMasq{Prefix: r.Prefix & r.Mask, Mask: r.Mask, ExtAddr: r.ExtAddr,
 				pool: r.Pool, poolAddr: r.PoolAddr(), table: uint32(r.Table), scoped: r.Scoped, outIf: r.OutIf,
-				steerFwd: r.HasOutIf, rule: ri})
+				steerFwd: r.HasOutIf, rule: ri, noExt: r.NoExternal})
 		}
 		t.exts = natExternalsOf(t.masq)
 		if c.CGStore != nil {
@@ -480,8 +498,30 @@ func (dp *Dataplane) SetNAT(c NATConfig) {
 			}
 		}
 	}
+	t.carryCounters(dp.nat)
 	dp.nat = t
 	dp.Pool.keepArrivals() // for packets whose conversation the input reads through a translation
+}
+
+// carryCounters gives each rule that is the same as one of the program being
+// replaced that rule's hits and bytes. A push is made for one rule's change (a
+// lease that moved, an address added), and the counters of the others are not
+// that change's to zero.
+func (t *natTable) carryCounters(old *natTable) {
+	if old == nil {
+		return
+	}
+	used := make([]bool, len(old.rules))
+	for i := range t.rules {
+		for j := range old.rules {
+			if !used[j] && old.rules[j].Name == t.rules[i].Name && old.rules[j].Kind == t.rules[i].Kind &&
+				reflect.DeepEqual(old.specs[j], t.specs[i]) {
+				used[j] = true
+				t.rules[i].Hits, t.rules[i].Bytes = old.rules[j].Hits, old.rules[j].Bytes
+				break
+			}
+		}
+	}
 }
 
 // PoolAddr is one address of a cgnat rule's pool, 0 for a rule that names its

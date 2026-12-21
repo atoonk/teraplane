@@ -7,12 +7,15 @@ package runner
 import (
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/dataplane"
+	"github.com/atoonk/teraplane/internal/dhcp"
 )
 
 // natOutsideIfFor returns the ifID of the nat-outside interface (or VLAN
@@ -65,6 +68,13 @@ func natFeature(cfg *config.Config) []dataplane.Feature {
 // interface roles → ifIDs, addresses → uint32. Reads r.IfIDs (populated in
 // program), so it is valid at boot and for live updates of existing ifs.
 func (r *Runner) natConfigFor(cfg *config.Config) dataplane.NATConfig {
+	return r.natConfigResolved(r.natResolved(cfg))
+}
+
+// natConfigResolved is natConfigFor for a configuration natResolved has
+// already seen, so a push builds the store and the rules from one reading of
+// the leases.
+func (r *Runner) natConfigResolved(cfg *config.Config) dataplane.NATConfig {
 	nc := dataplane.NATConfig{Roles: map[uint16]uint8{}}
 	role := func(lif config.LogicalIf, s string) {
 		if s == "" {
@@ -104,8 +114,15 @@ func (r *Runner) natConfigFor(cfg *config.Config) dataplane.NATConfig {
 		rl := cfg.NAT.Masquerade[name]
 		for _, from := range rl.From {
 			mr := dataplane.NATMasqRule{
-				Name: name, Prefix: be32(from.Addr()), Mask: mask32(from.Bits()),
-				ExtAddr: be32(rl.To)}
+				Name: name, Prefix: be32(from.Addr()), Mask: mask32(from.Bits())}
+			if rl.To.IsValid() {
+				mr.ExtAddr = be32(rl.To)
+			} else {
+				// `to interface` and no address on it: the rule stays, so its
+				// hosts are neither translated behind another rule's address
+				// nor sent out as themselves, and drops what it would open.
+				mr.NoExternal = true
+			}
 			if rl.InTable != "" {
 				if id, ok := r.FibID(rl.InTable); ok {
 					mr.Table, mr.Scoped = id, true
@@ -194,6 +211,9 @@ func natStoreShape(cfg *config.Config) (pools []dataplane.CGPoolSpec, reserved m
 	// one address, a renamed rule, or a second rule added behind an address
 	// already in use all leave the port space, and so the sessions, as they are.
 	for _, name := range sortedRuleNames(cfg.NAT.Masquerade) {
+		if !cfg.NAT.Masquerade[name].To.IsValid() {
+			continue // `to interface` with no address: nothing to share ports of
+		}
 		a := be32(cfg.NAT.Masquerade[name].To)
 		if !slices.Contains(masq.Addrs, a) {
 			masq.Addrs = append(masq.Addrs, a)
@@ -253,6 +273,13 @@ func natStoreShape(cfg *config.Config) (pools []dataplane.CGPoolSpec, reserved m
 	// listener. Reserving it keeps the allocator off it.
 	if claimed := cfg.DataplaneUDPPorts(); len(claimed) > 0 {
 		local := map[uint32]bool{}
+		// An address a masquerade took from its interface (natResolved) is
+		// the router's own, whether it is leased or configured.
+		for _, rl := range cfg.NAT.Masquerade {
+			if rl.ToInterface != "" && rl.To.IsValid() {
+				local[be32(rl.To)] = true
+			}
+		}
 		for _, ifc := range cfg.Interfaces {
 			for _, pfx := range ifc.Addrs {
 				if pfx.Addr().Is4() {
@@ -289,7 +316,15 @@ func natStoreShape(cfg *config.Config) (pools []dataplane.CGPoolSpec, reserved m
 // adding an ACL term, flipping a role on some other interface, retuning
 // timeouts, and adding or removing a port-forward all leave established
 // sessions alone. nil when no masquerade is configured.
-func (r *Runner) buildNATStore(cfg *config.Config) {
+func (r *Runner) buildNATStore(src *config.Config) {
+	r.natSource = src
+	cfg := r.natResolved(src)
+	r.buildNATStoreFor(cfg)
+	r.noteNATExternals(cfg)
+}
+
+// buildNATStoreFor is buildNATStore for a configuration natResolved has seen.
+func (r *Runner) buildNATStoreFor(cfg *config.Config) {
 	r.lastNATConfig = cfg
 	if len(cfg.NAT.Masquerade) == 0 && len(cfg.NAT.CGNAT) == 0 {
 		r.stopNATLogging(true) // the store is going away
@@ -371,14 +406,22 @@ func natTimeoutSec(cfg *config.Config) dataplane.NATTimeoutSet {
 // previous rules, or skips it with the new ones in place.
 // The shared store is preserved across the push unless its shape changed
 // (see buildNATStore), so ordinary edits do not disturb live sessions.
-func (r *Runner) SetNAT(cfg *config.Config) {
-	r.buildNATStore(cfg)
-	nc := r.natConfigFor(cfg)
+func (r *Runner) SetNAT(cfg *config.Config) { r.setNATResolved(cfg, r.natResolved(cfg)) }
+
+// setNATResolved is SetNAT with the leases read once: the store and the rules
+// the workers get are of the same addresses.
+func (r *Runner) setNATResolved(src, cfg *config.Config) {
+	r.natSource = src
+	r.buildNATStoreFor(cfg)
+	nc := r.natConfigResolved(cfg)
 	on := natOn(cfg)
 	r.Exec(func(dp *dataplane.Dataplane) {
 		dp.SetNAT(nc)
 		dp.SetFeature("nat44", on)
 	})
+	// After the workers have it: what `show nat` says an external is must not
+	// be ahead of what the packets are translated behind.
+	r.noteNATExternals(cfg)
 	r.trimNATReservations()
 }
 
@@ -393,11 +436,20 @@ func (r *Runner) SetNAT(cfg *config.Config) {
 // undone, and the sessions it would have ended belong to the configuration
 // that is restored. Walks the store only when coverage shrank.
 func (r *Runner) EndUncoveredNAT(before *config.Config) int {
+	if before == nil {
+		return 0
+	}
+	return r.endUncovered(r.natResolved(before))
+}
+
+// endUncovered is EndUncoveredNAT for a before that natResolved has seen: the
+// comparison is of what the rules translate behind, not of how they say it.
+func (r *Runner) endUncovered(before *config.Config) int {
 	cur := r.lastNATConfig
 	if r.natCGStore == nil || before == nil || cur == nil || !natSourcesChanged(before, cur) {
 		return 0
 	}
-	n := r.natCGStore.ClearUncovered(dataplane.NATCovers(r.natConfigFor(cur)), r.natLogFlush())
+	n := r.natCGStore.ClearUncovered(dataplane.NATCovers(r.natConfigResolved(cur)), r.natLogFlush())
 	if n > 0 {
 		slog.Info("nat: ended the sessions the rules no longer translate as they were (a range removed or moved)", "sessions", n)
 	}
@@ -451,6 +503,184 @@ func natSourcesChanged(prev, cur *config.Config) bool {
 	return false
 }
 
+// natFollows reports whether a masquerade of cfg takes its external from an
+// interface.
+func natFollows(cfg *config.Config) bool {
+	for _, r := range cfg.NAT.Masquerade {
+		if r.ToInterface != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// natResolved is cfg with the external of every `to interface` masquerade
+// filled in: the address the interface has now. This is the one place that
+// answers the question, from the one state that knows it: the leases the DHCP
+// client uses (a lease held and not used is no address), and for an interface
+// without dhcp its first configured IPv4 address. A rule whose interface has
+// none keeps a zero To. A VRRP address is never taken; it is not one of the
+// interface's own.
+//
+// cfg is not changed. A configuration with no such rule is returned as it is,
+// so nothing is read or copied for it.
+func (r *Runner) natResolved(cfg *config.Config) *config.Config {
+	// The configuration the program was built from is already read: a second
+	// reading, with the lease of another moment, would give the workers, the
+	// store and PCP different addresses for one push.
+	if cfg == nil || cfg == r.lastNATConfig || !natFollows(cfg) {
+		return cfg
+	}
+	leases := r.DHCPLeases()
+	out := *cfg
+	out.NAT.Masquerade = maps.Clone(cfg.NAT.Masquerade)
+	for name, rl := range out.NAT.Masquerade {
+		if rl.ToInterface == "" {
+			continue
+		}
+		c := *rl
+		c.To = natInterfaceAddr(cfg, rl.ToInterface, leases)
+		out.NAT.Masquerade[name] = &c
+	}
+	return &out
+}
+
+func natInterfaceAddr(cfg *config.Config, ref string, leases map[config.LogicalIf]dhcp.Lease) netip.Addr {
+	lif, addrs, d, ok := config.IfRef(cfg, ref)
+	if !ok {
+		return netip.Addr{}
+	}
+	if d != nil {
+		if l, has := leases[lif]; has {
+			return l.Addr.Addr()
+		}
+		return netip.Addr{}
+	}
+	return config.FirstIPv4(addrs)
+}
+
+// natExt is what a masquerade rule translates behind now, for `show nat`.
+type natExt struct {
+	Addr      netip.Addr // zero: none
+	Interface string     // the `to interface`, empty for `to <ip>`
+}
+
+func (r *Runner) noteNATExternals(cfg *config.Config) {
+	m := make(map[string]natExt, len(cfg.NAT.Masquerade))
+	for name, rl := range cfg.NAT.Masquerade {
+		m[name] = natExt{Addr: rl.To, Interface: rl.ToInterface}
+	}
+	prev := r.natExts.Swap(&m)
+	if r.natFollowing {
+		return // RefreshNAT says its own moves, with the sessions they ended
+	}
+	// A boot or a commit left a rule with no address: new sessions are
+	// dropped and counted, and the log is where an operator asks why. Not
+	// through the follow's limit, which a lease a second later would meet.
+	for _, name := range slices.Sorted(maps.Keys(m)) {
+		e := m[name]
+		var was natExt
+		had := false
+		if prev != nil {
+			was, had = (*prev)[name]
+		}
+		if e.Interface == "" || e.Addr.IsValid() || (had && !was.Addr.IsValid()) {
+			continue
+		}
+		slog.Warn("nat: masquerade has no address, new sessions are dropped and counted (noExternal)", "rule", name, "interface", e.Interface)
+	}
+}
+
+// RefreshNAT makes the NAT program agree with the addresses the interfaces
+// named by `to interface` have now: the engine calls it when a lease changes,
+// after a commit that stands, and when a runner takes over. It does nothing
+// when no rule's external moved (a renewal that keeps the address). Otherwise
+// it pushes the program as a commit does, and ends the sessions of the old
+// address: with the store when the port space changed (it is rebuilt, as for a
+// changed `to`), or by the walk a removed range gets (EndUncoveredNAT) when it
+// did not. Returns whether it changed anything, and how many sessions ended.
+//
+// cur is the configuration in force: a commit that moves only an interface's
+// address pushes no NAT program, so the one the runner last got is not it.
+// nil keeps the last one given.
+func (r *Runner) RefreshNAT(cur *config.Config) (changed bool, ended int) {
+	if cur != nil {
+		r.natSource = cur
+	}
+	src, was := r.natSource, r.lastNATConfig
+	if src == nil || was == nil || !natFollows(src) {
+		return false, 0
+	}
+	res := r.natResolved(src)
+	var moves []natMove
+	for name, rl := range res.NAT.Masquerade {
+		if old := was.NAT.Masquerade[name]; rl.ToInterface != "" && (old == nil || old.To != rl.To) {
+			m := natMove{rule: name, ifc: rl.ToInterface, to: rl.To}
+			if old != nil {
+				m.from = old.To
+			}
+			moves = append(moves, m)
+		}
+	}
+	if len(moves) == 0 {
+		return false, 0
+	}
+	store, active := r.natCGStore, 0
+	if store != nil {
+		active = store.Active()
+	}
+	r.natFollowing = true
+	r.setNATResolved(src, res)
+	r.natFollowing = false
+	if r.natCGStore != store {
+		ended = active
+	} else {
+		ended = r.endUncovered(was)
+	}
+	slices.SortFunc(moves, func(a, b natMove) int { return strings.Compare(a.rule, b.rule) })
+	for _, m := range moves {
+		r.logNATFollow(m, ended)
+	}
+	return true, ended
+}
+
+type natMove struct {
+	rule, ifc string
+	from, to  netip.Addr
+}
+
+// natFollowEvery is how often one rule logs that it moved. A lease that flaps
+// moves it as often as the DHCP client can; the lines in between are counted
+// in the next.
+const natFollowEvery = 10 * time.Second
+
+type natFollowNote struct {
+	last       time.Time
+	suppressed int
+}
+
+func (r *Runner) logNATFollow(m natMove, ended int) {
+	if r.natFollowLog == nil {
+		r.natFollowLog = map[string]natFollowNote{}
+	}
+	now := r.vrrpNow()
+	n := r.natFollowLog[m.rule]
+	if !n.last.IsZero() && now.Sub(n.last) < natFollowEvery {
+		n.suppressed++
+		r.natFollowLog[m.rule] = n
+		return
+	}
+	addr := func(a netip.Addr) string {
+		if !a.IsValid() {
+			return "none"
+		}
+		return a.String()
+	}
+	slog.Info("nat: masquerade follows its interface", "rule", m.rule, "interface", m.ifc,
+		"from", addr(m.from), "to", addr(m.to), "sessions", ended, "earlier-changes-not-logged", n.suppressed)
+	r.natFollowLog[m.rule] = natFollowNote{last: now}
+}
+
 // trimNATReservations returns to the dynamic range the ports the last config
 // stopped reserving (a removed port-forward, a listener that went away). It
 // runs after the workers have the new rules: while a worker still held the old
@@ -490,6 +720,11 @@ type NATRuleSnap struct {
 	Kind  string
 	Hits  uint64
 	Bytes uint64
+	// External is the address a masquerade translates behind now, invalid when
+	// it has none (`to interface` with no address on the interface). Interface
+	// is that `to interface`, empty for `to <ip>`. Zero for the other kinds.
+	External  netip.Addr
+	Interface string
 }
 
 func (r *Runner) NATRules() []NATRuleSnap {
@@ -513,8 +748,14 @@ func (r *Runner) NATRules() []NATRuleSnap {
 		}
 	}
 	out := make([]NATRuleSnap, 0, len(order))
+	exts := r.natExts.Load()
 	for _, n := range order {
-		out = append(out, *sum[n])
+		snap := *sum[n]
+		if exts != nil && snap.Kind == "masquerade" {
+			x := (*exts)[n]
+			snap.External, snap.Interface = x.Addr, x.Interface
+		}
+		out = append(out, snap)
 	}
 	return out
 }
@@ -535,6 +776,7 @@ func (r *Runner) NATStats() dataplane.NatStats {
 		agg.ICMPErrNoSession += s.ICMPErrNoSession
 		agg.FragNoSession += s.FragNoSession
 		agg.StaleReturn += s.StaleReturn
+		agg.NoExternal += s.NoExternal
 	}
 	// Expiry comes from the STORE, not from the per-worker counters.
 	//
@@ -584,6 +826,9 @@ func (r *Runner) natExtRuleNamer() func(ext, vrf uint32) string {
 	if cfg := r.lastNATConfig; cfg != nil {
 		for _, name := range sortedRuleNames(cfg.NAT.Masquerade) {
 			m := cfg.NAT.Masquerade[name]
+			if !m.To.IsValid() {
+				continue
+			}
 			ext := be32(m.To)
 			if m.InTable != "" {
 				if fib, ok := r.FibID(m.InTable); ok {

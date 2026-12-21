@@ -1750,8 +1750,12 @@ func pathNAT(cfg *Config, p []string, o op) error {
 			r = &Masquerade{}
 			cfg.NAT.Masquerade[name] = r
 		}
+		if len(rest) == 3 && rest[0] == "to" && rest[1] == "interface" {
+			r.To, r.ToInterface = netip.Addr{}, rest[2]
+			return nil
+		}
 		if len(rest) != 2 {
-			return fmt.Errorf("usage: set nat masquerade %s from <prefix> | to <ip> | in-table <name> (delete ... from <prefix> removes one)", name)
+			return fmt.Errorf("usage: set nat masquerade %s from <prefix> | to <ip> | to interface <if> | in-table <name> (delete ... from <prefix> removes one)", name)
 		}
 		switch rest[0] {
 		case "from":
@@ -1763,11 +1767,14 @@ func pathNAT(cfg *Config, p []string, o op) error {
 				r.From = append(r.From, pfx)
 			}
 		case "to":
+			if rest[1] == "interface" {
+				return fmt.Errorf("set nat masquerade %s to interface: name the interface (to interface <if>)", name)
+			}
 			ip, err := netip.ParseAddr(rest[1])
 			if err != nil || !ip.Is4() {
 				return fmt.Errorf("bad IPv4 address %q", rest[1])
 			}
-			r.To = ip
+			r.To, r.ToInterface = ip, ""
 		case "in-table":
 			r.InTable = rest[1]
 		default:

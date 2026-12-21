@@ -1626,8 +1626,12 @@ type NATState struct {
 	// is covered by no rule any more (its range was taken out of a rule). The
 	// sessions themselves end when the commit that removed the range succeeds.
 	StaleReturns uint64 `json:"staleReturns,omitempty"`
-	Hairpin      uint64 `json:"hairpin,omitempty"`  // inside host reached an inside external
-	Mappings     int    `json:"mappings,omitempty"` // live endpoint-independent mappings
+	// NoExternal is packets dropped because the masquerade that translates
+	// their source has no address now: its `to interface` has none (no lease
+	// yet, or lost). Nothing leaves untranslated meanwhile.
+	NoExternal uint64 `json:"noExternal,omitempty"`
+	Hairpin    uint64 `json:"hairpin,omitempty"`  // inside host reached an inside external
+	Mappings   int    `json:"mappings,omitempty"` // live endpoint-independent mappings
 	// Subscribers is the live subscriber count, O(1). NOT omitempty: a soak
 	// uses this for leak and steady-state claims, and "field absent" must never
 	// be indistinguishable from "no subscribers". `show nat subscribers`
@@ -1859,6 +1863,10 @@ type NATRuleInfo struct {
 	Kind  string `json:"kind"` // static | port-forward | masquerade
 	Hits  uint64 `json:"hits"`
 	Bytes uint64 `json:"bytes"`
+	// External is the address a masquerade translates behind now; empty when
+	// it has none. Interface is its `to interface`, empty for `to <ip>`.
+	External  string `json:"external,omitempty"`
+	Interface string `json:"interface,omitempty"`
 }
 
 // NATSession is one live PAT session — GET /v1/state/nat/sessions.

@@ -241,6 +241,10 @@ func renderNAT(b *strings.Builder, st api.NATState) {
 			"Non-first fragments dropped because their subscriber was unknown (reordered ahead of the "+
 				"first fragment). Persistent nonzero means fragment reordering across workers.", st.FragDrops)
 	}
+	if st.NoExternal > 0 {
+		scalar(b, "teraplane_nat_no_external_total", "counter",
+			"Packets dropped because their masquerade has no address on its `to interface` (no lease yet, or lost).", st.NoExternal)
+	}
 	scalar(b, "teraplane_nat_sessions_active", "gauge", "Live stateful NAT sessions.", uint64(st.SessActive))
 	if st.Mappings > 0 || st.EIFAccepted > 0 || st.Hairpin > 0 {
 		scalar(b, "teraplane_nat_mappings_active", "gauge",

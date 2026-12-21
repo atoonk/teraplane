@@ -466,7 +466,7 @@ func (s *Server) gatherNAT() api.NATState {
 	st := run.NATStats()
 	out := api.NATState{SNAT: st.SNAT, DNAT: st.DNAT, Passthrough: st.Passthrough,
 		SessCreated: st.SessCreated, SessExpired: st.SessExpired, OutOfPorts: st.OutOfPorts,
-		FragDrops: st.FragNoSession, StaleReturns: st.StaleReturn,
+		FragDrops: st.FragNoSession, StaleReturns: st.StaleReturn, NoExternal: st.NoExternal,
 		Hairpin: st.Hairpin}
 	if ss, ok := run.NATStoreStats(); ok {
 		out.SessActive = ss.Active
@@ -504,8 +504,11 @@ func (s *Server) gatherNAT() api.NATState {
 	}
 	for _, rl := range run.NATRules() {
 		out.Enabled = true
-		out.Rules = append(out.Rules, api.NATRuleInfo{
-			Name: rl.Name, Kind: rl.Kind, Hits: rl.Hits, Bytes: rl.Bytes})
+		info := api.NATRuleInfo{Name: rl.Name, Kind: rl.Kind, Hits: rl.Hits, Bytes: rl.Bytes, Interface: rl.Interface}
+		if rl.External.IsValid() {
+			info.External = rl.External.String()
+		}
+		out.Rules = append(out.Rules, info)
 	}
 	return out
 }

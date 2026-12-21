@@ -102,3 +102,16 @@ func TestNATMetricsCardinalityIsBounded(t *testing.T) {
 		}
 	}
 }
+
+// A masquerade with no address on its interface drops what it would
+// translate; the count is exported, and only once it is not zero.
+func TestRenderNATNoExternalMetric(t *testing.T) {
+	st := natMetricsFixture()
+	if out := renderMetrics(st); strings.Contains(out, "teraplane_nat_no_external_total") {
+		t.Error("exported with nothing dropped")
+	}
+	st.nat.NoExternal = 7
+	if out := renderMetrics(st); !strings.Contains(out, "teraplane_nat_no_external_total 7") {
+		t.Errorf("not exported:\n%s", out)
+	}
+}
