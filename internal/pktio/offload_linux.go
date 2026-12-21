@@ -343,10 +343,7 @@ func (p *Port) writeGather(pool *dataplane.BufferPool, ids []dataplane.BufferID)
 	// A short transmit is retried for the remainder (internal/txretry): the
 	// segments of the first sent packets are skipped by their counts.
 	sent, segOff := 0, 0
-	for try := 0; sent < pkts && try < txretry.Attempts; try++ {
-		if try > 0 && !txretry.Again(p.txq) {
-			break
-		}
+	for b := txretry.Begin(&p.TxRetry); b.Next(p.txq, pkts-sent); {
 		n, err := p.gatherTx.TransmitGather(p.txSegs[segOff:], p.txCnts[sent:], p.offs[sent:])
 		if err != nil {
 			p.TxErrors++
@@ -358,6 +355,7 @@ func (p *Port) writeGather(pool *dataplane.BufferPool, ids []dataplane.BufferID)
 			segOff += c
 		}
 		sent += n
+		b.Took(n, err)
 	}
 	p.TxPackets += uint64(sent)
 	p.TxDropped += uint64(pkts - sent)
@@ -415,10 +413,7 @@ func (p *Port) writeGathered(pool *dataplane.BufferPool, ids []dataplane.BufferI
 	// A short transmit is retried for the remainder (internal/txretry); the
 	// descriptors stay ours until freed, so the unsent tail is offered again.
 	sent := 0
-	for try := 0; sent < k && try < txretry.Attempts; try++ {
-		if try > 0 && !txretry.Again(p.txq) {
-			break
-		}
+	for b := txretry.Begin(&p.TxRetry); b.Next(p.txq, k-sent); {
 		n, err := p.offTx.TransmitOffload(descs[sent:k], p.offs[sent:k])
 		if err != nil {
 			p.TxErrors++
@@ -427,6 +422,7 @@ func (p *Port) writeGathered(pool *dataplane.BufferPool, ids []dataplane.BufferI
 			p.TxRingFull += uint64(k - sent - n)
 		}
 		sent += n
+		b.Took(n, err)
 	}
 	if k > sent {
 		p.txq.Free(descs[sent:k])

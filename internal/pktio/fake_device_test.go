@@ -61,7 +61,9 @@ type fakeTx struct {
 	take     int
 	calls    int
 	sent     int
-	inFlight int // frames the "NIC" holds; the port waits for a retry only while this is nonzero
+	inFlight int   // frames the "NIC" holds; the port waits for a retry only while this is nonzero
+	script   []int // when set, call i takes script[i] (the last entry repeats) instead of take
+	err      error // returned by every SendFunc
 }
 
 func (q *fakeTx) Region() packetio.Region                      { return &q.region }
@@ -77,9 +79,12 @@ func (q *fakeTx) NumFreeSlots() int                            { return 0 }
 func (q *fakeTx) NumFreeFrames() int                           { return 0 }
 func (q *fakeTx) SendFunc(count int, build func(int, []byte) int) (int, error) {
 	q.calls++
-	n := count
-	if n > q.take {
-		n = q.take
+	n, take := count, q.take
+	if len(q.script) > 0 {
+		take = q.script[min(q.calls-1, len(q.script)-1)]
+	}
+	if n > take {
+		n = take
 	}
 	built := 0
 	for i := 0; i < n; i++ {
@@ -90,7 +95,7 @@ func (q *fakeTx) SendFunc(count int, build func(int, []byte) int) (int, error) {
 	}
 	q.sent += built
 	q.inFlight += built
-	return built, nil
+	return built, q.err
 }
 func (q *fakeTx) Stats() (packetio.TxStats, error) { return packetio.TxStats{}, nil }
 func (q *fakeTx) Close() error                     { return nil }

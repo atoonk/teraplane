@@ -83,8 +83,8 @@ func TestWriteGivesUpOnARingThatTakesNothing(t *testing.T) {
 }
 
 // TestWriteRetriesAreBounded: a ring that keeps taking a trickle is not
-// retried forever; what is left after the last attempt is dropped and counted,
-// and the whole thing takes about txretry.Attempts x txretry.Wait, not longer.
+// retried forever; what is left after the last attempt is dropped and counted
+// as a cap drop. Every attempt made progress, so none of them waited.
 func TestWriteRetriesAreBounded(t *testing.T) {
 	p, tx, dp := fakePort(t, 1)
 	const burst = txretry.Attempts + 10
@@ -100,8 +100,55 @@ func TestWriteRetriesAreBounded(t *testing.T) {
 	if p.TxPackets != txretry.Attempts || p.TxDropped != burst-txretry.Attempts {
 		t.Errorf("sent %d dropped %d, want %d and %d", p.TxPackets, p.TxDropped, txretry.Attempts, burst-txretry.Attempts)
 	}
+	if p.TxRetry.CapDrops != 10 || p.TxRetry.Waits != 0 || p.TxRetry.MaxAttempts != txretry.Attempts {
+		t.Errorf("retry stats %+v, want 10 cap drops, no waits, %d attempts", p.TxRetry, txretry.Attempts)
+	}
 	if limit := 20 * txretry.Attempts * txretry.Wait; took > limit {
 		t.Errorf("a saturated ring held the worker for %v, more than %v", took, limit)
+	}
+}
+
+// TestWriteDoesNotWaitWhileTheRingTakesFrames pins the X550 64-byte
+// regression: ixgbe frees descriptors lazily, so about one write in two came
+// back short with frames outstanding, and the port waited 10 us before each
+// retry. One worker forwarded 3.1 Mpps instead of 9.3. A short send that made
+// progress is retried at once, with no wait, until the burst is out.
+func TestWriteDoesNotWaitWhileTheRingTakesFrames(t *testing.T) {
+	p, tx, dp := fakePort(t, 0)
+	tx.script = []int{21, 11}
+	tx.inFlight = 1000
+	ids := txBurst(t, dp, 32, 64)
+
+	p.writeIDs(dp, ids)
+
+	if tx.calls != 2 || p.TxPackets != 32 || p.TxDropped != 0 {
+		t.Fatalf("%d calls sent %d dropped %d, want 2 calls and all 32 sent", tx.calls, p.TxPackets, p.TxDropped)
+	}
+	if p.TxRetry.Waits != 0 {
+		t.Errorf("waited %d times although every attempt made progress", p.TxRetry.Waits)
+	}
+}
+
+// TestWriteWaitsOnlyWhenTheRingTookNothing: the WireGuard funnel. The ring
+// is full of frames the wire has yet to send; the attempt that takes nothing
+// is followed by one wait, and the next attempt gets the rest out.
+func TestWriteWaitsOnlyWhenTheRingTookNothing(t *testing.T) {
+	p, tx, dp := fakePort(t, 0)
+	tx.script = []int{10, 0, 64}
+	tx.inFlight = 1024
+	ids := txBurst(t, dp, 32, 64)
+
+	start := time.Now()
+	p.writeIDs(dp, ids)
+
+	if tx.calls != 3 || p.TxPackets != 32 || p.TxDropped != 0 {
+		t.Fatalf("%d calls sent %d dropped %d, want 3 calls and all 32 sent", tx.calls, p.TxPackets, p.TxDropped)
+	}
+	if p.TxRetry.Waits != 1 || p.TxRetry.ZeroProgress != 1 {
+		t.Errorf("retry stats %+v, want one empty attempt and one wait", p.TxRetry)
+	}
+	if took := time.Since(start); took < txretry.Wait {
+		t.Errorf("took %v; the empty attempt should have been followed by a %v wait", took, txretry.Wait)
 	}
 }
 
@@ -116,24 +163,73 @@ func (q *syncTx) SendFunc(count int, build func(int, []byte) int) (int, error) {
 	return n, err
 }
 
-// TestWriteDoesNotWaitOnAnIdleRing: with nothing in flight a retry cannot
-// succeed, so the port neither retries nor waits.
+// TestWriteDoesNotWaitOnAnIdleRing: with nothing in flight, a ring that takes
+// a little each call is retried at once (it is making progress), and the
+// first call that takes nothing ends the burst without a wait: nothing
+// outstanding can free room.
 func TestWriteDoesNotWaitOnAnIdleRing(t *testing.T) {
-	p, tx, dp := fakePort(t, 3)
+	p, tx, dp := fakePort(t, 0)
+	tx.script = []int{3, 3, 0}
 	p.txq = &syncTx{fakeTx: tx}
 	ids := txBurst(t, dp, 10, 64)
 
-	start := time.Now()
 	p.writeIDs(dp, ids)
 
-	if tx.calls != 1 {
-		t.Errorf("a ring with nothing in flight was offered the remainder %d times, want 1", tx.calls)
+	if tx.calls != 3 {
+		t.Errorf("ring offered the burst %d times, want 3 (3, 3, then nothing)", tx.calls)
 	}
-	if p.TxPackets != 3 || p.TxDropped != 7 {
-		t.Errorf("sent %d dropped %d, want 3 and 7", p.TxPackets, p.TxDropped)
+	if p.TxPackets != 6 || p.TxDropped != 4 {
+		t.Errorf("sent %d dropped %d, want 6 and 4", p.TxPackets, p.TxDropped)
 	}
-	if took := time.Since(start); took > txretry.Wait {
-		t.Errorf("waited %v on a ring with nothing in flight", took)
+	if p.TxRetry.IdleStops != 1 || p.TxRetry.Waits != 0 {
+		t.Errorf("retry stats %+v, want one idle stop and no wait", p.TxRetry)
+	}
+}
+
+// TestWriteRecoversAfterALinkDown models a link that goes down with the ring
+// full: the NIC holds every descriptor and frees none. Each burst then costs
+// at most Attempts calls and Attempts-1 waits, and is dropped as cap drops.
+// The policy keeps no state between bursts, so the first burst after the link
+// comes back goes out in one call.
+func TestWriteRecoversAfterALinkDown(t *testing.T) {
+	p, tx, dp := fakePort(t, 0)
+	tx.inFlight = 1024
+	for i := 0; i < 3; i++ {
+		start := time.Now()
+		p.writeIDs(dp, txBurst(t, dp, 32, 64))
+		if took, limit := time.Since(start), 20*txretry.Attempts*txretry.Wait; took > limit {
+			t.Fatalf("burst %d on a dead link held the worker for %v, more than %v", i, took, limit)
+		}
+	}
+	if tx.calls != 3*txretry.Attempts || p.TxDropped != 96 || p.TxRetry.CapDrops != 96 ||
+		p.TxRetry.Waits != 3*(txretry.Attempts-1) {
+		t.Fatalf("%d calls, %d dropped, stats %+v; want %d calls, 96 cap drops, %d waits",
+			tx.calls, p.TxDropped, p.TxRetry, 3*txretry.Attempts, 3*(txretry.Attempts-1))
+	}
+
+	tx.take, tx.inFlight, tx.calls = 64, 0, 0 // the link is back and the ring drained
+	p.writeIDs(dp, txBurst(t, dp, 32, 64))
+	if tx.calls != 1 || p.TxPackets != 32 {
+		t.Fatalf("first burst after the link came back: %d calls, %d sent; want 1 call, 32 sent", tx.calls, p.TxPackets)
+	}
+}
+
+// TestWriteStopsOnAQueueError: a closed queue is not congestion. The burst
+// ends on the first error even with frames in flight, and is counted as a
+// TX error, not retried for 150 us.
+func TestWriteStopsOnAQueueError(t *testing.T) {
+	p, tx, dp := fakePort(t, 0)
+	tx.err = packetio.ErrClosed
+	tx.inFlight = 1024
+	ids := txBurst(t, dp, 10, 64)
+
+	p.writeIDs(dp, ids)
+
+	if tx.calls != 1 || p.TxErrors != 1 || p.TxDropped != 10 {
+		t.Errorf("%d calls, %d errors, %d dropped; want 1, 1, 10", tx.calls, p.TxErrors, p.TxDropped)
+	}
+	if p.TxRetry.ErrorStops != 1 {
+		t.Errorf("retry stats %+v, want one error stop", p.TxRetry)
 	}
 }
 
