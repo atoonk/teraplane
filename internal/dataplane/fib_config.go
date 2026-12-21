@@ -76,9 +76,7 @@ func (dp *Dataplane) AddConnectedV4(prefix uint32, plen uint8, ifID uint16) {
 	if plen >= 32 {
 		return
 	}
-	e := dp.ifs.entries[ifID]
-	adj := Adjacency{Kind: AdjGlean, Port: e.port, IfID: ifID} // incomplete forever
-	dp.fibInsert4(dp.ifFib(ifID), prefix, plen, dp.allocAdj(adj))
+	dp.addConnected(connected4(dp.ifFib(ifID).ID, prefix, plen), ifID, false)
 }
 
 // DeleteHostRouteV4 withdraws the /32 that AddRouteV4(ip, 32, ip, ifID)
@@ -226,6 +224,6 @@ func (dp *Dataplane) gleanHostRouteIdx(dst uint32, ifID uint16) uint32 {
 	}
 	ai := dp.adjacencyForNexthop(dst, ifID) // next hop IS the destination
 	dp.fibInsert4(fib, dst, 32, ai)
-	fib.gleaned[dst] = struct{}{} // after the insert, which clears the mark of whatever it replaces
+	fib.markGlean(dst) // after the insert, which clears the mark of whatever it replaces
 	return ai
 }

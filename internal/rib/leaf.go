@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/google/btree"
+
+	"github.com/atoonk/teraplane/internal/config"
 )
 
 // The leaf fast path.
@@ -25,8 +27,8 @@ import (
 // the table) has a connected subnet covering it that is at least as long as P.
 // The walk then always stops at that subnet, or above it, before it reaches P.
 // Connected subnets are the fixed base of every settle (a change to one never
-// takes this path), so this holds for the passes of the settle as well as for
-// its result.
+// takes this path, but the scoped settle of scoped.go), so this holds for the
+// passes of the settle as well as for its result.
 //
 // One exception to the stop: resolve skips the candidate's own prefix. A
 // non-mirror candidate OF the connected subnet whose next hop lies in that
@@ -40,8 +42,8 @@ import (
 // routes can resolve through each other once a third has let the first one
 // in), and rescoring P alone would then leave a pair of routes holding each
 // other up that a settle from empty would never install. Those changes take
-// the full settle, as do all changes to connected and local entries and to
-// source distances.
+// the full settle, as do changes to source distances. Changes to connected and
+// local entries and to links take the scoped settle (scoped.go).
 //
 // The state needed is a function of the candidates alone: per table, the
 // distinct next-hop addresses with a use count and the length of the longest
@@ -52,6 +54,10 @@ import (
 type nhRef struct {
 	refs int32 // candidate next hops that name it
 	conn int16 // length of the longest connected subnet covering it; -1 none
+	// users: the candidates that name it. A change of what the address
+	// resolves through reaches their prefixes and no other (scoped.go). A
+	// pointer is a quarter of the size of a prefix as a key.
+	users map[*Entry]struct{}
 }
 
 // resolvesByLPM reports whether resolveNextHop sends this next hop through the
@@ -64,25 +70,36 @@ func resolvesByLPM(nh netip.Addr) bool {
 func lessAddr(a, b netip.Addr) bool { return a.Less(b) }
 
 // connLen is the length of the longest prefix covering nh that has a connected
-// candidate, or -1.
+// candidate or an unavailable connected boundary, or -1. Either stops
+// recursive resolution at or before this length.
 func (t *table) connLen(nh netip.Addr) int16 {
 	for l := nh.BitLen(); l >= 0; l-- {
 		pfx, err := nh.Prefix(l)
 		if err != nil {
 			continue
 		}
-		if bySrc := t.cands[pfx]; bySrc != nil && bySrc.get(SourceConnected) != nil {
+		if len(t.blocked) != 0 && t.blocked[pfx] || t.cands[pfx].get(SourceConnected) != nil {
 			return int16(l)
 		}
 	}
 	return -1
 }
 
-// refEntry and unrefEntry keep the next-hop index in step with the candidates.
+// refEntry and unrefEntry keep the next-hop index, and the prefixes with a
+// scoped next hop per interface (table.scoped), in step with the candidates.
 // Every path that stores or removes a candidate goes through one of them.
 func (t *table) refEntry(e *Entry) {
 	if e.mirror() {
 		return
+	}
+	if e.NextHopIf.Device != "" {
+		if t.scoped == nil {
+			t.scoped = map[config.LogicalIf]map[netip.Prefix]int32{}
+		}
+		if t.scoped[e.NextHopIf] == nil {
+			t.scoped[e.NextHopIf] = map[netip.Prefix]int32{}
+		}
+		t.scoped[e.NextHopIf][e.Prefix]++
 	}
 	for _, nh := range e.allNextHops() {
 		if !resolvesByLPM(nh) {
@@ -96,9 +113,11 @@ func (t *table) refEntry(e *Entry) {
 				t.nhOrder = btree.NewG[netip.Addr](32, lessAddr)
 			}
 			ref.conn = t.connLen(a)
+			ref.users = map[*Entry]struct{}{}
 			t.nhOrder.ReplaceOrInsert(a)
 		}
 		ref.refs++
+		ref.users[e] = struct{}{}
 		t.nh[a] = ref
 	}
 }
@@ -106,6 +125,14 @@ func (t *table) refEntry(e *Entry) {
 func (t *table) unrefEntry(e *Entry) {
 	if e.mirror() {
 		return
+	}
+	if lif := e.NextHopIf; lif.Device != "" {
+		if t.scoped[lif][e.Prefix]--; t.scoped[lif][e.Prefix] <= 0 {
+			delete(t.scoped[lif], e.Prefix)
+			if len(t.scoped[lif]) == 0 {
+				delete(t.scoped, lif)
+			}
+		}
 	}
 	for _, nh := range e.allNextHops() {
 		if !resolvesByLPM(nh) {
@@ -121,6 +148,7 @@ func (t *table) unrefEntry(e *Entry) {
 			t.nhOrder.Delete(a)
 			continue
 		}
+		delete(ref.users, e)
 		t.nh[a] = ref
 	}
 }
@@ -138,14 +166,10 @@ func (t *table) refreshConn() {
 
 // usedBy reports whether a non-mirror candidate of pfx names nh as a next hop.
 func (t *table) usedBy(pfx netip.Prefix, nh netip.Addr) bool {
+	users := t.nh[nh].users
 	for _, e := range t.cands[pfx] {
-		if e.mirror() {
-			continue
-		}
-		for _, x := range e.allNextHops() {
-			if resolvesByLPM(x) && x.WithZone("") == nh {
-				return true
-			}
+		if _, ok := users[e]; ok {
+			return true
 		}
 	}
 	return false
@@ -195,15 +219,24 @@ func (r *RIB) touch(t *table, pfx netip.Prefix) {
 }
 
 func (r *RIB) clearTouched() {
-	if r.ntouched == 0 {
+	if r.ntouched == 0 && !r.based {
 		return
 	}
 	for _, t := range r.tables {
-		if len(t.touched) > 0 {
-			t.touched = nil
-		}
+		t.touched, t.based, t.connChanged = nil, nil, nil
 	}
-	r.ntouched = 0
+	r.ntouched, r.based = 0, false
+}
+
+// settleIncremental settles what changed without recomputing every table: the
+// prefixes that depend on a changed base (scoped.go), or the changed prefixes
+// alone when each is a leaf. It returns false, having changed nothing, when it
+// cannot, and the caller settles in full.
+func (r *RIB) settleIncremental() ([]Op, bool) {
+	if r.based {
+		return r.settleScoped(), true
+	}
+	return r.settleLeaves()
 }
 
 // settleLeaves is the fast path: when every changed prefix is a leaf, score
@@ -249,10 +282,11 @@ func (r *RIB) settleLeaves() ([]Op, bool) {
 // engine lock for the size of the table; the counters say how often a real
 // router pays that, and for what.
 type Stats struct {
-	Fast         uint64 // settles answered by the leaf fast path
+	Fast         uint64 // settles answered incrementally: the leaf fast path, or a scoped settle
 	FastPrefixes uint64 // prefixes those rescored
+	Scoped       uint64 // ... of them, settles of what depends on a changed connected, local or link entry
 	Full         uint64 // settles that recomputed every table
-	FullBase     uint64 // ... because a connected or local entry, or a distance, changed
+	FullBase     uint64 // ... because a source distance changed
 	FullResolver uint64 // ... because a changed prefix covers a next hop
 
 	FullTime      time.Duration // total spent in full settles
@@ -294,10 +328,13 @@ func (r *RIB) settleVerified(prior []Op) []Op {
 		}
 		pre[tname] = m
 	}
-	n := r.ntouched
-	fastOps, ok := r.settleLeaves()
+	n, scoped := r.ntouched, r.based
+	fastOps, ok := r.settleIncremental()
 	if !ok {
 		return r.settleFull(prior, causeResolver)
+	}
+	if scoped {
+		n = r.lastRegion
 	}
 	fastInst := map[string]map[netip.Prefix]installed{}
 	fastCands := map[string][]Entry{}

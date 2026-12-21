@@ -810,10 +810,16 @@ type Interface struct {
 	// here is applied live: it is not a port attribute.
 	VRRP map[uint8]*VRRPGroup `json:"vrrp,omitempty"`
 	// DHCP asks a DHCPv4 server for the interface's address (dhcp.go).
-	DHCP     *DHCPConfig              `json:"dhcp,omitempty"`
-	VLANs    map[uint16]*Subinterface `json:"vlans,omitempty"`
-	Inactive bool                     `json:"inactive,omitempty"` // deactivated: kept in config, invisible to the dataplane
-	Comment  string                   `json:"comment,omitempty"`  // preserved '#' comment lines
+	DHCP *DHCPConfig `json:"dhcp,omitempty"`
+	// LinkFollowDisable (`link-follow disable;`) makes routing use the
+	// interface and its VLAN units whatever its link reads, as before routes
+	// followed the link: a safety valve. The link is still read and shown,
+	// and LACP and transmit still follow it. Applied live: it is not a port
+	// attribute.
+	LinkFollowDisable bool                     `json:"linkFollowDisable,omitempty"`
+	VLANs             map[uint16]*Subinterface `json:"vlans,omitempty"`
+	Inactive          bool                     `json:"inactive,omitempty"` // deactivated: kept in config, invisible to the dataplane
+	Comment           string                   `json:"comment,omitempty"`  // preserved '#' comment lines
 }
 
 // BearsSecrets reports whether this configuration carries key material inline,

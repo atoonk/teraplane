@@ -77,8 +77,10 @@ func TestRIBStatsEndpoint(t *testing.T) {
 		return st
 	}
 	before := read()
-	if before.Full == 0 {
-		t.Fatalf("a booted engine with a connected subnet reports no full settle: %+v", before)
+	// The boot's connected subnet settled in scope: what depends on it,
+	// not every table.
+	if before.Incremental == 0 || before.Full != 0 {
+		t.Fatalf("a booted engine with a connected subnet: %+v; want incremental settles and no full one", before)
 	}
 	if err := e.RegisterEphemeral("bgp", 20, 0); err != nil {
 		t.Fatal(err)

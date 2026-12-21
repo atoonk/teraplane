@@ -33,6 +33,11 @@ type Config struct {
 	// handshake; 0 => DefaultHandshakeTimeout. See that constant for why it is
 	// as large as it is.
 	HandshakeTimeout time.Duration
+
+	// onParked, when set, runs on the control goroutine right after a
+	// connection is published, before it parks. Tests only: it is how a
+	// test makes the control goroutine panic with a peer attached.
+	onParked func()
 }
 
 // conn is the live, connected state of a memif master. It is published to the
@@ -167,6 +172,11 @@ type Port struct {
 	queues []*Queue      // the per-queue views, cfg.Queues of them when above 1
 	panics atomic.Uint64 // recovered panics in the control goroutine (hostile peer); should be 0
 
+	// link is the operational state LinkState reports, gen<<1 | up, in one
+	// word so a reader sees an up bit and the generation it belongs to
+	// together. Written only through setLink.
+	link atomic.Uint64
+
 	mu      sync.Mutex // guards retired; control-goroutine + Close only (never hot path)
 	retired []*conn    // disconnected conns kept mapped until Close (avoids worker use-after-munmap)
 
@@ -214,6 +224,45 @@ func Open(cfg Config) (*Port, error) {
 
 // Connected reports whether a peer is currently connected (operational state).
 func (p *Port) Connected() bool { return p.conn.Load() != nil }
+
+// LinkState reports the interface's link for the link poller: up while a
+// peer has completed the handshake and its connection is live, down before
+// the first one, after it disconnects, after a recovered panic in the
+// control goroutine, and from the moment Close starts.
+//
+// gen counts the handshakes that brought the link up: it is 0 until the
+// first peer connects and increments each time a connection is published,
+// never on a disconnect. Two polls that both read up with different gen
+// values straddle a disconnect and a reconnect the poller did not see.
+//
+// One atomic load, no pointer chase: safe from any goroutine, concurrently
+// with Close and after it.
+func (p *Port) LinkState() (up bool, gen uint64) {
+	v := p.link.Load()
+	if p.closed.Load() {
+		return false, v >> 1
+	}
+	return v&1 != 0, v >> 1
+}
+
+// setLink publishes a link transition. A down-to-up edge starts a new
+// generation; repeating the current state changes nothing. A CAS loop rather
+// than a store because a recovered panic and Close can write it too.
+func (p *Port) setLink(up bool) {
+	for {
+		old := p.link.Load()
+		if (old&1 != 0) == up {
+			return
+		}
+		next := old &^ 1 // down: keep the generation
+		if up {
+			next = (old>>1+1)<<1 | 1
+		}
+		if p.link.CompareAndSwap(old, next) {
+			return
+		}
+	}
+}
 
 // Pending reports whether a peer has produced frames Read has not consumed.
 // For the worker that polls this port rather than sleeping on a descriptor:
@@ -269,6 +318,8 @@ func (p *Port) acceptLoop() {
 func (p *Port) serveGuarded(mc *msgConn) {
 	defer func() {
 		if r := recover(); r != nil {
+			// The link first: whoever sees the panic counted sees it down.
+			p.setLink(false)
 			p.panics.Add(1)
 			p.conn.Store(nil)
 			mc.close()
@@ -325,6 +376,10 @@ func (p *Port) serve(mc *msgConn) {
 		return
 	}
 	p.conn.Store(c)
+	p.setLink(true)
+	if p.cfg.onParked != nil {
+		p.cfg.onParked()
+	}
 	// Park on the control socket until the peer disconnects or closes it.
 	for {
 		buf, fd, e := mc.recv()
@@ -338,6 +393,7 @@ func (p *Port) serve(mc *msgConn) {
 			break
 		}
 	}
+	p.setLink(false)
 	p.conn.Store(nil)
 	// Keep THIS just-retired conn mapped: a worker Read/Write in flight may still
 	// hold its pointer (a microsecond window). But conns retired in earlier
@@ -820,6 +876,9 @@ func (p *Port) Close() error {
 	if p.lfd >= 0 {
 		unix.Close(p.lfd)
 	}
+	// Normally already down: the control goroutine took it down on its way
+	// out. Not when it failed to leave in time above.
+	p.setLink(false)
 	if c := p.conn.Load(); c != nil {
 		c.unmap()
 	}

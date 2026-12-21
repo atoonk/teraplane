@@ -169,7 +169,7 @@ func (mp *MultiPort) waitHeld(d time.Duration) bool {
 		}
 	}
 	if until == 0 {
-		return poll(mp.pfds, d)
+		return PollPorts(mp.pfds, mp.pfdPorts, MsRound(d))
 	}
 	if !mp.slackSet {
 		// A thread's timers are allowed to fire late by its timer slack, 50
@@ -190,29 +190,11 @@ func (mp *MultiPort) waitHeld(d time.Duration) bool {
 	if int64(d) < ns {
 		ns, expires = int64(d), false
 	}
-	woken := ppoll(mp.pfds, ns)
+	woken := PollPorts(mp.pfds, mp.pfdPorts, time.Duration(ns))
 	for _, p := range mp.RX {
 		if p != nil && p.hold.until != 0 && p.hold.pfd >= 0 {
 			mp.pfds[p.hold.pfd].Fd = int32(p.fd)
 		}
 	}
 	return woken || expires
-}
-
-// ppoll is poll with a timeout finer than a millisecond.
-func ppoll(pfds []unix.PollFd, ns int64) bool {
-	for i := range pfds {
-		pfds[i].Revents = 0
-	}
-	if ns < 1 {
-		ns = 1
-	}
-	// The kernel writes the time left back into ts, so a retry after a signal
-	// waits out the remainder and not the whole interval again.
-	ts := unix.NsecToTimespec(ns)
-	n, err := unix.Ppoll(pfds, &ts, nil)
-	for err == unix.EINTR {
-		n, err = unix.Ppoll(pfds, &ts, nil)
-	}
-	return err == nil && n > 0
 }

@@ -11,8 +11,12 @@
 #
 # 1. Facing a static port channel, both members stay out: nothing is forwarded
 #    in either direction, what arrives is counted, and the only frames
-#    Teraplane puts on the links are LACPDUs. Its own ARP requests for the
-#    bond's subnet are not sent either (drop lacp-not-distributing).
+#    Teraplane puts on the links are LACPDUs. Routing follows the bundle: a
+#    bond no partner agreed to is not eligible (operReason lacp), so its
+#    subnet leaves the FIB and a packet for it is dropped as no-route before
+#    any ARP request is made. (Before link-follow the subnet stayed routed and
+#    Teraplane's own ARP requests were refused at the members, counted as
+#    lacp-not-distributing; that counter is now never reached here.)
 # 2. The partner turns LACP on: the bundle forms.
 # 3. The partner turns it off again: the bundle is given up.
 # 4. Both ends passive: neither speaks, no bundle. Teraplane is set to active
@@ -61,6 +65,7 @@ both_bundled() {
 }
 whole() {
 	expect_eventually "$1: both members in the bundle at both ends" 15 both_bundled
+	expect_eventually "$1: bond0 is eligible again, after the up hold" 4 bond_oper_is "$SOCK" bond0 True/
 	expect_ping "$1: gen -> host" $T-g 10.0.9.10
 	spread $T-g 10.0.0.10 10.0.9.10 $T-s m0 m1
 	[ "${SPREAD[0]}" -gt 0 ] && [ "${SPREAD[1]}" -gt 0 ] && [ "$SPREAD_SUM" -eq 192 ] && pass "$1: 192 packets, spread over both members (${SPREAD[0]} + ${SPREAD[1]})" || fail "$1: m0=${SPREAD[0]} m1=${SPREAD[1]}"
@@ -77,20 +82,25 @@ closed() {
 		[ "$(F $m state)/$(F $m up)" = detached/false ] && pass "$1: ${T}$m is detached and out of the load-balance set" || fail "$1: ${T}$m $(F $m state), up=$(F $m up)"
 	done
 	[ "$(F m0 flags)" = AFG---d- ] && pass "$1: flags AFG---d-: asking, no partner heard" || fail "$1: ${T}m0 flags [$(F m0 flags)]"
-	d0=$(lacp_drops "$SOCK"); t0=$(lacp_drops "$SOCK" tx)
+	expect_eventually "$1: bond0 is not eligible, and says it is LACP" 3 bond_oper_is "$SOCK" bond0 False/lacp
+	routes_lack "$SOCK" 10.0.9.0/24 && pass "$1: the bond's subnet 10.0.9.0/24 is withdrawn" || fail "$1: 10.0.9.0/24 is still in the FIB with no bundle"
+	d0=$(lacp_drops "$SOCK"); t0=$(lacp_drops "$SOCK" tx); r0=$(drop_count "$SOCK" no-route)
 	capture $T-s m0 "ether src $PM0 or ether src $PM1 or ether src $BMAC" "$RUNDIR/c0.pcap"; c0=$_CAP_PID
 	capture $T-s m1 "ether src $PM0 or ether src $PM1 or ether src $BMAC" "$RUNDIR/c1.pcap"; c1=$_CAP_PID
 	expect_noping "$1: gen -> host does not pass" $T-g 10.0.9.10
 	expect_noping "$1: host -> gen does not pass" $T-s 10.0.0.10
-	# An address on the bond's subnet that Teraplane has never resolved: it
-	# has to ask for it, and that ARP request is a frame of the bond's own.
+	# An address on the bond's subnet that Teraplane has never resolved. With
+	# the subnet withdrawn there is no route to it: it is dropped as no-route,
+	# and no ARP request is made for it (the wire check below).
 	FRESH=$((FRESH + 1))
 	innns $T-g ping -c 2 -i 0.3 -W 1 10.0.9.$FRESH >/dev/null 2>&1
 	kill $c0 $c1 2>/dev/null; wait $c0 $c1 2>/dev/null
 	n=$(($(lacp_drops "$SOCK") - d0))
 	[ "$n" -gt 0 ] && pass "$1: what the host sent was refused and counted (drop lacp-not-collecting +$n)" || fail "$1: lacp-not-collecting did not rise"
+	n=$(($(drop_count "$SOCK" no-route) - r0))
+	[ "$n" -gt 0 ] && pass "$1: the packets for the bond's subnet found no route (drop no-route +$n): the check below saw them tried" || fail "$1: no-route did not rise: the check below saw no attempt to send"
 	n=$(($(lacp_drops "$SOCK" tx) - t0))
-	[ "$n" -gt 0 ] && pass "$1: its own ARP requests for the host were not sent, and counted (drop lacp-not-distributing +$n)" || fail "$1: lacp-not-distributing did not rise: the check below saw no attempt to send"
+	[ "$n" -eq 0 ] && pass "$1: nothing was routed into the bond to be refused there (lacp-not-distributing +0)" || fail "$1: lacp-not-distributing rose by $n: something was routed into a bond that is not eligible"
 	other=$(($(tcpdump -n -e -r "$RUNDIR/c0.pcap" not ether proto 0x8809 2>/dev/null | wc -l) + $(tcpdump -n -e -r "$RUNDIR/c1.pcap" not ether proto 0x8809 2>/dev/null | wc -l)))
 	n=$(($(tcpdump -n -r "$RUNDIR/c0.pcap" ether proto 0x8809 2>/dev/null | wc -l) + $(tcpdump -n -r "$RUNDIR/c1.pcap" ether proto 0x8809 2>/dev/null | wc -l)))
 	[ "$other" -eq 0 ] && pass "$1: wire: Teraplane put nothing but LACPDUs on the member links ($n of them)" || {

@@ -205,7 +205,11 @@ type workerPort struct {
 	extraFDs []int32
 	fds      []int32
 	pfds     []unix.PollFd
-	out      dataplane.Frame // scratch for one run; no member retains it
+	// fdPorts[i] is the packetio port whose receive descriptor fds[i] is,
+	// nil for any other descriptor: what poll reports on a port's
+	// descriptor besides data is the port's to answer (pktio.PollPorts).
+	fdPorts []*pktio.Port
+	out     dataplane.Frame // scratch for one run; no member retains it
 
 	// byPort[p] collects a mixed frame's packets for port p, so each port
 	// gets one Write per frame (see Write); touched lists the ports filled.
@@ -304,11 +308,20 @@ func (wp *workerPort) AddWaitFD(fd int) {
 // runs.
 func (wp *workerPort) Wait(d time.Duration) bool {
 	wp.fds = wp.fds[:0]
+	wp.fdPorts = wp.fdPorts[:0]
 	for _, m := range wp.rx {
 		if !m.ArmWait() {
 			return true
 		}
+		n := len(wp.fds)
 		wp.fds = m.WaitFDs(wp.fds)
+		var pp *pktio.Port
+		if pm, ok := m.(pktioMember); ok {
+			pp = pm.Port
+		}
+		for range wp.fds[n:] {
+			wp.fdPorts = append(wp.fdPorts, pp)
+		}
 	}
 	wp.fds = append(wp.fds, wp.extraFDs...)
 	if wp.spinning {
@@ -332,15 +345,9 @@ func (wp *workerPort) Wait(d time.Duration) bool {
 	for _, fd := range wp.fds {
 		wp.pfds = append(wp.pfds, unix.PollFd{Fd: fd, Events: unix.POLLIN})
 	}
-	ms := int(d / time.Millisecond)
-	if ms <= 0 {
-		ms = 1
-	}
-	n, err := unix.Poll(wp.pfds, ms)
-	for err == unix.EINTR {
-		n, err = unix.Poll(wp.pfds, ms)
-	}
-	return err == nil && n > 0
+	// Poll's whole milliseconds, at least one, as before this went through
+	// PollPorts.
+	return pktio.PollPorts(wp.pfds, wp.fdPorts, pktio.MsRound(d))
 }
 
 // spinBudget is how long Wait polls fd-less members before parking. Long

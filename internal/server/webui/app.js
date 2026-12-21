@@ -246,7 +246,9 @@ function linkText(i) {
   switch (i.driver) {
     case 'memif': return i.memifConnected ? ['connected', 'good'] : ['waiting', 'bad'];
     case 'vhostuser': return i.vhostConnected ? ['connected', 'good'] : ['waiting', 'bad'];
-    case 'dpdk': return i.dpdkLinkUp ? [i.dpdkSpeedMbps ? human(i.dpdkSpeedMbps * 1e6, 'bps').replace(' ', '') : 'up', 'good'] : ['down', 'bad'];
+    case 'dpdk':
+      if (i.dpdkLinkUnknown) return ['unknown', ''];
+      return i.dpdkLinkUp ? [i.dpdkSpeedMbps ? human(i.dpdkSpeedMbps * 1e6, 'bps').replace(' ', '') : 'up', 'good'] : ['down', 'bad'];
     default: return ['', ''];
   }
 }

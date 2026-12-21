@@ -178,7 +178,7 @@ func (r *Runner) BondBriefOf(name string) (b BondBrief, ok bool) {
 	b.Member = seen.members
 	b.Link = map[string]bool{}
 	for _, m := range ap.members {
-		b.Link[m] = r.memberUp(m)
+		b.Link[m], _, _ = r.bondMemberLink(m)
 	}
 	return b, true
 }

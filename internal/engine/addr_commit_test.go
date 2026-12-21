@@ -22,6 +22,12 @@ type acRig struct {
 	e  *Engine
 	r  *runner.Runner
 	dp *dataplane.Dataplane
+
+	// The links operSet last gave, and the loss stamps it took: a device
+	// that goes down takes a new one, as the runner's do.
+	down    []config.LogicalIf
+	lost    map[string]uint64
+	lostRev uint64
 }
 
 // acBoot starts an engine on text. Interfaces a and b are ifIDs 0 and 1, with

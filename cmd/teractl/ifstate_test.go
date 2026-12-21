@@ -19,7 +19,39 @@ func TestIfaceState(t *testing.T) {
 		{api.Interface{Driver: "afxdp", Link: "unknown"}, "unknown"},
 		{api.Interface{Driver: "memif"}, "down(no-peer)"},
 		{api.Interface{Driver: "vhostuser"}, "down(no-guest)"},
-		{api.Interface{Driver: "dpdk", DpdkDriver: "net_mlx5"}, "up(no-link-at-open)"},
+		// A dpdk port's link is live: the monitor's (Link) where it follows
+		// the port, the PMD's now where it does not.
+		{api.Interface{Driver: "dpdk", DpdkDriver: "net_ixgbe", Link: "down"}, "down"},
+		{api.Interface{Driver: "dpdk", DpdkDriver: "net_ixgbe", Link: "up", DpdkLinkUp: true}, "up"},
+		{api.Interface{Driver: "dpdk", DpdkDriver: "net_ixgbe", Link: "unknown", DpdkLinkUnknown: true}, "unknown"},
+		{api.Interface{Driver: "dpdk", DpdkDriver: "net_null"}, "down"},
+		{api.Interface{Driver: "dpdk", DpdkDriver: "net_null", DpdkLinkUnknown: true}, "unknown"},
+		{api.Interface{Driver: "dpdk", DpdkDriver: "net_null", DpdkLinkUp: true}, "up"},
+	} {
+		if got := ifaceState(c.i); got != c.want {
+			t.Errorf("%+v: %q, want %q", c.i, got, c.want)
+		}
+	}
+}
+
+// The live link and its eligibility win over the words for a daemon that
+// gives no link: a dpdk port whose link was up at open and is down now, or
+// read unknown; a memif or vhost-user VLAN unit, whose row has the parent's
+// driver and link but not its connection booleans; and a memif or vhost-user
+// port connected, read down since.
+func TestIfaceStateLiveLinkWins(t *testing.T) {
+	yes, no := true, false
+	for _, c := range []struct {
+		i    api.Interface
+		want string
+	}{
+		{api.Interface{Driver: "dpdk", Name: "d0", DpdkDriver: "net_ixgbe", Link: api.LinkDown, Eligible: &no, OperReason: "carrier"}, "down(carrier)"},
+		{api.Interface{Driver: "dpdk", Name: "d0", DpdkDriver: "net_ixgbe", Link: api.LinkUnknown, Eligible: &no, OperReason: "stale"}, "unknown(stale)"},
+		{api.Interface{Driver: "dpdk", Name: "d0", DpdkDriver: "net_ixgbe", Link: api.LinkUp, Eligible: &yes}, "up"},
+		{api.Interface{Driver: "memif", Name: "m0.5", Parent: "m0", Link: api.LinkUp, Eligible: &yes}, "up"},
+		{api.Interface{Driver: "vhostuser", Name: "v0.5", Parent: "v0", Link: api.LinkUp, Eligible: &yes}, "up"},
+		{api.Interface{Driver: "memif", Name: "m0", MemifConnected: true, Link: api.LinkDown, Eligible: &no, OperReason: "disconnected"}, "down(disconnected)"},
+		{api.Interface{Driver: "vhostuser", Name: "v0", Link: api.LinkUp, Eligible: &no, OperReason: "hold-up", HoldRemainingMs: 400}, "up(hold-up:0.4s)"},
 	} {
 		if got := ifaceState(c.i); got != c.want {
 			t.Errorf("%+v: %q, want %q", c.i, got, c.want)

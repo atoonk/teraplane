@@ -28,6 +28,11 @@ type Config struct {
 	// connecting, before it has said anything at all; 0 =>
 	// DefaultFirstMessageTimeout.
 	FirstMessageTimeout time.Duration
+
+	// afterMessage, when set, runs on the control goroutine after each
+	// handled message. Tests only: it is how a test makes the control
+	// goroutine panic with a device live.
+	afterMessage func(request)
 }
 
 // Server is a vhost-user backend: it listens on a UNIX socket, accepts one
@@ -43,6 +48,12 @@ type Server struct {
 	closed  atomic.Bool
 	panics  atomic.Uint64 // recovered control-goroutine panics (hostile frontend); should be 0
 	rejects atomic.Uint64 // control messages refused after go-live (hostile/buggy frontend)
+
+	// link is the operational state LinkState reports, gen<<1 | up, in one
+	// word so a reader sees an up bit and the generation it belongs to
+	// together. Written only through setLink, by the control goroutine (and
+	// by Close once that goroutine has gone).
+	link atomic.Uint64
 
 	mu      sync.Mutex // guards retired + active; control goroutine + Close only, never hot path
 	retired []*device  // disconnected devices kept mapped one cycle for worker safety
@@ -75,10 +86,6 @@ func (s *Server) Device() *device { return s.dev.Load() }
 // Connected reports whether a frontend has completed the handshake.
 func (s *Server) Connected() bool { return s.dev.Load() != nil }
 
-// QueuePairReady reports whether queue pair qp of the connected frontend is
-// set up and enabled. Connected turns true at queue pair 0; the higher pairs
-// of a multiqueue guest come up one message at a time after that, and a
-// frame handed to a pair that is not yet enabled is a counted TX drop.
 // GuestMTU is the MTU the connected frontend named in NET_SET_MTU (QEMU's
 // `host_mtu=`), or 0 when it never sent one / nothing is connected.
 func (s *Server) GuestMTU() int {
@@ -89,9 +96,70 @@ func (s *Server) GuestMTU() int {
 	return int(d.guestMTU.Load())
 }
 
+// QueuePairReady reports whether queue pair qp of the connected frontend is
+// set up and enabled. Connected turns true at queue pair 0; the higher pairs
+// of a multiqueue guest come up one message at a time after that, and a
+// frame handed to a pair that is not yet enabled is a counted TX drop.
+// It holds a reference on the device while it looks: queuePairReady reads
+// d.mem, which a retiring device's close sets to nil, and close waits for
+// references, not for time.
 func (s *Server) QueuePairReady(qp int) bool {
 	d := s.dev.Load()
-	return d != nil && d.queuePairReady(qp)
+	if d == nil || !d.acquire(0) {
+		return false
+	}
+	defer d.release(0)
+	return d.queuePairReady(qp)
+}
+
+// LinkState reports the interface's link for the link poller.
+//
+// up is queue pair 0 being ready: guest memory mapped, and the guest's
+// receive and transmit rings of pair 0 (vrings 0 and 1) both set up, started
+// and enabled. It is the threshold Connected uses to publish a device, but
+// it also falls when the device stays published and pair 0 stops: on
+// GET_VRING_BASE or SET_VRING_ENABLE 0 of either ring, on a device reset
+// (the guest renegotiating features on the same connection), on disconnect
+// or a dropped connection, on a recovered control-goroutine panic, and from
+// the moment Close starts. Higher queue pairs do not count: a multiqueue
+// guest whose pair 0 is stopped is down even while another pair still
+// runs, and one whose pair 0 runs is up whatever the others do, because
+// pair 0 is the one every guest driver brings up first and the one a
+// single-queue guest uses alone.
+//
+// gen counts the times the link came up: 0 until pair 0 is first ready, and
+// incremented on every down-to-up edge, never on a fall. A new connection, a
+// device reset, and a ring restarted after GET_VRING_BASE or a disable each
+// start a new generation, because each is a period the guest could not be
+// reached in. Two polls that both read up with different gen values straddle
+// a loss the poller did not see.
+//
+// One atomic load, no pointer chase: safe from any goroutine, concurrently
+// with Close and after it.
+func (s *Server) LinkState() (up bool, gen uint64) {
+	v := s.link.Load()
+	if s.closed.Load() {
+		return false, v >> 1
+	}
+	return v&1 != 0, v >> 1
+}
+
+// setLink publishes a link transition. A down-to-up edge starts a new
+// generation; repeating the current state changes nothing.
+func (s *Server) setLink(up bool) {
+	for {
+		old := s.link.Load()
+		if (old&1 != 0) == up {
+			return
+		}
+		next := old &^ 1 // down: keep the generation
+		if up {
+			next = (old>>1+1)<<1 | 1
+		}
+		if s.link.CompareAndSwap(old, next) {
+			return
+		}
+	}
 }
 
 // Panics returns recovered control-goroutine panics (hostile frontend). Always 0
@@ -145,6 +213,8 @@ func (s *Server) acceptLoop() {
 func (s *Server) serveGuarded(mc *msgConn) {
 	defer func() {
 		if r := recover(); r != nil {
+			// The link first: whoever sees the panic counted sees it down.
+			s.setLink(false)
 			s.panics.Add(1)
 			// Say so: the guest has just lost its network, and a counter
 			// nothing reads is no evidence of why.
@@ -240,6 +310,14 @@ func (s *Server) serve(mc *msgConn) {
 			s.dev.Store(d)
 			d.published = true // freeze global config; see device post-publish safety
 		}
+		// After every message, not only at publish: a published device stays
+		// published while its pair 0 is stopped or disabled, and the link
+		// must fall then. ready() reads d.mem, which only this goroutine
+		// writes.
+		s.setLink(d.ready())
+		if s.cfg.afterMessage != nil {
+			s.cfg.afterMessage(h.req)
+		}
 	}
 	// Retract the device from the hot path, then retire it: keep THIS one mapped
 	// (a worker may still hold its pointer from a µs ago) and reclaim any device
@@ -254,6 +332,7 @@ func (s *Server) serve(mc *msgConn) {
 // retired before it, which no worker can reference any more. Bounds retired to
 // one, closing the per-reconnect mmap/eventfd leak. (memif's pattern.)
 func (s *Server) retire(d *device) {
+	s.setLink(false)
 	s.dev.Store(nil)
 	s.mu.Lock()
 	old := s.retired
@@ -284,6 +363,9 @@ func (s *Server) Close() error {
 	s.mu.Unlock()
 	<-s.acceptDone
 	unix.Close(s.lfd)
+	// No setLink here: serve retires its device (or the panic guard drops
+	// the link) before acceptDone closes, so the word is already down, and
+	// LinkState has read down since closed was set above.
 
 	// serve has exited: it has retracted (s.dev == nil) and retired its device.
 	if d := s.dev.Swap(nil); d != nil {

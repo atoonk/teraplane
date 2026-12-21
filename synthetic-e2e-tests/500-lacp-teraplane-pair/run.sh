@@ -26,6 +26,11 @@
 #     use well inside the 3 s timeout, before it has counted one, and sends
 #     nothing to it after; restarted, it comes back with the same MAC and the
 #     bundle re-forms.
+#   - routing follows the bundle: with no partner, the bond is not eligible
+#     (operReason lacp), its subnet and the static through it leave the FIB,
+#     and traffic for the stopped router is dropped as no-route instead of
+#     being routed into the bond and refused there (lacp-not-distributing,
+#     which is what this lab counted before link-follow).
 SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-240}
 source "$(dirname "$0")/../lib/common.sh"
 source "$(dirname "$0")/../lib/lacp.sh"
@@ -189,7 +194,7 @@ expect_eventually "second link up: the active end starts, the passive end answer
 both_ways "active to passive"
 
 section "router B stops"
-NTX0=$(lacp_drops "$SA" tx)
+NTX0=$(lacp_drops "$SA" tx); NR0=$(drop_count "$SA" no-route)
 EXP0="$(FA a0 expiries) $(FA a1 expiries)"
 a_gave_up() { [ "$(FA a0 up)" = false ] && [ "$(FA a1 up)" = false ]; }
 T0=$(date +%s%N)
@@ -207,9 +212,12 @@ wait_for 10 bash -c "! kill -0 $PB 2>/dev/null" || fail "router B did not exit"
 defaulted() { case "$(FA a0 flags)$(FA a1 flags)" in AFG---d-AFG---d-) return 0 ;; esac; return 1; }
 expect_eventually "A's members end with no partner (AFG---d-)" 10 defaulted
 [ "$(FA a0 expiries)" -ge 1 ] && [ "$(FA a1 expiries)" -ge 1 ] && pass "A counted the timeout on both links once B had been silent for it" || fail "A's timeout counts: $(FA a0 expiries), $(FA a1 expiries)"
+expect_eventually "A's bond0 is not eligible, and says it is LACP" 3 bond_oper_is "$SA" bond0 False/lacp
+routes_lack "$SA" 10.0.9.0/24 && routes_lack "$SA" 10.0.1.0/24 && pass "A withdrew the bond's subnet and the static through it" || { fail "A still routes into the bond with no partner"; rc "$SA" show routes 2>/dev/null | sed 's/^/    /'; }
 innns $T-ha ping -c3 -i 0.2 -W1 10.0.1.2 >/dev/null 2>&1
-NTX1=$(lacp_drops "$SA" tx)
-[ "$NTX1" -gt "$NTX0" ] && pass "what A would have sent to B is dropped and counted (lacp-not-distributing $NTX0 -> $NTX1)" || { fail "lacp-not-distributing did not rise ($NTX0 -> $NTX1)"; rc "$SA" show counters 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -E "^drop|^error" | sed 's/^/    /'; rc "$SA" show routes 2>/dev/null | sed 's/^/    /'; rc "$SA" show arp 2>/dev/null | sed 's/^/    /'; }
+NTX1=$(lacp_drops "$SA" tx); NR1=$(drop_count "$SA" no-route)
+[ "$NR1" -gt "$NR0" ] && pass "what A would have sent to B finds no route and is counted (no-route $NR0 -> $NR1)" || { fail "no-route did not rise ($NR0 -> $NR1)"; rc "$SA" show counters 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -E "^drop|^error" | sed 's/^/    /'; }
+[ "$NTX1" -eq "$NTX0" ] && pass "nothing was routed into the bond to be refused there (lacp-not-distributing $NTX0 -> $NTX1)" || fail "lacp-not-distributing rose ($NTX0 -> $NTX1): A routed into a bond that is not eligible"
 capture root ${T}b0 "" "$RUNDIR/dead.pcap"
 innns $T-ha ping -c3 -i 0.2 -W1 10.0.1.2 >/dev/null 2>&1
 sleep 2.2
@@ -225,6 +233,7 @@ PB=$LASTPID
 MB2=$(lacp_field "$SB" bond0 - mac)
 [ "$MB2" = "$MB" ] && pass "B has the same bond MAC after the restart ($MB)" || fail "B's bond MAC changed across the restart: $MB, then $MB2"
 expect_eventually "the bundle re-forms" 15 both_bundled
+expect_eventually "A's bond0 is eligible again, after the up hold" 4 bond_oper_is "$SA" bond0 True/
 info "bundle back ${WAIT_ELAPSED_MS} ms after B answered its socket"
 expect_ping "host A -> host B" $T-ha 10.0.1.2
 both_ways "after the restart"

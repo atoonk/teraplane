@@ -72,12 +72,14 @@ func (dp *Dataplane) DeleteRoute6ByFib(id FibID, prefix IP6, plen uint8) {
 // RIB is told first, the commit fails before the address is removed, and the
 // resync to the old config withdraws the RIB's route.
 //
+// Whether the subnet is reached through a tunnel comes from the worker's
+// claim, made when the address was added: the caller is not asked.
 // It does nothing when the slot is occupied (the address's route is already
 // there), when the interface does not hold such an address (the commit has not
 // added it yet, and will install the route when it does), or when the interface
 // is bound to another table (it is mid-move, and the move re-adds its
 // addresses).
-func (dp *Dataplane) RestoreAddrRoute4(id FibID, prefix uint32, plen uint8, ifID uint16, tunnel bool) {
+func (dp *Dataplane) RestoreAddrRoute4(id FibID, prefix uint32, plen uint8, ifID uint16) {
 	if int(ifID) >= len(dp.ifs.entries) {
 		return
 	}
@@ -93,22 +95,12 @@ func (dp *Dataplane) RestoreAddrRoute4(id FibID, prefix uint32, plen uint8, ifID
 		}
 		return
 	}
-	for _, a := range e.addrs {
-		if a&plenMask(plen) != prefix {
-			continue
-		}
-		if tunnel {
-			dp.fibInsert4(fib, prefix, plen, dp.tunnelConnAdj(ifID, false))
-		} else {
-			dp.fibInsert4(fib, prefix, plen, dp.allocAdj(Adjacency{Kind: AdjGlean, Port: e.port, IfID: ifID}))
-		}
-		return
-	}
+	dp.restoreConnected(connected4(id, prefix, plen), ifID)
 }
 
 // RestoreAddrRoute6 is the IPv6 twin. A link-local address has no connected
 // prefix and no entry in the RIB, so it never arrives here.
-func (dp *Dataplane) RestoreAddrRoute6(id FibID, prefix IP6, plen uint8, ifID uint16, tunnel bool) {
+func (dp *Dataplane) RestoreAddrRoute6(id FibID, prefix IP6, plen uint8, ifID uint16) {
 	if int(ifID) >= len(dp.ifs.entries) {
 		return
 	}
@@ -118,19 +110,13 @@ func (dp *Dataplane) RestoreAddrRoute6(id FibID, prefix IP6, plen uint8, ifID ui
 		return
 	}
 	e := &dp.ifs.entries[ifID]
-	for _, a := range e.addrs6 {
-		switch {
-		case mask6(a, plen) != prefix:
-			continue
-		case plen == 128:
+	if plen == 128 {
+		if e.hasAddr6(prefix) {
 			dp.fibInsert6(fib, prefix, 128, dp.allocAdj(Adjacency{Kind: AdjLocal, V6: true, Port: e.port, IfID: ifID}))
-		case tunnel:
-			dp.fibInsert6(fib, prefix, plen, dp.tunnelConnAdj(ifID, true))
-		default:
-			dp.fibInsert6(fib, prefix, plen, dp.allocAdj(Adjacency{Kind: AdjGlean, V6: true, Port: e.port, IfID: ifID}))
 		}
 		return
 	}
+	dp.restoreConnected(connected6(id, prefix, plen), ifID)
 }
 
 // RouteInfo is one FIB entry for the state API. Origin distinguishes what

@@ -239,6 +239,11 @@ func (p *Port) transmitSuperFrame(dp *dataplane.Dataplane, d *device, head datap
 // Connected reports whether a guest has completed the handshake.
 func (p *Port) Connected() bool { return p.srv.Connected() }
 
+// LinkState reports the interface's link: queue pair 0 ready, and the
+// generation it came up in (see Server.LinkState). The same for every
+// queue port of one interface.
+func (p *Port) LinkState() (up bool, gen uint64) { return p.srv.LinkState() }
+
 // Socket returns the listen path.
 func (p *Port) Socket() string { return p.cfg.Socket }
 

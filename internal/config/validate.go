@@ -422,11 +422,12 @@ func validate(c *Config) (probs, bootTolerable []string) {
 				case mi.Driver == "memif" || mi.Driver == "vhostuser":
 					addf("interface %s: bond member %q must be a kernel-netdev port (afpacket/afxdp), not %s", name, m, mi.Driver)
 				case mi.Driver == "dpdk" && mi.DPDK.IsPCI():
-					// The bond reads a member's carrier from its netdev's
-					// operstate; a vfio-bound port has no netdev and would
-					// be permanently "down": a silent half-bond. Refused
-					// until the backend reports link state live.
-					addf("interface %s: bond member %q is a dpdk port with no kernel netdev (dpdk device %s), so its link state cannot be watched; bond members need a netdev",
+					// A bond's members are ports on a kernel netdev: the
+					// bond's member I/O (its LACPDUs, the steering of
+					// frames to and from a member) is built on that. A
+					// vfio-bound port has none, and is refused as a member
+					// until bonding over such a port is built.
+					addf("interface %s: bond member %q is a dpdk port with no kernel netdev (dpdk device %s): bond member I/O on a port without a kernel netdev is not supported; bond members need a netdev",
 						name, m, mi.DPDK.Device)
 				case mi.Inactive:
 					addf("interface %s: bond member %q must not be deactivated (remove it from the bond instead)", name, m)
@@ -434,6 +435,9 @@ func validate(c *Config) (probs, bootTolerable []string) {
 					if len(mi.Addrs) > 0 || mi.Mac != "" || mi.MTU != 0 || mi.TCPMSS != 0 || mi.Bridge != "" || mi.NAT != "" ||
 						len(mi.IngressACL) > 0 || len(mi.EgressACL) > 0 || mi.Table != "" || len(mi.VLANs) > 0 {
 						addf("interface %s: bond member %q must not carry its own address, mac, mtu, tcp-mss, table, bridge, nat, acl, or subinterfaces (the bond owns all L3 config)", name, m)
+					}
+					if mi.LinkFollowDisable {
+						addf("interface %s: bond member %q: link-follow disable goes on the bond, whose routes are the ones that follow a link", name, m)
 					}
 				}
 			}

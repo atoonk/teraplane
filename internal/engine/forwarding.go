@@ -31,8 +31,6 @@ import (
 	"log/slog"
 	"maps"
 	"net/netip"
-	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -246,7 +244,7 @@ func (e *Engine) fwdSetLocked(run *runner.Runner, rt map[runner.FwdMemberRef]run
 func (e *Engine) fwdRuntimeLocked(run *runner.Runner, cfg *config.Config) (
 	map[runner.FwdMemberRef]runner.FwdMemberRuntime, []runner.FwdProbeTarget) {
 	out := map[runner.FwdMemberRef]runner.FwdMemberRuntime{}
-	h := newFwdHealthProbe(run)
+	h := newFwdHealthProbe(run, e.IRBOper())
 	for gname, g := range cfg.Forwarding.Groups {
 		for mname, m := range g.Members {
 			if m.Inactive {
@@ -321,6 +319,10 @@ func (e *Engine) fwdProbesDue(want []fwdProbeWant) []runner.FwdProbeTarget {
 type fwdHealthProbe struct {
 	run   *runner.Runner
 	neigh map[fwdNeighKey]neighState
+	// irb is each irb unit's eligibility as the engine's last sync derived it
+	// from its bridge domain (Engine.IRBOper): the runner has no link for an
+	// irb unit, and says every one is eligible.
+	irb map[config.LogicalIf]IRBOper
 	// want collects the next-hops this pass would like resolved. The health
 	// check is the only place that knows which member needs what, so it
 	// records the request; the engine decides how often to honour it.
@@ -364,13 +366,25 @@ type fwdNeighKey struct {
 	ifID uint16
 }
 
-func newFwdHealthProbe(run *runner.Runner) *fwdHealthProbe {
-	p := &fwdHealthProbe{run: run, neigh: map[fwdNeighKey]neighState{}}
+func newFwdHealthProbe(run *runner.Runner, irb map[config.LogicalIf]IRBOper) *fwdHealthProbe {
+	p := &fwdHealthProbe{run: run, neigh: map[fwdNeighKey]neighState{}, irb: irb}
 	for _, n := range run.Neighbors() {
 		p.neigh[fwdNeighKey{v6: n.V6, ip4: n.IP4, ip6: n.IP6, ifID: n.IfID}] =
 			neighState{state: n.State, expires: n.Expires}
 	}
 	return p
+}
+
+// eligible is whether routing may use lif: an irb unit as the engine derived
+// it, before its first sync as the runner says, anything else as the runner
+// says.
+func (p *fwdHealthProbe) eligible(lif config.LogicalIf) bool {
+	if lif.Device == config.IRBDevice {
+		if o, ok := p.irb[lif]; ok {
+			return o.Eligible
+		}
+	}
+	return p.run.OperEligible(lif)
 }
 
 func (p *fwdHealthProbe) check(cfg *config.Config, g *config.ForwardingGroup,
@@ -389,12 +403,19 @@ func (p *fwdHealthProbe) check(cfg *config.Config, g *config.ForwardingGroup,
 	default:
 		return runner.FwdDown, "no next-hop or interface"
 	}
-	if ifc := cfg.Interfaces[lif.Device]; ifc != nil && ifc.Inactive {
+	ifc := cfg.Interfaces[lif.Device]
+	if ifc != nil && ifc.Inactive {
 		return runner.FwdDown, "interface deactivated"
 	}
-	// Kernel link state, for members leaving by a real netdev. A userspace
-	// tunnel or a memif has no operstate to read and is not judged by one.
-	if fwdHasKernelLink(cfg, lif.Device) && !fwdLinkUp(lif.Device) {
+	// Whether routing may use the interface (Runner.OperEligible): the link
+	// follower's damped answer, the one the RIB takes, whatever reads the
+	// link under it (a netdev, a dpdk PMD, a memif or vhost-user peer). A
+	// link that goes down is out at once, and one that comes back is used
+	// again after its up hold. An interface with no link to follow (a tunnel,
+	// a loopback) is always eligible, and so is one with `link-follow
+	// disable`, as for routing. An irb unit is its bridge domain's answer
+	// (operirb.go), as the RIB has it.
+	if (ifc == nil || !ifc.LinkFollowDisable) && !p.eligible(lif) {
 		return runner.FwdDown, "link down"
 	}
 	// A next-hop that has never resolved has no path, whatever the link says.
@@ -426,30 +447,6 @@ func (p *fwdHealthProbe) check(cfg *config.Config, g *config.ForwardingGroup,
 		}
 	}
 	return runner.FwdHealthy, ""
-}
-
-// fwdHasKernelLink reports whether an interface has a kernel netdev whose
-// operstate means anything. Userspace drivers (memif, vhost-user, wireguard,
-// tailscale) and virtual interfaces do not.
-func fwdHasKernelLink(cfg *config.Config, dev string) bool {
-	ifc := cfg.Interfaces[dev]
-	if ifc == nil {
-		return false
-	}
-	switch ifc.Driver {
-	case "afpacket", "afxdp":
-		return ifc.Bond == nil // a bond's own state is its members', tracked elsewhere
-	}
-	return false
-}
-
-func fwdLinkUp(dev string) bool {
-	b, err := os.ReadFile("/sys/class/net/" + dev + "/operstate")
-	if err != nil {
-		return true // no operstate to read: do not invent a failure
-	}
-	s := strings.TrimSpace(string(b))
-	return s == "up" || s == "unknown"
 }
 
 func fwdBe32(a netip.Addr) uint32 {

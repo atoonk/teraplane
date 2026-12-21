@@ -1122,6 +1122,9 @@ func printInterface(b *strings.Builder, name string, ifc *Interface) {
 	}
 	printVRRP(b, "        ", ifc.VRRP)
 	printDHCP(b, "        ", ifc.DHCP)
+	if ifc.LinkFollowDisable {
+		b.WriteString("        link-follow disable;\n")
+	}
 	subKW := "vlan"
 	if name == IRBDevice {
 		subKW = "unit" // irb interface units, not 802.1Q subinterfaces

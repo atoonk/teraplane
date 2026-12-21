@@ -197,11 +197,11 @@ func (e *Engine) tsMirrorAddrsLocked(name string, addrs []netip.Prefix) {
 		e.tsAddrs = map[string][]netip.Prefix{}
 	}
 	e.tsAddrs[name] = append([]netip.Prefix(nil), addrs...)
-	ops := e.rib.SyncConnected(e.mirrorsLocked(e.active.Load().Effective))
+	ops := e.syncConnectedLocked(e.active.Load().Effective)
 	if run := e.run.Load(); run != nil {
 		run.ApplyRoutes(ops)
 	}
-	e.publishRouteEvent(rib.SourceLocal, ops)
+	e.publishConnectedEvent("tailscale", nil, ops)
 }
 
 // forgetTailscaleLearnedLocked drops what the nodes of interfaces that are no

@@ -67,6 +67,10 @@ func (dp *Dataplane) RemoveEphemeralInterface(ifID uint16) {
 	for len(e.addrs6) > 0 {
 		dp.RemoveInterfaceAddr6(ifID, e.addrs6[0], 128)
 	}
+	// The drain removes host addresses, which name no connected prefix. An
+	// address-mode port's subnet route and its claim would stay behind and
+	// point at this id's next tenant.
+	dp.dropConnectedClaims(ifID)
 	for k, nb := range dp.neighbors {
 		if k.ifID == ifID {
 			for _, ai := range nb.adjs {

@@ -178,13 +178,13 @@ func logPktioPortStats(pp *pktio.Port) {
 	pk, by, sp, sb := pp.Mix()
 	if d := pp.TxDropped + pp.TxErrors + pp.RxNoBuffer +
 		pp.RxOversize + pp.RxMalformed + pp.TxBadDescriptor +
-		pp.KernelDrops(); d > 0 {
+		pp.KernelDrops() + pp.RxSocketErrors; d > 0 {
 		slog.Info("pktio loss", "interface", pp.Name(),
 			"tx_dropped", pp.TxDropped, "tx_ring_full", pp.TxRingFull, "tx_errors", pp.TxErrors,
 			"rx_no_buffer", pp.RxNoBuffer,
 			"rx_oversize", pp.RxOversize, "rx_malformed", pp.RxMalformed,
 			"tx_bad_descriptor", pp.TxBadDescriptor,
-			"kernel_drops", pp.KernelDrops())
+			"kernel_drops", pp.KernelDrops(), "rx_socket_errors", pp.RxSocketErrors)
 	}
 	if pk > 0 {
 		var pctBytes uint64
@@ -331,7 +331,14 @@ func openPktioAFPGeometry(n string, rx, tx, poolBufSize, frames int, extra ...pk
 	// solicitations, routing-protocol multicast and bridged frames before the
 	// socket sees them (see afxdp/promisc_linux.go for the IPv6 trial that
 	// found it). The kernel releases the membership with the socket.
-	queues := []pktafp.Option{pktafp.WithRxQueues(rx), pktafp.WithTxQueues(tx), pktafp.WithPromiscuous()}
+	//
+	// WithAllowDown: a port opens whatever its link. One that is down, set
+	// down or without carrier, is simply not eligible until it comes up
+	// (link.go follows it); refusing it took the whole dataplane with it,
+	// at boot and in a commit that restarts the ports. Receive is one queue
+	// here, which is all packetio opens on a down interface.
+	queues := []pktafp.Option{pktafp.WithRxQueues(rx), pktafp.WithTxQueues(tx), pktafp.WithPromiscuous(),
+		pktafp.WithAllowDown()}
 	queues = append(queues, extra...) // the receive ring: every geometry below takes the same one
 	// A plain frame holds one packet whole; the ring delivers up to its 64 KiB
 	// block either way, so the size only decides how much the region maps.

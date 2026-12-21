@@ -141,7 +141,7 @@ func (dp *Dataplane) fibInsert4(fib *V4Fib, prefix uint32, plen uint8, adj uint3
 		// is the adjacency a glean's host route uses, and from here on the
 		// route is the caller's.
 		if plen == 32 {
-			delete(fib.gleaned, prefix)
+			fib.unmarkGlean(prefix)
 		}
 		return
 	}
@@ -149,6 +149,66 @@ func (dp *Dataplane) fibInsert4(fib *V4Fib, prefix uint32, plen uint8, adj uint3
 	fib.Insert(prefix, plen, adj)
 	if had {
 		dp.handleRelease(old.adj)
+	}
+	if plen < 32 && fib.noteInsert(prefix, plen) {
+		dp.gleanReview4 = append(dp.gleanReview4, fib)
+	}
+}
+
+// ReviewGleans ends a batch of route changes: it removes the glean host
+// routes the batch's inserts left disagreeing with the routes under them. A
+// glean's /32 sends to the host on the interface it was gleaned on. While a
+// more specific prefix was away (its interface lost its link, its static was
+// withdrawn), a covering connected route of another interface took its hosts
+// and gleaned them there. When the prefix comes back the RIB is right, but
+// each such /32 is the longest match and keeps the host on the covering
+// interface.
+//
+// A glean stays only while its longest cover below the host route is a
+// connected route of the glean's own interface; the next packet to a removed
+// one gleans again under whatever covers it now. Only marked routes are
+// touched: a host route the RIB, a configured neighbor or the kernel
+// installed is its writer's, and a more specific route is never one.
+//
+// The worker calls this after every command (runner's safeCommand), so a
+// batch of a thousand inserts costs one pass over the gleans, not one per
+// insert. Only an insert in a /16 (/48) that holds a glean asks for the pass,
+// and only the gleans inside a prefix the batch inserted are looked at.
+// ReconcileConnected calls it too, for callers that are not on a worker.
+// Nothing forwards between the inserts and the review: both run on the
+// worker, in one command.
+func (dp *Dataplane) ReviewGleans() {
+	for _, fib := range dp.gleanReview4 {
+		dp.reviewGleans4(fib)
+	}
+	clear(dp.gleanReview4)
+	dp.gleanReview4 = dp.gleanReview4[:0]
+	for _, fib := range dp.gleanReview6 {
+		dp.reviewGleans6(fib)
+	}
+	clear(dp.gleanReview6)
+	dp.gleanReview6 = dp.gleanReview6[:0]
+}
+
+func (dp *Dataplane) reviewGleans4(fib *V4Fib) {
+	var stale []uint32
+	fib.reviews++
+	for ip := range fib.gleaned {
+		if !fib.owesReview(ip) {
+			continue
+		}
+		fib.coverLookups++
+		host := fib.routes[v4key{ip, 32}].adj
+		cover, ok := fib.coverBelow(ip, 32)
+		if a, lc := dp.lifecycleRoute(cover); ok && lc && a.Kind != AdjLocal &&
+			!fwdIsObj(host) && int(host) < len(dp.Adj) && dp.Adj[host].IfID == a.IfID {
+			continue
+		}
+		stale = append(stale, ip)
+	}
+	fib.endReview()
+	for _, ip := range stale {
+		dp.fibDelete4(fib, ip, 32) // clears the mark
 	}
 }
 
@@ -228,7 +288,7 @@ func (dp *Dataplane) fibInsert6(fib *V6Fib, prefix IP6, plen uint8, adj uint32) 
 	old, had := fib.routes[v6key{prefix, plen}]
 	if had && old == adj {
 		if plen == 128 {
-			delete(fib.gleaned, prefix) // see fibInsert4
+			fib.unmarkGlean(prefix) // see fibInsert4
 		}
 		return
 	}
@@ -237,8 +297,34 @@ func (dp *Dataplane) fibInsert6(fib *V6Fib, prefix IP6, plen uint8, adj uint32) 
 	if had {
 		dp.handleRelease(old)
 	}
+	if plen < 128 && fib.noteInsert(prefix, plen) {
+		dp.gleanReview6 = append(dp.gleanReview6, fib)
+	}
 	if dp.greDecap6 != nil {
 		dp.restackGRE6Prefix(fib, prefix, plen) // underlay LPM may have changed
+	}
+}
+
+// reviewGleans6 is the IPv6 twin of reviewGleans4.
+func (dp *Dataplane) reviewGleans6(fib *V6Fib) {
+	var stale []IP6
+	fib.reviews++
+	for ip := range fib.gleaned {
+		if !fib.owesReview(ip) {
+			continue
+		}
+		fib.coverLookups++
+		host := fib.routes[v6key{ip, 128}]
+		cover, ok := fib.coverBelow(ip, 128)
+		if a, lc := dp.lifecycleRoute(cover); ok && lc && a.Kind != AdjLocal &&
+			!fwdIsObj(host) && int(host) < len(dp.Adj) && dp.Adj[host].IfID == a.IfID {
+			continue
+		}
+		stale = append(stale, ip)
+	}
+	fib.endReview()
+	for _, ip := range stale {
+		dp.fibDelete6(fib, ip, 128)
 	}
 }
 
@@ -277,7 +363,6 @@ func (dp *Dataplane) RemoveInterfaceAddr(ifID uint16, ip uint32, plen uint8) {
 	}
 	fib := dp.ifFib(ifID)
 	local := func(h uint32) bool { return dp.ownsLocal(h, ifID) }
-	conn := func(h uint32) bool { return dp.ownsConnected(h, ifID) }
 	dp.fibDeleteOwned4(fib, ip, 32, local) // local route (specific to this address)
 	pfx := ip & plenMask(plen)
 	// Keep the connected route (and its neighbors) if another remaining address
@@ -288,8 +373,7 @@ func (dp *Dataplane) RemoveInterfaceAddr(ifID uint16, ip uint32, plen uint8) {
 			return
 		}
 	}
-	dp.purgeHostRoutes4(fib, pfx, plen, ifID, nil)
-	dp.fibDeleteOwned4(fib, pfx, plen, conn) // connected route (glean adj retires)
+	dp.RemoveConnected4(ifID, pfx, plen, nil)
 }
 
 // RemoveInterfaceAddr6 is the IPv6 twin.
@@ -307,7 +391,6 @@ func (dp *Dataplane) RemoveInterfaceAddr6(ifID uint16, ip IP6, plen uint8) {
 	fib := dp.ifFib6(ifID)
 	// Owned deletes, for the reason given on the IPv4 twin.
 	local := func(h uint32) bool { return dp.ownsLocal(h, ifID) }
-	conn := func(h uint32) bool { return dp.ownsConnected(h, ifID) }
 	dp.fibDeleteOwned6(fib, ip, 128, local)
 	// A /128 address (a link-local, or a loopback host address) installed no
 	// connected prefix, so there is none to clean up -- and its "subnet" is
@@ -325,8 +408,7 @@ func (dp *Dataplane) RemoveInterfaceAddr6(ifID uint16, ip IP6, plen uint8) {
 			}
 		}
 		if !shared {
-			dp.purgeHostRoutes6(fib, pfx, plen, ifID, nil)
-			dp.fibDeleteOwned6(fib, pfx, plen, conn)
+			dp.RemoveConnected6(ifID, pfx, plen, nil)
 		}
 	}
 	// Several interfaces in one table can hold the SAME address: every VLAN
@@ -358,14 +440,27 @@ func (dp *Dataplane) RemoveInterfaceAddr6(ifID uint16, ip IP6, plen uint8) {
 // reaches: its host route (and the neighbor behind it) stays, so narrowing or
 // widening a subnet does not send every resolved neighbor back through ARP.
 // nil covers nothing.
+//
+// A host that stays was right under the removed prefix, and may not be under
+// what covers it now: another interface's connected route between the two
+// (one that came back while the removed prefix was still more specific) is
+// the longest cover from here on. So the removal owes the gleans inside it
+// the batch's review (ReviewGleans), as an insert there would. Without it the
+// host route kept the neighbor on this interface for good.
 func (dp *Dataplane) RemoveConnected4(ifID uint16, pfx uint32, plen uint8, covered func(h uint32) bool) {
 	if int(ifID) >= len(dp.ifs.entries) || plen >= 32 {
 		return // a host address has no connected route (AddConnectedV4 refuses one)
 	}
 	fib := dp.ifFib(ifID)
 	pfx &= plenMask(plen)
+	k := connected4(fib.ID, pfx, plen)
+	dp.dropConnectedClaim(k, ifID)
 	dp.purgeHostRoutes4(fib, pfx, plen, ifID, covered)
 	dp.fibDeleteOwned4(fib, pfx, plen, func(h uint32) bool { return dp.ownsConnected(h, ifID) })
+	if covered != nil && fib.noteInsert(pfx, plen) { // the hosts that stayed are reviewed
+		dp.gleanReview4 = append(dp.gleanReview4, fib)
+	}
+	dp.refillConnected(k) // another interface may still claim the prefix
 }
 
 // RemoveConnected6 is the IPv6 twin.
@@ -375,8 +470,14 @@ func (dp *Dataplane) RemoveConnected6(ifID uint16, pfx IP6, plen uint8, covered 
 	}
 	fib := dp.ifFib6(ifID)
 	pfx = mask6(pfx, plen)
+	k := connected6(fib.ID, pfx, plen)
+	dp.dropConnectedClaim(k, ifID)
 	dp.purgeHostRoutes6(fib, pfx, plen, ifID, covered)
 	dp.fibDeleteOwned6(fib, pfx, plen, func(h uint32) bool { return dp.ownsConnected(h, ifID) })
+	if covered != nil && fib.noteInsert(pfx, plen) {
+		dp.gleanReview6 = append(dp.gleanReview6, fib)
+	}
+	dp.refillConnected(k)
 }
 
 // purgeHostRoutes4 removes the glean host routes under a connected prefix of
@@ -438,6 +539,7 @@ func (dp *Dataplane) RemoveInterface(ifID uint16) {
 	for len(e.addrs6) > 0 {
 		dp.RemoveInterfaceAddr6(ifID, e.addrs6[0], 128)
 	}
+	dp.dropConnectedClaims(ifID) // the drain above names no connected prefix
 	for k, nb := range dp.neighbors {
 		if k.ifID == ifID {
 			for _, ai := range nb.adjs {

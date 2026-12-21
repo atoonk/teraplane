@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -136,5 +137,84 @@ func TestForwardingHealthExplainsUnresolvable(t *testing.T) {
 		if got.HealthReason == "" {
 			t.Fatalf("member %s is unhealthy with no reason given: %+v", m, got)
 		}
+	}
+}
+
+// A member is judged by whether routing may use its interface (the runner's
+// link follower), whatever reads the link under it: one on a dpdk port that
+// is not eligible is down for its link, and one on an eligible port goes on
+// to its next hop. `link-follow disable` keeps it usable, as for routing.
+func TestForwardingMemberOnAnIneligiblePort(t *testing.T) {
+	cfg, err := config.Parse("t", strings.Replace(fwdEngineConf, "wan0 { driver afpacket;",
+		"wan0 { driver dpdk; dpdk { device 0000:03:00.0; }", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := &runner.Runner{IfIDs: map[config.LogicalIf]uint16{{Device: "lan0"}: 0, {Device: "wan0"}: 1, {Device: "wan1"}: 2}}
+	g := cfg.Forwarding.Groups["isp"]
+	p := &fwdHealthProbe{run: run, neigh: map[fwdNeighKey]neighState{}}
+	check := func(why, want string) {
+		t.Helper()
+		if h, reason := p.check(cfg, g, g.Members["a"]); h != runner.FwdDown || reason != want {
+			t.Fatalf("%s: %v %q, want down for %q", why, h, reason, want)
+		}
+	}
+	check("eligible", "next-hop unresolved")
+	run.SetTestEligible("wan0", false)
+	check("not eligible", "link down")
+	cfg.Interfaces["wan0"].LinkFollowDisable = true
+	check("link-follow disable", "next-hop unresolved")
+}
+
+// A forwarding member that leaves by an irb unit is down while the unit is:
+// while no member of its bridge domain is up, as the engine derives it. The
+// runner has no link for an irb unit and says every one is eligible, which is
+// what the health pass used to ask, so the member stayed healthy with its
+// only port down. `link-follow disable` on the irb keeps it up, as for routing.
+func TestForwardingMemberOnAnIRBFollowsItsDomain(t *testing.T) {
+	for _, disable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("link-follow-disable=%v", disable), func(t *testing.T) {
+			text := func(bound bool) string {
+				s := irbPairOf(bound)
+				if disable {
+					s = strings.Replace(s, "irb {", "irb { link-follow disable;", 1)
+				}
+				return s
+			}
+			g := irbPairRigOf(t, text)
+			cfgText := strings.Replace(text(true), "routing {", "routing { neighbor 10.50.0.2 02:01:02:03:04:05;", 1) +
+				"\nforwarding { group isp { member a { next-hop 10.50.0.2; } } }"
+			if err := g.commit(cfgText); err != nil {
+				t.Fatal(err)
+			}
+			cfg := g.e.ActiveConfig().Effective
+			health := func() runner.FwdHealth {
+				t.Helper()
+				g.e.mu.Lock()
+				defer g.e.mu.Unlock()
+				g.e.fwdTickLocked(g.r, cfg)
+				x, ok := g.r.ForwardingRuntime()[runner.FwdMemberRef{Group: "isp", Member: "a"}]
+				if !ok {
+					t.Fatal("no runtime for the member")
+				}
+				return x.Health
+			}
+			g.operSet()
+			if h := health(); h != runner.FwdHealthy {
+				t.Fatalf("with b up: %v", h)
+			}
+			g.operSet(config.LogicalIf{Device: "b"})
+			want := runner.FwdDown
+			if disable {
+				want = runner.FwdHealthy
+			}
+			if h := health(); h != want {
+				t.Fatalf("irb.0's only member b down: %v, want %v (IRBOper %+v)", h, want, g.e.IRBOper()[irbUnit(0)])
+			}
+			g.operSet()
+			if h := health(); h != runner.FwdHealthy {
+				t.Fatalf("b back: %v", h)
+			}
+		})
 	}
 }

@@ -8,7 +8,6 @@ import (
 
 	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/dataplane"
-	"github.com/atoonk/teraplane/internal/memif"
 	"github.com/atoonk/teraplane/internal/vrrp"
 )
 
@@ -422,9 +421,7 @@ func TestVRRPTrackedIRBReadsAMemifPort(t *testing.T) {
 	v.r.linkState = func(n string) bool { v.mu.Lock(); defer v.mu.Unlock(); return upOf[n] }
 	v.r.BdIDs["cc"] = 2
 	v.r.ExecEach(func(_ int, dp *dataplane.Dataplane) { dp.BdIndex(2) })
-	v.r.mapMu.Lock()
-	v.r.memifPorts = map[string]*memif.Port{"mem0": {}} // a listener nobody has connected to
-	v.r.mapMu.Unlock()
+	setLinkReading(v.r, "mem0", linkSrcMemif, false) // a listener nobody has connected to
 	cfg := vrrpIRBParse(t, `interfaces {
 		lan { driver afpacket; bridge-domain bd; }
 		wan { driver afpacket; bridge-domain cc; }
@@ -453,22 +450,76 @@ func TestVRRPTrackedIRBReadsAMemifPort(t *testing.T) {
 	}
 }
 
-// A port with no link state to read is no evidence that a tracked unit is up.
+// A port with no link state to read, or whose reading is not known, is no
+// evidence that a tracked unit is up. One the runner reads (dpdk, memif,
+// vhost-user) is its raw reading.
 func TestVRRPPortUp(t *testing.T) {
 	v := newVRRPIRBRig(t)
 	v.r.linkState = func(string) bool { return false }
+	setLinkReading(v.r, "pmdDown", linkSrcPMD, false)
+	setLinkReading(v.r, "memUp", linkSrcMemif, true)
+	setLinkReading(v.r, "vhGone", linkSrcVhost, true)
+	clearLinkReading(v.r, "vhGone")
 	for _, tc := range []struct {
 		l            vrrpLink
 		up, readable bool
 	}{
 		{vrrpLink{}, true, false},
 		{vrrpLink{Netdev: "x"}, false, true},
-		{vrrpLink{Memif: "absent"}, true, false},
-		{vrrpLink{Vhost: "absent"}, true, false},
+		{vrrpLink{Port: "absent"}, true, false},
+		{vrrpLink{Port: "pmdDown"}, false, true},
+		{vrrpLink{Port: "memUp"}, true, true},
+		{vrrpLink{Port: "vhGone"}, true, false},
 	} {
 		if up, rd := v.r.vrrpPortUp(tc.l); up != tc.up || rd != tc.readable {
 			t.Errorf("%+v: up %v readable %v, want %v %v", tc.l, up, rd, tc.up, tc.readable)
 		}
+	}
+}
+
+// A tracked irb unit whose only port read up and then cannot be read stays
+// up: a read that fails is no news of the port. It used to count as no
+// evidence at all, and the router left its group over a port that never went
+// down. A port that read down and then cannot be read stays down.
+func TestVRRPTrackedIRBKeepsItsLastReading(t *testing.T) {
+	v := newVRRPIRBRig(t)
+	upOf := map[string]bool{"lan": true, "wan": true}
+	v.r.linkState = func(n string) bool { v.mu.Lock(); defer v.mu.Unlock(); return upOf[n] }
+	v.r.BdIDs["cc"] = 2
+	v.r.ExecEach(func(_ int, dp *dataplane.Dataplane) { dp.BdIndex(2) })
+	cfg := vrrpIRBParse(t, `interfaces {
+		lan { driver afpacket; bridge-domain bd; }
+		wan { driver dpdk; dpdk { device 0000:03:00.0; } bridge-domain cc; }
+		irb {
+			unit 1 { address 192.0.2.2/24; vrrp 10 { address 192.0.2.1; track irb.2; } }
+			unit 2 { address 198.51.100.2/24; }
+		}
+	}
+	bridge-domains { bd { l3-interface irb.1; mac `+irbMAC1+`; } cc { l3-interface irb.2; mac `+irbMAC2+`; } }`)
+	if err := config.Validate(cfg); err != nil {
+		t.Fatal(err)
+	}
+	setLinkReading(v.r, "wan", linkSrcPMD, true)
+	v.r.SetBridgeIRB(cfg, "cc")
+	v.r.SetBridgeIRB(cfg, "bd")
+	v.run(5 * time.Second)
+	if st := v.routers()[vrrpIRB1].inst.State(); st != vrrp.Active {
+		t.Fatalf("with wan up: %v", st)
+	}
+	clearLinkReading(v.r, "wan")
+	v.run(time.Second)
+	if st := v.routers()[vrrpIRB1].inst.State(); st != vrrp.Active {
+		t.Fatalf("wan read up, then unreadable: %v, want active", st)
+	}
+	setLinkReading(v.r, "wan", linkSrcPMD, false)
+	v.run(time.Second)
+	if st := v.routers()[vrrpIRB1].inst.State(); st != vrrp.Init {
+		t.Fatalf("wan read down: %v, want init", st)
+	}
+	clearLinkReading(v.r, "wan")
+	v.run(5 * time.Second)
+	if st := v.routers()[vrrpIRB1].inst.State(); st != vrrp.Init {
+		t.Fatalf("wan read down, then unreadable: %v, want init", st)
 	}
 }
 

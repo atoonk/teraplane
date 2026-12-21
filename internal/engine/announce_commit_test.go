@@ -168,7 +168,7 @@ bridge-domains { bd { l3-interface irb.0; } bd2 { l3-interface irb.2; } }`)
 		{config.LogicalIf{Device: "a"}, "a"},
 		{config.LogicalIf{Device: "a", VLAN: 7}, "a"},
 		{config.LogicalIf{Device: "bond0"}, "bond0 of p1"},
-		{config.LogicalIf{Device: "mem"}, "mem unread"},
+		{config.LogicalIf{Device: "mem"}, "mem (the runner's)"},
 		{config.LogicalIf{Device: config.IRBDevice}, "bond0 (untagged) of p1; m1 (untagged); m2 (vlan 9, vlan 12)"},
 		{config.LogicalIf{Device: config.IRBDevice, VLAN: 2}, "other (untagged, vlan 4)"},
 	} {
@@ -177,6 +177,9 @@ bridge-domains { bd { l3-interface irb.0; } bd2 { l3-interface irb.2; } }`)
 			s := l.String()
 			if l.blind {
 				s += " unread"
+			}
+			if l.read {
+				s += " (the runner's)"
 			}
 			got = append(got, s)
 		}

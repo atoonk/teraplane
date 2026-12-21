@@ -1160,14 +1160,42 @@ func ribEntryAPI(e rib.Entry, table string) api.RibEntry {
 	out := api.RibEntry{Table: table, Prefix: e.Prefix.String(), Source: e.Source,
 		Distance: e.EffectiveDistance(), Metric: e.Metric, Status: string(e.Status),
 		ShadowedBy: e.ShadowedBy, Reason: e.Reason}
-	if e.NextHop.IsValid() {
-		out.NextHop = e.NextHop.String()
-	} else if e.Static != nil && e.Immediate.IsValid() {
-		out.NextHop = e.Immediate.String()
+	if hops := ribHops(&e); len(hops) > 1 {
+		// Multipath. The row's next hop is the configured one the first
+		// path comes from: after a member is lost, showing the first one
+		// configured beside the first path put a dead next hop on the
+		// surviving interface, "resolved via" a subnet that does not hold it.
+		for _, h := range hops {
+			out.NextHops = append(out.NextHops, h.String())
+		}
+		first := pathSource(hops, e.ViaPrefix)
+		switch {
+		case len(e.Paths) > 0 && first.IsValid():
+			out.NextHop = first.String()
+			if e.Immediate.IsValid() && e.Immediate != first {
+				out.ImmediateNextHop = e.Immediate.String()
+				out.ResolvedVia = e.ViaPrefix.String()
+			}
+		case len(e.Paths) == 0 && e.NextHop.IsValid():
+			out.NextHop = e.NextHop.String() // not installed: as configured
+		}
+	} else {
+		if e.NextHop.IsValid() {
+			out.NextHop = e.NextHop.String()
+		} else if e.Static != nil && e.Immediate.IsValid() {
+			out.NextHop = e.Immediate.String()
+		}
+		if e.Immediate.IsValid() && e.Immediate != e.NextHop && e.Static == nil {
+			out.ImmediateNextHop = e.Immediate.String()
+			out.ResolvedVia = e.ViaPrefix.String()
+		}
 	}
-	if e.Immediate.IsValid() && e.Immediate != e.NextHop && e.Static == nil {
-		out.ImmediateNextHop = e.Immediate.String()
-		out.ResolvedVia = e.ViaPrefix.String()
+	for _, p := range e.Paths {
+		rp := api.RibPath{NextHop: p.NextHop.String(), Interface: lifName(p.If)}
+		if p.Weight > 1 {
+			rp.Weight = p.Weight
+		}
+		out.Paths = append(out.Paths, rp)
 	}
 	if e.Drop {
 		out.Discard = true
@@ -1182,12 +1210,48 @@ func ribEntryAPI(e rib.Entry, table string) api.RibEntry {
 		out.Tunnel = e.Tunnel
 	}
 	if e.If.Device != "" {
-		out.Interface = e.If.Device
-		if e.If.VLAN != 0 {
-			out.Interface = fmt.Sprintf("%s.%d", e.If.Device, e.If.VLAN)
-		}
+		out.Interface = lifName(e.If)
 	}
 	return out
+}
+
+// ribHops is the next hops e forwards through as configured or learned: the
+// group selection chose for a floating static route (the first group when
+// none is usable), its own for every other.
+func ribHops(e *rib.Entry) []netip.Addr {
+	if e.Static != nil {
+		d := e.EffectiveDistance()
+		for _, g := range e.Static.Groups {
+			if g.Distance == d {
+				return g.NextHops
+			}
+		}
+		return nil
+	}
+	if len(e.NextHops) > 0 {
+		return e.NextHops
+	}
+	if e.NextHop.IsValid() {
+		return []netip.Addr{e.NextHop}
+	}
+	return nil
+}
+
+// pathSource is the next hop of hops that the first resolved path comes
+// from: the first one inside via, the route that resolved that path. The
+// RIB resolves the next hops in order and the first that resolves gives the
+// first path, and every next hop before it resolved through no route: none
+// of them lies inside via.
+func pathSource(hops []netip.Addr, via netip.Prefix) netip.Addr {
+	if !via.IsValid() {
+		return netip.Addr{}
+	}
+	for _, h := range hops {
+		if via.Contains(h) {
+			return h
+		}
+	}
+	return netip.Addr{}
 }
 
 // events streams the engine's event feed as Server-Sent Events: named
@@ -1923,12 +1987,13 @@ func (s *Server) gatherInterfaces() []api.Interface {
 	a := s.engine.ActiveConfig()
 	run := s.engine.Runner()
 	stats := run.Stats()
-	txPerIf := map[uint16]uint64{}      // packets, by physical port (parent-row TX)
-	txBytesPerIf := map[uint16]uint64{} // bytes, by physical port
-	rxPerIf := map[uint16]uint64{}      // packets, by logical interface
-	rxBytesPerIf := map[uint16]uint64{} // bytes, by logical interface
-	txLog := map[uint16]uint64{}        // packets, by logical egress interface (per-subif TX)
-	txBytesLog := map[uint16]uint64{}   // bytes, by logical egress interface
+	txPerIf := map[uint16]uint64{}                // packets, by physical port (parent-row TX)
+	txBytesPerIf := map[uint16]uint64{}           // bytes, by physical port
+	rxPerIf := map[uint16]uint64{}                // packets, by logical interface
+	rxBytesPerIf := map[uint16]uint64{}           // bytes, by logical interface
+	txLog := map[uint16]uint64{}                  // packets, by logical egress interface (per-subif TX)
+	txBytesLog := map[uint16]uint64{}             // bytes, by logical egress interface
+	dpdkPorts := map[string]runner.DpdkPortInfo{} // dpdk ports as the PMD reported them (withDpdkLink)
 	// Loss with no drop reason in the graph: discarded by the kernel before we
 	// read it, or abandoned when the send failed after we forwarded it.
 	kdrops := run.KernelRxDrops()
@@ -1990,6 +2055,12 @@ func (s *Server) gatherInterfaces() []api.Interface {
 		e := api.Interface{Name: name, Driver: ifc.Driver, Queues: max(1, ifc.Queues),
 			MAC: mac, Table: tableOr(ifc.Table), Inactive: ifc.Inactive, MTU: mtu,
 			Bridge: ifc.Bridge}
+		// A dpdk port's device, as the PMD reports it, read once for the row.
+		var dpdk runner.DpdkPortInfo
+		dpdkOK := false
+		if ifc.Driver == "dpdk" {
+			dpdk, dpdkOK = run.DpdkPort(name)
+		}
 		// TX is a PHYSICAL-port counter, so it belongs only to interfaces that
 		// have a port. A virtual one (tailscale, tunnel, loopback) has none,
 		// and attributing port 0's traffic to it makes an idle interface read
@@ -2009,8 +2080,8 @@ func (s *Server) gatherInterfaces() []api.Interface {
 			case "dpdk":
 				// A vfio port has no netdev to read ethtool stats from; the
 				// PMD counts the same ring drops itself.
-				if d, ok := run.DpdkPort(name); ok {
-					e.RxNicDrops = d.Missed + d.NoBuffer
+				if dpdkOK {
+					e.RxNicDrops = dpdk.Missed + dpdk.NoBuffer
 				}
 			}
 			if n := txdrops[port]; n > 0 {
@@ -2064,11 +2135,10 @@ func (s *Server) gatherInterfaces() []api.Interface {
 				e.MemifConnected = c
 			}
 		}
-		if ifc.Driver == "dpdk" {
-			if d, ok := run.DpdkPort(name); ok {
-				e.DpdkDevice, e.DpdkDriver, e.DpdkCoexists = d.Device, d.Driver, d.Coexists
-				e.DpdkLinkUp, e.DpdkSpeedMbps = d.LinkUp, d.SpeedMbps
-			}
+		if dpdkOK {
+			// The link is filled in with the row's (withDpdkLink).
+			e.DpdkDevice, e.DpdkDriver, e.DpdkCoexists = dpdk.Device, dpdk.Driver, dpdk.Coexists
+			dpdkPorts[name] = dpdk
 		}
 		if ifc.Driver == "vhostuser" && ifc.Vhost != nil {
 			e.VhostSocket = ifc.Vhost.Socket
@@ -2136,37 +2206,130 @@ func (s *Server) gatherInterfaces() []api.Interface {
 			out = append(out, se)
 		}
 	}
-	withLinks(out, run.Link)
+	withDpdkLink(out, withPorts(out, run.PortStateOf), dpdkPorts)
+	withIRB(out, s.engine.IRBOper())
+	withLinkFollow(out, a.Effective)
 	return out
 }
 
-// withLinks fills Link, LinkSince and LinkReason of each row from link
-// (Runner.Link); a VLAN unit (Parent set) has its port's. Each port is read
-// once, so a port and its units agree within one answer even while the link
-// changes. This is where the runner's link state becomes the API's.
-func withLinks(rows []api.Interface, link func(name string) (runner.LinkStatus, bool)) {
-	type reading struct {
-		s  runner.LinkStatus
-		ok bool
-	}
-	read := map[string]reading{}
+// withPorts fills the link (Link, LinkSince, LinkReason) and the operational
+// state (Eligible, OperReason) of each row from state (Runner.PortStateOf): a
+// VLAN unit (Parent set) has its port's. Each port is read once, both of them
+// in one read, so a port and its units agree within one answer even while the
+// link changes, and so do a row's link and its eligibility: a link shown up
+// is never shown out of routing for no carrier. This is where the runner's
+// link state becomes the API's. A row of an interface the monitor does not
+// follow is left without either. The irb and its units are not ports: an
+// irb unit is not its parent's (withIRB). It returns what it read, by port.
+func withPorts(rows []api.Interface, state func(name string) runner.PortState) map[string]runner.PortState {
+	read := map[string]runner.PortState{}
 	for k := range rows {
 		name := rows[k].Parent
 		if name == "" {
 			name = rows[k].Name
 		}
-		s, seen := read[name]
-		if !seen {
-			s.s, s.ok = link(name)
-			read[name] = s
-		}
-		if !s.ok {
+		if name == config.IRBDevice {
 			continue
 		}
-		rows[k].Link = apiLinkState[s.s.State]
-		rows[k].LinkReason = apiLinkReason[s.s.Reason]
-		if !s.s.Since.IsZero() {
-			rows[k].LinkSince = s.s.Since.UTC().Format(time.RFC3339)
+		s, seen := read[name]
+		if !seen {
+			s = state(name)
+			read[name] = s
+		}
+		if s.LinkOK {
+			rows[k].Link = apiLinkState[s.Link.State]
+			rows[k].LinkReason = apiLinkReason[s.Link.Reason]
+			if !s.Link.Since.IsZero() {
+				rows[k].LinkSince = s.Link.Since.UTC().Format(time.RFC3339)
+			}
+		}
+		if s.OperOK {
+			eligible := s.Oper.Eligible
+			rows[k].Eligible = &eligible
+			if s.Oper.Reason != runner.OperReasonNone {
+				rows[k].OperReason = s.Oper.Reason.String()
+			}
+			// The time left of a decision still pending: an up hold, or a
+			// hold or grace that keeps an eligible port routed. A port out
+			// of routing for a loss already believed has none, though a
+			// restart grace may still be running under it.
+			pending := s.Oper.Eligible || s.Oper.Reason == runner.OperReasonHoldUp
+			if left := time.Until(s.Oper.HoldUntil); pending && !s.Oper.HoldUntil.IsZero() && left > 0 {
+				rows[k].HoldRemainingMs = max(left.Milliseconds(), 1)
+			}
+			rows[k].DampLevel = int(s.Oper.DampLevel)
+			if s.Oper.Flaps > 0 {
+				rows[k].Flaps = s.Oper.Flaps
+				if !s.Oper.Since.IsZero() {
+					rows[k].LastFlap = s.Oper.Since.UTC().Format(time.RFC3339)
+				}
+			}
+		}
+	}
+	return read
+}
+
+// withDpdkLink fills the live link of each dpdk port's row (DpdkLinkUp,
+// DpdkSpeedMbps, DpdkLinkUnknown) from the read withPorts took of it, the one
+// its Link is from: read on its own, a link that changed between the two
+// reads was shown up in one field and down in the other. devices are the
+// ports as the PMD reported them for this answer (Runner.DpdkPort), by name.
+func withDpdkLink(rows []api.Interface, read map[string]runner.PortState, devices map[string]runner.DpdkPortInfo) {
+	for k := range rows {
+		d, ok := devices[rows[k].Name] // a port's own row: a VLAN unit's name is not a port's
+		if !ok {
+			continue
+		}
+		s := read[rows[k].Name]
+		known := s.LinkOK && s.Link.State != runner.LinkStateUnknown
+		rows[k].DpdkLinkUp, rows[k].DpdkSpeedMbps, rows[k].DpdkLinkUnknown =
+			dpdkLinkNow(s.Link.State == runner.LinkStateUp, known, s.SpeedMbps, d)
+	}
+}
+
+// withIRB fills the eligibility of each irb unit's row from its own bridge
+// domain, as the engine last derived it (Engine.IRBOper): each unit by its
+// own name, irb.0 included, never by the irb's. An irb unit has no link.
+func withIRB(rows []api.Interface, units map[config.LogicalIf]engine.IRBOper) {
+	for k := range rows {
+		if rows[k].Parent != config.IRBDevice {
+			continue
+		}
+		unit, ok := config.IRBUnit(rows[k].Name)
+		if !ok {
+			continue
+		}
+		o, ok := units[config.LogicalIf{Device: config.IRBDevice, VLAN: unit}]
+		if !ok {
+			continue
+		}
+		eligible := o.Eligible
+		rows[k].Eligible = &eligible
+		rows[k].OperReason = o.Reason
+	}
+}
+
+// withLinkFollow marks the rows of the interfaces with `link-follow disable`
+// in eff (a VLAN unit has its port's): routing uses them whatever the link
+// reads, so they are eligible, and say why. The link itself, the hold and
+// the flaps stay as the runner reads them.
+func withLinkFollow(rows []api.Interface, eff *config.Config) {
+	if eff == nil {
+		return
+	}
+	for k := range rows {
+		name := rows[k].Parent
+		if name == "" {
+			name = rows[k].Name
+		}
+		if ifc := eff.Interfaces[name]; ifc == nil || !ifc.LinkFollowDisable {
+			continue
+		}
+		rows[k].LinkFollowDisabled = true
+		if rows[k].Eligible != nil {
+			yes := true
+			rows[k].Eligible = &yes
+			rows[k].OperReason = "link-follow-disabled"
 		}
 	}
 }
@@ -3167,4 +3330,25 @@ func txErrorText(errno int32) string {
 	default:
 		return "transmit ring full (no error reported)"
 	}
+}
+
+// dpdkLinkNow is a dpdk port's link for the API, live: the link monitor's raw
+// reading of it (up, known, and the PMD's speed: Runner.LinkReading), and the
+// device d as the PMD reports it now. The carrier is the reading's, whatever
+// its source (the PMD, the netdev under the device); its speed is the
+// reading's where it has one, else the PMD's while the link is up (a device
+// over a kernel netdev). A reading that is not known (a port with no link to
+// read, a read that failed, a port restart) is unknown, never down: up is
+// false and so is the speed.
+func dpdkLinkNow(up, known bool, speedMbps uint32, d runner.DpdkPortInfo) (linkUp bool, speed uint32, unknown bool) {
+	if !known {
+		return false, 0, true
+	}
+	if !up {
+		return false, 0, false
+	}
+	if speedMbps == 0 && d.LinkUp {
+		speedMbps = d.SpeedMbps
+	}
+	return true, speedMbps, false
 }

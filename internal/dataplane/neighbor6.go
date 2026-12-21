@@ -34,6 +34,9 @@ func (dp *Dataplane) neighbor6Update(ifID uint16, ip IP6, mac [6]byte, state uin
 		}
 		nb = &Neighbor{}
 		dp.putNeighbor6(k, nb)
+	} else if dp.primeOverBudget(ifID, nb, state) {
+		dp.Nd.LearnRefused++
+		return false
 	}
 	if nb.State == NeighborStatic && state != NeighborStatic {
 		// A static neighbor is immune to dynamically-learned changes (an
@@ -113,6 +116,15 @@ func (dp *Dataplane) neighbor6Advert(ifID uint16, ip IP6, mac [6]byte, expires t
 // dp.neighbors6, so the shared learn budget stays exact (see putNeighbor).
 func (dp *Dataplane) putNeighbor6(k neighbor6Key, nb *Neighbor) {
 	dp.neighbors6[k] = nb
+	if dp.neighbors6On == nil {
+		dp.neighbors6On = make(map[uint16]map[IP6]struct{})
+	}
+	on := dp.neighbors6On[k.ifID]
+	if on == nil {
+		on = make(map[IP6]struct{})
+		dp.neighbors6On[k.ifID] = on
+	}
+	on[k.ip] = struct{}{}
 }
 
 func (dp *Dataplane) dropNeighbor6(k neighbor6Key) {
@@ -123,7 +135,13 @@ func (dp *Dataplane) dropNeighbor6(k neighbor6Key) {
 	if nb.State == NeighborReachable {
 		dp.learnedDec(k.ifID)
 	}
+	dp.primeForget(k.ifID, nb)
 	delete(dp.neighbors6, k)
+	if on := dp.neighbors6On[k.ifID]; on != nil {
+		if delete(on, k.ip); len(on) == 0 {
+			delete(dp.neighbors6On, k.ifID)
+		}
+	}
 }
 
 // withdrawNeighbor6 is the IPv6 twin of withdrawNeighbor: unresolve, then keep
@@ -232,6 +250,9 @@ func (dp *Dataplane) NeighborTick6(now time.Time) {
 		}
 		if nb.State == NeighborIncomplete && nb.unansweredFor(now) > gleanReapAfter {
 			dp.reapGleanHostRoute6(k)
+		}
+		if dp.primeExpired(k.ifID, nb, now) {
+			dp.dropNeighbor6(k)
 		}
 	}
 }
@@ -381,9 +402,7 @@ func (dp *Dataplane) AddConnected6(prefix IP6, plen uint8, ifID uint16) {
 	if plen >= 128 {
 		return
 	}
-	e := dp.ifs.entries[ifID]
-	adj := Adjacency{Kind: AdjGlean, V6: true, Port: e.port, IfID: ifID}
-	dp.fibInsert6(dp.ifFib6(ifID), prefix, plen, dp.allocAdj(adj))
+	dp.addConnected(connected6(dp.ifFib6(ifID).ID, prefix, plen), ifID, false)
 }
 
 // AddRoute6 installs prefix/plen -> next-hop IPv6 through ifID.
@@ -442,7 +461,7 @@ func (dp *Dataplane) glean6HostRouteIdx(dst IP6, ifID uint16) uint32 {
 	}
 	ai := dp.adjacency6ForNexthop(dst, ifID)
 	dp.fibInsert6(fib, dst, 128, ai)
-	fib.gleaned[dst] = struct{}{}
+	fib.markGlean(dst)
 	return ai
 }
 

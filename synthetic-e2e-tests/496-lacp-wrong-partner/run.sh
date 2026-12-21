@@ -114,9 +114,17 @@ expect_ping "B's host -> gen" $T-b 10.0.0.10
 rc "$SOCK" show bonds 2>/dev/null | sed 's/^/    /'
 
 section "switch A returns with two links to B's one: the bundle moves back"
+flaps() { api "$SOCK" "http://x/v1/state/interfaces/bond0" | python3 -c 'import sys, json; print(json.load(sys.stdin)["result"].get("flaps", 0))' 2>/dev/null; }
+FL0=$(flaps)
 ip -n $T-a link set m0 up; ip -n $T-a link set m1 up
 expect_eventually "${T}m0 and ${T}m1 distributing with A, ${T}m2 standby again" 20 with_a
 standby_m2 "A back"
+# Routing follows the bundle, damped once at the bond. The move from B to A
+# leaves a moment with no member distributing (${T}m2 leaves the bundle
+# before A's links have synchronized), so the bond was not eligible, and it
+# is again only after the up hold. Measure the spread once it is.
+expect_eventually "bond0 is eligible again, after the up hold" 4 bond_oper_is "$SOCK" bond0 True/
+info "bond0 eligibility transitions over the move: $FL0 -> $(flaps)"
 spread $T-g 10.0.0.10 10.0.9.10 $T-a m0 m1
 [ "$SPREAD_SUM" -eq 192 ] && [ "${SPREAD[0]}" -gt 0 ] && [ "${SPREAD[1]}" -gt 0 ] && pass "192 packets to A's host, over both of A's links (${SPREAD[0]} + ${SPREAD[1]})" || fail "to A: m0=${SPREAD[0]} m1=${SPREAD[1]}"
 expect_ping "A's host -> gen" $T-a 10.0.0.10

@@ -30,6 +30,8 @@ import (
 //     up, whatever its state reads at that instant;
 //   - a link that goes down before it had them all starts over when it is
 //     back. A link that had them all is done, whatever it does later;
+//   - a link that read down stays down while its reading is not known (its
+//     reads fail): the debt waits for a reading that says up;
 //   - there is no time limit. A link that is down for an hour is told when
 //     it is back: the hosts behind it have the old entry as long as they
 //     use it. The debt ends when every link has had it, or when the
@@ -66,6 +68,10 @@ type owedLink struct {
 	step   int       // how many of the announcements it has had since it came up
 	since  time.Time // when it was seen up; zero while it is down
 	waited bool      // the log said it is waited for
+	// down: the last reading of it that was known said down. A reading that
+	// is not known after that is down too, and the debt waits for one that
+	// says up (owedLinkUp).
+	down bool
 }
 
 // linkRef names a link: the configured interface the frames leave on, and
@@ -75,7 +81,8 @@ type owedLink struct {
 type linkRef struct {
 	port    string
 	bond    bool   // its state is the bundle's, not a kernel device's
-	blind   bool   // its state cannot be read (config.LinkOf): it counts as up
+	read    bool   // its state is the runner's raw reading of the port (config.LinkAt: dpdk, memif, vhost-user)
+	blind   bool   // its state cannot be read (config.LinkAt): it counts as up
 	attach  string // of a member of a bridge domain: untagged, and with which VLANs
 	members string // of a bond: its members
 }
@@ -122,16 +129,56 @@ func (e *Engine) owedTime() owedTiming {
 // would never end. A variable for the tests.
 var netdevUp = func(name string) bool { return !runner.LinkDown(name) }
 
-// linkIsUp reports whether a frame sent on the link now leaves it.
-func (e *Engine) linkIsUp(l linkRef) bool {
+// portReading is the runner's raw reading of a port's link (LinkReading):
+// up, and whether that is known. A variable for the tests.
+var portReading = func(run *runner.Runner, name string) (up, known bool) {
+	if run == nil {
+		return false, false
+	}
+	up, known, _ = run.LinkReading(name)
+	return up, known
+}
+
+// linkIsUp reports whether a frame sent on the link now leaves it, by the
+// raw link (no hold: a frame leaves a link the moment it is up), and whether
+// that is known. A port the runner reads is its reading, and a kernel netdev
+// its reading where the runner has one, else the kernel's operstate. Only a
+// port the runner reads can be not known (a read that failed, a port
+// restart); up is then true (owedLinkUp says what it counts as).
+func (e *Engine) linkIsUp(l linkRef) (up, known bool) {
 	switch {
 	case l.blind:
-		return true
+		return true, true
 	case l.bond:
 		run := e.run.Load()
-		return run != nil && run.BondSends(l.port)
+		return run != nil && run.BondSends(l.port), true
+	case l.read:
+		if up, known := portReading(e.run.Load(), l.port); known {
+			return up, true
+		}
+		return true, false
 	}
-	return netdevUp(l.port)
+	if up, known := portReading(e.run.Load(), l.port); known {
+		return up, true
+	}
+	return netdevUp(l.port), true
+}
+
+// owedLinkUp is whether the link of a debt is up for it. A reading that is
+// not known counts as up, like a link that cannot be read at all: a debt to a
+// link that never reads up would never end, and the runner reads every port
+// before it starts, so only a port whose reads fail is unknown for long. Not
+// after a reading that said down, though: the link is then down until one
+// says up. Counted as up, the steps were spent while the reads failed, on a
+// link that may never have carried them, and nothing was sent when it came
+// back.
+func (e *Engine) owedLinkUp(l *owedLink) bool {
+	up, known := e.linkIsUp(l.linkRef)
+	if !known {
+		return !l.down
+	}
+	l.down = !up
+	return up
 }
 
 // linksOf lists the links a logical interface sends on: its port, or for an
@@ -172,13 +219,15 @@ func linksOf(c *config.Config, lif config.LogicalIf) []linkRef {
 			continue
 		}
 		l := linkRef{port: name, attach: how}
-		switch bond, netdev := config.LinkOf(c, name); {
-		case bond != "":
+		switch link := config.LinkAt(c, name); {
+		case link.Bond != "":
 			l.bond = true
 			m := slices.Clone(ifc.Bond.Members)
 			slices.Sort(m)
 			l.members = strings.Join(m, ", ")
-		case netdev == "":
+		case link.Port != "":
+			l.read = true
+		case link.Netdev == "":
 			l.blind = true
 		}
 		out = append(out, l)
@@ -318,7 +367,7 @@ func (e *Engine) announce(anns []announcement, cfg *config.Config, restarted boo
 		var waits []string
 		for j := range o.links {
 			l := &o.links[j]
-			if !e.linkIsUp(l.linkRef) {
+			if !e.owedLinkUp(l) {
 				l.step, l.since, l.waited = 0, time.Time{}, true
 				waits = append(waits, l.String())
 				continue
@@ -401,7 +450,7 @@ func (e *Engine) payOwedNow(tm owedTiming, now time.Time) {
 			switch {
 			case l.step >= len(tm.steps):
 				continue
-			case !e.linkIsUp(l.linkRef):
+			case !e.owedLinkUp(l):
 				l.step, l.since = 0, time.Time{}
 				continue
 			case l.since.IsZero():

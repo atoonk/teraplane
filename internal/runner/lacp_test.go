@@ -68,7 +68,7 @@ func newBondRigMembers(t *testing.T, members, bond string) *bondRig {
 	b.r.linkState = func(n string) bool { b.mu.Lock(); defer b.mu.Unlock(); return b.up[n] }
 	b.r.clock = func() time.Time { return b.now }
 	b.r.slowTx = b.tx
-	b.r.SetBondHook(func() { b.hooks++ })
+	b.r.AddBondHook(func() { b.hooks++ })
 	// The partner: a second LACP system with a port on each link.
 	b.peer = lacp.New(lacp.Config{System: [6]byte{2, 0xee, 0, 0, 0, 1}, SystemPriority: 32768, Key: 9, Fast: true})
 	for p := uint16(0); p < 2; p++ {

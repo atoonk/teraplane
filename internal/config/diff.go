@@ -52,6 +52,12 @@ const (
 	KindTunnel   Kind = "tunnel"       // rank 13 — GRE tunnel interfaces (declarative reconcile); the routes into them are KindRoute
 	KindLB       Kind = "loadbalancer" // rank 14 — L4 load balancer (live; restart only when a feature node appears or goes)
 	KindBond     Kind = "bond"         // rank 15 — a bond's members, min-links and LACP settings (declarative reconcile)
+	// KindLinkFollow is `link-follow disable` added to or taken off a port.
+	// Nothing is applied for it on its own: the commit's sync of the
+	// connected routes reads the setting with the links (engine
+	// operLinksLocked), which is what moves the routes. It is a change so
+	// that the plan says so.
+	KindLinkFollow Kind = "link-follow" // rank 6 — live, with the connected routes
 	// KindVRRP covers every `vrrp <id> { }` block on every interface as ONE
 	// declarative reconcile (Runner.SetVRRP), always live. Ranked after
 	// addresses and bonds, which a virtual router stands on; being a modify it
@@ -140,7 +146,7 @@ func rank(k Kind) int {
 		return 4
 	case KindIRB:
 		return 5
-	case KindAddress:
+	case KindAddress, KindLinkFollow:
 		return 6
 	case KindNeighbor:
 		return 7
@@ -348,6 +354,10 @@ func Diff(old, new *Config) []Change {
 				lo.MTU, lw.MTU = 0, 0
 			}
 			diffLogical(n, 0, lo, lw, add, del)
+			if o.LinkFollowDisable != w.LinkFollowDisable {
+				add(Change{Kind: KindLinkFollow, Verb: Modify, Path: "link-follow " + n,
+					Old: linkFollowLabel(o), New: linkFollowLabel(w), If: &IfChange{Device: n}})
+			}
 			for _, vid := range unionVIDs(o.VLANs, w.VLANs) {
 				os, hasO := o.VLANs[vid]
 				ws, hasW := w.VLANs[vid]
@@ -1430,6 +1440,14 @@ func ifSummary(i *Interface) string {
 }
 
 // tcpMSSLabel renders an interface's tcp-mss for the plan.
+// linkFollowLabel is how the plan shows whether routing follows i's link.
+func linkFollowLabel(i *Interface) string {
+	if i.LinkFollowDisable {
+		return "disabled (routing ignores the link)"
+	}
+	return "follows the link"
+}
+
 func tcpMSSLabel(v int) string {
 	if v == 0 {
 		return "(none)"

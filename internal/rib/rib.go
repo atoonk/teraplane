@@ -456,8 +456,20 @@ func (b bySource) get(source string) *Entry {
 }
 
 type table struct {
+	// blocked: the connected prefixes whose every owner is unusable. Such a
+	// prefix has no candidate, and still stops recursion (SyncInterfaces).
+	blocked map[netip.Prefix]bool
+	// scoped: per interface named as the scope of a link-local next hop
+	// (Entry.NextHopIf), the prefixes of the candidates that name it, with
+	// how many do. A link in here matters to resolution without owning a
+	// connected prefix. Kept by refEntry and unrefEntry.
+	scoped map[config.LogicalIf]map[netip.Prefix]int32
+
 	// candidates: prefix -> its entries, at most one per source
 	cands map[netip.Prefix]bySource
+	// mirrored: the prefixes with a connected or local candidate, so a sync
+	// of the mirrors finds the ones to remove without a walk of every route.
+	mirrored map[netip.Prefix]struct{}
 	// what we've told the FIB (non-mirror winners only)
 	installed map[netip.Prefix]installed
 
@@ -468,25 +480,39 @@ type table struct {
 	// touched: prefixes whose non-mirror candidates changed since the last
 	// settle.
 	touched map[netip.Prefix]struct{}
+	// based: prefixes whose own selection a change of the base may have
+	// changed since the last settle: a mirror candidate of them, their
+	// availability, or the link of a scoped next hop of theirs. connChanged:
+	// those of them whose connected candidate or availability changed, which
+	// moves the resolution of the next hops inside them (scoped.go).
+	based       map[netip.Prefix]struct{}
+	connChanged map[netip.Prefix]struct{}
 }
 
 // RIB holds all tables. Not safe for concurrent use — the engine
 // serializes.
 type RIB struct {
+	links   Links // the last snapshot; includes unnumbered interfaces, for explicitly scoped next hops
 	sources map[string]*sourceState
 	tables  map[string]*table
 
 	// What changed since the last settle decides what the next one costs
-	// (leaf.go). dirty: a connected or local entry, or a source distance,
-	// changed, so every table is recomputed. Otherwise the tables' touched
-	// sets name the prefixes whose candidates changed (ntouched of them), and
-	// those are rescored alone when each is a leaf. With neither there is
-	// nothing to compute: the result is a function of the candidates and the
-	// distances alone.
+	// (leaf.go, scoped.go). dirty: a source distance changed, so every table
+	// is recomputed. based: a connected or local entry, the availability of
+	// a connected prefix or the link of a scoped next hop changed, and the
+	// tables' based sets name where; what depends on those prefixes is
+	// recomputed, and nothing else. Otherwise the tables' touched sets name
+	// the prefixes whose candidates changed (ntouched of them), and those
+	// are rescored alone when each is a leaf. With none of these there is
+	// nothing to compute: the result is a function of the candidates, the
+	// distances and those links alone.
 	dirty     bool
-	connDirty bool // a connected entry changed: the index's conn is stale
+	based     bool
+	connDirty bool // a connected entry or an unavailable prefix changed: the index's conn is stale
 	ntouched  int
 	settles   int // settles that did the work, fast or full (tests count them)
+	// lastRegion: the prefixes the last scoped settle recomputed (verify).
+	lastRegion int
 
 	stats  Stats
 	verify func(prefixes int, mismatch string) // debug cross-check (SetVerify)
@@ -646,6 +672,12 @@ func (r *RIB) setEntry(e Entry) ([]Op, error) {
 		t.cands[e.Prefix] = grown
 	}
 	t.refEntry(&ec)
+	if ec.mirror() {
+		if t.mirrored == nil {
+			t.mirrored = map[netip.Prefix]struct{}{}
+		}
+		t.mirrored[ec.Prefix] = struct{}{}
+	}
 	r.changed(t, &ec)
 	return nil, nil // settle computes the delta
 }
@@ -656,10 +688,7 @@ func (r *RIB) changed(t *table, e *Entry) {
 		r.touch(t, e.Prefix)
 		return
 	}
-	r.dirty = true
-	if e.Source == SourceConnected {
-		r.connDirty = true
-	}
+	r.base(t, e.Prefix, e.Source == SourceConnected)
 }
 
 // Delete withdraws one candidate; the next-best takes over.
@@ -788,6 +817,11 @@ func (t *table) onLinkAt(nh netip.Addr, self netip.Prefix) (paths []Path, via ne
 	}
 	for l := nh.BitLen(); l >= 0; l-- {
 		pfx, err := nh.Prefix(l)
+		// An unavailable subnet still binds the next hop, even for a
+		// candidate at that very prefix. Only a longer match can bypass it.
+		if len(t.blocked) != 0 && t.blocked[pfx] {
+			return nil, netip.Prefix{}, false
+		}
 		if err != nil || pfx == self {
 			continue
 		}
@@ -859,6 +893,9 @@ func (r *RIB) deleteEntry(tableName string, pfx netip.Prefix, source string) []O
 		t.cands[pfx] = rest
 	}
 	t.unrefEntry(old)
+	if old.mirror() && t.cands[pfx].get(SourceConnected) == nil && t.cands[pfx].get(SourceLocal) == nil {
+		delete(t.mirrored, pfx)
+	}
 	r.changed(t, old)
 	return nil // settle computes the delta
 }
@@ -958,12 +995,16 @@ func (r *RIB) SyncSourceTable(source, table string, entries []Entry) ([]Op, erro
 }
 
 // SyncConnected declaratively replaces the connected+local mirror sets
-// (derived from the effective config's interface addresses) and
-// reselects everything — the connected set is also the resolution set,
-// so any change can flip next-hop candidates between active and
-// unresolved.
+// while retaining the last interface snapshot (initially all up). The
+// connected set is also the resolution set, so a change can flip next-hop
+// candidates between active and unresolved: the settle recomputes what
+// depends on the prefixes that changed (scoped.go).
 func (r *RIB) SyncConnected(mirrors []Entry) []Op {
-	var ops []Op
+	ops, _ := r.SyncInterfaces(mirrors, r.links)
+	return ops
+}
+
+func (r *RIB) syncMirrors(mirrors []Entry, ops []Op) []Op {
 	seen := map[string]map[netip.Prefix]map[string]bool{}
 	for _, e := range mirrors {
 		if !e.mirror() {
@@ -982,15 +1023,15 @@ func (r *RIB) SyncConnected(mirrors []Entry) []Op {
 		seen[e.Table][p][e.Source] = true
 	}
 	for tname, t := range r.tables {
-		for pfx, bySrc := range t.cands {
+		for pfx := range t.mirrored { // deleteEntry may remove pfx: allowed in a range
 			for _, src := range []string{SourceConnected, SourceLocal} {
-				if bySrc.get(src) != nil && !seen[tname][pfx][src] {
+				if t.cands[pfx].get(src) != nil && !seen[tname][pfx][src] {
 					ops = append(ops, r.deleteEntry(tname, pfx, src)...)
 				}
 			}
 		}
 	}
-	// resolution set changed: settle reselects everything to fixpoint
+	// the resolution set changed: settle recomputes what depends on it
 	return r.settle(ops)
 }
 
@@ -1089,7 +1130,7 @@ func (r *RIB) InstalledAt(prefixes []netip.Prefix) []Op {
 // ordinary longest-prefix resolve.
 func (r *RIB) resolveNextHop(tableName string, e *Entry, nh netip.Addr, self netip.Prefix) (paths []Path, via netip.Prefix, drop, ok bool) {
 	if nh.Is6() && nh.IsLinkLocalUnicast() {
-		if e.NextHopIf.Device != "" && len(e.effectiveNextHops()) == 1 {
+		if e.NextHopIf.Device != "" && len(e.effectiveNextHops()) == 1 && r.links.usable(tableName, e.NextHopIf) {
 			return []Path{{NextHop: nh, If: e.NextHopIf}}, netip.PrefixFrom(nh, nh.BitLen()), false, true
 		}
 		// A link-local next hop with no interface names a link nobody has
@@ -1118,6 +1159,9 @@ func (r *RIB) resolve(tableName string, nh netip.Addr, self netip.Prefix) (paths
 	// (it's checked first), matching the previous scan's ordering.
 	for l := nh.BitLen(); l >= 0; l-- {
 		pfx, err := nh.Prefix(l)
+		if len(t.blocked) != 0 && t.blocked[pfx] {
+			return nil, netip.Prefix{}, false, false
+		}
 		if err != nil || pfx == self {
 			continue
 		}
@@ -1246,19 +1290,21 @@ func (r *RIB) score(tableName string, t *table, pfx netip.Prefix, incumbent stri
 // settles for a commit that touched no route, 11 s of engine lock at 1M).
 //
 // A change that can alter no prefix but its own is not settled this way at
-// all: see leaf.go.
+// all: see leaf.go. Nor is a change of the base: see scoped.go.
 func (r *RIB) settle(prior []Op) []Op {
 	switch {
 	case r.dirty:
 		return r.settleFull(prior, causeBase)
-	case r.ntouched == 0:
+	case r.ntouched == 0 && !r.based:
 		return dedupeOps(prior)
+	case r.noFast && r.based:
+		return r.settleFull(prior, causeBase)
 	case r.noFast:
 		return r.settleFull(prior, causeResolver)
 	case r.verify != nil:
 		return r.settleVerified(prior)
 	}
-	if ops, ok := r.settleLeaves(); ok {
+	if ops, ok := r.settleIncremental(); ok {
 		if len(prior) == 0 {
 			return ops
 		}
@@ -1269,7 +1315,7 @@ func (r *RIB) settle(prior []Op) []Op {
 
 // Why a full settle ran.
 const (
-	causeBase     = "base"     // a connected or local entry, or a distance, changed
+	causeBase     = "base"     // a distance changed (or, with noFast, a connected or local entry)
 	causeResolver = "resolver" // a changed prefix covers a next hop
 	causeVerify   = "verify"   // SetVerify's cross-check; not counted
 )
@@ -1288,7 +1334,7 @@ func (r *RIB) settleFull(prior []Op, cause string) []Op {
 		switch cause {
 		case causeBase:
 			r.stats.FullBase++
-			r.stats.LastFullCause = "a connected or local route, or a source distance, changed"
+			r.stats.LastFullCause = "a source distance changed"
 		case causeResolver:
 			r.stats.FullResolver++ // settleLeaves named the prefix
 		}

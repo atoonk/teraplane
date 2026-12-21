@@ -714,8 +714,8 @@ func vrrpSummary(c *Config) string {
 			// where its link is read: the virtual routers are reconciled when
 			// that changes, too.
 			for _, t := range g.Tracks {
-				bond, netdev := LinkOf(c, t.Interface)
-				fmt.Fprintf(&b, " track %s -%d (%s|%s)", t.Interface, t.Decrement, bond, netdev)
+				l := LinkAt(c, t.Interface)
+				fmt.Fprintf(&b, " track %s -%d (%s|%s|%s)", t.Interface, t.Decrement, l.Bond, l.Netdev, l.Port)
 				if unit, ok := IRBUnit(t.Interface); ok {
 					fmt.Fprintf(&b, " %v", IRBLinks(c, unit))
 				}
@@ -775,12 +775,11 @@ func (c *Config) HasVRRP() bool {
 	return false
 }
 
-// LinkOf says where the link state of a configured interface is read: a bond
-// (the state of its bundle), a kernel netdev (its operstate), or neither. The
-// rule is the Linux Control Plane's (engine/lcp_carrier): a bond is its
-// bundle, a port on a kernel netdev is that netdev, and an interface with
-// nothing to read (memif, vhost-user, a DPDK port on vfio, a tunnel) has no
-// link state: VRRP on it counts the link as up, and it cannot be tracked.
+// LinkOf says where the link state of a configured interface is read by the
+// kernel's own word: a bond (the state of its bundle), a kernel netdev by the
+// interface's name (its operstate), or neither. A port whose link the
+// dataplane reads itself (a dpdk device the kernel has no netdev for by that
+// name, memif, vhost-user) is neither here: LinkAt has it.
 func LinkOf(c *Config, name string) (bond, netdev string) {
 	ifc := c.Interfaces[name]
 	if ifc == nil {
@@ -798,6 +797,42 @@ func LinkOf(c *Config, name string) (bond, netdev string) {
 		}
 	}
 	return "", ""
+}
+
+// LinkAt is where the link state of a configured interface is read: LinkOf,
+// and where that has nothing, the port itself (Link.Port) when the dataplane
+// reads its link: a memif port (its peer connected), a vhost-user port (its
+// guest ready), a dpdk port on a PCI device (its PMD) or on a virtual device
+// over a kernel interface (an `iface=` argument: the netdev under it). A
+// tunnel, a loopback and a dpdk virtual device with no interface under it
+// (net_null, net_ring) have nothing to read.
+func LinkAt(c *Config, name string) Link {
+	bond, netdev := LinkOf(c, name)
+	l := Link{Bond: bond, Netdev: netdev}
+	ifc := c.Interfaces[name]
+	if ifc == nil || bond != "" || netdev != "" || ifc.Tunnel != nil || ifc.Loopback != nil {
+		return l
+	}
+	switch ifc.Driver {
+	case "memif", "vhostuser":
+		l.Port = name
+	case "dpdk":
+		if ifc.DPDK.IsPCI() || ifc.DPDK.IsVdev() && dpdkVdevOverNetdev(ifc.DPDK) {
+			l.Port = name
+		}
+	}
+	return l
+}
+
+// dpdkVdevOverNetdev reports a dpdk virtual device that names a kernel
+// interface it runs over (net_af_packet, net_af_xdp, net_tap: `iface=`).
+func dpdkVdevOverNetdev(d *DPDKConfig) bool {
+	for _, a := range strings.Split(d.Device+","+d.DevArgs, ",") {
+		if strings.HasPrefix(strings.TrimSpace(a), "iface=") {
+			return true
+		}
+	}
+	return false
 }
 
 // validateVRRP holds the rules for virtual routers.
@@ -961,7 +996,7 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 				if t.Decrement < 0 || t.Decrement >= VRRPOwnerPriority {
 					addf("%s: decrement %d out of range (1-254)", tw, t.Decrement)
 				}
-				bond, netdev := LinkOf(c, t.Interface)
+				tlink := LinkAt(c, t.Interface)
 				tunit, tirb := IRBUnit(t.Interface)
 				switch {
 				case tracked[tkey]:
@@ -974,7 +1009,7 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 					if _, bd := IRBBridge(c, tunit); bd == nil {
 						addf("%s: no bridge domain has %s as its l3-interface, so it has no link state to follow", tw, t.Interface)
 					} else if !hasLinkState(IRBLinks(c, tunit)) {
-						addf("%s: no port of its bridge domain has a link state to follow (a port on a kernel network device, a bond, a memif or a vhost-user port has)", tw)
+						addf("%s: no port of its bridge domain has a link state to follow (a port on a kernel network device, a bond, a dpdk, memif or vhost-user port has)", tw)
 					}
 				case t.Interface == name:
 					addf("%s: that is the interface the virtual router is on, and it follows that link already", tw)
@@ -982,8 +1017,8 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 					addf("%s: no such interface, or it is deactivated (a port, a bond or an irb unit is tracked; a VLAN has the link of its interface)", tw)
 				case memberOf[t.Interface] != "":
 					addf("%s: it is a member of bond %s; track the bond", tw, memberOf[t.Interface])
-				case bond == "" && netdev == "":
-					addf("%s: that interface has no link state to follow (a port on a kernel network device or a bond has)", tw)
+				case !tlink.Readable():
+					addf("%s: that interface has no link state to follow (a port on a kernel network device, a bond, a dpdk, memif or vhost-user port has; a tunnel, a loopback and a dpdk virtual device with no interface under it have not)", tw)
 				}
 				tracked[tkey] = true
 			}
@@ -1206,10 +1241,11 @@ func IRBBridge(c *Config, unit uint16) (string, *BridgeDomain) {
 	return "", nil
 }
 
-// Link is where one link state is read: a bond or a kernel netdev (LinkOf),
-// or a memif or vhost-user port, which is up while its peer is connected.
-// None of them: the port has no link state that can be read.
-type Link struct{ Bond, Netdev, Memif, Vhost string }
+// Link is where one link state is read (LinkAt): a bond or a kernel netdev
+// (LinkOf), or a port whose link the dataplane reads itself (Port: dpdk,
+// memif, vhost-user). None of them: the port has no link state that can be
+// read.
+type Link struct{ Bond, Netdev, Port string }
 
 // Readable reports a link whose state can be read.
 func (l Link) Readable() bool { return l != Link{} }
@@ -1234,15 +1270,7 @@ func IRBLinks(c *Config, unit uint16) []Link {
 			in = in || (!sub.Inactive && sub.Bridge == bridge)
 		}
 		if in {
-			bond, netdev := LinkOf(c, name)
-			l := Link{Bond: bond, Netdev: netdev}
-			switch ifc.Driver {
-			case "memif":
-				l.Memif = name
-			case "vhostuser":
-				l.Vhost = name
-			}
-			out = append(out, l)
+			out = append(out, LinkAt(c, name))
 		}
 	}
 	return out

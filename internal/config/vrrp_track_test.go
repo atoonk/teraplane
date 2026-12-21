@@ -112,7 +112,7 @@ func TestVRRPTrackValidate(t *testing.T) {
 		{`track eth9;`, ``, "interface eth0 vrrp 7 track eth9: no such interface"},
 		{`track eth0.9;`, `vlan 9 { address 203.0.113.2/24; }`, "interface eth0 vrrp 7 track eth0.9: no such interface"},
 		{`track eth1;`, ``, "interface eth0 vrrp 7 track eth1: it is a member of bond bond0; track the bond"},
-		{`track mem0;`, ``, "interface eth0 vrrp 7 track mem0: that interface has no link state to follow"},
+		{`track mem0;`, ``, ""}, // a memif is up while its peer is connected
 		{`track lo1;`, ``, "interface eth0 vrrp 7 track lo1: that interface has no link state to follow"},
 		// the group of a VLAN follows its parent's link already
 		{``, `vlan 9 { address 203.0.113.2/24; vrrp 8 { address 203.0.113.1; track eth0; } }`,
@@ -146,11 +146,14 @@ func TestVRRPTrackValidate(t *testing.T) {
 			t.Errorf("a track of a deactivated interface (%s): %v", what, problems(err))
 		}
 	}
-	// A DPDK port on a kernel netdev has a link to read; one on vfio has not.
+	// A DPDK port on a kernel netdev has a link to read, and so has one on a
+	// PCI device (its PMD) or on a virtual device over a kernel interface; a
+	// virtual device with nothing under it has not.
 	for dev, want := range map[string]string{
-		"eth7":         "",
-		"0000:03:00.0": "track eth3: that interface has no link state to follow",
-		"net_null0":    "track eth3: that interface has no link state to follow",
+		"eth7":                           "",
+		"0000:03:00.0":                   "",
+		`"net_af_packet0,iface=vx-peer"`: "",
+		"net_null0":                      "track eth3: that interface has no link state to follow",
 	} {
 		c := mustParse(t, strings.Replace(trackConf(`track eth3;`, ``),
 			"eth3 { driver afxdp;", "eth3 { driver dpdk; dpdk { device "+dev+"; }", 1))
@@ -330,6 +333,33 @@ func TestVRRPTrackSetPath(t *testing.T) {
 	}
 	if err := Validate(cfg); err != nil {
 		t.Fatalf("the edited config does not validate: %v", err)
+	}
+}
+
+// LinkAt is LinkOf, and the port itself for one whose link the dataplane
+// reads: memif, vhost-user, dpdk on PCI or over a kernel interface.
+func TestLinkAt(t *testing.T) {
+	c := mustParse(t, trackConf(``, ``))
+	c.Interfaces["vh0"] = &Interface{Driver: "vhostuser"}
+	c.Interfaces["pci0"] = &Interface{Driver: "dpdk", DPDK: &DPDKConfig{Device: "0000:03:00.0"}}
+	c.Interfaces["vdev0"] = &Interface{Driver: "dpdk", DPDK: &DPDKConfig{Device: "net_af_xdp0", DevArgs: "iface=eth9"}}
+	c.Interfaces["null0"] = &Interface{Driver: "dpdk", DPDK: &DPDKConfig{Device: "net_null0"}}
+	c.Interfaces["eth8"] = &Interface{Driver: "dpdk"}
+	for name, want := range map[string]Link{
+		"eth0":  {Netdev: "eth0"},
+		"bond0": {Bond: "bond0"},
+		"mem0":  {Port: "mem0"},
+		"vh0":   {Port: "vh0"},
+		"pci0":  {Port: "pci0"},
+		"vdev0": {Port: "vdev0"},
+		"eth8":  {Netdev: "eth8"},
+		"null0": {},
+		"lo1":   {},
+		"nope":  {},
+	} {
+		if got := LinkAt(c, name); got != want {
+			t.Errorf("LinkAt(%s) = %+v, want %+v", name, got, want)
+		}
 	}
 }
 

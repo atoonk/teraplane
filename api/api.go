@@ -231,14 +231,17 @@ type Interface struct {
 	// whether the kernel still has a netdev for the port (bifurcated ConnectX,
 	// a vdev over a kernel interface); false means the NIC is the dataplane's
 	// alone and host-stack traffic leaves it by injection. DpdkLinkUp and
-	// DpdkSpeedMbps are the link as it was when the port finished opening --
-	// the PMD is not polled for carrier afterwards, so a cable plugged in
-	// later does not update them.
-	DpdkDevice    string `json:"dpdkDevice,omitempty"`
-	DpdkDriver    string `json:"dpdkDriver,omitempty"`
-	DpdkCoexists  bool   `json:"dpdkCoexists,omitempty"`
-	DpdkLinkUp    bool   `json:"dpdkLinkUp,omitempty"`
-	DpdkSpeedMbps uint32 `json:"dpdkSpeedMbps,omitempty"`
+	// DpdkSpeedMbps are the link now, as the daemon's link monitor reads it
+	// (the PMD, polled, or the kernel netdev under the device), with the
+	// speed in Mbit/s the PMD reports. DpdkLinkUnknown says the link is not
+	// known (a device with no link to read, a read that failed, a port
+	// restart): neither up nor down, and DpdkLinkUp is false then.
+	DpdkDevice      string `json:"dpdkDevice,omitempty"`
+	DpdkDriver      string `json:"dpdkDriver,omitempty"`
+	DpdkCoexists    bool   `json:"dpdkCoexists,omitempty"`
+	DpdkLinkUp      bool   `json:"dpdkLinkUp,omitempty"`
+	DpdkSpeedMbps   uint32 `json:"dpdkSpeedMbps,omitempty"`
+	DpdkLinkUnknown bool   `json:"dpdkLinkUnknown,omitempty"`
 	// Link is the operational state of the port's link: the carrier of the
 	// kernel netdev an afpacket, afpacketmmap, afxdp or mlx5 port is opened
 	// on, followed by netlink notifications. A driver that does not report
@@ -253,6 +256,44 @@ type Interface struct {
 	// LinkReason says why Link is down or unknown when that is not the
 	// carrier; empty otherwise.
 	LinkReason LinkReason `json:"linkReason,omitempty"`
+	// Eligible says whether routing may use the interface. It follows Link
+	// with a hold on the way back: a link that goes down makes the interface
+	// ineligible at once, and one that comes back makes it eligible once it
+	// has stayed up for the up hold. The up hold is a second, and flap
+	// damping lengthens it for a link that was lost again lately: 2, 4, 8
+	// and 16 seconds (at most 20), halving for every 10 seconds the link
+	// stays up. A link that cannot be read, or a port restart, changes
+	// nothing. Always true with link-follow disabled (LinkFollowDisabled).
+	// Present, true or false, on the interfaces that have Link and on irb
+	// units; absent on the others, which routing may always use.
+	Eligible *bool `json:"eligible,omitempty"`
+	// OperReason says why Eligible is what it is when that is not simply a
+	// link that reads up: what the link was read as (carrier, admin-down,
+	// lower-layer-down, dormant, testing, not-present, gone), or what is
+	// keeping the answer (hold-up, hold-down, restarting, unreadable,
+	// unverified, stale, not-open, identity-uncertain), or
+	// link-follow-disabled. An irb unit has no link: it is eligible while a
+	// member of its bridge domain is (a VXLAN member counts as one), and
+	// says no-members or members-down when it is not. Empty otherwise.
+	OperReason string `json:"operReason,omitempty"`
+	// HoldRemainingMs is how long, in milliseconds, until a pending
+	// decision falls due: the up hold (OperReason hold-up), the down hold or
+	// a restart grace. Absent when none is pending.
+	HoldRemainingMs int64 `json:"holdRemainingMs,omitempty"`
+	// DampLevel is the losses flap damping counts against the link and has
+	// not decayed yet: each one doubles the up hold. Absent at 0.
+	DampLevel int `json:"dampLevel,omitempty"`
+	// Flaps counts the changes of Eligible, not of Link, since the ports
+	// were last opened: a loss and the recovery after it are two, and a link
+	// that goes up and down inside its up hold adds none for the recovery
+	// that never happened. The first decision after the port opens is not
+	// one. LastFlap is when the last of them happened, RFC 3339 UTC. Both
+	// absent while there has been none.
+	Flaps    uint64 `json:"flaps,omitempty"`
+	LastFlap string `json:"lastFlap,omitempty"`
+	// LinkFollowDisabled is `link-follow disable` on the interface (or on
+	// the port of a VLAN unit): routing uses it whatever Link reads.
+	LinkFollowDisabled bool `json:"linkFollowDisabled,omitempty"`
 	// GSO passthrough counters (driver vhostuser); present only when non-zero,
 	// i.e. when GSO passthrough is enabled and has seen super-frames.
 	GSO *GSOStats `json:"gso,omitempty"`
@@ -671,9 +712,11 @@ type BGPNeighborEvent struct {
 }
 
 // LinkEvent is an operational link change on a port whose backend reports
-// one: a memif or vhost-user peer connecting or leaving, a dpdk port
-// re-opened with a different carrier, an afpacket, afxdp or mlx5 port's netdev
-// gaining or losing carrier.
+// one, as the daemon's link monitor reads it, once per change (a port that
+// flaps faster than once a second has its last state published at the end of
+// the second): a memif or vhost-user peer connecting or leaving, a dpdk port's
+// PMD (or the netdev under it) gaining or losing carrier, an afpacket, afxdp
+// or mlx5 port's netdev gaining or losing carrier.
 type LinkEvent struct {
 	Interface string `json:"interface"`
 	Driver    string `json:"driver"`
@@ -710,10 +753,20 @@ type NATPoolEvent struct {
 // Ops lists at most the first RouteEventMaxOps changes; Total counts them all.
 // A full-table change (a transit session lost) would otherwise put a million
 // lines into one event, and the replay ring keeps hundreds of events.
+//
+// A change of the connected networks (an interface's link, a DHCP lease, a
+// virtual router's or a tailnet's address) has Source "connected" and says
+// what started it in Cause: "link", "dhcp", "vrrp" or "tailscale". Its Ops
+// begin with the connected networks it installed ("add main 10.0.0.0/24 dev
+// eth0 (connected)"), withdrew ("del main 10.0.0.0/24 (connected eth0)") or
+// moved to another interface, which the other route changes then follow.
+// For a link, Interfaces names the interfaces whose eligibility changed.
 type RouteEvent struct {
-	Source string   `json:"source"`
-	Ops    []string `json:"ops"`
-	Total  int      `json:"total"`
+	Source     string   `json:"source"`
+	Cause      string   `json:"cause,omitempty"`
+	Interfaces []string `json:"interfaces,omitempty"`
+	Ops        []string `json:"ops"`
+	Total      int      `json:"total"`
 }
 
 // RouteEventMaxOps is the most changes one RouteEvent lists.
@@ -1424,6 +1477,24 @@ type RibEntry struct {
 	// WireGuard). It has no next hop; what it matches is sent into the
 	// interface named here.
 	Tunnel string `json:"tunnel,omitempty"`
+	// NextHops is a multipath route's next hops as configured or learned
+	// (a floating static route's: those of the distance selection chose),
+	// when it has more than one. Some of them may be unusable (their
+	// interface is down): Paths is what the route forwards over.
+	NextHops []string `json:"nextHops,omitempty"`
+	// Paths is the resolved path set of an active route: each on-link next
+	// hop and the interface it leaves by. NextHop, Interface,
+	// ImmediateNextHop and ResolvedVia describe the first of them; for a
+	// multipath route NextHop is then the configured next hop that path
+	// comes from, never one that gives no path.
+	Paths []RibPath `json:"paths,omitempty"`
+}
+
+// RibPath is one resolved path of a RIB entry (RibEntry.Paths).
+type RibPath struct {
+	NextHop   string `json:"nextHop"`
+	Interface string `json:"interface"`
+	Weight    uint16 `json:"weight,omitempty"` // unequal-cost multipath; absent at 0 and 1
 }
 
 // RibStats is GET /v1/rib/stats: how the RIB recomputed after its changes.

@@ -104,6 +104,9 @@ func (e *Engine) vrrpSync1Locked(eff *config.Config, force bool) {
 		}
 	}
 	if missed {
+		// This is a historical observation and its delta is discarded.
+		// Keep the previous link snapshot: consuming a real link change
+		// here would lose its FIB delta before the live sync below.
 		e.rib.SyncConnected(e.mirrorsLocked(eff))
 	}
 	if !missed && sameVRRPAddrs(now, e.vrrpAddrs) {
@@ -113,9 +116,9 @@ func (e *Engine) vrrpSync1Locked(eff *config.Config, force bool) {
 		return
 	}
 	e.vrrpAddrs = now
-	ops := e.rib.SyncConnected(e.mirrorsLocked(eff))
+	ops := e.syncConnectedLocked(eff)
 	run.ApplyRoutes(append(ops, e.rib.InstalledAt(lost)...))
-	e.publishRouteEvent(rib.SourceLocal, ops)
+	e.publishConnectedEvent("vrrp", nil, ops)
 	e.vrrpReoriginateLocked(eff)
 	// The subnet a following virtual router brings is a connected network:
 	// BFD peers in it resolve, or no longer.

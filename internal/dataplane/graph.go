@@ -82,6 +82,16 @@ type Dataplane struct {
 	adjRefs []uint32
 	adjFree []uint32
 
+	connectedPlan   ConnectedPlan // in force: what reconcileConnected reads
+	connectedWalked ConnectedPlan // the last plan whose walk finished (ReconcileConnected)
+	lossRevs        []uint64      // by interface: the loss stamp whose neighbors were last forgotten (lossApplied)
+	// the tables whose gleans the current batch of route changes must
+	// review at its end (ReviewGleans)
+	gleanReview4 []*V4Fib
+	gleanReview6 []*V6Fib
+	// exact prefix claims, each key's in interface order (connected.go)
+	connectedClaims map[ConnectedKey][]connectedClaim
+
 	// ifFree recycles logical interface ids retired by ephemeral-port removal
 	// (ephemeral_port.go). Only that path pushes here: config-owned interfaces
 	// tombstone without reuse (see RemoveInterface).
@@ -271,6 +281,19 @@ type Dataplane struct {
 	// setNeighborState and dropNeighbor/dropNeighbor6 touch it.
 	learnedPerIf map[uint16]int
 	neighbors6   map[neighbor6Key]*Neighbor
+	// primedPerIf counts the entries PrimeNeighbors made and nothing has
+	// answered or claimed yet, per interface, both families: their own bound
+	// (MaxPrimedPerIf), apart from the learn budget. neighborprime.go.
+	primedPerIf map[uint16]int
+	Prime       PrimeStats
+	// neighborsOn and neighbors6On index the entries of neighbors and
+	// neighbors6 by interface, so that what a lost link forgets
+	// (forgetLearnedNeighbors) is a walk of that interface's entries and not
+	// of the whole table: an irb unit takes a loss stamp for every member's
+	// loss, often with nothing learned on it. Only putNeighbor(6) and
+	// dropNeighbor(6) touch them.
+	neighborsOn  map[uint16]map[uint32]struct{}
+	neighbors6On map[uint16]map[IP6]struct{}
 
 	// NeighborPublish, when set (by the multi-worker runner), is called on the
 	// worker goroutine whenever THIS replica learns a neighbor dynamically

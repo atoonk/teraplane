@@ -22,6 +22,9 @@ type MultiPort struct {
 
 	rr   int
 	pfds []pollFD
+	// pfdHandles[i] is the Handle whose socket pfds[i] is; the wake
+	// descriptors after the ports have none.
+	pfdHandles []*Handle
 
 	// PollTimeout bounds the idle ppoll wait. It caps how long a worker parks
 	// before it next drains its command mailbox, so it is the latency floor for
@@ -65,6 +68,7 @@ func NewMultiPort(ports ...*Handle) *MultiPort {
 	for i, h := range ports {
 		h.Port = uint16(i)
 		mp.pfds = append(mp.pfds, pollFD{fd: int32(h.fd), events: pollIN})
+		mp.pfdHandles = append(mp.pfdHandles, h)
 	}
 	return mp
 }
@@ -110,6 +114,7 @@ func (mp *MultiPort) AddWaitFD(fd int) {
 	}
 	mp.extraFDs = append(mp.extraFDs, int32(fd))
 	mp.pfds = append(mp.pfds, pollFD{fd: int32(fd), events: pollIN})
+	mp.pfdHandles = append(mp.pfdHandles, nil)
 }
 
 // sweep does one non-blocking read pass over every port. Tombstoned slots
@@ -129,25 +134,80 @@ func (mp *MultiPort) sweep(dp *dataplane.Dataplane, f *dataplane.Frame, max int)
 }
 
 // wait parks in ppoll until any port is readable; false on timeout/signal.
+// A port whose only news is its link gone down does not end the wait (see
+// Handle.socketEvents): it goes on for what is left of d.
 func (mp *MultiPort) wait(d time.Duration) bool {
 	mp.Polls++
 	if len(mp.pfds) == 0 { // all ports hot-removed: nothing to poll
 		time.Sleep(d)
 		return false
 	}
-	ts := syscall.NsecToTimespec(d.Nanoseconds())
-	for i := range mp.pfds {
-		mp.pfds[i].revents = 0
-	}
-	n, _, errno := syscall.Syscall6(sysPpoll,
-		uintptr(unsafe.Pointer(&mp.pfds[0])), uintptr(len(mp.pfds)),
-		uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
-	for errno == syscall.EINTR { // a signal is not a timeout: park again
-		n, _, errno = syscall.Syscall6(sysPpoll,
+	deadline := time.Now().Add(d)
+	var left []int     // descriptors set to -1 for the rest of this wait
+	var answered []int // descriptors whose report was read once already
+	defer func() {
+		for _, i := range left {
+			mp.pfds[i].fd = int32(mp.pfdHandles[i].fd)
+		}
+	}()
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false
+		}
+		ts := syscall.NsecToTimespec(rem.Nanoseconds())
+		for i := range mp.pfds {
+			mp.pfds[i].revents = 0
+		}
+		n, _, errno := syscall.Syscall6(sysPpoll,
 			uintptr(unsafe.Pointer(&mp.pfds[0])), uintptr(len(mp.pfds)),
 			uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
+		for errno == syscall.EINTR { // a signal is not a timeout: park again
+			n, _, errno = syscall.Syscall6(sysPpoll,
+				uintptr(unsafe.Pointer(&mp.pfds[0])), uintptr(len(mp.pfds)),
+				uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
+		}
+		if errno != 0 || int(n) <= 0 {
+			return false
+		}
+		woken := false
+		for i := range mp.pfds {
+			ev := mp.pfds[i].revents
+			if ev == 0 {
+				continue
+			}
+			var h *Handle
+			if i < len(mp.pfdHandles) {
+				h = mp.pfdHandles[i]
+			}
+			if h == nil || ev&^pollIN == 0 {
+				woken = true
+				continue
+			}
+			if ev&pollIN != 0 {
+				woken = true
+			}
+			keep := h.socketEvents(ev)
+			if keep {
+				// Read and cleared: a second report in the same wait is a
+				// condition reading does not clear, left out rather than
+				// polled on until the deadline.
+				for _, j := range answered {
+					if j == i {
+						keep = false
+					}
+				}
+				answered = append(answered, i)
+			}
+			if !keep {
+				mp.pfds[i].fd = -1
+				left = append(left, i)
+			}
+		}
+		if woken {
+			return true
+		}
 	}
-	return errno == 0 && int(n) > 0
 }
 
 // AddPort installs a handle in the given slot (hot-plug; docs/DESIGN-K8S-CNI.md
@@ -186,15 +246,18 @@ func (mp *MultiPort) FreeSlot() uint16 {
 
 func (mp *MultiPort) rebuildPfds() {
 	mp.pfds = mp.pfds[:0]
+	mp.pfdHandles = mp.pfdHandles[:0]
 	for _, h := range mp.Ports {
 		if h != nil {
 			mp.pfds = append(mp.pfds, pollFD{fd: int32(h.fd), events: pollIN})
+			mp.pfdHandles = append(mp.pfdHandles, h)
 		}
 	}
 	// Port hot-plug must not silently drop the non-port wakeups (AddWaitFD):
 	// losing one would put the worker back to sleeping on the ports alone.
 	for _, fd := range mp.extraFDs {
 		mp.pfds = append(mp.pfds, pollFD{fd: fd, events: pollIN})
+		mp.pfdHandles = append(mp.pfdHandles, nil)
 	}
 }
 

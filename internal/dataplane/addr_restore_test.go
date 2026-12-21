@@ -24,32 +24,32 @@ func TestRestoreAddrRouteAfterRibWithdraws(t *testing.T) {
 			func(dp *Dataplane) { dp.AddRouteV4Discard(0, soNet, 24) },
 			func(dp *Dataplane) { dp.DeleteRouteV4ByFib(0, soNet, 24) },
 			func(dp *Dataplane) string { return soSlot4(dp, soNet, 24) },
-			func(dp *Dataplane) { dp.RestoreAddrRoute4(0, soNet, 24, 0, false) }, "connected"},
+			func(dp *Dataplane) { dp.RestoreAddrRoute4(0, soNet, 24, 0) }, "connected"},
 		{"v4 connected, next hop",
 			func(dp *Dataplane) { dp.AddRouteV4(soNet, 24, 0x0a030009, 0) },
 			func(dp *Dataplane) { dp.DeleteRouteV4ByFib(0, soNet, 24) },
 			func(dp *Dataplane) string { return soSlot4(dp, soNet, 24) },
-			func(dp *Dataplane) { dp.RestoreAddrRoute4(0, soNet, 24, 0, false) }, "connected"},
+			func(dp *Dataplane) { dp.RestoreAddrRoute4(0, soNet, 24, 0) }, "connected"},
 		{"v4 local, discard",
 			func(dp *Dataplane) { dp.AddRouteV4Discard(0, soAddr, 32) },
 			func(dp *Dataplane) { dp.DeleteRouteV4ByFib(0, soAddr, 32) },
 			func(dp *Dataplane) string { return soSlot4(dp, soAddr, 32) },
-			func(dp *Dataplane) { dp.RestoreAddrRoute4(0, soAddr, 32, 0, false) }, "local"},
+			func(dp *Dataplane) { dp.RestoreAddrRoute4(0, soAddr, 32, 0) }, "local"},
 		{"v6 connected, discard",
 			func(dp *Dataplane) { dp.AddRoute6Discard(0, net6, 64) },
 			func(dp *Dataplane) { dp.DeleteRoute6ByFib(0, net6, 64) },
 			func(dp *Dataplane) string { return soSlot6(dp, net6, 64) },
-			func(dp *Dataplane) { dp.RestoreAddrRoute6(0, net6, 64, 0, false) }, "connected"},
+			func(dp *Dataplane) { dp.RestoreAddrRoute6(0, net6, 64, 0) }, "connected"},
 		{"v6 connected, next hop",
 			func(dp *Dataplane) { dp.AddRoute6(net6, 64, arGw6, 0) },
 			func(dp *Dataplane) { dp.DeleteRoute6ByFib(0, net6, 64) },
 			func(dp *Dataplane) string { return soSlot6(dp, net6, 64) },
-			func(dp *Dataplane) { dp.RestoreAddrRoute6(0, net6, 64, 0, false) }, "connected"},
+			func(dp *Dataplane) { dp.RestoreAddrRoute6(0, net6, 64, 0) }, "connected"},
 		{"v6 local, discard",
 			func(dp *Dataplane) { dp.AddRoute6Discard(0, soAddr6, 128) },
 			func(dp *Dataplane) { dp.DeleteRoute6ByFib(0, soAddr6, 128) },
 			func(dp *Dataplane) string { return soSlot6(dp, soAddr6, 128) },
-			func(dp *Dataplane) { dp.RestoreAddrRoute6(0, soAddr6, 128, 0, false) }, "local"},
+			func(dp *Dataplane) { dp.RestoreAddrRoute6(0, soAddr6, 128, 0) }, "local"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dp := soRig6(t)
@@ -92,7 +92,7 @@ func TestRestoredConnectedRouteGleans(t *testing.T) {
 	was := dp.Adj[dp.ifFib(0).Lookup(soHost)]
 	dp.AddRouteV4Discard(0, soNet, 24)
 	dp.DeleteRouteV4ByFib(0, soNet, 24)
-	dp.RestoreAddrRoute4(0, soNet, 24, 0, false)
+	dp.RestoreAddrRoute4(0, soNet, 24, 0)
 	h := dp.ifFib(0).Lookup(soHost)
 	if h == 0 {
 		t.Fatal("10.2.0.99 has no route after the restore")
@@ -107,7 +107,7 @@ func TestRestoredConnectedRouteGleans(t *testing.T) {
 	net6 := mask6(soAddr6, 64)
 	dp.AddRoute6Discard(0, net6, 64)
 	dp.DeleteRoute6ByFib(0, net6, 64)
-	dp.RestoreAddrRoute6(0, net6, 64, 0, false)
+	dp.RestoreAddrRoute6(0, net6, 64, 0)
 	g := dp.ifFib6(0).Lookup(&h6)
 	if g == 0 {
 		t.Fatal("2001:db8:2::63 has no route after the restore")
@@ -125,7 +125,7 @@ func TestRestoreAddrRouteLeavesAnOccupiedSlot(t *testing.T) {
 
 	// the address's own route is already there
 	before := dp.ifFib(0).routes[v4key{soNet, 24}].adj
-	dp.RestoreAddrRoute4(0, soNet, 24, 0, false)
+	dp.RestoreAddrRoute4(0, soNet, 24, 0)
 	if after := dp.ifFib(0).routes[v4key{soNet, 24}].adj; after != before {
 		t.Errorf("restore replaced the connected route that was there (adj %d -> %d)", before, after)
 	}
@@ -135,10 +135,10 @@ func TestRestoreAddrRouteLeavesAnOccupiedSlot(t *testing.T) {
 	dp.AddRouteV4Discard(0, soAddr, 32)
 	dp.AddRoute6(net6, 64, arGw6, 0)
 	dp.AddRoute6Discard(0, soAddr6, 128)
-	dp.RestoreAddrRoute4(0, soNet, 24, 0, false)
-	dp.RestoreAddrRoute4(0, soAddr, 32, 0, false)
-	dp.RestoreAddrRoute6(0, net6, 64, 0, false)
-	dp.RestoreAddrRoute6(0, soAddr6, 128, 0, false)
+	dp.RestoreAddrRoute4(0, soNet, 24, 0)
+	dp.RestoreAddrRoute4(0, soAddr, 32, 0)
+	dp.RestoreAddrRoute6(0, net6, 64, 0)
+	dp.RestoreAddrRoute6(0, soAddr6, 128, 0)
 	for what, got := range map[string]string{
 		"10.2.0.0/24":       soSlot4(dp, soNet, 24),
 		"2001:db8:2::/64":   soSlot6(dp, net6, 64),
@@ -162,10 +162,10 @@ func TestRestoreAddrRouteNeedsTheAddress(t *testing.T) {
 	dp := soRig6(t)
 	other := uint32(0x0a090000) // 10.9.0.0/24: no address of the interface lies in it
 	other6 := IP6{0x20, 0x01, 0x0d, 0xb8, 0, 9}
-	dp.RestoreAddrRoute4(0, other, 24, 0, false)
-	dp.RestoreAddrRoute4(0, soHost, 32, 0, false) // inside the subnet, not the address
-	dp.RestoreAddrRoute6(0, other6, 64, 0, false)
-	dp.RestoreAddrRoute6(0, soHost6, 128, 0, false)
+	dp.RestoreAddrRoute4(0, other, 24, 0)
+	dp.RestoreAddrRoute4(0, soHost, 32, 0) // inside the subnet, not the address
+	dp.RestoreAddrRoute6(0, other6, 64, 0)
+	dp.RestoreAddrRoute6(0, soHost6, 128, 0)
 	for what, got := range map[string]string{
 		"10.9.0.0/24":        soSlot4(dp, other, 24),
 		"10.2.0.99/32":       soSlot4(dp, soHost, 32),
@@ -180,10 +180,10 @@ func TestRestoreAddrRouteNeedsTheAddress(t *testing.T) {
 	// after the address is removed, too
 	dp.RemoveInterfaceAddr(0, soAddr, 24)
 	dp.RemoveInterfaceAddr6(0, soAddr6, 64)
-	dp.RestoreAddrRoute4(0, soNet, 24, 0, false)
-	dp.RestoreAddrRoute4(0, soAddr, 32, 0, false)
-	dp.RestoreAddrRoute6(0, mask6(soAddr6, 64), 64, 0, false)
-	dp.RestoreAddrRoute6(0, soAddr6, 128, 0, false)
+	dp.RestoreAddrRoute4(0, soNet, 24, 0)
+	dp.RestoreAddrRoute4(0, soAddr, 32, 0)
+	dp.RestoreAddrRoute6(0, mask6(soAddr6, 64), 64, 0)
+	dp.RestoreAddrRoute6(0, soAddr6, 128, 0)
 	for what, got := range map[string]string{
 		"10.2.0.0/24":       soSlot4(dp, soNet, 24),
 		"10.2.0.1/32":       soSlot4(dp, soAddr, 32),
@@ -209,10 +209,10 @@ func TestRestoreAddrRouteRespectsTheTableBinding(t *testing.T) {
 	dp.AddConnected6(mask6(soAddr6, 64), 64, 0)
 	net6 := mask6(soAddr6, 64)
 
-	dp.RestoreAddrRoute4(0, soNet, 24, 0, false)
-	dp.RestoreAddrRoute4(0, soAddr, 32, 0, false)
-	dp.RestoreAddrRoute6(0, net6, 64, 0, false)
-	dp.RestoreAddrRoute6(0, soAddr6, 128, 0, false)
+	dp.RestoreAddrRoute4(0, soNet, 24, 0)
+	dp.RestoreAddrRoute4(0, soAddr, 32, 0)
+	dp.RestoreAddrRoute6(0, net6, 64, 0)
+	dp.RestoreAddrRoute6(0, soAddr6, 128, 0)
 	main4, main6 := dp.v4Fibs[dp.V4FibIndex(0)], dp.v6Fibs[dp.V6FibIndex(0)]
 	if n := len(main4.routes); n != 0 {
 		t.Errorf("the default IPv4 table holds %d routes for an interface bound to table 5", n)
@@ -229,15 +229,15 @@ func TestRestoreAddrRouteRespectsTheTableBinding(t *testing.T) {
 	if got := soSlot4(dp, soNet, 24) + "/" + soSlot6(dp, net6, 64); got != "nothing/nothing" {
 		t.Fatalf("control: table 5 slots hold %s, want nothing/nothing", got)
 	}
-	dp.RestoreAddrRoute4(5, soNet, 24, 0, false)
-	dp.RestoreAddrRoute6(5, net6, 64, 0, false)
+	dp.RestoreAddrRoute4(5, soNet, 24, 0)
+	dp.RestoreAddrRoute6(5, net6, 64, 0)
 	if got := soSlot4(dp, soNet, 24) + "/" + soSlot6(dp, net6, 64); got != "connected/connected" {
 		t.Errorf("table 5 slots hold %s after the restore, want connected/connected", got)
 	}
 
 	// no such interface
-	dp.RestoreAddrRoute4(0, soNet, 24, 4000, false)
-	dp.RestoreAddrRoute6(0, net6, 64, 4000, false)
+	dp.RestoreAddrRoute4(0, soNet, 24, 4000)
+	dp.RestoreAddrRoute6(0, net6, 64, 4000)
 }
 
 // A userspace tunnel's connected route goes through the tunnel, not through a
@@ -261,8 +261,8 @@ func TestRestoreAddrRouteThroughATunnel(t *testing.T) {
 	if got := soSlot4(dp, soNet, 24) + "/" + soSlot6(dp, net6, 64); got != "nothing/nothing" {
 		t.Fatalf("control: slots hold %s, want nothing/nothing", got)
 	}
-	dp.RestoreAddrRoute4(0, soNet, 24, 0, true)
-	dp.RestoreAddrRoute6(0, net6, 64, 0, true)
+	dp.RestoreAddrRoute4(0, soNet, 24, 0)
+	dp.RestoreAddrRoute6(0, net6, 64, 0)
 	if got := dp.ifFib(0).routes[v4key{soNet, 24}].adj; got != was4 {
 		t.Errorf("restored v4 tunnel route uses adjacency %d, the original used %d", got, was4)
 	}

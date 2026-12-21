@@ -135,7 +135,9 @@ func bfdWants(eff *config.Config, cands func(table string) []rib.Entry) ([]runne
 	return wants, ifs
 }
 
-// bfdConnected is the connected entry with the longest prefix containing peer.
+// bfdConnected is the connected entry with the longest prefix containing peer;
+// where several interfaces carry that prefix, the first of them in cands
+// (bfdCandsLocked sorts them).
 func bfdConnected(cands []rib.Entry, peer netip.Addr) (rib.Entry, bool) {
 	var best rib.Entry
 	found := false
@@ -159,13 +161,34 @@ func bfdLocalIn(cands []rib.Entry, conn rib.Entry) netip.Addr {
 
 // bfdCandsLocked is the connected and local entries of eff by table: the
 // mirrors, read from the config and the leases rather than from the RIB,
-// which holds whole routing tables. Caller holds e.mu.
+// which holds whole routing tables. They are read on the first call: a
+// configuration without bfd asks for none.
+//
+// Sorted by interface, device then VLAN, which is the order the RIB picks the
+// owner of a connected prefix in (rib.SyncInterfaces). Where two interfaces
+// carry one prefix the session is on the first of them, whatever the order
+// the configuration was walked in, and that is the interface the RIB uses
+// for the prefix whenever routing may use it at all. The session stays there
+// when it may not: it answers for nothing meanwhile (bfdSyncLocked) and is
+// there, up or soon up, when the link is back. Caller holds e.mu.
 func (e *Engine) bfdCandsLocked(eff *config.Config) func(table string) []rib.Entry {
-	by := map[string][]rib.Entry{}
-	for _, m := range e.mirrorsLocked(eff) {
-		by[m.Table] = append(by[m.Table], m)
+	var by map[string][]rib.Entry
+	return func(table string) []rib.Entry {
+		if by == nil {
+			by = map[string][]rib.Entry{}
+			for _, m := range e.mirrorsLocked(eff) {
+				by[m.Table] = append(by[m.Table], m)
+			}
+			for _, c := range by {
+				// Stable: the addresses of one interface stay in the order
+				// the configuration lists them (bfdLocalIn takes the first).
+				slices.SortStableFunc(c, func(a, b rib.Entry) int {
+					return cmp.Or(cmp.Compare(a.If.Device, b.If.Device), cmp.Compare(a.If.VLAN, b.If.VLAN))
+				})
+			}
+		}
+		return by[table]
 	}
-	return func(table string) []rib.Entry { return by[table] }
 }
 
 // bfdAttachLocked makes run the runner whose sessions the routes follow: at
@@ -208,7 +231,16 @@ func (e *Engine) bfdSync() {
 // back, and resyncs the static source when what is usable, or which routes
 // ask, changed. Run at the end of every commit (a client's own change, a
 // next-hop or a table, is no KindBFD), when the connected networks move
-// (dhcpSyncLocked), and on the bell. Caller holds e.mu.
+// (dhcpSyncLocked), when an interface's eligibility changes (operSyncLocked),
+// and on the bell. Caller holds e.mu.
+//
+// A next hop is usable on the word of one session, the one on the interface
+// its connected network belongs to (bfdCandsLocked), and only while routing
+// may use that interface. Two interfaces may carry one subnet: when the one
+// the session runs on loses its link the connected route moves to the other,
+// and the next hop is out of its routes until the first is back, however long
+// the session there stays up. The session is not moved to the other
+// interface: nothing vouches for the next hop there.
 func (e *Engine) bfdSyncLocked(eff *config.Config) {
 	run := e.run.Load()
 	if run == nil {
@@ -232,7 +264,17 @@ func (e *Engine) bfdSyncLocked(eff *config.Config) {
 	for k, lif := range ifs {
 		var s runner.BFDStatus
 		if lif != (config.LogicalIf{}) {
+			// The session answers for the path through its own interface
+			// and no other, so only while that interface is the one the
+			// RIB reaches the peer by: while routing may use it. A link
+			// that is down has not failed the session yet, and the peer's
+			// network may meanwhile be another interface's that carries it
+			// too. Usable on the links the RIB has and on the ones last
+			// sampled: back only after the routes have returned. The loss
+			// before the routes move away is bfdGuardLocked's, in whichever
+			// sync reads the change first.
 			s = by[live{lif, k.Peer.Unmap()}]
+			s.Usable = s.Usable && linkUsable(e.operLinks, k.Table, lif) && linkUsable(e.operFed, k.Table, lif)
 		}
 		st[k] = s
 	}
@@ -252,12 +294,89 @@ func (e *Engine) bfdSyncLocked(eff *config.Config) {
 	if !changed {
 		return
 	}
-	ops, _ := e.rib.SyncSource(rib.SourceStatic, staticsOf(eff, e.bfdUsable)) // sources pre-registered
+	ops := e.syncStaticsLocked(eff)
 	run.ApplyRoutes(ops)
 	e.publishRouteEvent(rib.SourceStatic, ops)
 	// A redistributed static route is announced while it is installed
 	// (redistributeRoutes): announced again with what is usable now.
 	e.vrrpReoriginateLocked(eff)
+}
+
+// bfdGuardLocked is the BFD authorisation of the static routes, checked
+// against links before the RIB is given them (feedConnectedLocked): every
+// caller that feeds the connected networks (an eligibility change, a lease, a
+// virtual router, a tailscale address, a commit, boot and undo) is the first
+// to read a change of a link as often as any other, and the routes must not
+// forward through another interface on the word of a session for the length
+// of one step of one of them.
+//
+// A next hop answers on the word of its session only while that session is on
+// the interface that owns the next hop's connected network (bfdWants, the
+// RIB's order of owners) and routing may use that interface under links. One
+// that no longer does is taken out of its routes here, and its routes leave
+// the RIB and the workers here, before the connected network moves. This only
+// withdraws. Granting again is
+// the sessions' sync (bfdSyncLocked), after the feed, by the reader of the
+// bell or at the end of a commit; and the sessions themselves are not touched
+// here: none is placed, ended or moved (bfdFollowLocked says why not inside
+// a commit).
+//
+// A session runs on one interface and vouches for the path through that one
+// alone: a peer reachable over two interfaces that share its subnet is
+// protected only on the first of them. Redundant BFD-protected paths need
+// distinct next hops, one in each interface's subnet. Caller holds e.mu.
+func (e *Engine) bfdGuardLocked(eff *config.Config, links rib.Links) {
+	var (
+		ifs map[bfdKey]config.LogicalIf
+		st  map[bfdKey]runner.BFDStatus
+	)
+	for k, s := range e.bfdStatus {
+		if !s.Usable {
+			continue
+		}
+		if ifs == nil {
+			_, ifs = bfdWants(eff, e.bfdCandsLocked(eff))
+		}
+		if ifs[k] == s.If && linkUsable(links, k.Table, s.If) {
+			continue
+		}
+		if st == nil {
+			st = maps.Clone(e.bfdStatus)
+		}
+		s.Usable = false
+		st[k] = s
+	}
+	if st == nil {
+		return
+	}
+	e.bfdStatus = st
+	// Rebuilt from what the statics were built from, not from eff: inside a
+	// commit eff is the candidate, and a route the commit changes would be
+	// given the RIB here, before the step that is its own (applyAll), against
+	// connected networks the commit has not made yet. Only the routes with
+	// bfd are rebuilt, and nothing else changed since they were built but the
+	// sessions taken away just now: this only withdraws.
+	var edits []rib.Change
+	e.staticsGivenLocked(func(table string, pfx netip.Prefix, rt config.Route) {
+		if rt.BFD == nil {
+			return
+		}
+		if en, ok := staticEntry(table, pfx, rt, e.bfdUsable); ok {
+			edits = append(edits, rib.Change{Entry: en})
+		} else {
+			edits = append(edits, rib.Change{Delete: true,
+				Entry: rib.Entry{Table: table, Prefix: pfx, Source: rib.SourceStatic}})
+		}
+	})
+	ops, _ := e.rib.Apply(edits)
+	if run := e.run.Load(); run != nil {
+		run.ApplyRoutes(ops)
+	}
+	e.publishRouteEvent(rib.SourceStatic, ops)
+	if !e.applying {
+		// Announced again without them; a commit announces at its end.
+		e.vrrpReoriginateLocked(eff)
+	}
 }
 
 // bfdFollowLocked syncs the sessions after the connected networks moved (a

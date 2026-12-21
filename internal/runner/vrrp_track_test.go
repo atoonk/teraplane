@@ -1,8 +1,10 @@
 package runner
 
 import (
+	"errors"
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -450,4 +452,146 @@ routing { table main { } }
 			t.Errorf("%v: held by %q, priority %d, down %v", w.key, heldBy, prio, down)
 		}
 	}
+}
+
+// A tracked memif or dpdk PCI port is read where the runner reads it (its
+// peer, its PMD: LinkReading), not taken as up for good: down lowers the
+// priority, up gives it back, and a read that gives no answer is not down.
+func TestVRRPTrackAPolledPort(t *testing.T) {
+	for _, tc := range []struct {
+		name, eth1, driver string
+		src                linkSource
+		id                 linkIdentity
+	}{
+		{"memif", `eth1 { driver memif; mac 02:00:00:00:00:a1; memif { socket /run/a.sock; } address 198.51.100.2/24; }`, "memif", linkSrcMemif, memifA},
+		{"dpdk-pci", `eth1 { driver dpdk; dpdk { device 0000:03:00.0; } address 198.51.100.2/24; }`, "dpdk", linkSrcPMD, pciA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := strings.Replace(vrrpSrc(vrrpV4Only+" priority 200; track eth1 decrement 120;", ""),
+				"eth1 { driver afpacket; address 198.51.100.2/24; }", tc.eth1, 1)
+			v := newVRRPRig(t, src)
+			tick := linkPollTicker
+			t.Cleanup(func() { linkPollTicker = tick })
+			linkPollTicker = func() (<-chan time.Time, func()) { return nil, func() {} }
+			f := &fakeSource{up: true, gen: 1}
+			v.r.runWatches([]*linkWatch{{name: "eth1", driver: tc.driver, src: tc.src, id: tc.id, poll: f}})
+			t.Cleanup(v.r.stopLinkMonitor)
+			v.peer4(100)
+			v.run(4 * time.Second)
+			v.want("the better router", vrrpK4, vrrp.Active)
+			if st := vrrpStatusOf(t, v, vrrpK4); st.Priority != 200 {
+				t.Fatalf("eth1 up: %+v", st)
+			}
+			poll := func(up bool, err error, want uint8) {
+				t.Helper()
+				f.set(up, 1, err)
+				v.r.pollRound(nil)
+				v.step()
+				if st := vrrpStatusOf(t, v, vrrpK4); st.Priority != want {
+					t.Fatalf("eth1 read up %v (err %v): priority %d, want %d (%+v)", up, err, st.Priority, want, st)
+				}
+			}
+			poll(false, nil, 80)
+			poll(true, nil, 200)
+			poll(false, errors.New("no answer"), 200)
+			poll(false, nil, 80)
+		})
+	}
+}
+
+// A tracked uplink that went down holds the router out of its group until a
+// read says it is up again. A read that fails (a PMD that does not answer, a
+// netdev the monitor cannot read) or the monitor stopping for a port restart
+// is no news of the link: it used to count as up, and the router took its
+// group back from the Backup over an uplink that was still dead.
+func TestVRRPTrackHoldsDownWhileUnknown(t *testing.T) {
+	for _, how := range []string{"read-fails", "still-down", "monitor-stops", "vdev-read-fails"} {
+		t.Run(how, func(t *testing.T) {
+			eth1 := "eth1 { driver dpdk; dpdk { device 0000:03:00.0; } address 198.51.100.2/24; }"
+			if how == "vdev-read-fails" {
+				eth1 = strings.Replace(eth1, "0000:03:00.0", `"net_af_packet0,iface=vwan0"`, 1)
+			}
+			src := strings.Replace(vrrpSrc(vrrpV4Only+" priority 200; track eth1;", ""), "eth1 { driver afpacket; address 198.51.100.2/24; }", eth1, 1)
+			v := newVRRPRig(t, src)
+			tick := linkPollTicker
+			t.Cleanup(func() { linkPollTicker = tick })
+			linkPollTicker = func() (<-chan time.Time, func()) { return nil, func() {} }
+			f := &fakeSource{up: true}
+			var k *fakeKernel
+			if how == "vdev-read-fails" {
+				k = newFakeKernel(t, map[int]linkRaw{21: rawLink("vwan0", true)})
+				v.r.dpdkLinks = map[string]dpdkLink{"eth1": {device: "net_af_packet0,iface=vwan0", driver: "net_af_packet", kernelIfIndex: 21}}
+				v.r.runWatches(v.r.driverWatchesOf(v.cfg))
+			} else {
+				v.r.runWatches([]*linkWatch{{name: "eth1", driver: "dpdk", src: linkSrcPMD, id: pciA, poll: f}})
+			}
+			t.Cleanup(v.r.stopLinkMonitor)
+			p := v.peer4(100)
+			v.run(4 * time.Second)
+			v.want("the better router", vrrpK4, vrrp.Active)
+			if k != nil {
+				k.set(func() { k.dev[21] = rawLink("vwan0", false) })
+				v.r.linkRead(21, false)
+			}
+			f.set(false, 0, nil)
+			v.r.pollRound(nil)
+			v.run(time.Second)
+			v.want("eth1 down", vrrpK4, vrrp.Init)
+			if p.inst.State() != vrrp.Active {
+				t.Fatal("the Backup did not take over")
+			}
+			switch how {
+			case "vdev-read-fails":
+				k.set(func() { k.err[21] = errors.New("no answer") })
+				v.r.linkRead(21, false)
+			case "read-fails":
+				f.set(false, 0, errors.New("no answer"))
+				v.r.pollRound(nil)
+			case "monitor-stops":
+				v.r.stopLinkMonitor()
+			}
+			v.run(7 * time.Second)
+			if s := vrrpStatusOf(t, v, vrrpK4); s.State != vrrp.Init || s.HeldBy != "eth1" {
+				t.Fatalf("eth1 not read up since it went down: %v held by %q, want init held by eth1", s.State, s.HeldBy)
+			}
+			if p.inst.State() != vrrp.Active {
+				t.Fatalf("the Backup lost the group: %v", p.inst.State())
+			}
+			if how != "read-fails" {
+				return
+			}
+			// The first read that works and says up gives the group back.
+			f.set(true, 0, nil)
+			v.r.pollRound(nil)
+			v.run(4 * time.Second)
+			v.want("eth1 read up", vrrpK4, vrrp.Active)
+		})
+	}
+}
+
+// The same for the router's own link: one read down stays down while the
+// reads fail, and the router does not take the group back over it.
+func TestVRRPOwnLinkHoldsDownWhileUnknown(t *testing.T) {
+	src := strings.Replace(vrrpSrc(vrrpV4Only+" priority 200;", ""), "eth0 { driver afpacket;", "eth0 { driver dpdk; dpdk { device 0000:03:00.0; }", 1)
+	v := newVRRPRig(t, src)
+	tick := linkPollTicker
+	t.Cleanup(func() { linkPollTicker = tick })
+	linkPollTicker = func() (<-chan time.Time, func()) { return nil, func() {} }
+	f := &fakeSource{up: true}
+	v.r.runWatches([]*linkWatch{{name: "eth0", driver: "dpdk", src: linkSrcPMD, id: pciA, poll: f}})
+	t.Cleanup(v.r.stopLinkMonitor)
+	v.run(4 * time.Second)
+	v.want("alone", vrrpK4, vrrp.Active)
+	f.set(false, 0, nil)
+	v.r.pollRound(nil)
+	v.run(time.Second)
+	v.want("eth0 down", vrrpK4, vrrp.Init)
+	f.set(false, 0, errors.New("no answer"))
+	v.r.pollRound(nil)
+	v.run(7 * time.Second)
+	v.want("eth0 unreadable after down", vrrpK4, vrrp.Init)
+	f.set(true, 0, nil)
+	v.r.pollRound(nil)
+	v.run(4 * time.Second)
+	v.want("eth0 read up", vrrpK4, vrrp.Active)
 }

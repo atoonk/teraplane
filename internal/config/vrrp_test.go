@@ -400,7 +400,7 @@ func TestVRRPValidateWhere(t *testing.T) {
 		{`eth0 { driver afpacket; bridge-domain bd1; }
 		  irb { unit 1 { address 10.9.0.2/24; vrrp 7 { address 10.9.0.1; track irb.1; } } }`,
 			"track irb.1: that is the interface the virtual router is on", gw},
-		{`m0 { driver dpdk; mac 02:00:00:00:00:01; dpdk { device 0000:01:00.0; } bridge-domain bd1; }
+		{`m0 { driver dpdk; mac 02:00:00:00:00:01; dpdk { device net_null0; } bridge-domain bd1; }
 		  eth1 { driver afpacket; address 10.7.0.2/24; vrrp 9 { address 10.7.0.1; track irb.1; } }
 		  irb { unit 1 { address 10.9.0.2/24; } }`,
 			"track irb.1: no port of its bridge domain has a link state to follow", gw},

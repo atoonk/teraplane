@@ -14,14 +14,16 @@
 package pktio
 
 import (
-	"github.com/atoonk/teraplane/internal/txretry"
 	"log/slog"
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/atoonk/packetio"
 
 	"github.com/atoonk/teraplane/internal/dataplane"
+	"github.com/atoonk/teraplane/internal/txretry"
 )
 
 // Device is what a Port needs from a backend: packetio's Device, which every
@@ -155,10 +157,23 @@ type Port struct {
 	// RxHolds counts the sweeps that left this port's packets in its ring to
 	// gather a batch (rxhold_linux.go). Zero on a port that is never held.
 	RxHolds uint64
+	// RxSocketErrors counts the waits that found the receive descriptor
+	// reporting something other than data or a link gone down (a hung-up
+	// socket, an error the backend does not know). Each one leaves the
+	// descriptor out of the rest of that wait; see pollwait_linux.go.
+	RxSocketErrors uint64
 
 	hold rxHold
+	// sockEv answers for what poll reports on fd besides readable data; nil
+	// when the backend has no such method.
+	sockEv socketEventer
 
 	extraFDs []int32
+	// pfds and self are Wait's poll set, the receive descriptor then the
+	// wake ones, and the port behind the first; rebuilt when a wake
+	// descriptor is added.
+	pfds []unix.PollFd
+	self []*Port
 }
 
 var (
@@ -190,6 +205,7 @@ func newPort(ifName string, dev Device, q int, owns bool) *Port {
 		if f, ok := p.rxq.(pollFDer); ok {
 			p.fd = f.Fd()
 		}
+		p.sockEv, _ = p.rxq.(socketEventer)
 	}
 	// After the queues exist, not before: these are type assertions ON them.
 	if p.caps.Offload && p.txq != nil {
@@ -583,7 +599,17 @@ func (p *Port) Wait(d time.Duration) bool {
 		// single-port shape the multi-queue openers hand to a worker.
 		return p.spinThenPark(d)
 	}
-	return waitFDs(p.pollSet(), p.rxq, d)
+	if p.fd < 0 {
+		return waitFDs(p.extraFDs, p.rxq, d)
+	}
+	if len(p.pfds) != 1+len(p.extraFDs) {
+		p.pfds = append(p.pfds[:0], unix.PollFd{Fd: int32(p.fd), Events: unix.POLLIN})
+		for _, fd := range p.extraFDs {
+			p.pfds = append(p.pfds, unix.PollFd{Fd: fd, Events: unix.POLLIN})
+		}
+		p.self = []*Port{p}
+	}
+	return PollPorts(p.pfds, p.self, MsRound(d))
 }
 
 // spinThenPark looks for work for spinBudget, then parks on the wake
@@ -602,11 +628,4 @@ func (p *Port) spinThenPark(d time.Duration) bool {
 		return false
 	}
 	return waitFDs(p.extraFDs, nil, rest)
-}
-
-func (p *Port) pollSet() []int32 {
-	if p.fd < 0 {
-		return p.extraFDs
-	}
-	return append([]int32{int32(p.fd)}, p.extraFDs...)
 }

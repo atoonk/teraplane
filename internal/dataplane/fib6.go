@@ -12,6 +12,8 @@ package dataplane
 // result that is then cached in the FIB itself. Leaf encoding, leaf-push
 // insert, and exact-plen delete/re-cover match the IPv4 trie.
 
+import "slices"
+
 type IP6 = [16]byte
 
 type v6key struct {
@@ -29,8 +31,110 @@ type V6Fib struct {
 
 	routes map[v6key]uint32 // control-plane store
 
-	gleaned       map[IP6]struct{} // the /128s the glean path installed; see V4Fib.gleaned
+	gleaned      map[IP6]struct{}  // the /128s the glean path installed; see V4Fib.gleaned
+	gleanBuckets map[[6]byte]int32 // marks per /48
+	// the review the current batch owes; see V4Fib.reviewAll
+	reviewAll     bool
+	reviewKeys    map[v6key]struct{}
+	reviewLens    []uint8
+	reviewList    []v6key // reviewKeys, while there are few
+	reviewQueued  bool
+	reviews       int
+	coverLookups  int
 	maxHostRoutes int
+}
+
+// bucket6 is the /48 a glean is counted under.
+func bucket6(ip IP6) (b [6]byte) {
+	copy(b[:], ip[:6])
+	return b
+}
+
+// markGlean is the IPv6 twin of V4Fib.markGlean.
+func (f *V6Fib) markGlean(ip IP6) {
+	if _, ok := f.gleaned[ip]; ok {
+		return
+	}
+	f.gleaned[ip] = struct{}{}
+	f.gleanBuckets[bucket6(ip)]++
+}
+
+func (f *V6Fib) unmarkGlean(ip IP6) {
+	if _, ok := f.gleaned[ip]; !ok {
+		return
+	}
+	delete(f.gleaned, ip)
+	b := bucket6(ip)
+	if f.gleanBuckets[b]--; f.gleanBuckets[b] <= 0 {
+		delete(f.gleanBuckets, b)
+	}
+}
+
+// noteInsert is the IPv6 twin of V4Fib.noteInsert, by /48.
+func (f *V6Fib) noteInsert(prefix IP6, plen uint8) bool {
+	if len(f.gleaned) == 0 || (plen >= 48 && f.gleanBuckets[bucket6(prefix)] == 0) {
+		return false
+	}
+	switch {
+	case f.reviewAll:
+	case len(f.reviewKeys) >= reviewKeysMax:
+		f.reviewAll = true
+		clear(f.reviewKeys)
+		f.reviewLens = f.reviewLens[:0]
+	default:
+		if f.reviewKeys == nil {
+			f.reviewKeys = make(map[v6key]struct{})
+		}
+		k := v6key{prefix, plen}
+		if _, ok := f.reviewKeys[k]; !ok {
+			f.reviewKeys[k] = struct{}{}
+			if len(f.reviewKeys) <= reviewListMax {
+				f.reviewList = append(f.reviewList, k)
+			}
+		}
+		if !slices.Contains(f.reviewLens, plen) {
+			f.reviewLens = append(f.reviewLens, plen)
+		}
+	}
+	queue := !f.reviewQueued
+	f.reviewQueued = true
+	return queue
+}
+
+func (f *V6Fib) owesReview(ip IP6) bool {
+	if f.reviewAll {
+		return true
+	}
+	if len(f.reviewKeys) <= reviewListMax {
+		for _, k := range f.reviewList {
+			if mask6(ip, k.plen) == k.prefix {
+				return true
+			}
+		}
+		return false
+	}
+	for _, l := range f.reviewLens {
+		if _, ok := f.reviewKeys[v6key{mask6(ip, l), l}]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *V6Fib) endReview() {
+	f.reviewAll, f.reviewQueued = false, false
+	clear(f.reviewKeys)
+	f.reviewLens, f.reviewList = f.reviewLens[:0], f.reviewList[:0]
+}
+
+// coverBelow is the IPv6 twin of V4Fib.coverBelow.
+func (f *V6Fib) coverBelow(ip IP6, plen uint8) (adj uint32, ok bool) {
+	for l := int(plen) - 1; l >= 0; l-- {
+		if a, ok := f.routes[v6key{mask6(ip, uint8(l)), uint8(l)}]; ok {
+			return a, true
+		}
+	}
+	return 0, false
 }
 
 // hostRoutes is the number of glean host routes in the table.
@@ -43,6 +147,7 @@ func newV6Fib(id FibID) *V6Fib {
 		rootPlens:     make([]uint8, 1<<16),
 		routes:        make(map[v6key]uint32),
 		gleaned:       make(map[IP6]struct{}),
+		gleanBuckets:  make(map[[6]byte]int32),
 		maxHostRoutes: 16384,
 	}
 }
@@ -98,7 +203,7 @@ func mask6(prefix IP6, plen uint8) IP6 {
 func (f *V6Fib) Insert(prefix IP6, plen uint8, adj uint32) {
 	prefix = mask6(prefix, plen)
 	if plen == 128 {
-		delete(f.gleaned, prefix)
+		f.unmarkGlean(prefix)
 	}
 	f.routes[v6key{prefix, plen}] = adj
 	f.set(prefix, plen, adj)
@@ -113,7 +218,7 @@ func (f *V6Fib) Delete(prefix IP6, plen uint8) {
 	}
 	delete(f.routes, k)
 	if plen == 128 {
-		delete(f.gleaned, prefix)
+		f.unmarkGlean(prefix)
 	}
 	if len(f.routes) == 0 {
 		f.routes = make(map[v6key]uint32) // an emptied map keeps its buckets; see V4Fib.Delete

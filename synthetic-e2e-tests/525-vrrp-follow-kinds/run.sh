@@ -26,6 +26,12 @@
 #     again and preempts on all of them;
 #   - the bond of the Active Router loses its bundle while its links stay up:
 #     that follower alone is out (init, link down), the others stay.
+#
+# Routing follows the bundle with an up hold (one second), and VRRP follows
+# the raw bundle with none: a follower on the bond is Active as soon as the
+# bundle forms, and the bond's two subnets enter the RIB a hold later. So the
+# subnets are waited for, not read the moment VRRP says Active, and host 3
+# (behind the bond) can lose up to a hold's worth of pings when r1 returns.
 SCENARIO_TIMEOUT=${SCENARIO_TIMEOUT:-240}
 source "$(dirname "$0")/../lib/common.sh"
 source "$(dirname "$0")/../lib/lacp.sh"
@@ -152,7 +158,8 @@ expect_eventually "r1's bond has its bundle" 10 bundled "$S1" a
 wait_for 10 all "$S1" a active && pass "r1 is Active in all eight virtual routers" || { fail "r1 is not Active in all"; rc "$S1" show vrrp 2>&1 | head -12; }
 [ "$(vr_field "$S1" irb.1 22 ipv4 follows)" = "${T}a0.10 vrrp 10" ] && pass "show vrrp names the VLAN followed" || fail "follows: [$(vr_field "$S1" irb.1 22 ipv4 follows)]"
 is() { [ "$2" = "$3" ] && pass "$1" || fail "$1: [$2], want [$3]"; }
-is "the six subnets are connected routes of r1" "$(subnets "$S1")" 6
+six() { [ "$(subnets "$1")" = 6 ]; }
+expect_eventually "the six subnets are connected routes of r1 (the bond's after its up hold)" 3 six "$S1"
 sleep 0.4
 kill $C1 $C2 $C3 $C4 $C5 2>/dev/null; wait $C1 $C2 $C3 $C4 $C5 2>/dev/null
 atleast() { [ "$2" -ge "$3" ] && pass "$1 ($2)" || fail "$1: [$2], want at least $3"; }
@@ -231,7 +238,12 @@ P1=$LASTPID
 wait_for 12 all "$S1" a active && pass "r1 is Active in all eight" || { fail "r1 is not Active in all"; rc "$S1" show vrrp 2>&1 | head -12; }
 expect_eventually "r2 is Backup in all eight" 3 all "$S2" b backup
 is "r2 has none of the six subnets" "$(subnets "$S2")" 0
-for h in 1 2 3; do lost_pings "$RUNDIR/pingb.h$h"; between "host $h: pings lost over the restart" "$LOST" 0 10; done
+for h in 1 2; do lost_pings "$RUNDIR/pingb.h$h"; between "host $h: pings lost over the restart" "$LOST" 0 10; done
+# r1's uplink leader preempts as soon as it may; r1 routes back to host 3 only
+# once its bond is eligible, the bundle plus the one-second up hold (50 pings
+# at 20 ms) later. What host 3 loses is the part of that hold r1 is Active
+# for: 6 and 12 in two runs.
+lost_pings "$RUNDIR/pingb.h3"; between "host 3: pings lost over the restart, at most the bond's up hold" "$LOST" 0 60
 
 section "r1's bond loses its bundle, links up: only that follower is out"
 # The switch stops sending LACPDUs to r1 on both members.
@@ -244,7 +256,7 @@ expect_ping "VLAN host -> server still" $T-h1 $SRV4
 expect_ping6 "IRB host -> server still, IPv6" $T-h2 $SRV6
 innns $T-sw bash -c 'for m in a3 a4; do tc qdisc del dev $m clsact; done'
 expect_eventually "LACP back: the follower on the bond is Active again" 10 vr2 "$S1" bond0 23 active
-is "r1 has the six subnets again" "$(subnets "$S1")" 6
+expect_eventually "r1 has the six subnets again (the bond's after its up hold)" 3 six "$S1"
 expect_ping "bond host -> server" $T-h3 $SRV4
 expect_ping6 "bond host -> server, IPv6" $T-h3 $SRV6
 

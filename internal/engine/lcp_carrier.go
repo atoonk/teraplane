@@ -10,11 +10,16 @@ package engine
 //
 // So the TAP's carrier is switched with the link of the kernel netdev the
 // interface is bound to. The 802.1Q twins stacked on the TAP follow it by the
-// kernel's own rule. An interface with no netdev to read (memif, vhost-user,
-// a DPDK port on vfio-pci, a tunnel) keeps its carrier on, as before.
+// kernel's own rule. A port whose link the runner reads itself (a dpdk port
+// on a PCI device or on a virtual device over a kernel interface, memif,
+// vhost-user: config.LinkAt's Port) follows the runner's raw reading of it
+// (runner.LinkReading), rung by the runner when it changes (OnLinkChange). An
+// interface with nothing to read (a tunnel, a loopback) keeps its carrier on,
+// as before.
 
 import (
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/atoonk/teraplane/internal/config"
@@ -36,6 +41,12 @@ type lcpLinkSrc struct {
 	// on it, or cabled to the wrong switch), the bundle is. isLACP false means
 	// the bond is static and its members are read as above.
 	lacp func() (up, isLACP bool)
+	// port is the configured interface when its link is the runner's raw
+	// reading of the port (config.LinkAt's Port), and read reads it
+	// (lcpManager.lcpPortUp). Not known (not read yet, a read that failed, a
+	// port restart) leaves the twin's carrier as it is.
+	port string
+	read func() (up, known bool)
 }
 
 // lcpOperstate is a netdev's operstate, "" when there is no such netdev.
@@ -58,6 +69,10 @@ func lcpLinkOf(cfg *config.Config, name string) lcpLinkSrc {
 		return lcpLinkSrc{}
 	}
 	var src lcpLinkSrc
+	if l := config.LinkAt(cfg, name); l.Port != "" {
+		src.port = name
+		return src
+	}
 	members := []string{name}
 	if ifc.Bond != nil {
 		members = ifc.Bond.Members
@@ -83,6 +98,25 @@ func lcpLinkOf(cfg *config.Config, name string) lcpLinkSrc {
 		}
 	}
 	return src
+}
+
+// sameSource reports whether s and o read the link from the same place: the
+// same netdevs by the same rule, or the runner's reading of the same port.
+// The read functions are not compared; they are bound to the manager.
+func (s lcpLinkSrc) sameSource(o lcpLinkSrc) bool {
+	return s.port == o.port && s.bond == o.bond && s.minUp == o.minUp && slices.Equal(s.devs, o.devs)
+}
+
+// state reports whether the link is up now, and whether that is known: only
+// a port read by the runner can be unknown (lcpLinkSrc.port).
+func (s lcpLinkSrc) state() (up, known bool) {
+	if s.port != "" {
+		if s.read == nil {
+			return false, false
+		}
+		return s.read()
+	}
+	return s.up(), true
 }
 
 // up reports whether the link is up now. "unknown" is what a netdev that does
@@ -121,9 +155,9 @@ func (s lcpLinkSrc) up() bool {
 // (lcpLink), and for a bond the dataplane's own doorbell (lcpBondBell), since
 // an LACP bundle forms and falls apart with every member's link up.
 func (e *Engine) lcpCarrier(m *lcpManager, p *lcpPair) {
-	up := p.link.up()
-	if up == !p.carrierOff || p.setCarrier == nil {
-		return // the twin already says so
+	up, known := p.link.state()
+	if !known || up == !p.carrierOff || p.setCarrier == nil {
+		return // the twin already says so, or there is nothing to say
 	}
 	if err := p.setCarrier(up); err != nil {
 		// Left as it was, so the next link update tries again.
@@ -136,7 +170,7 @@ func (e *Engine) lcpCarrier(m *lcpManager, p *lcpPair) {
 	p.carrierOff = !up
 	if m.log != nil {
 		m.log.Info("lcp: twin carrier follows the interface's link", "iface", p.name,
-			"host", p.host, "carrier", up, "netdevs", strings.Join(p.link.devs, ","))
+			"host", p.host, "carrier", up, "netdevs", strings.Join(p.link.devs, ","), "port", p.link.port)
 	}
 }
 
@@ -150,12 +184,22 @@ func (m *lcpManager) lcpBondAttach(run *runner.Runner) {
 	if len(m.bonds) == 0 {
 		return
 	}
-	run.SetBondHook(m.lcpBondBell)
+	m.lcpBondDetach()
+	m.bondOff = run.AddBondHook(m.lcpBondBell)
 	m.lcpBondBell()
 }
 
+// lcpBondDetach removes the hook lcpBondAttach set.
+func (m *lcpManager) lcpBondDetach() {
+	if m.bondOff != nil {
+		m.bondOff()
+		m.bondOff = nil
+	}
+}
+
 // lcpBondBell asks the netlink goroutine to look at the bond twins' carrier.
-// It is called on the runner's bond monitor with its lock held: it only rings.
+// The runner rings it with no lock of its own held, after a bond's bundle
+// changed (AddBondHook): it only rings.
 func (m *lcpManager) lcpBondBell() {
 	select {
 	case m.bondTrig <- struct{}{}:
@@ -171,5 +215,61 @@ func (m *lcpManager) lcpBondUp(name string) func() (bool, bool) {
 			return false, false
 		}
 		return run.BondLACPUp(name)
+	}
+}
+
+// lcpLinkAttach points the twins of ports the runner reads (lcpLinkSrc.port)
+// at run, and has it ring when the raw reading of a port changes. Called when
+// the twins are built and again when a commit replaces the runner under them
+// (a port restart: the new runner reads the ports afresh, and its first
+// readings ring). The hook on the runner before is removed. The bell is rung
+// once here: a reading may have changed between the twin reading it and the
+// hook being in place.
+func (m *lcpManager) lcpLinkAttach(run *runner.Runner) {
+	m.linkRun.Store(run)
+	m.lcpLinkDetach()
+	if len(m.ports) == 0 {
+		return
+	}
+	m.linkOff = run.OnLinkChange(m.lcpLinkBell)
+	m.lcpLinkBell()
+}
+
+// lcpLinkDetach removes the hook lcpLinkAttach set.
+func (m *lcpManager) lcpLinkDetach() {
+	if m.linkOff != nil {
+		m.linkOff()
+		m.linkOff = nil
+	}
+}
+
+// lcpPortsCarrier makes the twins of ports the runner reads match its
+// readings: on the netlink goroutine, when the runner rang (lcpLinkBell).
+func (e *Engine) lcpPortsCarrier(m *lcpManager) {
+	for _, p := range m.ports {
+		e.lcpCarrier(m, p)
+	}
+}
+
+// lcpLinkBell asks the netlink goroutine to look at the carrier of the twins
+// of ports the runner reads. It is called on the runner's link monitor or
+// poller: it only rings.
+func (m *lcpManager) lcpLinkBell() {
+	select {
+	case m.linkTrig <- struct{}{}:
+	default:
+	}
+}
+
+// lcpPortUp is a twin's lcpLinkSrc.read for the port name: the raw reading
+// of the runner the twins are attached to.
+func (m *lcpManager) lcpPortUp(name string) func() (bool, bool) {
+	return func() (bool, bool) {
+		run := m.linkRun.Load()
+		if run == nil {
+			return false, false
+		}
+		up, known, _ := run.LinkReading(name)
+		return up, known
 	}
 }

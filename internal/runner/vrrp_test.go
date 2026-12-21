@@ -1417,13 +1417,13 @@ func TestVRRPLinkOf(t *testing.T) {
 		"h":     {Driver: "memif"},
 		"i":     {Driver: "dpdk", DPDK: &config.DPDKConfig{DevArgs: "rx_vec_en=0"}},
 	}}
-	want := map[string][2]string{
-		"bond0": {"bond0", ""}, "a": {"", "a"}, "b": {"", "b"}, "c": {"", "c"}, "d": {"", "d"},
-		"e": {"", "e"}, "f": {"", ""}, "g": {"", ""}, "h": {"", ""}, "i": {"", "i"}, "nosuch": {"", ""},
+	want := map[string]vrrpLink{
+		"bond0": {Bond: "bond0"}, "a": {Netdev: "a"}, "b": {Netdev: "b"}, "c": {Netdev: "c"}, "d": {Netdev: "d"},
+		"e": {Netdev: "e"}, "f": {Port: "f"}, "g": {}, "h": {Port: "h"}, "i": {Netdev: "i"}, "nosuch": {},
 	}
 	for name, w := range want {
-		if bond, netdev := vrrpLinkOf(cfg, name); bond != w[0] || netdev != w[1] {
-			t.Errorf("%s: link read from bond %q, netdev %q; want %q, %q", name, bond, netdev, w[0], w[1])
+		if got := vrrpLinkOf(cfg, name); got != w {
+			t.Errorf("%s: link read from %+v, want %+v", name, got, w)
 		}
 	}
 }
