@@ -75,9 +75,9 @@ func (e *Engine) dhcpSyncLocked(eff *config.Config) {
 		return
 	}
 	e.dhcpLeases = now
-	ops := e.rib.SyncConnected(e.mirrorsLocked(eff))
+	ops := e.syncConnectedLocked(eff)
 	run.ApplyRoutes(ops)
-	e.publishRouteEvent(rib.SourceLocal, ops)
+	e.publishConnectedEvent("dhcp", nil, ops)
 	ops = e.syncDHCPRoutesLocked(eff)
 	run.ApplyRoutes(ops)
 	e.publishRouteEvent(sourceDHCP, ops)
@@ -112,21 +112,37 @@ func dhcpConfigured(eff *config.Config, lif config.LogicalIf) (*config.DHCPConfi
 // RELEASE is routed (runner/dhcp.go), and to a server behind a relay it needs
 // the route through the leased network that this entry resolves. The sync
 // after the release takes it out. One whose interface goes is taken out at
-// once. Caller holds e.mu.
+// once.
+//
+// When eff also moves that interface to another table, only the local entry
+// stays in the table it leaves. A connected entry names its interface as the
+// owner of the network in its table, and the interface's link is in the
+// table eff binds it to (operLinksLocked): the RIB would hold the network in
+// the old table for an owner that is down, and stop every next hop inside it,
+// with nothing down. The RELEASE loses nothing by it: the move takes the
+// address and its connected route off the workers before the client is
+// parked (config.Diff ranks a binding before dhcp; runner.Rebind), so its next
+// hop is the one the client last sent by, not one this entry would resolve.
+// Caller holds e.mu.
 func (e *Engine) dhcpMirrors(eff *config.Config) []rib.Entry {
 	var out []rib.Entry
 	for lif, l := range e.dhcpLeases {
 		d, table := dhcpConfigured(eff, lif)
+		owner := true
 		if d == nil && lifPresent(eff, lif) {
 			if a := e.active.Load(); a != nil && a.Effective != nil {
+				bound := table // where eff has the interface, and so its link
 				d, table = dhcpConfigured(a.Effective, lif)
+				owner = table == bound
 			}
 		}
-		if d != nil {
-			out = append(out,
-				rib.Entry{Table: table, Prefix: l.Addr.Masked(), Source: rib.SourceConnected, If: lif},
-				rib.Entry{Table: table, Prefix: netip.PrefixFrom(l.Addr.Addr(), 32), Source: rib.SourceLocal, If: lif})
+		if d == nil {
+			continue
 		}
+		if owner {
+			out = append(out, rib.Entry{Table: table, Prefix: l.Addr.Masked(), Source: rib.SourceConnected, If: lif})
+		}
+		out = append(out, rib.Entry{Table: table, Prefix: netip.PrefixFrom(l.Addr.Addr(), 32), Source: rib.SourceLocal, If: lif})
 	}
 	return out
 }

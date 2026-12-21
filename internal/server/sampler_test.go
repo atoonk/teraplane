@@ -218,9 +218,10 @@ func TestSamplerEdges(t *testing.T) {
 	if err := json.Unmarshal(got[api.EventBGPNeighbor], &b); err != nil || b.From != "active" || b.To != "established" || b.PeerAS != 65002 || b.Table != "main" {
 		t.Fatalf("bgp-neighbor: %s (%v)", got[api.EventBGPNeighbor], err)
 	}
-	var l api.LinkEvent
-	if err := json.Unmarshal(got[api.EventLink], &l); err != nil || !l.Up || l.Interface != "m0" || l.Driver != "memif" {
-		t.Fatalf("link: %s", got[api.EventLink])
+	// A memif's peer connecting is the runner's to publish (a LinkChange
+	// notice), as every port's link is: the sampler has no second word on it.
+	if l, ok := got[api.EventLink]; ok {
+		t.Fatalf("the sampler published a link event of its own: %s", l)
 	}
 	var f api.FlowTableEvent
 	if err := json.Unmarshal(got[api.EventFlowTable], &f); err != nil || !f.Full || f.Active != 9 || f.Capacity != 10 {
@@ -252,8 +253,8 @@ func TestSamplerEdges(t *testing.T) {
 	// datagram in a row, the session drops.
 	obs(5, link(false), flows(8), nat(6), nb("idle"), coll(2, 4, "refused"))
 	evs = drainEvents(ch)
-	if len(evs) != 5 {
-		t.Fatalf("%d recovery events, want 5: %+v", len(evs), evs)
+	if len(evs) != 4 {
+		t.Fatalf("%d recovery events, want 4: %+v", len(evs), evs)
 	}
 	for _, ev := range evs {
 		var m map[string]any
@@ -264,9 +265,7 @@ func TestSamplerEdges(t *testing.T) {
 				t.Fatalf("bgp: %s", ev.Data)
 			}
 		case api.EventLink:
-			if m["up"] != false {
-				t.Fatalf("link: %s", ev.Data)
-			}
+			t.Fatalf("the sampler published a link event of its own: %s", ev.Data)
 		case api.EventFlowTable:
 			if m["full"] != false {
 				t.Fatalf("flow-table: %s", ev.Data)

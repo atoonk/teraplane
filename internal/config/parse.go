@@ -1018,6 +1018,18 @@ func (b *binder) interfaces(cfg *Config, sec *stmt) error {
 				if err := b.dhcp(c, &ifc.DHCP); err != nil {
 					return err
 				}
+			case "link-follow":
+				v, err := b.leafValue(c)
+				if err != nil {
+					return err
+				}
+				if v != "disable" {
+					return b.errf(c, "link-follow: expected disable, got %q", v)
+				}
+				if ifc.LinkFollowDisable {
+					return b.errf(c, "link-follow: given twice on interface %s", name)
+				}
+				ifc.LinkFollowDisable = true
 			case "vlan", "unit":
 				// `unit N` is the irb-interface spelling of a subinterface (a
 				// BVI unit); `vlan N` is an 802.1Q subinterface on a port.

@@ -226,6 +226,7 @@ func (e *Engine) ephemeralApplyLocked(name string, routes []EphemeralRoute, sync
 	e.touchLocked(s)
 	e.run.Load().ApplyRoutes(ops)
 	e.publishRouteEvent(name, ops)
+	e.primeRefreshActiveLocked()
 	return nil
 }
 
@@ -280,6 +281,7 @@ func (e *Engine) ephemeralApplyTableGuarded(name, table string, routes []Ephemer
 	e.touchLocked(s)
 	e.run.Load().ApplyRoutes(ops)
 	e.publishRouteEvent(name, ops)
+	e.primeRefreshActiveLocked()
 	return nil
 }
 
@@ -375,6 +377,7 @@ func (e *Engine) ephemeralBatchLocked(changes []ephChange) []error {
 	sort.Strings(names)
 	e.run.Load().ApplyRoutes(ops)
 	e.publishRouteEvent(strings.Join(names, ","), ops)
+	e.primeRefreshActiveLocked()
 	return errs
 }
 

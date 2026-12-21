@@ -44,12 +44,16 @@ func (dp *Dataplane) AddTunnelInterface(mac [6]byte) uint16 {
 // own, so the slot says the route belongs to the interface's address and not
 // to the RIB or to a configured tunnel route (lifecycleRoute).
 func (dp *Dataplane) AddConnectedViaTunnel4(prefix uint32, plen uint8, ifID uint16) {
-	dp.fibInsert4(dp.ifFib(ifID), prefix, plen, dp.tunnelConnAdj(ifID, false))
+	if plen < 32 {
+		dp.addConnected(connected4(dp.ifFib(ifID).ID, prefix, plen), ifID, true)
+	}
 }
 
 // AddConnectedViaTunnel6 is the IPv6 counterpart.
 func (dp *Dataplane) AddConnectedViaTunnel6(prefix IP6, plen uint8, ifID uint16) {
-	dp.fibInsert6(dp.ifFib6(ifID), prefix, plen, dp.tunnelConnAdj(ifID, true))
+	if plen < 128 {
+		dp.addConnected(connected6(dp.ifFib6(ifID).ID, prefix, plen), ifID, true)
+	}
 }
 
 // tunnelAdj returns (creating once per interface+family) the shared complete

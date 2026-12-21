@@ -58,6 +58,11 @@ type Neighbor struct {
 	// (unix nanos; 0 = not seen yet). It times out the glean host route of a
 	// destination that never answers; see reapGleanHostRoute.
 	incompleteSince int64
+	// primedUntil is when an entry PrimeNeighbors made gives up waiting for
+	// an answer (unix nanos; 0 = not such an entry, or answered or claimed
+	// since). probedAt is when it was last asked for. neighborprime.go.
+	primedUntil int64
+	probedAt    int64
 }
 
 // NeighborInfo is the observable view of a neighbor (dumps/CLI).
@@ -214,6 +219,9 @@ func (dp *Dataplane) setNeighborState(ifID uint16, nb *Neighbor, state uint8) {
 		}
 		dp.learnedPerIf[ifID]++
 	}
+	if state != NeighborIncomplete {
+		dp.primeAnswered(ifID, nb)
+	}
 	nb.State = state
 	nb.incompleteSince = 0 // a fresh wait starts at the next tick
 }
@@ -250,6 +258,9 @@ func (dp *Dataplane) neighborUpdate(ifID uint16, ip uint32, mac [6]byte, state u
 		}
 		nb = &Neighbor{}
 		dp.putNeighbor(k, nb)
+	} else if dp.primeOverBudget(ifID, nb, state) {
+		dp.Arp.LearnRefused++
+		return false
 	}
 	if nb.State == NeighborStatic && state != NeighborStatic {
 		// A statically-configured neighbor is IMMUNE to dynamically-learned
@@ -416,6 +427,9 @@ func (dp *Dataplane) NeighborTick(now time.Time) {
 		if nb.State == NeighborIncomplete && nb.unansweredFor(now) > gleanReapAfter {
 			dp.reapGleanHostRoute(k)
 		}
+		if dp.primeExpired(k.ifID, nb, now) {
+			dp.dropNeighbor(k)
+		}
 	}
 }
 
@@ -515,19 +529,25 @@ type NeighborEvent struct {
 	// from had its Override flag clear, so the replica applying it must not
 	// let it move a reachable entry to a different MAC. See neighbor6Advert.
 	NoOverride bool
+	// LossRev is the loss stamp of the interface that the learner had cleaned
+	// up after when it learned this (lossApplied). An event that is still
+	// queued when the link is lost was learned before the loss, and a replica
+	// that has cleaned up after that loss refuses it (ApplyNeighborEvent),
+	// whether it arrives while the link is down or after it is back.
+	LossRev uint64
 }
 
 // emitNeighbor4 publishes a learned IPv4 neighbor (no-op when standalone).
 func (dp *Dataplane) emitNeighbor4(ifID uint16, ip uint32, mac [6]byte, state uint8, exp time.Time) {
 	if dp.NeighborPublish != nil {
-		dp.NeighborPublish(NeighborEvent{IfID: ifID, IP4: ip, MAC: mac, State: state, Expires: exp})
+		dp.NeighborPublish(NeighborEvent{IfID: ifID, IP4: ip, MAC: mac, State: state, Expires: exp, LossRev: dp.lossApplied(ifID)})
 	}
 }
 
 // emitNeighbor6 publishes a learned IPv6 neighbor (no-op when standalone).
 func (dp *Dataplane) emitNeighbor6(ifID uint16, ip IP6, mac [6]byte, state uint8, exp time.Time) {
 	if dp.NeighborPublish != nil {
-		dp.NeighborPublish(NeighborEvent{IfID: ifID, V6: true, IP6: ip, MAC: mac, State: state, Expires: exp})
+		dp.NeighborPublish(NeighborEvent{IfID: ifID, V6: true, IP6: ip, MAC: mac, State: state, Expires: exp, LossRev: dp.lossApplied(ifID)})
 	}
 }
 
@@ -535,7 +555,7 @@ func (dp *Dataplane) emitNeighbor6(ifID uint16, ip IP6, mac [6]byte, state uint8
 // learn cap) for the peer that is waiting on it. See arpLearn.
 func (dp *Dataplane) emitNeighbor4Refresh(ifID uint16, ip uint32, mac [6]byte, exp time.Time) {
 	if dp.NeighborPublish != nil {
-		dp.NeighborPublish(NeighborEvent{IfID: ifID, IP4: ip, MAC: mac, Expires: exp, RefreshOnly: true})
+		dp.NeighborPublish(NeighborEvent{IfID: ifID, IP4: ip, MAC: mac, Expires: exp, RefreshOnly: true, LossRev: dp.lossApplied(ifID)})
 	}
 }
 
@@ -547,14 +567,25 @@ func (dp *Dataplane) emitNeighbor6Refresh(ifID uint16, ip IP6, mac [6]byte, exp 
 		// (neighbor6Advert always resolves to Reachable), and a field written
 		// but never read is a trap for whoever edits this next.
 		dp.NeighborPublish(NeighborEvent{IfID: ifID, V6: true, IP6: ip, MAC: mac,
-			Expires: exp, RefreshOnly: true, NoOverride: !override})
+			Expires: exp, RefreshOnly: true, NoOverride: !override, LossRev: dp.lossApplied(ifID)})
 	}
 }
 
 // ApplyNeighborEvent applies a peer's published neighbor learning to this replica
 // (resolving its own waiting adjacencies). It never re-publishes — the same
 // update reaches every replica exactly once, from the runner's fan-out.
+//
+// An event learned before a loss of its interface's link that this replica
+// has cleaned up after (ev.LossRev older than lossApplied) is refused: the
+// station it names may not be the one there now. The learner had cleaned up
+// after that loss, or will, before it learns again: the plan reaches every
+// replica in one fan-out, and the fan-out of the events is another, after it
+// (Runner.ExecEach), so a replica is never behind the learner it hears from.
+// A configured neighbor and one imported from the kernel are not events.
 func (dp *Dataplane) ApplyNeighborEvent(ev NeighborEvent) {
+	if ev.LossRev < dp.lossApplied(ev.IfID) {
+		return
+	}
 	switch {
 	case ev.V6 && ev.RefreshOnly:
 		if dp.neighbor6Advert(ev.IfID, ev.IP6, ev.MAC, ev.Expires, !ev.NoOverride) == advertApplied {
@@ -605,6 +636,15 @@ func (dp *Dataplane) ProbeNeighbor6(ifID uint16, ip IP6) {
 // entry is born NeighborIncomplete and only setNeighborState charges it.
 func (dp *Dataplane) putNeighbor(k neighborKey, nb *Neighbor) {
 	dp.neighbors[k] = nb
+	if dp.neighborsOn == nil {
+		dp.neighborsOn = make(map[uint16]map[uint32]struct{})
+	}
+	on := dp.neighborsOn[k.ifID]
+	if on == nil {
+		on = make(map[uint32]struct{})
+		dp.neighborsOn[k.ifID] = on
+	}
+	on[k.ip] = struct{}{}
 }
 
 // dropNeighbor removes a neighbor and returns its budget if it held any.
@@ -618,5 +658,11 @@ func (dp *Dataplane) dropNeighbor(k neighborKey) {
 	if nb.State == NeighborReachable {
 		dp.learnedDec(k.ifID)
 	}
+	dp.primeForget(k.ifID, nb)
 	delete(dp.neighbors, k)
+	if on := dp.neighborsOn[k.ifID]; on != nil {
+		if delete(on, k.ip); len(on) == 0 {
+			delete(dp.neighborsOn, k.ifID)
+		}
+	}
 }

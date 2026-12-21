@@ -105,6 +105,59 @@ func TestNeighborPublishFanOut(t *testing.T) {
 	}
 }
 
+// A replica that has cleaned up after a loss of the link refuses what a peer
+// learned before it, and one burst that holds both a create learned before
+// the loss and a refresh learned after it keeps the refresh: the queues are
+// drained in no order, and the create would be refused everywhere.
+func TestNeighborPublishAfterALoss(t *testing.T) {
+	const gw = 0x0a000002
+	old, now := [6]byte{2, 0xaa, 0, 0, 0, 1}, [6]byte{2, 0xbb, 0, 0, 0, 2}
+	r := &Runner{}
+	for i := 0; i < 3; i++ {
+		dp := dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 1})
+		dp.SetInterfaceAddr(0, 0x0a000001)
+		dp.AddRouteV4(0xc6120500, 24, gw, 0) // the next hop has an entry, unresolved
+		dp.ReconcileConnected(dataplane.ConnectedPlan{LossRev: map[uint16]uint64{0: 5}})
+		r.Workers = append(r.Workers, newWorker(i, dp, &spinIO{}, -1))
+	}
+	r.neighEvents = make(chan dataplane.NeighborEvent, 8)
+	r.neighRefresh = make(chan dataplane.NeighborEvent, 8)
+	r.neighStop = make(chan struct{})
+	exp := time.Now().Add(5 * time.Minute)
+	// Queued before the publisher runs, so it takes them as one burst.
+	r.neighEvents <- dataplane.NeighborEvent{IfID: 0, IP4: gw, MAC: old, State: dataplane.NeighborReachable, Expires: exp, LossRev: 4}
+	r.neighRefresh <- dataplane.NeighborEvent{IfID: 0, IP4: gw, MAC: now, Expires: exp, RefreshOnly: true, LossRev: 5}
+	r.neighWG.Add(1)
+	go r.publishNeighbors()
+	for _, w := range r.Workers {
+		go w.run(64)
+	}
+	t.Cleanup(r.Stop)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for !allTrue(resolvedOn(r, 0, gw, now)) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the refresh learned after the loss did not reach every replica: %v (before the loss: %v)",
+				resolvedOn(r, 0, gw, now), resolvedOn(r, 0, gw, old))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Alone, the create from before the loss changes nothing anywhere.
+	r.neighEvents <- dataplane.NeighborEvent{IfID: 0, IP4: gw, MAC: old, State: dataplane.NeighborReachable, Expires: exp, LossRev: 4}
+	r.neighEvents <- dataplane.NeighborEvent{IfID: 0, IP4: 0x0a000003, MAC: old, State: dataplane.NeighborReachable, Expires: exp, LossRev: 5}
+	deadline = time.Now().Add(3 * time.Second)
+	for !allTrue(resolvedOn(r, 0, 0x0a000003, old)) { // the event behind it is applied
+		if time.Now().After(deadline) {
+			t.Fatal("an event learned after the loss was not applied")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := resolvedOn(r, 0, gw, now); !allTrue(got) {
+		t.Fatalf("an event learned before the loss moved the next hop back on some replica: %v", got)
+	}
+}
+
 // vxlanTestRunner builds a 2-worker runner (idle spin workers) with a bridge
 // domain "lan" whose members and underlay VTEP addressing already exist, so
 // SetBridgeVXLAN's live reconcile can be driven directly.

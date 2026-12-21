@@ -216,6 +216,16 @@ type lcpManager struct {
 	bonds    []*lcpPair
 	bondRun  atomic.Pointer[runner.Runner]
 	bondTrig chan struct{}
+	bondOff  func() // removes lcpBondBell from bondRun's bond hooks; written under e.mu
+	// ports are the trunk pairs of ports the runner reads the link of itself
+	// (dpdk, memif, vhost-user), linkRun the runner they ask, linkTrig its
+	// doorbell (a raw reading changed) and linkOff the removal of that
+	// doorbell from it (lcp_carrier.go). ports is fixed at start; linkOff is
+	// written under e.mu.
+	ports    []*lcpPair
+	linkRun  atomic.Pointer[runner.Runner]
+	linkTrig chan struct{}
+	linkOff  func()
 
 	// shadow holds the kernel routes that are NOT mirrored: Linux can hold
 	// several routes for one prefix, at different metrics, and uses one
@@ -447,6 +457,10 @@ func addLinkAddr(link netlink.Link, p netip.Prefix) error {
 	return netlink.AddrReplace(link, addr)
 }
 
+// lcpOpenTAP is openTAP, a variable so a test can build a manager without
+// making devices on the host.
+var lcpOpenTAP = openTAP
+
 // openTAP opens a TAP, retrying briefly while the kernel is still finishing
 // with a device of the same name.
 //
@@ -560,9 +574,10 @@ func (e *Engine) stopLinuxCPLocked() {
 	if r := e.run.Load(); r != nil {
 		r.SetPuntSink(nil)
 		if len(m.bonds) > 0 {
-			r.SetBondHook(nil)
+			m.lcpBondDetach()
 		}
 	}
+	m.lcpLinkDetach()
 	close(m.done)
 	// The EVPN twins first: deleting them is what withdraws this router's EVPN
 	// routes from the fabric, and doing it before the TAPs go means bgpd still
@@ -739,6 +754,7 @@ func newLCPManager(e *Engine, log *slog.Logger) *lcpManager {
 		sweepTrig: make(chan string, 1),
 		wires:     map[string][]*lcpPair{},
 		bondTrig:  make(chan struct{}, 1),
+		linkTrig:  make(chan struct{}, 1),
 		shadow:    map[netip.Prefix][]lcpPending{},
 		ktabs:     map[uint32]*lcpPair{},
 	}
@@ -780,7 +796,7 @@ func (e *Engine) startLinuxCPLocked(cfg *config.Config, run *runner.Runner, log 
 			continue
 		}
 		host := config.LinuxCPHostIf(name, ifc)
-		t, err := openTAP(host)
+		t, err := lcpOpenTAP(host)
 		if err != nil {
 			e.lcpProblem(log, "lcp: open tap", "iface", name, "host", host, "err", err)
 			continue
@@ -815,8 +831,12 @@ func (e *Engine) startLinuxCPLocked(cfg *config.Config, run *runner.Runner, log 
 			m.bondRun.Store(run)
 			link.lacp = m.lcpBondUp(name)
 		}
+		if link.port != "" {
+			m.linkRun.Store(run)
+			link.read = m.lcpPortUp(name)
+		}
 		carrierOff := false
-		if !link.up() {
+		if up, known := link.state(); known && !up {
 			if err := t.SetCarrier(false); err != nil {
 				if log != nil {
 					log.Warn("lcp: cannot switch the twin's carrier; it does not follow the interface's link",
@@ -872,6 +892,9 @@ func (e *Engine) startLinuxCPLocked(cfg *config.Config, run *runner.Runner, log 
 		if link.lacp != nil {
 			m.bonds = append(m.bonds, p)
 		}
+		if link.port != "" {
+			m.ports = append(m.ports, p)
+		}
 		go e.lcpWriter(p)
 		go e.lcpReader(m, p)
 		if log != nil {
@@ -909,6 +932,7 @@ func (e *Engine) startLinuxCPLocked(cfg *config.Config, run *runner.Runner, log 
 	e.lcp = m
 	run.SetPuntSink(m)
 	m.lcpBondAttach(run)
+	m.lcpLinkAttach(run)
 	go e.lcpInjectPump(m)
 	go e.lcpNetlink(m)
 	go e.lcpMplsWatch(m) // AF_MPLS label routes (lcp_mpls.go)
@@ -954,8 +978,17 @@ func (e *Engine) replayLinuxCP(run *runner.Runner, cfg *config.Config) {
 	// host names. The pairs pin the MAC (lcpLink puts it back on the device
 	// whenever the host changes it), so a stale one would be defended against
 	// the operator: rebuild the mirror against the fresh runner instead.
+	//
+	// So is a driver change (afpacket to memif, say) under the same names and
+	// MAC: the twin's carrier is read from somewhere else now (a netdev, or
+	// the runner's reading of the port), and the pair, the netdevs it is rung
+	// for and the ports the runner rings for are all fixed at start. Kept,
+	// the twin would follow a netdev the new driver does not read, or a port
+	// reading that is no longer the link.
 	for _, p := range m.pairs {
-		if mac, ok := run.MACBytes(p.lif.Device); ok != p.hasMAC || mac != p.mac {
+		mac, ok := run.MACBytes(p.lif.Device)
+		moved := p.vlanLink == nil && !p.link.sameSource(lcpLinkOf(cfg, p.name)) // a VLAN twin follows its trunk's
+		if ok != p.hasMAC || mac != p.mac || moved {
 			e.stopLinuxCPLocked()
 			e.startLinuxCPLocked(cfg, run, e.lcpLog)
 			return
@@ -971,6 +1004,7 @@ func (e *Engine) replayLinuxCP(run *runner.Runner, cfg *config.Config) {
 	}
 	run.SetPuntSink(m)
 	m.lcpBondAttach(run)
+	m.lcpLinkAttach(run)
 	e.lcpNeighSync(m, run)
 	go e.lcpMplsSync(m)
 	// Twins first, then sync: the set may have changed with this commit, and a
@@ -1194,6 +1228,8 @@ func (e *Engine) lcpNetlink(m *lcpManager) {
 			for _, p := range m.bonds {
 				e.lcpCarrier(m, p)
 			}
+		case <-m.linkTrig:
+			e.lcpPortsCarrier(m)
 		case <-sweep.t:
 			why := sweep.start()
 			if e.lcpSweep(m, why) > 0 {

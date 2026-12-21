@@ -17,6 +17,10 @@
 # A port added by a commit (a port restart) is followed from its opening, and a
 # netdev deleted and created again under its name stays down: the port is
 # bound to the device it opened.
+#
+# Whether routing may use a port (`eligible`) follows its link, damped: it goes
+# with the link when that is lost, within the same bound, and comes back a
+# second after the link does (the up hold), not with it.
 source "$(dirname "$0")/../lib/common.sh"
 T=e553
 SOCK="$RUNDIR/$T.sock"
@@ -81,7 +85,7 @@ for spec in "${T}a:$T-a:100:afpacket:192.0.2.1" "${T}b:$T-b:200:afxdp:198.51.100
 	sleep 1.1 # linkSince is in whole seconds: let the change fall in a later one
 	if flip $ns down $port; then expect_lat "$port down"; else fail "$port: the API still reads the old state after 2 s"; fi
 	link_is $unit down && pass "$unit reads down with its port" || fail "$unit reads $(iff $unit link)"
-	[ "$(state_col $port)" = down ] && pass "show interfaces: $port STATE down" || fail "STATE: '$(state_col $port)'"
+	[ "$(state_col $port)" = "down(carrier)" ] && pass "show interfaces: $port STATE down(carrier)" || fail "STATE: '$(state_col $port)'"
 	rc "$SOCK" show interfaces $port 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -qF "$port link down since" &&
 		pass "show interfaces $port says link down since" || fail "no 'link down since' line for $port"
 	s1=$(iff $port linkSince)
@@ -98,6 +102,37 @@ for spec in "${T}a:$T-a:100:afpacket:192.0.2.1" "${T}b:$T-b:200:afxdp:198.51.100
 	expect_eventually "the peer reaches the router over $port again" 5 innns $ns ping -c1 -W1 $raddr
 done
 
+section "${T}a: routing may use a port while its link is up, and again a second after it comes back"
+elig_is() { [ "$(iff "$1" eligible)" = "$2" ]; } # True | False, as python prints the field
+expect_eventually "${T}a is eligible" 3 elig_is ${T}a True
+elig_is ${T}a.100 True && pass "${T}a.100 is eligible with its port" || fail "${T}a.100 eligible reads '$(iff ${T}a.100 eligible)'"
+[ -z "$(iff ${T}a operReason)" ] && pass "${T}a has no operReason while it is simply up" || fail "operReason is '$(iff ${T}a operReason)'"
+t0=$(date +%s%3N); LAT=-1
+innns $T-a ip link set eth0 down
+while [ $(($(date +%s%3N) - t0)) -le 2000 ]; do
+	if api "$SOCK" "http://x/v1/state/interfaces/${T}a" | grep -q '"eligible":false'; then LAT=$(($(date +%s%3N) - t0)); break; fi
+done
+if [ "$LAT" -ge 0 ]; then expect_lat "${T}a not eligible"; else fail "${T}a: the API still reads eligible 2 s after the peer's end went down"; fi
+# Why, as the kernel has it: a veth whose peer is down reads lowerlayerdown or
+# down, by the kernel's version and by whether it finds the peer (in another
+# namespace, as here, 6.8 does not and says down). Either is the reason.
+why=$(iff ${T}a operReason); kernel=$(cat /sys/class/net/${T}a/operstate)
+case "$kernel" in lowerlayerdown) want=lower-layer-down ;; down) want=carrier ;; *) want="(operstate $kernel)" ;; esac
+[ "$why" = "$want" ] && pass "operReason says why: $why (the kernel's operstate is $kernel)" || fail "operReason is '$why', want $want (the kernel's operstate is $kernel)"
+elig_is ${T}a.100 False && pass "${T}a.100 is not eligible with its port" || fail "${T}a.100 eligible reads '$(iff ${T}a.100 eligible)'"
+if flip $T-a up ${T}a; then expect_lat "${T}a link up"; else fail "${T}a: the API still reads link down after 2 s"; fi
+t_up=$(date +%s%3N)
+sleep 0.2
+if elig_is ${T}a False && link_is ${T}a up; then pass "200 ms after the link came up it reads up, and ${T}a is not eligible yet (operReason $(iff ${T}a operReason))"
+else fail "200 ms after the link came up: link $(iff ${T}a link), eligible $(iff ${T}a eligible)"; fi
+# The up hold is 1 s, doubled for each recent loss: this port lost its link
+# earlier in the lab, so it may wait 2 s.
+if wait_for 4 elig_is ${T}a True; then pass "${T}a is eligible again $(($(date +%s%3N) - t_up)) ms after its link came up (the up hold, 1 or 2 s)"
+else fail "${T}a is not eligible 4 s after its link came up (operReason $(iff ${T}a operReason))"; fi
+elig_is ${T}a.100 True && pass "${T}a.100 is eligible again with its port" || fail "${T}a.100 eligible reads '$(iff ${T}a.100 eligible)'"
+[ -z "$(api "$SOCK" "http://x/v1/state/interfaces" | python3 -c "import sys,json; print(''.join(i['name'] for i in json.load(sys.stdin)['result'] if ('eligible' in i) != ('link' in i)))")" ] &&
+	pass "every interface that has a link has eligible, and no other" || fail "eligible and link are not on the same interfaces"
+
 section "${T}c: a port added by a commit (a port restart) is followed from its opening"
 # Across the restart: ${T}b is down going into it and stays down, ${T}a is up;
 # both keep the time they last changed, since nothing changed.
@@ -112,6 +147,8 @@ for p in ${T}a ${T}c; do
 	expect_eventually "after the restart $p reads link up" 5 link_is $p up
 done
 link_is ${T}b down && pass "${T}b is still down after the restart" || fail "${T}b reads $(iff ${T}b link) after the restart"
+elig_is ${T}a True && elig_is ${T}c True && pass "${T}a and ${T}c are eligible after the restart" || fail "after the restart eligible reads ${T}a '$(iff ${T}a eligible)', ${T}c '$(iff ${T}c eligible)'"
+elig_is ${T}b False && pass "${T}b is still not eligible after the restart (operReason $(iff ${T}b operReason))" || fail "${T}b eligible reads '$(iff ${T}b eligible)' after the restart"
 [ -n "$since_a" ] && [ "$(iff ${T}a linkSince)" = "$since_a" ] && pass "${T}a keeps its time across the restart ($since_a)" ||
 	fail "${T}a since $(iff ${T}a linkSince), was $since_a before the restart"
 [ -n "$since_b" ] && [ "$(iff ${T}b linkSince)" = "$since_b" ] && pass "${T}b keeps its time across the restart ($since_b)" ||
@@ -128,6 +165,7 @@ section "${T}a: its netdev is deleted and created again under the same name"
 ip link del ${T}a
 expect_eventually "the deleted netdev reads down" 2 link_is ${T}a down
 [ "$(iff ${T}a linkReason)" = netdev-gone ] && pass "the API says the netdev is gone" || fail "linkReason is '$(iff ${T}a linkReason)', want netdev-gone"
+elig_is ${T}a False && [ "$(iff ${T}a operReason)" = gone ] && pass "${T}a is not eligible, operReason gone" || fail "eligible '$(iff ${T}a eligible)', operReason '$(iff ${T}a operReason)'; want False, gone"
 rc "$SOCK" show interfaces ${T}a 2>/dev/null | grep -q "netdev this port opened was deleted" && pass "teractl says the netdev was deleted" ||
 	fail "teractl does not say the netdev was deleted"
 expect_ok "the netdev is created again" ip link add ${T}a type veth peer name eth0 netns $T-a

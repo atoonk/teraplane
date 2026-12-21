@@ -29,6 +29,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,27 +46,114 @@ import (
 // prog is the name this binary was invoked as; hints name it.
 var prog = filepath.Base(os.Args[0])
 
-// ifaceState is the STATE column of show interfaces.
+// ifaceState is the STATE column of show interfaces. The live link (Link)
+// and routing's view of it are what it shows whenever the daemon gives them,
+// on a port and on its VLAN units alike. The driver-specific words below are
+// for a daemon that gives no Link (one older than link following), and only
+// then: the connection booleans they read are not filled on a VLAN unit's
+// row, and a dpdk port's DpdkLinkUp is the link at open, not now.
 func ifaceState(i api.Interface) string {
 	switch {
 	case i.Inactive:
 		return "inactive"
+	case i.Link != "":
 	case i.Driver == "memif" && !i.MemifConnected:
 		return "down(no-peer)"
 	case i.Driver == "vhostuser" && !i.VhostConnected:
 		return "down(no-guest)"
-	case i.Driver == "dpdk" && i.DpdkDriver != "" && !i.DpdkLinkUp:
-		// The PMD reported no carrier when the port finished opening
-		// and is not polled again, so this is a fact about startup,
-		// not the link now; the wording keeps it from reading as a
-		// live "down".
-		return "up(no-link-at-open)"
-	case i.Link == api.LinkDown:
-		return "down"
-	case i.Link == api.LinkUnknown:
-		return "unknown"
+	case i.Driver == "dpdk" && i.DpdkDriver != "" && i.Link == "":
+		// A dpdk port whose link the monitor does not follow (a virtual
+		// device with no link to read): what the PMD says now.
+		switch {
+		case i.DpdkLinkUnknown:
+			return "unknown"
+		case !i.DpdkLinkUp:
+			return "down"
+		}
 	}
-	return "up"
+	state := "up"
+	switch {
+	case i.Link == api.LinkDown:
+		state = "down"
+	case i.Link == api.LinkUnknown:
+		state = "unknown"
+	case i.Link == "" && i.Parent == "irb" && i.Eligible != nil && !*i.Eligible && !i.LinkFollowDisabled:
+		// An irb unit has no link: it is down with its bridge domain.
+		state = "down"
+	}
+	if note := eligibilityNote(i); note != "" {
+		state += "(" + note + ")"
+	}
+	return state
+}
+
+// eligibilityNote is what STATE adds when routing's view of an interface is
+// not simply its link's: "hold-up:6.2s" for a link that is up and not used
+// yet, "carrier" or "admin-down" for one that is down, "restarting",
+// "gone:port-restart-needed". Empty for a link that reads up and is used, and
+// for an interface whose eligibility is not followed. One word, with no
+// space, as the column's other notes ("down(no-peer)"): scripts read STATE
+// as the last field of a row.
+func eligibilityNote(i api.Interface) string {
+	if i.Eligible == nil {
+		return ""
+	}
+	if i.LinkFollowDisabled {
+		return "link-follow-disabled:routed"
+	}
+	r := i.OperReason
+	switch r {
+	case "":
+		if *i.Eligible {
+			return ""
+		}
+		return "not-routed"
+	case "gone":
+		return "gone:port-restart-needed"
+	}
+	if i.HoldRemainingMs > 0 {
+		r += ":" + holdLeft(i.HoldRemainingMs)
+	}
+	if i.DampLevel > 0 && strings.HasPrefix(r, "hold-up") {
+		r += fmt.Sprintf(",damp-level:%d", i.DampLevel)
+	}
+	return r
+}
+
+// holdLeft renders milliseconds as the hold notes do: "6.2s", "0.3s".
+func holdLeft(ms int64) string {
+	return strconv.FormatFloat(float64(ms)/1000, 'f', 1, 64) + "s"
+}
+
+// operLine is the detail line of routing's view of an interface for `show
+// interfaces <name>`, empty for one whose eligibility is not followed.
+func operLine(i api.Interface) string {
+	if i.Eligible == nil {
+		return ""
+	}
+	line := i.Name + " routing: "
+	switch {
+	case i.LinkFollowDisabled:
+		line += "used whatever the link reads (link-follow disabled)"
+	case *i.Eligible:
+		line += "eligible"
+	default:
+		line += "not eligible"
+	}
+	if i.OperReason != "" && !i.LinkFollowDisabled {
+		line += " (" + i.OperReason
+		if i.HoldRemainingMs > 0 {
+			line += ", " + holdLeft(i.HoldRemainingMs) + " left"
+		}
+		line += ")"
+	}
+	if i.DampLevel > 0 {
+		line += fmt.Sprintf(", damp-level %d", i.DampLevel)
+	}
+	if i.Flaps > 0 {
+		line += fmt.Sprintf(", %d flaps, the last at %s", i.Flaps, i.LastFlap)
+	}
+	return line
 }
 
 // linkLine is the detail line of a port's link for `show interfaces <name>`.
@@ -1053,7 +1141,59 @@ func ribNextHop(e api.RibEntry) string {
 	if e.Discard && e.NextHop == "" {
 		return "discard"
 	}
+	if len(e.NextHops) > 1 {
+		return ribMultipath(e)
+	}
 	return e.NextHop
+}
+
+// ribMultipath is the next hops of a multipath route: those it forwards
+// over, and the configured ones that give it no path ("10.0.1.2 (ecmp,
+// 10.0.0.2 not usable)"). A recursive route's paths have on-link next hops
+// of their own, so it lists the configured ones.
+func ribMultipath(e api.RibEntry) string {
+	var used []string
+	for _, p := range e.Paths {
+		if !slices.Contains(used, p.NextHop) {
+			used = append(used, p.NextHop)
+		}
+	}
+	direct := len(used) > 0
+	for _, h := range used {
+		direct = direct && slices.Contains(e.NextHops, h)
+	}
+	if !direct {
+		return strings.Join(e.NextHops, ",") + " (ecmp)"
+	}
+	var unused []string
+	for _, h := range e.NextHops {
+		if !slices.Contains(used, h) {
+			unused = append(unused, h)
+		}
+	}
+	out := strings.Join(used, ",")
+	switch {
+	case len(unused) > 0:
+		out += " (ecmp, " + strings.Join(unused, ",") + " not usable)"
+	default:
+		out += " (ecmp)"
+	}
+	return out
+}
+
+// ribIface is the IFACE column of `show rib`: every interface a multipath
+// route leaves by.
+func ribIface(e api.RibEntry) string {
+	if len(e.Paths) < 2 {
+		return e.Interface
+	}
+	var ifs []string
+	for _, p := range e.Paths {
+		if !slices.Contains(ifs, p.Interface) {
+			ifs = append(ifs, p.Interface)
+		}
+	}
+	return strings.Join(ifs, ",")
 }
 
 // ribWhy is the WHY column of `show rib`. An active route whose next hop lies
@@ -1078,6 +1218,9 @@ func ribVia(e api.RibEntry) string {
 	if e.Discard && e.NextHop == "" {
 		return "discard"
 	}
+	if len(e.NextHops) > 1 {
+		return "via " + ribMultipath(e)
+	}
 	return "via " + e.NextHop
 }
 
@@ -1094,11 +1237,24 @@ func printLookup(lk api.RouteLookup) {
 			fmt.Printf(", metric %d", b.Metric)
 		}
 		fmt.Print(")")
-		if b.NextHop != "" {
-			fmt.Printf(" via %s", b.NextHop)
-		}
-		if b.Interface != "" {
-			fmt.Printf(" dev %s", b.Interface)
+		if len(b.Paths) > 1 {
+			for k, p := range b.Paths {
+				sep := ","
+				if k == 0 {
+					sep = " via"
+				}
+				fmt.Printf("%s %s dev %s", sep, p.NextHop, p.Interface)
+			}
+			if b.Status == "active" && len(b.NextHops) > 1 && !b.Discard {
+				fmt.Print(" (ecmp)")
+			}
+		} else {
+			if b.NextHop != "" {
+				fmt.Printf(" via %s", b.NextHop)
+			}
+			if b.Interface != "" {
+				fmt.Printf(" dev %s", b.Interface)
+			}
 		}
 		switch {
 		case b.NextTable != "":
@@ -1395,7 +1551,7 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 		fmt.Fprintln(tw, "PREFIX\tSOURCE\tDIST\tMETRIC\tNEXT-HOP\tIFACE\tSTATUS\tWHY")
 		for _, e := range entries {
 			fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\n", e.Prefix, e.Source,
-				e.Distance, e.Metric, ribNextHop(e), e.Interface, e.Status, ribWhy(e))
+				e.Distance, e.Metric, ribNextHop(e), ribIface(e), e.Status, ribWhy(e))
 		}
 		return nil
 	case "route":
@@ -1481,7 +1637,8 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 		if detail {
 			first := true
 			for _, i := range ifs {
-				if i.Link == "" {
+				// An irb unit has no link, only its domain's routing line.
+				if i.Link == "" && (i.Parent != "irb" || i.Eligible == nil) {
 					continue
 				}
 				if first {
@@ -1489,7 +1646,12 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 					fmt.Println()
 					first = false
 				}
-				fmt.Println(linkLine(i))
+				if i.Link != "" {
+					fmt.Println(linkLine(i))
+				}
+				if l := operLine(i); l != "" {
+					fmt.Println(l)
+				}
 			}
 		}
 		// Kernel receive-ring drops. Shown only when non-zero, because when it is
@@ -4210,6 +4372,31 @@ func printRates(rs api.Rates, iface string) error {
 }
 
 // eventSummary is the one-line rendering of an event's payload.
+// routeEventSummary is a route event as `events` prints it: who changed
+// what, then each change on a line of its own.
+func routeEventSummary(e api.RouteEvent) string {
+	out := "  " + e.Source
+	if e.Cause != "" {
+		out += " (" + e.Cause
+		if len(e.Interfaces) > 0 {
+			out += " " + strings.Join(e.Interfaces, ",")
+		}
+		out += ")"
+	}
+	noun := "changes"
+	if e.Total == 1 {
+		noun = "change"
+	}
+	out += fmt.Sprintf(": %d %s", e.Total, noun)
+	for _, op := range e.Ops {
+		out += "\n    " + op
+	}
+	if more := e.Total - len(e.Ops); more > 0 {
+		out += fmt.Sprintf("\n    ... and %d more", more)
+	}
+	return out
+}
+
 func eventSummary(ev api.Event) string {
 	onOff := func(b bool, on, off string) string {
 		if b {
@@ -4266,6 +4453,11 @@ func eventSummary(ev api.Event) string {
 			}
 			return line
 		}
+	case api.EventRoute:
+		var e api.RouteEvent
+		if json.Unmarshal(ev.Data, &e) == nil {
+			return routeEventSummary(e)
+		}
 	case api.EventLink:
 		var e api.LinkEvent
 		if json.Unmarshal(ev.Data, &e) == nil {
@@ -4310,7 +4502,7 @@ func printRibStats(st api.RibStats) {
 	fmt.Printf("incremental settles  %d (%d prefixes)\n", st.Incremental, st.IncrementalPrefixes)
 	fmt.Printf("full settles         %d\n", st.Full)
 	if st.Full > 0 {
-		fmt.Printf("  connected, local or distance change  %d\n", st.FullBase)
+		fmt.Printf("  a source distance changed            %d\n", st.FullBase)
 		fmt.Printf("  a changed prefix covers a next hop   %d\n", st.FullResolver)
 		fmt.Printf("  time: total %s, last %s, longest %s\n", sec(st.FullSeconds), sec(st.LastFullSeconds), sec(st.MaxFullSeconds))
 	}

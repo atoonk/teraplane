@@ -29,6 +29,8 @@ package dataplane
 // dominates a profile, DIR-24-8 (one load to /24, but tens of MB per instance)
 // is the drop-in alternative behind the same methods.
 
+import "slices"
+
 // FibID is the external, operator-facing table id (VRF number).
 type FibID uint32
 
@@ -155,8 +157,132 @@ type V4Fib struct {
 	// writes or deletes that /32 clears it (Insert and Delete below, and the
 	// no-op replace in fibInsert4), so a route somebody else put there is
 	// never mistaken for a glean's, whatever its adjacency looks like.
-	gleaned       map[uint32]struct{}
+	//
+	// A route installed later between a glean's /32 and the connected route
+	// it was made under may forward the host another way, and the /32 would
+	// still win over it. A batch of route changes reviews the gleans once at
+	// its end (Dataplane.ReviewGleans). gleanBuckets counts the marks per
+	// /16, so an insert in a /16 that holds no glean asks for no review.
+	gleaned      map[uint32]struct{}
+	gleanBuckets map[uint16]int32
+	// The review the current batch owes: the gleans inside reviewKeys, the
+	// prefixes it inserted in a /16 that holds one (reviewLens lists their
+	// lengths), or every glean (reviewAll) once more than reviewKeysMax were
+	// inserted. reviewQueued: the fib is on the dataplane's list
+	// (Dataplane.gleanReview4).
+	reviewAll     bool
+	reviewKeys    map[v4key]struct{}
+	reviewLens    []uint8
+	reviewList    []v4key // reviewKeys, while there are few
+	reviewQueued  bool
+	reviews       int // review passes over the marks, for the tests
+	coverLookups  int // gleans whose cover a review looked up, for the tests
 	maxHostRoutes int
+}
+
+// markGlean marks the /32 of ip as a glean's.
+func (f *V4Fib) markGlean(ip uint32) {
+	if _, ok := f.gleaned[ip]; ok {
+		return
+	}
+	f.gleaned[ip] = struct{}{}
+	f.gleanBuckets[uint16(ip>>16)]++
+}
+
+// unmarkGlean clears the mark of ip's /32, if it has one.
+func (f *V4Fib) unmarkGlean(ip uint32) {
+	if _, ok := f.gleaned[ip]; !ok {
+		return
+	}
+	delete(f.gleaned, ip)
+	b := uint16(ip >> 16)
+	if f.gleanBuckets[b]--; f.gleanBuckets[b] <= 0 {
+		delete(f.gleanBuckets, b)
+	}
+}
+
+// reviewKeysMax bounds the inserted prefixes a batch's review keeps; past
+// it the review looks at every glean, which is one pass over them however
+// large the batch.
+const reviewKeysMax = 4096
+
+// reviewListMax is how many inserted prefixes a review compares each glean
+// with directly, before it looks them up by length instead.
+const reviewListMax = 8
+
+// noteInsert records that prefix/plen (shorter than a host route) was
+// installed, and reports whether that leaves a review owed that was not
+// before: whether the fib must join the batch's list. A connected prefix
+// removed with hosts kept under it owes the same review
+// (Dataplane.RemoveConnected4).
+func (f *V4Fib) noteInsert(prefix uint32, plen uint8) bool {
+	if len(f.gleaned) == 0 || (plen >= 16 && f.gleanBuckets[uint16(prefix>>16)] == 0) {
+		return false
+	}
+	switch {
+	case f.reviewAll:
+	case len(f.reviewKeys) >= reviewKeysMax:
+		f.reviewAll = true
+		clear(f.reviewKeys)
+		f.reviewLens = f.reviewLens[:0]
+	default:
+		if f.reviewKeys == nil {
+			f.reviewKeys = make(map[v4key]struct{})
+		}
+		k := v4key{prefix, plen}
+		if _, ok := f.reviewKeys[k]; !ok {
+			f.reviewKeys[k] = struct{}{}
+			if len(f.reviewKeys) <= reviewListMax {
+				f.reviewList = append(f.reviewList, k)
+			}
+		}
+		if !slices.Contains(f.reviewLens, plen) {
+			f.reviewLens = append(f.reviewLens, plen)
+		}
+	}
+	queue := !f.reviewQueued
+	f.reviewQueued = true
+	return queue
+}
+
+// owesReview reports whether the batch's review must look at the glean of
+// ip: whether the batch inserted a prefix that contains it.
+func (f *V4Fib) owesReview(ip uint32) bool {
+	if f.reviewAll {
+		return true
+	}
+	if len(f.reviewKeys) <= reviewListMax {
+		for _, k := range f.reviewList {
+			if ip&plenMask(k.plen) == k.prefix {
+				return true
+			}
+		}
+		return false
+	}
+	for _, l := range f.reviewLens {
+		if _, ok := f.reviewKeys[v4key{ip & plenMask(l), l}]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// endReview forgets the review the batch owed.
+func (f *V4Fib) endReview() {
+	f.reviewAll, f.reviewQueued = false, false
+	clear(f.reviewKeys)
+	f.reviewLens, f.reviewList = f.reviewLens[:0], f.reviewList[:0]
+}
+
+// coverBelow returns the longest route covering ip that is shorter than
+// plen, from the control-plane store.
+func (f *V4Fib) coverBelow(ip uint32, plen uint8) (adj uint32, ok bool) {
+	for l := int(plen) - 1; l >= 0; l-- {
+		if r, ok := f.routes[v4key{ip & plenMask(uint8(l)), uint8(l)}]; ok {
+			return r.adj, true
+		}
+	}
+	return 0, false
 }
 
 // hostRoutes is the number of glean host routes in the table.
@@ -169,6 +295,7 @@ func newV4Fib(id FibID) *V4Fib {
 		rootPlens:     make([]uint8, 1<<16),
 		routes:        make(map[v4key]v4route),
 		gleaned:       make(map[uint32]struct{}),
+		gleanBuckets:  make(map[uint16]int32),
 		maxHostRoutes: 16384,
 	}
 }
@@ -221,7 +348,7 @@ func (f *V4Fib) lookupPlies(dst uint32, l uint32) uint32 {
 func (f *V4Fib) Insert(prefix uint32, plen uint8, adj uint32) {
 	prefix &= plenMask(plen)
 	if plen == 32 {
-		delete(f.gleaned, prefix) // the slot has a new owner; the glean path marks its own after the insert
+		f.unmarkGlean(prefix) // the slot has a new owner; the glean path marks its own after the insert
 	}
 	f.routes[v4key{prefix, plen}] = v4route{adj}
 	f.set(prefix, plen, adj)
@@ -237,7 +364,7 @@ func (f *V4Fib) Delete(prefix uint32, plen uint8) {
 	}
 	delete(f.routes, k)
 	if plen == 32 {
-		delete(f.gleaned, prefix)
+		f.unmarkGlean(prefix)
 	}
 	if len(f.routes) == 0 {
 		// a Go map keeps its buckets when it empties: 28 MB after a million

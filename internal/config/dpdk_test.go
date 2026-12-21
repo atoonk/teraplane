@@ -267,3 +267,24 @@ routing { table main { } }`)
 		t.Fatalf("dpdk beside afpacket refused: %v", err)
 	}
 }
+
+// The refusal of a PCI dpdk bond member names the limit that is left: bond
+// member I/O needs a kernel netdev. Its link is followed (the PMD is read),
+// so the refusal does not say it cannot be watched.
+func TestBondPCIDpdkMemberRefusalNamesTheLimit(t *testing.T) {
+	c, err := Parse("t", `system { hostname t; }
+interfaces {
+    dp0 { driver dpdk; dpdk { device 0000:01:00.0; } }
+    dp1 { driver dpdk; dpdk { device 0000:01:00.1; } }
+    bond0 { bond { member dp0; member dp1; } address 10.0.0.1/24; }
+}
+routing { table main { } }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = Validate(c)
+	if err == nil || !strings.Contains(err.Error(), "bond member I/O on a port without a kernel netdev is not supported") ||
+		strings.Contains(err.Error(), "cannot be watched") {
+		t.Fatalf("want the bond member I/O limit named, got %v", err)
+	}
+}

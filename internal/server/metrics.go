@@ -144,7 +144,7 @@ func renderMetrics(m metricsSnapshot) string {
 // its duration is time during which no commit and no other route change runs.
 func renderRIB(b *strings.Builder, st api.RibStats) {
 	metricHead(b, "teraplane_rib_settles_total", "counter",
-		"RIB recomputations by kind. incremental rescored only the changed prefixes; full-base recomputed every table because a connected or local route or a source distance changed; full-resolver because a changed prefix covers a next hop.")
+		"RIB recomputations by kind. incremental rescored only the changed prefixes, or what depends on a changed connected or local route or link; full-base recomputed every table because a source distance changed; full-resolver because a changed prefix covers a next hop.")
 	fmt.Fprintf(b, "teraplane_rib_settles_total{kind=\"incremental\"} %d\n", st.Incremental)
 	fmt.Fprintf(b, "teraplane_rib_settles_total{kind=\"full-base\"} %d\n", st.FullBase)
 	fmt.Fprintf(b, "teraplane_rib_settles_total{kind=\"full-resolver\"} %d\n", st.FullResolver)

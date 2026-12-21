@@ -333,8 +333,8 @@ func dhcpOptions(cfg *config.Config, lif config.LogicalIf, d *config.DHCPConfig)
 	return o, dhcpOpts{vlan: o.VLAN, clientID: string(o.ClientID), hostname: o.Hostname, vendorClass: o.VendorClass}
 }
 
-// dhcpLink is one link a client's frames can leave by (config.LinkOf).
-type dhcpLink struct{ bond, netdev string }
+// dhcpLink is one link a client's frames can leave by (config.LinkAt).
+type dhcpLink = config.Link
 
 // dhcpMember is one port of a bridge domain: a device, or a VLAN of one
 // (whose frames carry the tag), and the link under it.
@@ -366,8 +366,7 @@ func (r *Runner) dhcpWhere(cfg *config.Config, lif config.LogicalIf, ifID uint16
 	if lif.Device != config.IRBDevice {
 		port, ok1 := r.TxPort(lif.Device)
 		mac, ok2 := r.MACBytes(lif.Device)
-		bond, netdev := config.LinkOf(cfg, lif.Device)
-		return dhcpAt{port: port, mac: mac, links: []dhcpLink{{bond, netdev}}}, ok1 && ok2
+		return dhcpAt{port: port, mac: mac, links: []dhcpLink{config.LinkAt(cfg, lif.Device)}}, ok1 && ok2
 	}
 	name, bdc := config.IRBBridge(cfg, lif.VLAN)
 	if bdc == nil {
@@ -391,13 +390,13 @@ func dhcpMembers(cfg *config.Config, name string) []dhcpMember {
 		if ifc.Inactive {
 			continue
 		}
-		bond, netdev := config.LinkOf(cfg, dev)
+		link := config.LinkAt(cfg, dev)
 		if ifc.Bridge == name {
-			out = append(out, dhcpMember{dev: dev, link: dhcpLink{bond, netdev}})
+			out = append(out, dhcpMember{dev: dev, link: link})
 		}
 		for _, vid := range slices.Sorted(maps.Keys(ifc.VLANs)) {
 			if sub := ifc.VLANs[vid]; !sub.Inactive && sub.Bridge == name {
-				out = append(out, dhcpMember{dev: dev, vlan: vid, link: dhcpLink{bond, netdev}})
+				out = append(out, dhcpMember{dev: dev, vlan: vid, link: link})
 			}
 		}
 	}
@@ -873,7 +872,7 @@ func (r *Runner) dhcpCanSend(d *dhcpIf) bool {
 		}
 		ok := false
 		for _, p := range ports {
-			if r.vrrpLinkIsUp(p.link.bond, p.link.netdev) {
+			if r.dhcpLinkUp(p.link) {
 				r.execWorker0(func(dp *dataplane.Dataplane) { ok = ok || dp.RawTxReady(p.port) })
 			}
 		}
@@ -881,7 +880,7 @@ func (r *Runner) dhcpCanSend(d *dhcpIf) bool {
 	}
 	up := len(d.links) == 0
 	for _, l := range d.links {
-		if r.vrrpLinkIsUp(l.bond, l.netdev) {
+		if r.dhcpLinkUp(l) {
 			up = true
 			break
 		}
@@ -892,6 +891,26 @@ func (r *Runner) dhcpCanSend(d *dhcpIf) bool {
 	ok := true
 	r.execWorker0(func(dp *dataplane.Dataplane) { ok = dp.RawTxReady(d.port) })
 	return ok
+}
+
+// dhcpLinkUp reads a link a RELEASE waits for, raw (no hold: a frame leaves
+// a link the moment it is up). A bond is its bundle, as VRRP reads it
+// (vrrpLinkIsUp), and a kernel netdev its reading or operstate: a netdev that
+// cannot be read at all counts as up, as it always has. A port the runner
+// reads itself (dpdk, memif, vhost-user) is up only when it reads up: one
+// that reads down (a memif or vhost-user port with no peer, a PMD with no
+// carrier) or whose reading is not known (not read yet, a read that failed,
+// a port restart) is no way out, and a RELEASE sent there would be lost while
+// counted as given. It waits instead, for dhcpReleaseFor at most.
+func (r *Runner) dhcpLinkUp(l dhcpLink) bool {
+	if l.Bond != "" {
+		return r.vrrpLinkIsUp(l)
+	}
+	up, known := r.portLinkAt(l)
+	if l.Port == "" {
+		return up || !known
+	}
+	return up && known
 }
 
 // dhcpMemberPort is a member of an irb unit's domain with the port this
@@ -919,8 +938,7 @@ func dhcpRelinked(cfg *config.Config, members []dhcpMember) []dhcpMember {
 	out := slices.Clone(members)
 	for i, m := range out {
 		if cfg.Interfaces[m.dev] != nil {
-			bond, netdev := config.LinkOf(cfg, m.dev)
-			out[i].link = dhcpLink{bond, netdev}
+			out[i].link = config.LinkAt(cfg, m.dev)
 		}
 	}
 	return out
@@ -1401,6 +1419,11 @@ type DHCPCarry struct {
 	// linkOwed is the link changes the stopping runner noted that were not
 	// drained yet: the next runner queues them again.
 	linkOwed []LinkChange
+	// oper is what the stopping runner's ports knew of their devices
+	// (operHandOver): whether routing may use each, and why. Like links it is
+	// read and never written, so the restore after a failed Start has it as
+	// it was handed over.
+	oper map[string]operCarried
 	// pending is the RELEASEs that wait for their link: the next runner
 	// sends them, on the port it has for the device.
 	pending []*dhcpIf
@@ -1426,12 +1449,16 @@ type DHCPCarry struct {
 // the next runner writes it to its own when it takes the client.
 //
 // It also stops the link monitor and hands over the ports' link state
-// (linkHandOver), so the next runner's link events follow on from this one's.
+// (linkHandOver), so the next runner's link events follow on from this one's,
+// and what each port's machine knows of its device (operHandOver), so a port
+// restart is not a reason to change what routing was told of a link.
 func (r *Runner) DHCPHandOver() *DHCPCarry {
+	r.operRestarting() // while the monitor still runs: the last thing its machines are told
 	links, owed := r.linkHandOver()
+	oper := r.operHandOver() // the monitor is done: nothing changes what they know
 	r.dhcpMu.Lock()
 	clients, pending, wait := r.dhcpEnd()
-	carry := &DHCPCarry{clients: map[config.LogicalIf]*dhcpCarried{}, pending: pending, links: links, linkOwed: owed}
+	carry := &DHCPCarry{clients: map[config.LogicalIf]*dhcpCarried{}, pending: pending, links: links, linkOwed: owed, oper: oper}
 	for _, d := range clients {
 		carry.clients[d.lif] = &dhcpCarried{c: d.c, seen: d.seen, id: d.id, held: d.held, heldUntil: d.heldUntil,
 			used: d.addr.IsValid(), via: r.dhcpViaNow(d), unstarted: d.unstarted, members: d.members}

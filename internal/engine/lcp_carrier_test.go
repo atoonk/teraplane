@@ -3,9 +3,13 @@ package engine
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/atoonk/teraplane/internal/config"
+	"github.com/atoonk/teraplane/internal/rib"
+	"github.com/atoonk/teraplane/internal/runner"
+	"github.com/atoonk/teraplane/internal/tap"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -26,8 +30,9 @@ func TestLCPLinkOf(t *testing.T) {
 		"eth2":  {Driver: "afpacketmmap"},
 		"eth3":  {Driver: "mlx5"},
 		"eth4":  {Driver: "dpdk"},                                                   // bifurcated: the netdev stays
-		"eth5":  {Driver: "dpdk", DPDK: &config.DPDKConfig{Device: "0000:01:00.0"}}, // vfio: no netdev
+		"eth5":  {Driver: "dpdk", DPDK: &config.DPDKConfig{Device: "0000:01:00.0"}}, // vfio: no netdev, the PMD
 		"eth6":  {Driver: "dpdk", DPDK: &config.DPDKConfig{Device: "net_tap0"}},
+		"eth7":  {Driver: "dpdk", DPDK: &config.DPDKConfig{Device: "net_af_packet0,iface=veth7"}},
 		"mif0":  {Driver: "memif"},
 		"vh0":   {Driver: "vhostuser"},
 		"gre0":  {Tunnel: &config.TunnelConfig{}},
@@ -37,7 +42,9 @@ func TestLCPLinkOf(t *testing.T) {
 		"bond1": {Bond: &config.BondConfig{Members: []string{"eth2"}}},
 	}}
 	// eth5 exists as a netdev here on purpose: a PCI-addressed port is not read
-	// even when a netdev happens to carry the interface's name.
+	// by sysfs even when a netdev happens to carry the interface's name: it is
+	// the runner's reading of its PMD. memif, vhost-user and a dpdk virtual
+	// device over a kernel interface are the runner's readings too.
 	stubOperstate(t, map[string]string{"eth0": "up", "eth1": "down", "eth2": "up", "eth3": "up",
 		"eth4": "up", "eth5": "up", "eth6": "up", "mif0": "up", "vh0": "up", "gre0": "up", "lo1": "up"})
 	for _, tc := range []struct {
@@ -45,26 +52,28 @@ func TestLCPLinkOf(t *testing.T) {
 		devs  []string
 		bond  bool
 		minUp int
+		port  string
 	}{
-		{"eth0", []string{"eth0"}, false, 0},
-		{"eth1", []string{"eth1"}, false, 0},
-		{"eth2", []string{"eth2"}, false, 0},
-		{"eth3", []string{"eth3"}, false, 0},
-		{"eth4", []string{"eth4"}, false, 0},
-		{"eth5", nil, false, 0},
-		{"eth6", nil, false, 0},
-		{"mif0", nil, false, 0},
-		{"vh0", nil, false, 0},
-		{"gre0", nil, false, 0},
-		{"lo1", nil, false, 0},
-		{"gone0", nil, false, 0},
-		{"nosuch", nil, false, 0},
-		{"bond0", []string{"eth0", "eth1", "gone0"}, true, 2},
-		{"bond1", []string{"eth2"}, true, 1},
+		{"eth0", []string{"eth0"}, false, 0, ""},
+		{"eth1", []string{"eth1"}, false, 0, ""},
+		{"eth2", []string{"eth2"}, false, 0, ""},
+		{"eth3", []string{"eth3"}, false, 0, ""},
+		{"eth4", []string{"eth4"}, false, 0, ""},
+		{"eth5", nil, false, 0, "eth5"},
+		{"eth6", nil, false, 0, ""},
+		{"eth7", nil, false, 0, "eth7"},
+		{"mif0", nil, false, 0, "mif0"},
+		{"vh0", nil, false, 0, "vh0"},
+		{"gre0", nil, false, 0, ""},
+		{"lo1", nil, false, 0, ""},
+		{"gone0", nil, false, 0, ""},
+		{"nosuch", nil, false, 0, ""},
+		{"bond0", []string{"eth0", "eth1", "gone0"}, true, 2, ""},
+		{"bond1", []string{"eth2"}, true, 1, ""},
 	} {
 		got := lcpLinkOf(cfg, tc.name)
-		if !slices.Equal(got.devs, tc.devs) || got.bond != tc.bond || got.minUp != tc.minUp {
-			t.Errorf("%s: link source %+v, want devs %v bond %v minUp %d", tc.name, got, tc.devs, tc.bond, tc.minUp)
+		if !slices.Equal(got.devs, tc.devs) || got.bond != tc.bond || got.minUp != tc.minUp || got.port != tc.port {
+			t.Errorf("%s: link source %+v, want devs %v bond %v minUp %d port %q", tc.name, got, tc.devs, tc.bond, tc.minUp, tc.port)
 		}
 	}
 }
@@ -269,5 +278,170 @@ func TestLCPBondBell(t *testing.T) {
 	}
 	if up, isLACP := m.lcpBondUp("bond0")(); up || isLACP {
 		t.Errorf("with no runner: up %v, lacp %v", up, isLACP)
+	}
+}
+
+// A twin of a port the runner reads (a dpdk PCI port, memif, vhost-user)
+// follows the runner's raw reading when the runner rings: off when it reads
+// down, on when it reads up, and left as it is while it is not known.
+func TestLCPCarrierFollowsARunnerPort(t *testing.T) {
+	e := &Engine{}
+	m := newLCPManager(e, nil)
+	var calls []string
+	up, known := true, true
+	for _, name := range []string{"mif0", "pci0"} {
+		p := &lcpPair{name: name, host: "tap-" + name, link: lcpLinkSrc{port: name, read: func() (bool, bool) { return up, known }}}
+		p.setCarrier = func(on bool) error {
+			calls = append(calls, map[bool]string{true: p.name + " on", false: p.name + " off"}[on])
+			return nil
+		}
+		m.ports = append(m.ports, p)
+	}
+	expect := func(why string, want ...string) {
+		t.Helper()
+		e.lcpPortsCarrier(m)
+		if !slices.Equal(calls, want) {
+			t.Errorf("%s: carrier calls %q, want %q", why, calls, want)
+		}
+		calls = nil
+	}
+	expect("up, as the twins were made")
+	up = false
+	expect("the peer went away", "mif0 off", "pci0 off")
+	known = false
+	up = true
+	expect("not known: a port restart, a read that failed")
+	known = true
+	expect("read up again", "mif0 on", "pci0 on")
+	known = false
+	up = false
+	expect("not known again")
+}
+
+// The twins of ports the runner reads ask the runner they are attached to,
+// and ring when attached: after a port restart, the runner that opened the
+// ports again is the one read, and the twins look at once.
+func TestLCPLinkAttachFollowsTheRunner(t *testing.T) {
+	m := newLCPManager(&Engine{}, nil)
+	read := m.lcpPortUp("mif0")
+	if _, known := read(); known {
+		t.Fatal("a twin with no runner read a link")
+	}
+	m.lcpLinkAttach(&runner.Runner{})
+	select {
+	case <-m.linkTrig:
+		t.Fatal("rang with no twin of a port the runner reads")
+	default:
+	}
+	m.ports = []*lcpPair{{name: "mif0"}}
+	first, second := &runner.Runner{}, &runner.Runner{}
+	for _, run := range []*runner.Runner{first, second} {
+		m.lcpLinkAttach(run)
+		if m.linkRun.Load() != run {
+			t.Fatal("the twins ask another runner than the one attached")
+		}
+		select {
+		case <-m.linkTrig:
+		default:
+			t.Fatal("attaching did not ring")
+		}
+	}
+	m.lcpLinkDetach()
+	if m.linkOff != nil {
+		t.Fatal("the hook stays on the runner")
+	}
+}
+
+// A port restart that changes an interface's driver under the same names and
+// MAC (afpacket to memif, say) reads its link from somewhere else: the twin is
+// built again, and not kept bound to the source it had. It used to be kept,
+// so a twin of a memif port whose peer had gone kept its carrier, following
+// the netdev afpacket had read.
+func TestLCPReplayRebuildsOnALinkSourceChange(t *testing.T) {
+	afpacket := `interfaces { wan { driver afpacket; linux-cp on; address 198.51.100.2/24; } } routing { table main {} }`
+	memif := strings.Replace(afpacket, "driver afpacket;", "driver memif; mac 02:01:02:03:04:05; memif {socket /run/a.sock;}", 1)
+	memifB := strings.Replace(memif, "a.sock", "b.sock", 1)
+	for _, tc := range []struct {
+		name, from, to string
+		rebuilt        bool
+	}{
+		{"netdev to runner port", afpacket, memif, true},
+		{"runner port to netdev", memif, afpacket, true},
+		{"runner port to runner port", memifB, memif, false},
+		{"netdev unchanged", afpacket, afpacket, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubOperstate(t, map[string]string{"wan": "up"})
+			opened := 0
+			open := lcpOpenTAP
+			t.Cleanup(func() { lcpOpenTAP = open })
+			lcpOpenTAP = func(string) (*tap.TAP, error) { opened++; return nil, errors.New("no tap in a test") }
+			old, next := lcpTestCfg(t, tc.from), lcpTestCfg(t, tc.to)
+			e := &Engine{rib: rib.New()}
+			m := newLCPManager(e, nil)
+			e.lcp = m
+			mac := [6]byte{2, 1, 2, 3, 4, 5}
+			p := &lcpPair{name: "wan", host: lcpWanted(old)["wan"], vif: 77777, lif: config.LogicalIf{Device: "wan"},
+				mac: mac, hasMAC: true, link: lcpLinkOf(old, "wan"), setCarrier: func(bool) error { return nil }}
+			m.pairs[0] = p
+			if p.link.port != "" {
+				p.link.read = m.lcpPortUp("wan")
+				m.ports = append(m.ports, p)
+			}
+			m.lcpLinkAttach(&runner.Runner{})
+			t.Cleanup(m.lcpLinkDetach)
+			run := &runner.Runner{PortMAC: map[string][6]byte{"wan": mac}, Ports: map[string]uint16{"wan": 0}}
+			e.replayLinuxCP(run, next)
+			torn := false
+			select {
+			case <-m.done:
+				torn = true
+			default:
+			}
+			if torn != tc.rebuilt || (opened == 1) != tc.rebuilt {
+				t.Fatalf("torn down %v, rebuilt %d times, want %v", torn, opened, tc.rebuilt)
+			}
+			if !tc.rebuilt && e.lcp != m {
+				t.Fatal("the manager was replaced")
+			}
+		})
+	}
+}
+
+func lcpTestCfg(t *testing.T, text string) *config.Config {
+	t.Helper()
+	c, err := config.Parse("t", text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = c.Effective()
+	if err = config.Validate(c); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// Two link sources are the same when they read the same netdevs by the same
+// rule, or the runner's reading of the same port; the read functions are no
+// part of it.
+func TestLCPLinkSrcSameSource(t *testing.T) {
+	base := lcpLinkSrc{devs: []string{"a", "b"}, bond: true, minUp: 1}
+	bound := base
+	bound.lacp = func() (bool, bool) { return true, true }
+	if !base.sameSource(bound) {
+		t.Error("a bound lacp read made the sources differ")
+	}
+	if !(lcpLinkSrc{port: "p", read: func() (bool, bool) { return true, true }}).sameSource(lcpLinkSrc{port: "p"}) {
+		t.Error("a bound port read made the sources differ")
+	}
+	for _, o := range []lcpLinkSrc{
+		{devs: []string{"a", "c"}, bond: true, minUp: 1},
+		{devs: []string{"a", "b"}, bond: false, minUp: 1},
+		{devs: []string{"a", "b"}, bond: true, minUp: 2},
+		{devs: []string{"a", "b"}, bond: true, minUp: 1, port: "a"},
+	} {
+		if base.sameSource(o) {
+			t.Errorf("%+v read as the same source as %+v", o, base)
+		}
 	}
 }

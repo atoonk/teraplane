@@ -17,7 +17,7 @@ func TestRankIsExplicitForEveryKind(t *testing.T) {
 	// The documented order, from the Kind constant comments in diff.go.
 	want := map[Kind]int{
 		KindPort: 0, KindTable: 1, KindVLAN: 2, KindBinding: 3, KindBridge: 4,
-		KindIRB: 5, KindAddress: 6, KindNeighbor: 7, KindRoute: 8, KindNAT: 9,
+		KindIRB: 5, KindAddress: 6, KindLinkFollow: 6, KindNeighbor: 7, KindRoute: 8, KindNAT: 9,
 		KindACL: 10, KindMTU: 11, KindVXLAN: 12, KindTunnel: 13, KindLB: 14,
 		KindBond: 15, KindWireguard: 16, KindVRRP: 16, KindDHCP: 16, KindBFD: 16, KindFlows: 17, KindGeo: 18,
 		KindMPLS: 19, KindForwarding: 20,

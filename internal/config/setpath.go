@@ -374,10 +374,32 @@ func pathInterfaces(cfg *Config, p []string, o op) error {
 			return fmt.Errorf("%s: activate/deactivate applies to interface, vlan, and route paths", rest[0])
 		}
 		return setPortAttr(ifc, rest, o)
+	case "link-follow":
+		return setLinkFollow(ifc, rest, o)
 	}
 	return setLogicalLeaf(logicalLeaf{Addrs: &ifc.Addrs, Table: &ifc.Table, Bridge: &ifc.Bridge,
 		NAT: &ifc.NAT, MTU: &ifc.MTU, TCPMSS: &ifc.TCPMSS, IngressACL: &ifc.IngressACL, EgressACL: &ifc.EgressACL,
 		FwdPolicy: &ifc.ForwardingPolicy, LinuxCP: &ifc.LinuxCP, VRRP: &ifc.VRRP, DHCP: &ifc.DHCP}, rest, o)
+}
+
+// setLinkFollow is `set|delete interfaces <dev> link-follow [disable]`.
+// Only the port has it: its VLAN units follow the port's link.
+func setLinkFollow(ifc *Interface, rest []string, o op) error {
+	switch o {
+	case opSet:
+		if len(rest) != 2 || rest[1] != "disable" {
+			return fmt.Errorf("usage: set interfaces <name> link-follow disable")
+		}
+		ifc.LinkFollowDisable = true
+	case opDelete:
+		if len(rest) > 2 || (len(rest) == 2 && rest[1] != "disable") {
+			return fmt.Errorf("usage: delete interfaces <name> link-follow")
+		}
+		ifc.LinkFollowDisable = false
+	default:
+		return fmt.Errorf("link-follow: activate/deactivate applies to interface, vlan, and route paths")
+	}
+	return nil
 }
 
 func setPortAttr(ifc *Interface, rest []string, o op) error {

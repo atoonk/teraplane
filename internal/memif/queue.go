@@ -87,6 +87,9 @@ func (q *Queue) Pending() bool {
 // Connected reports whether the interface has a peer.
 func (q *Queue) Connected() bool { return q.p.Connected() }
 
+// LinkState reports the interface's link (see Port.LinkState).
+func (q *Queue) LinkState() (up bool, gen uint64) { return q.p.LinkState() }
+
 // Port returns the interface this queue belongs to.
 func (q *Queue) Port() *Port { return q.p }
 

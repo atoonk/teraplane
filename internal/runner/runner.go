@@ -340,6 +340,10 @@ type Runner struct {
 	pktioMulti *pktio.MultiPort
 	ephPorts   map[string]*ephPort
 
+	// connected is the connected-route plan last sent to the workers
+	// (connected.go).
+	connected connectedPub
+
 	// tunnelPorts marks ports that are userspace tunnels (no kernel netdev):
 	// their traffic must go through the graph, never out a raw socket.
 	// Written only during Start (programTailscale), read lock-free thereafter.
@@ -360,6 +364,9 @@ type Runner struct {
 	// dpdkDevs holds each open dpdk device by interface name, for the port
 	// counters and identity `show interfaces` reports (DpdkPort).
 	dpdkDevs sync.Map
+	// dpdkLinks is what the link follower needs of each open dpdk device
+	// (dpdkLink), under mapMu: written by the opener, deleted at close.
+	dpdkLinks map[string]dpdkLink
 	// portMTUCap is the MTU a port is capped at below the pool's own ceiling
 	// by the frame its backend was opened with: a dpdk PMD that would not
 	// take the tier's MTU, an AF_XDP UMEM chunk, an afpacket or mlx5 frame
@@ -407,28 +414,67 @@ type Runner struct {
 	neighRefresh chan dataplane.NeighborEvent
 	neighStop    chan struct{}
 	neighWG      sync.WaitGroup
-	// The link monitor (link.go). linkWG is its goroutine; linkMu guards
-	// every other field here. Lock order: linkMu, then noteMu.
-	linkStop    chan struct{}
-	linkWG      sync.WaitGroup
-	linkMu      sync.Mutex
-	linkWatches map[int]*linkWatch     // ifindex the port was opened on -> the port
+	// The link monitor (link.go). linkWG is its goroutines (the monitor and
+	// the peer poller; the PMD poller has linkPMDDone); linkMu guards every
+	// other field here. Lock order:
+	// linkMu, then noteMu.
+	linkStop     chan struct{}
+	linkWG       sync.WaitGroup
+	linkPMDDone  chan struct{} // closed when the PMD poller has ended: not in linkWG, its stop is bounded (linkPMDJoin)
+	linkMu       sync.Mutex
+	linkWatches  map[string]*linkWatch // port name -> the port, whatever its source (linksource.go)
+	linkByIndex  map[int][]string      // ifindex -> the ports on that netdev (netlink reads one device for all of them)
+	linkPollKick chan struct{}         // a read a machine is owed, handed to the peer poller (pollKick)
+	linkPMDKick  chan struct{}         // the same, handed to the poller of the sources that may block
+	operWake     chan struct{}         // the monitor is to look at the deadlines again (operKick)
+	// linkOpenAt is when the backend open of each port began (before a dpdk
+	// Open, which waits for carrier, and before an AF_XDP bind), and
+	// linkStartAt when this runner's opening of the ports began: the physical
+	// restart a port's grace runs from, for a port with no time of its own.
+	// Written before the monitor starts.
+	linkOpenAt  map[string]time.Time
+	linkStartAt time.Time
 	link        map[string]linkReading // interface -> its link, as last seen
 	linkCarry   map[string]linkCarried // what the runner this one replaced last saw and noted (StartCarrying)
 	linkNoters  map[string]*linkNoter  // interface -> its change logging (linkNoteGap)
 	linkStopped bool                   // the monitor stopped: no more notes, links unknown
+	// Whether routing may use each followed port (operlink.go): one machine
+	// per port the link monitor follows, fed by the monitor's reads. linkMu
+	// guards the machines, the carry and operLast; what is published of them
+	// (operView, operRev) is read with no lock.
+	operMachines map[string]*operMachine             // by port name, as linkWatches
+	operCarry    map[string]operCarried              // what the runner this one replaced knew of each port's device (StartCarrying): read, never written
+	operLast     time.Time                           // the time of the last input to a machine: none is given an earlier one
+	operView     atomic.Pointer[map[string]OperLink] // port -> routing may use it, and its last loss; a map is never written once stored
+	operRev      atomic.Uint64                       // grows with each change of an OperEligible answer, and once when the first reads are made
+	operBell     atomic.Bool                         // a revision was recorded that the hook has not been rung for
+	operQuiet    atomic.Bool                         // the first reads and bonds are being made: ring for nothing yet (runWatches)
+	operHook     atomic.Pointer[func()]              // SetOperHook
+	// The raw readings' doorbells (linkview.go): linkRawBell is a change not
+	// rung for yet, linkHooks what OnLinkChange set, under linkHookMu alone.
+	linkRawBell atomic.Bool
+	linkHookMu  sync.Mutex
+	linkHooks   map[uint64]func()
+	linkHookSeq uint64
+	operPrime   map[*operMachine]operPrimeState // the up hold each machine is in (operprime.go)
+	primeBell   atomic.Bool                     // an up hold began that the prime hook has not been rung for
+	primeHook   atomic.Pointer[func()]          // SetPrimeHook
+	// testBridgeHook is called as each SetBridge begins (SetTestBridgeHook).
+	testBridgeHook func(dev string, vid uint16, bridge string)
 	// bondStop/bondWG drive the bond monitor (bondsync.go): member link
 	// state, and LACP for the bonds that run it. bondMu serializes everything
 	// that works out a bond's member state and writes it to the workers, and
-	// guards the fields below it.
-	bondStop chan struct{}
-	bondWG   sync.WaitGroup
-	bondMu   sync.Mutex
-	bondSig  map[string]string    // bond -> the member state last written to the workers
-	bondUp   map[string]bool      // bond -> it has a member to send on
-	bondHook func()               // rung when a bond's bondUp changes
-	lacp     map[string]*lacpBond // the bonds that run LACP (lacp.go)
-	lacpInit bool                 // lacp has been built from the bonds
+	// guards the fields from bondSig to bondSeen but bondRead, which is under
+	// linkMu.
+	bondStop  chan struct{}
+	bondWG    sync.WaitGroup
+	bondMu    sync.Mutex
+	bondSig   map[string]string              // bond -> the member state last written to the workers
+	bondUp    map[string]bool                // bond -> it has a member to send on
+	bondLooks map[string]map[string]bondLook // bond -> member -> its link at the bond's last look (syncBond)
+	bondRead  map[string]map[string]bondLook // bond -> member -> as read for its machine's bundle (bondFeed); under linkMu
+	lacp      map[string]*lacpBond           // the bonds that run LACP (lacp.go)
+	lacpInit  bool                           // lacp has been built from the bonds
 	// lacpBye holds, per bond, the leaving LACPDUs of a bundle that was given
 	// up (lacpDiscard) until the bond's next syncBond sends them.
 	bondAnnounced int             // interfaces announced by bondAnnounce (tests read it)
@@ -440,7 +486,16 @@ type Runner struct {
 	bondSeen map[string]bondSeen
 	noteMu   sync.Mutex
 	notes    []any // state changes not yet collected (DrainNotices)
-	// linkState, when set, answers for a member's link in place of sysfs (tests).
+	// The hooks rung when a bond's bondUp changes (AddBondHook),
+	// after bondMu is released: bondBell says one is owed.
+	bondHookMu sync.Mutex
+	bondHooks  []*func()
+	bondBell   atomic.Bool
+	// bondWake wakes the bond monitor (bondKick): a member's reading changed.
+	// Made before the link monitor starts, never replaced.
+	bondWake chan struct{}
+	// linkState, when set, answers for a member's link in place of the link
+	// monitor's reading (tests).
 	linkState func(string) bool
 	// clock, when set, is the time a commit's bond change happens at (tests
 	// that own the monitor's clock).
@@ -462,6 +517,10 @@ type Runner struct {
 	vrrpRx       *vrrpSink
 	vrrpWake     chan struct{}
 	vrrpWakeOnce sync.Once
+	// vrrpSeen is the last known reading of each link VRRP reads (vrrpReading),
+	// kept across the reads that fail after it. vrrpSeenMu guards it.
+	vrrpSeenMu sync.Mutex
+	vrrpSeen   map[config.Link]bool
 
 	// DHCP clients (dhcp.go). dhcpMu serializes everything that drives them
 	// and writes their leases to the workers, and guards dhcp. It is taken
@@ -1163,6 +1222,7 @@ func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner
 	// skipped.
 	afxdp.RecoverHostSettings()
 	r := &Runner{
+		linkStartAt:      linkNow(), // the physical restart of every port (operAttachLocked)
 		Ports:            map[string]uint16{},
 		IfIDs:            map[config.LogicalIf]uint16{},
 		FibIDs:           map[string]dataplane.FibID{},
@@ -1298,13 +1358,12 @@ func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner
 	}
 	r.portIfIndex.Store(&pif)
 
-	// A bond reads each member's carrier from its netdev's operstate
-	// (pollBondLinks -> linkUp), so a member with no netdev is permanently
-	// "down": the bond keeps it in the member set, never marks it active,
-	// and half the link silently carries nothing. Validation refuses the
-	// case it can see -- a dpdk member addressed by PCI -- but it must not
-	// probe hardware, so `driver dpdk` with no device block, or a vdev, gets
-	// past it and only the runner can tell whether a netdev is really there.
+	// A bond's members are ports on a kernel netdev: its member I/O (the
+	// LACPDUs, the steering of frames to and from a member) is built on
+	// that. Validation refuses the case it can see -- a dpdk member
+	// addressed by PCI -- but it must not probe hardware, so `driver dpdk`
+	// with no device block, or a vdev, gets past it and only the runner can
+	// tell whether a netdev is really there.
 	for name, ifc := range cfg.Interfaces {
 		if ifc.Bond == nil {
 			continue
@@ -1312,8 +1371,8 @@ func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner
 		for _, m := range ifc.Bond.Members {
 			if mi := cfg.Interfaces[m]; mi != nil && mi.Driver == "dpdk" && r.dpdkNoNetdev[m] {
 				r.close()
-				return nil, fmt.Errorf("interface %s: bond member %q is a dpdk port with no kernel netdev, "+
-					"so its link state cannot be watched and the bond would never bring it up; "+
+				return nil, fmt.Errorf("interface %s: bond member %q is a dpdk port with no kernel netdev: "+
+					"bond member I/O on a port without a kernel netdev is not supported; "+
 					"bond members need a netdev", name, m)
 			}
 		}
@@ -1614,9 +1673,13 @@ func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner
 	// member state to all of them.
 	if carry != nil {
 		r.takeLinkCarry(carry.links, carry.linkOwed) // before any monitor notes something of its own
+		r.takeOperCarry(carry.oper)
 	}
-	r.startBondMonitor()
+	// The link monitor first: it reads every port and works every bond out
+	// from those reads before it says it has started (bondFirst), and the
+	// bond monitor goes on from there.
 	r.startLinkMonitor(cfg)
+	r.startBondMonitor()
 	r.startVRRP(cfg)
 	if carry != nil {
 		// SetDHCP, the last step, takes them: a Start that failed before it
@@ -1653,9 +1716,16 @@ func (r *Runner) publishNeighbors() {
 	// that cannot create an entry displace the solicitation that could, and
 	// every replica holding no entry would then get nothing — which an attacker
 	// can arrange deliberately by flooding adverts for a real peer's address.
+	//
+	// Before either, an event learned after a loss of the link outranks one
+	// learned before it (NeighborEvent.LossRev), which every replica that
+	// cleaned up after the loss refuses: the two queues are drained in no
+	// order, and a stale create kept over a fresh refresh would cost the
+	// refresh for nothing.
 	put := func(batch map[key]dataplane.NeighborEvent, e dataplane.NeighborEvent) {
 		k := kof(e)
-		if prev, ok := batch[k]; ok && e.RefreshOnly && !prev.RefreshOnly {
+		if prev, ok := batch[k]; ok && (prev.LossRev > e.LossRev ||
+			prev.LossRev == e.LossRev && e.RefreshOnly && !prev.RefreshOnly) {
 			return
 		}
 		batch[k] = e
@@ -1782,6 +1852,10 @@ func (r *Runner) openMulti(cfg *config.Config, ifNames []string) (ioPort, error)
 		inplace := len(ifNames) == 1 && r.afxdpInplace(cfg, ifNames[0]) // one iface = one UMEM
 		for i, n := range ifNames {
 			ifc := cfg.Interfaces[n]
+			// The physical restart of this port: its bind (and an MTU it is
+			// given first) may reset the NIC, and its grace runs from here,
+			// not from when the first port was opened (operAttachLocked).
+			r.markLinkOpen(n)
 			if err := r.ensureNetdevMTU(n, portMaxMTU(cfg, n)); err != nil {
 				return nil, fmt.Errorf("afxdp %w", err)
 			}
@@ -1867,6 +1941,7 @@ func (r *Runner) openMultiQueue(cfg *config.Config, name string, queues int, por
 	out := make([]ioPort, queues)
 	switch ifc.Driver {
 	case "afxdp":
+		r.markLinkOpen(name) // the physical restart of this port, as in openMulti
 		if err := r.ensureNetdevMTU(name, portMaxMTU(cfg, name)); err != nil {
 			return nil, fmt.Errorf("afxdp %w", err)
 		}
@@ -3553,11 +3628,9 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) {
 		tunnel bool
 		tunIf  uint16
 		// yield: a delete made because an interface address took the prefix
-		// (rib.Op.Yield). yieldIf is that interface, yieldTun whether it is a
-		// userspace tunnel.
-		yield    bool
-		yieldIf  uint16
-		yieldTun bool
+		// (rib.Op.Yield). yieldIf is that interface.
+		yield   bool
+		yieldIf uint16
 	}
 	cmds := make([]routeCmd, 0, len(ops))
 	unmapped := 0 // next-hop paths left out: their interface is not mapped
@@ -3575,7 +3648,7 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) {
 		}
 		if !o.Add && o.Yield {
 			if ifID, ok := r.IfID(o.If); ok {
-				c.yield, c.yieldIf, c.yieldTun = true, ifID, r.tunnelPorts[ifID]
+				c.yield, c.yieldIf = true, ifID
 			}
 		}
 		if o.Add && o.Kind == rib.KindDiscard {
@@ -3709,12 +3782,12 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) {
 			case c.v6:
 				dp.DeleteRoute6ByFib(c.fib, c.p6, c.plen)
 				if c.yield {
-					dp.RestoreAddrRoute6(c.fib, c.p6, c.plen, c.yieldIf, c.yieldTun)
+					dp.RestoreAddrRoute6(c.fib, c.p6, c.plen, c.yieldIf)
 				}
 			default:
 				dp.DeleteRouteV4ByFib(c.fib, c.p4, c.plen)
 				if c.yield {
-					dp.RestoreAddrRoute4(c.fib, c.p4, c.plen, c.yieldIf, c.yieldTun)
+					dp.RestoreAddrRoute4(c.fib, c.p4, c.plen, c.yieldIf)
 				}
 			}
 		}
@@ -4077,6 +4150,9 @@ func (r *Runner) Rebind(dev string, vid uint16, table string, addrs []netip.Pref
 
 // SetBridge flips a logical interface between routed and bridged.
 func (r *Runner) SetBridge(dev string, vid uint16, bridge string) {
+	if r.testBridgeHook != nil {
+		r.testBridgeHook(dev, vid, bridge)
+	}
 	ifID, ok := r.IfID(config.LogicalIf{Device: dev, VLAN: vid})
 	if !ok {
 		return
@@ -4394,8 +4470,13 @@ func (w *Worker) drainMailbox() (stop bool) {
 	}
 }
 
+// safeCommand runs one command. A command is a batch of route changes: the
+// gleans its inserts left disagreeing with the routes under them are
+// reviewed once, at its end (dataplane.ReviewGleans), even when it panicked
+// halfway.
 func (w *Worker) safeCommand(fn Command) {
 	defer w.recoverPanic()
+	defer w.dp.ReviewGleans()
 	fn(w.dp)
 }
 

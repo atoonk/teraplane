@@ -43,6 +43,9 @@ type MultiPort struct {
 
 	extraFDs []int32
 	pfds     []unix.PollFd
+	// pfdPorts is the Port behind each of the first entries of pfds, the
+	// receive descriptors; the wake descriptors after them have none.
+	pfdPorts []*Port
 	// blocking is false when any port's backend cannot sleep on a descriptor,
 	// which turns Wait into sweep-and-yield for the whole set.
 	blocking bool
@@ -220,6 +223,7 @@ func (mp *MultiPort) Wait(d time.Duration) bool {
 	}
 	if mp.pfds == nil {
 		mp.pfds = make([]unix.PollFd, 0, len(mp.RX)+len(mp.extraFDs))
+		mp.pfdPorts = mp.pfdPorts[:0]
 		for _, p := range mp.RX {
 			if p == nil {
 				continue
@@ -230,6 +234,7 @@ func (mp *MultiPort) Wait(d time.Duration) bool {
 			}
 			p.hold.pfd = len(mp.pfds)
 			mp.pfds = append(mp.pfds, unix.PollFd{Fd: int32(p.fd), Events: unix.POLLIN})
+			mp.pfdPorts = append(mp.pfdPorts, p)
 		}
 		for _, fd := range mp.extraFDs {
 			mp.pfds = append(mp.pfds, unix.PollFd{Fd: fd, Events: unix.POLLIN})
@@ -238,7 +243,7 @@ func (mp *MultiPort) Wait(d time.Duration) bool {
 	if mp.anyHeld {
 		return mp.waitHeld(d)
 	}
-	return poll(mp.pfds, d)
+	return PollPorts(mp.pfds, mp.pfdPorts, MsRound(d))
 }
 
 // spinThenPark is the wait for backends that cannot sleep on a queue: look for
@@ -265,7 +270,9 @@ func (mp *MultiPort) spinThenPark(d time.Duration) bool {
 	return false
 }
 
-// waitFDs parks on one port's descriptors, or spins when it has none.
+// waitFDs parks on wake descriptors alone, or in the queue's own Poll when
+// there are none. No port descriptor is in fds: a port's goes through
+// PollPorts, which knows what to do with an error it reports.
 func waitFDs(fds []int32, rxq packetio.RxQueue, d time.Duration) bool {
 	if len(fds) == 0 {
 		if rxq == nil {
@@ -281,7 +288,17 @@ func waitFDs(fds []int32, rxq packetio.RxQueue, d time.Duration) bool {
 	return poll(pf, d)
 }
 
-// poll is unix.Poll with the EINTR retry every caller here needs.
+// MsRound is the timeout poll(2) waited for when it took one in whole
+// milliseconds: d cut to the millisecond, and never less than one.
+func MsRound(d time.Duration) time.Duration {
+	if ms := d / time.Millisecond; ms > 0 {
+		return ms * time.Millisecond
+	}
+	return time.Millisecond
+}
+
+// poll is unix.Poll with the EINTR retry, for a set of wake descriptors only:
+// a port's receive descriptor goes through PollPorts.
 func poll(pfds []unix.PollFd, d time.Duration) bool {
 	for i := range pfds {
 		pfds[i].Revents = 0

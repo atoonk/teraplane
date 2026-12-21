@@ -70,6 +70,68 @@ type Engine struct {
 	events    *eventHub
 	rib       *rib.RIB // engine-owned; all access under mu
 
+	// operLinksOf takes one view of the attached runner's link eligibility
+	// and loss stamps, which every interface of one sync is read from
+	// (operLinksLocked). Nil means every present interface is eligible.
+	// operLinks is the links last sampled and operFed the ones the RIB and
+	// the workers were last given. They differ only inside a sync: from
+	// operLinksLocked until feedConnectedLocked has given the RIB the links.
+	// bfdSyncLocked reads both, so a BFD session answers for its next hop
+	// only if both let routing use its interface. operDetached: both
+	// attempts of a port restart failed and no runner is running; the links
+	// stay as they were last sampled until a runner is attached again.
+	// Under mu.
+	operLinksOf  func() func(config.LogicalIf) runner.OperLink
+	operLinks    rib.Links
+	operFed      rib.Links
+	operDetached bool
+	// operRaw is every device the last sync that followed a runner read,
+	// as the runner gave it, and operEVPN what EVPN had learned then: what
+	// a detached sync reads instead (operLinksLocked).
+	operRaw  map[string]runner.OperLink
+	operEVPN evpnView
+	// irbTrack is what the last sync that derived each irb unit saw of it
+	// (operirb.go), dropped when a sync finds the unit absent. irbStamp is
+	// each unit's loss stamp, by unit for the life of the engine (it only
+	// grows), and irbSeq the engine's counter they are taken from. irbHold
+	// says a commit's steps are being applied, and irbOwed is the units
+	// whose attachment changed meanwhile, stamped once the steps are done.
+	// Under mu. irbOper is the eligibilities of the last sync for readers
+	// outside it (the API, the log). evpnLearned is what EVPN has learned of
+	// the bridge domains (noteEVPNTunnels).
+	irbTrack map[config.LogicalIf]irbTrack
+	irbStamp map[config.LogicalIf]uint64
+	irbSeq   uint64
+	irbHold  bool
+	irbOwed  map[config.LogicalIf]bool
+	// irbDue rings the doorbell at irbDueAt, when a member's loss an irb
+	// unit waits to stamp is due (irbDueLocked). Under mu.
+	irbDue   *time.Timer
+	irbDueAt time.Time
+	// operPrimes is the interfaces the last sample found in an up hold, with
+	// its stamp, and primeJobs the asking for their next hops (operprime.go).
+	// Under mu.
+	operPrimes map[config.LogicalIf]uint64
+	primeJobs  map[config.LogicalIf]*primeJob
+	primePace  primePacer // the ports' budgets for the asking (operprime.go)
+	irbOper    atomic.Pointer[map[config.LogicalIf]IRBOper]
+	// irbLinks is each irb unit as the last sync derived it, for the
+	// asking in an irb unit's hold, which reads it without e.mu
+	// (primeViewOf).
+	irbLinks    atomic.Pointer[map[config.LogicalIf]runner.OperLink]
+	evpnLearned atomic.Pointer[evpnView]
+	// connSlots is the connected networks as the last sync of them left
+	// them, and connChanged what that sync changed, for the route event of
+	// whoever called it (operview.go). Under mu.
+	connSlots   []rib.ConnectedSlot
+	connChanged []string
+	// operLogDue is the changes of eligibility the last sync found, logged
+	// once e.mu is released (operLogFlush) by operLog, made once. Under mu;
+	// operLog has its own lock.
+	operLogDue  []operLogItem
+	operLogOnce sync.Once
+	operLog     *operLogger
+
 	// host, when non-nil, is the userspace TCP/IP stack (hoststack / gVisor
 	// netstack) terminating traffic to the router's own addresses. Boot-time
 	// opt-in; owned here so Close can tear it down. hostLn is the spike's debug
@@ -180,6 +242,16 @@ type Engine struct {
 	bfdStatus  map[bfdKey]runner.BFDStatus
 	bfdClients map[bfdKey][]string
 	bfdPending atomic.Bool
+	// staticsFrom is the configuration the static source was last synced
+	// with as a whole, and staticEdits the routes a commit's route steps gave
+	// the RIB since, by table and prefix (the zero route for one deleted):
+	// together, the configured routes the RIB's statics are built from now.
+	// Inside a commit that is not the candidate (bfdGuardLocked). Under mu.
+	staticsFrom *config.Config
+	staticEdits map[routeKey]config.Route
+	// operPending is the doorbell of the runner's link eligibility (oper.go),
+	// rung without the lock; a reader after Close stops at vrrpClosed.
+	operPending atomic.Bool
 	// applying: applyAll is running its steps. What a step changes may
 	// still be undone, so nothing that follows the connected networks ends a
 	// BFD session then (bfdFollowLocked). Under mu.
@@ -325,6 +397,7 @@ func New(boot *config.Config, run *runner.Runner, confPath, stateDir string) *En
 	e.vrrpAttachLocked(run)
 	e.dhcpAttachLocked(run)
 	e.bfdAttachLocked(run, a.Effective)
+	e.operAttachLocked(run) // before the routes: they are selected with the links as they are
 	run.ApplyRoutes(e.syncRoutesFromConfig(a.Effective))
 	e.mu.Unlock()
 	// Temp files of a daemon that was killed between creating one and
@@ -868,6 +941,9 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	// reconcile above did not originate is re-originated if its winners moved
 	// (floating.go).
 	e.floatCheckLocked(eff)
+	// And the next hops an interface in its up hold asks for: the commit
+	// may have configured new ones on it (operprime.go).
+	e.primeRefreshLocked(eff)
 
 	// And the BMP receiver, which must run AFTER the forwarding apply above:
 	// what it needs to know is which peers this commit bound to forwarding
@@ -944,6 +1020,9 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	}
 	e.active.Store(newActive)
 	e.candidate = newActive.Config.Clone()
+	// The statics installed now are eff's: the route steps' edits are part of
+	// it, and keeping them would grow the history with every commit.
+	e.staticsFrom, e.staticEdits = eff, nil
 	// The commit stands: NAT sessions the new rules no longer cover end now,
 	// not in the NAT step, which a later step's failure would have undone.
 	e.Runner().EndUncoveredNAT(prev.Effective)
@@ -1259,6 +1338,7 @@ func (e *Engine) restartRunner(old *config.Config) error {
 			e.vrrpAttachLocked(back) // before the routes: the mirrors follow this runner now
 			e.dhcpAttachLocked(back)
 			e.bfdAttachLocked(back, old)
+			e.operAttachLocked(back)
 			e.replayEphemeralPorts(back)
 			if len(e.k8sSvcs) > 0 {
 				back.SetLBServices(e.k8sSvcs)
@@ -1278,6 +1358,10 @@ func (e *Engine) restartRunner(old *config.Config) error {
 			return fmt.Errorf("port restart failed (previous config restored): %w", err)
 		}
 		cur.KeepLinkNotes(leases) // no runner took them, and the sampler drains this one
+		// The stopped runner stays the current one, and a bell it rang while
+		// this restart held the lock is still to be read: nothing follows its
+		// links from here until a runner is attached again.
+		e.operDetachLocked()
 		slog.Error("port restart failed and the previous config could not be restored: "+
 			"the dataplane is down, restart "+DaemonName, "restart", err, "restore", err2)
 		return fmt.Errorf("port restart failed AND restore failed, dataplane down: %w", err)
@@ -1286,6 +1370,7 @@ func (e *Engine) restartRunner(old *config.Config) error {
 	e.vrrpAttachLocked(next) // before the routes: the mirrors follow this runner now
 	e.dhcpAttachLocked(next)
 	e.bfdAttachLocked(next, want)
+	e.operAttachLocked(next)
 	e.replayEphemeralPorts(next) // hot-plugged ports first: routes may point at them
 	if len(e.k8sSvcs) > 0 {
 		next.SetLBServices(e.k8sSvcs) // K8s service overlay is runtime state, replay it
@@ -1343,8 +1428,8 @@ func (e *Engine) reinstallRoutes(run *runner.Runner, eff *config.Config) {
 // applyAll executes the change-set live via the sequencer, reverting what
 // was applied on mid-set failure.
 func (e *Engine) applyAll(changes []config.Change, cfg, old *config.Config) error {
-	e.applying = true
-	defer func() { e.applying = false }()
+	e.applying, e.irbHold = true, true
+	defer func() { e.applying, e.irbHold = false, false }()
 	// A bond that comes up while the commit is applied waits with its
 	// announcement until the commit stands or has been undone.
 	var bonds []string
@@ -1505,6 +1590,13 @@ func (e *Engine) applyRouteChanges(batch []config.Change, cfg, old *config.Confi
 	}
 	ops, errs := e.rib.Apply(edits)
 	run.ApplyRoutes(ops)
+	if e.staticEdits == nil {
+		e.staticEdits = map[routeKey]config.Route{}
+	}
+	for _, c := range batch {
+		rt, _ := routeIn(cfg, c.Route.Table, c.Route.Prefix)
+		e.staticEdits[routeKey{c.Route.Table, c.Route.Prefix}] = rt
+	}
 	for i, err := range errs {
 		if err != nil {
 			return fmt.Errorf("%s: %w", batch[i].Path, err)
@@ -1596,6 +1688,9 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 		return run.SetMTU(c.If.Device, c.If.VID, c.If.MTU)
 	case config.KindTCPMSS:
 		return run.SetTCPMSS(c.If.Device, c.If.VID, c.If.TCPMSS)
+	case config.KindLinkFollow:
+		// Nothing of its own: the sync of the connected routes in applyAll
+		// reads the setting with the links (operLinksLocked).
 	case config.KindNeighbor:
 		if c.Verb == config.Delete {
 			run.DeleteNeighbor(old, c.Neigh.IP)
@@ -1749,6 +1844,13 @@ func (e *Engine) revertFailed(c config.Change, err error) {
 // revert undoes applied changes in reverse order using the old config as
 // the source of truth (best-effort: docs/DESIGN-MGMT.md §6 contract).
 func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
+	if e.applying {
+		// An irb unit the candidate attaches otherwise than old may have
+		// learned through the candidate's members while the steps ran, and
+		// undoing them moves the members again: it is stamped once they
+		// are back, even if it ends as it began.
+		e.irbOweChanged(cfg, old)
+	}
 	run := e.run.Load()
 	var remade []string // GRE tunnels the revert created or recreated
 	vrrpMoved := false  // a step that was applied gave the runner the candidate's virtual routers
@@ -1808,6 +1910,8 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 			_ = run.SetMTU(c.If.Device, c.If.VID, mtuAt(old, c.If.Device, c.If.VID)) // shrinking back never touches the netdev
 		case config.KindTCPMSS:
 			_ = run.SetTCPMSS(c.If.Device, c.If.VID, tcpMSSAt(old, c.If.Device, c.If.VID))
+		case config.KindLinkFollow:
+			// The resync of the routes below reads old's setting with the links.
 		case config.KindVXLAN:
 			run.SetBridgeVXLAN(old, c.VXLAN.Bridge) // declarative, like the apply
 		case config.KindTunnel:
@@ -1888,7 +1992,9 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 	run.DHCPReassert()
 	e.dhcpSyncLocked(old)
 	// routes + mirrors revert declaratively: resync the RIB to the old
-	// config and apply the delta (self-inverting, no per-op bookkeeping)
+	// config and apply the delta (self-inverting, no per-op bookkeeping).
+	// Every step is undone by now: the irb units take what they are owed.
+	e.irbHold = false
 	ops := e.syncRoutesFromConfig(old)
 	// The routes into a tunnel the revert remade go onto its new interface.
 	// The RIB has no delta for the ones the failed config left alone, and
@@ -2298,7 +2404,7 @@ func createsInterface(c config.Change) bool {
 // for the interfaces the dataplane has, and programs the delta. Caller holds
 // e.mu.
 func (e *Engine) syncMirrorsLocked(eff *config.Config) {
-	e.run.Load().ApplyRoutes(e.rib.SyncConnected(e.mirrorsLocked(eff)))
+	e.run.Load().ApplyRoutes(e.syncConnectedLocked(eff))
 }
 
 // addressPrefixes is every connected and local prefix eff's interface

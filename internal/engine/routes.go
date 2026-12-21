@@ -130,6 +130,10 @@ func staticsOf(c *config.Config, usable func(table string, nh netip.Addr) bool) 
 	return out
 }
 
+// Leave carrier selection to the RIB, per path, for both staticEntry
+// and floatingEntry. Unlike BFD it depends on the longest resolver, and
+// the exact same candidate must recover without another config edit.
+//
 // staticEntry is a configured route as the RIB holds it. Every configured
 // route is held: a next-hop route, and a discard, a next-table leak and a
 // route into a tunnel interface each as its own kind. Boot and live commit
@@ -249,6 +253,39 @@ func hopSubset(rt config.Route, keep []int) config.Route {
 	return out
 }
 
+// routeKey is a configured route by table and prefix.
+type routeKey struct {
+	table string
+	pfx   netip.Prefix
+}
+
+// syncStaticsLocked aligns the static source with eff and returns the FIB
+// delta. Every sync of the whole source goes here, so staticsFrom names what
+// the RIB's statics were built from. Caller holds e.mu.
+func (e *Engine) syncStaticsLocked(eff *config.Config) []rib.Op {
+	ops, _ := e.rib.SyncSource(rib.SourceStatic, staticsOf(eff, e.bfdUsable)) // sources pre-registered
+	e.staticsFrom, e.staticEdits = eff, nil
+	return ops
+}
+
+// staticsGivenLocked calls fn for every configured route the RIB's statics
+// are built from now (staticsFrom, then staticEdits over it); a deleted one
+// is not visited. Caller holds e.mu.
+func (e *Engine) staticsGivenLocked(fn func(table string, pfx netip.Prefix, rt config.Route)) {
+	if e.staticsFrom != nil {
+		for tname, t := range e.staticsFrom.Routing.Tables {
+			for pfx, rt := range t.Routes {
+				if _, edited := e.staticEdits[routeKey{tname, pfx}]; !edited {
+					fn(tname, pfx, rt)
+				}
+			}
+		}
+	}
+	for k, rt := range e.staticEdits {
+		fn(k.table, k.pfx, rt)
+	}
+}
+
 // routeIn is the route configured for (table, prefix) in c.
 func routeIn(c *config.Config, table string, pfx netip.Prefix) (config.Route, bool) {
 	t := c.Routing.Tables[table]
@@ -265,9 +302,8 @@ func routeIn(c *config.Config, table string, pfx netip.Prefix) (config.Route, bo
 // Used at boot, by revert (resync to old) and when a fresh runner is filled
 // after a port restart.
 func (e *Engine) syncRoutesFromConfig(eff *config.Config) []rib.Op {
-	ops := e.rib.SyncConnected(e.mirrorsLocked(eff))
-	sOps, _ := e.rib.SyncSource(rib.SourceStatic, staticsOf(eff, e.bfdUsable)) // sources pre-registered
-	ops = append(ops, sOps...)
+	ops := e.syncConnectedLocked(eff)
+	ops = append(ops, e.syncStaticsLocked(eff)...)
 	ops = append(ops, e.syncTailscaleRoutesLocked(eff)...)
 	return append(ops, e.syncDHCPRoutesLocked(eff)...)
 }

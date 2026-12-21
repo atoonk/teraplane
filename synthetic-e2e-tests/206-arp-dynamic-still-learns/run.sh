@@ -41,10 +41,9 @@ orig=$(nbmac)
 
 section "hostB legitimately moves to a new MAC and announces it (gratuitous ARP)"
 NEW=02:aa:bb:cc:dd:ee
-innns $T-b ip link set eth0 down
+# The MAC changes with the link up, as a failover announcement does. A carrier flap is a different
+# case: teraplane then forgets what it learned on the port, and a later announcement has nothing to update.
 innns $T-b ip link set eth0 address $NEW
-innns $T-b ip link set eth0 up
-innns $T-b ip route replace default via 10.9.0.1 2>/dev/null   # the link flap dropped the default route
 # gratuitous ARP: "who has 10.9.0.10" announced from the new MAC
 innns $T-b python3 -c "from scapy.all import *; sendp(Ether(src='$NEW',dst='ff:ff:ff:ff:ff:ff')/ARP(op=2,psrc='10.9.0.10',pdst='10.9.0.10',hwsrc='$NEW'), iface='eth0', count=3, verbose=0)" 2>/dev/null
 sleep 0.6

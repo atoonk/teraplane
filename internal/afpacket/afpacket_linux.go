@@ -153,6 +153,12 @@ type Handle struct {
 	TxDrops     uint64
 	TxLastErrno int32
 
+	// NetDown counts the ENETDOWN reports the kernel left on the socket, one
+	// each time the interface was set down; RxSocketErrors counts the waits
+	// that found the descriptor reporting anything else. See socketEvents.
+	NetDown        uint64
+	RxSocketErrors uint64
+
 	// kernelDrops accumulates tp_drops deltas (the kernel resets its counter
 	// on read), so KernelDrops can return a cumulative total.
 	kernelDrops uint64
@@ -588,4 +594,45 @@ func (h *Handle) KernelDrops() (uint64, error) {
 	}
 	h.kernelDrops += uint64(*(*uint32)(unsafe.Pointer(&buf[4])))
 	return h.kernelDrops, nil
+}
+
+// socketEvents deals with what poll reported on the socket besides readable
+// data, and reports whether the descriptor stays in the rest of the wait.
+//
+// When the interface is set down the kernel leaves ENETDOWN pending on the
+// socket, and poll reports POLLERR until it is read. Taken for readiness, that
+// made the worker poll, find nothing, and poll again: a whole core for as long
+// as the link stayed down. Reading SO_ERROR clears it, and a link going down is
+// not an error of the socket: the wait goes on. An error read and cleared the
+// same way is counted and the descriptor stays. What reading does not clear --
+// a hung-up or invalid socket, or an error that cannot be read -- leaves the
+// descriptor out of the rest of the wait rather than spin on it.
+func (h *Handle) socketEvents(revents int16) bool {
+	if revents&(unix.POLLHUP|unix.POLLNVAL) != 0 {
+		h.noteSocketError(revents, nil)
+		return false
+	}
+	if revents&unix.POLLERR == 0 {
+		return true
+	}
+	soErr, err := unix.GetsockoptInt(h.fd, unix.SOL_SOCKET, unix.SO_ERROR)
+	switch {
+	case err != nil:
+		h.noteSocketError(revents, err)
+		return false
+	case unix.Errno(soErr) == unix.ENETDOWN:
+		h.NetDown++
+	case soErr != 0:
+		h.noteSocketError(revents, unix.Errno(soErr))
+	}
+	// soErr 0: a transmit took the error first. Nothing is left to read.
+	return true
+}
+
+func (h *Handle) noteSocketError(revents int16, err error) {
+	h.RxSocketErrors++
+	if h.RxSocketErrors == 1 {
+		slog.Warn("afpacket: the socket reports an error", "interface", h.ifName,
+			"revents", revents, "err", err)
+	}
 }

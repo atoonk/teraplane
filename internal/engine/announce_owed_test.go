@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/atoonk/teraplane/internal/config"
+	"github.com/atoonk/teraplane/internal/runner"
 )
 
 // owedClock is the time an engine looks at its links by, which is the
@@ -625,5 +627,88 @@ bridge-domains { bd { l3-interface irb.0; } }`)
 	o.relink(conf("p2"))
 	if len(o.links) != 1 || o.links[0].step != 0 {
 		t.Fatalf("the bond with another member: %+v, want a link that had nothing", o.links)
+	}
+}
+
+// A memif port with no peer is not a link a frame leaves by: what is owed on
+// it waits, however a kernel netdev of its name would read, and is sent once
+// the runner reads the peer connected. A reading that is not known counts as
+// up, as a link that cannot be read does.
+func TestOwedAnnouncementWaitsForAMemifPeer(t *testing.T) {
+	r := newOwedRig(t)
+	r.up.Store(true) // a kernel netdev named a would read up: it is not asked
+	var peer, known atomic.Bool
+	was := portReading
+	portReading = func(_ *runner.Runner, name string) (bool, bool) {
+		if name != "a" {
+			return false, false
+		}
+		return peer.Load(), known.Load()
+	}
+	t.Cleanup(func() { portReading = was })
+	cfg, err := config.Parse("t", strings.Replace(acText(owedText, ""), "a { driver afpacket; ",
+		"a { driver memif; mac 02:0d:57:00:00:01; memif { socket /run/a.sock; } ", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.cfg = cfg
+	r.live(owed3)
+	r.want("a reading that is not known", 1, owed3)
+	known.Store(true)
+	r.restart(owed1)
+	r.want("the memif has no peer", 0)
+	r.clk.pass(5 * time.Second)
+	r.want("five seconds with no peer", 0)
+	if d := debts(r.e); !slices.Equal(d, []string{owed1}) {
+		t.Fatalf("owed %v, want %s", d, owed1)
+	}
+	peer.Store(true)
+	r.clk.pass(100 * time.Millisecond)
+	r.want("the peer connected", 1, owed1)
+}
+
+// A link that read down and then cannot be read (its reads fail) is still
+// down for the debt: nothing is spent on it while its reading is not known,
+// and the whole series goes out once a reading says up. The steps used to be
+// spent while the reads failed, and the link that came back had nothing.
+func TestOwedAnnouncementWaitsThroughUnknownAfterDown(t *testing.T) {
+	text := strings.Replace(acText(owedText, ""), "a { driver afpacket; ", "a { driver dpdk; dpdk { device 0000:03:00.0; } ", 1)
+	g := acBoot(t, text)
+	cfg, err := config.Parse("t", text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &owedRig{t: t, acRig: g, cfg: cfg, sent: acAnnounced(g), clk: owedByHand(g.e)}
+	var up, known atomic.Bool
+	was := portReading
+	portReading = func(_ *runner.Runner, name string) (bool, bool) {
+		if name != "a" {
+			return false, false
+		}
+		return up.Load(), known.Load()
+	}
+	t.Cleanup(func() { portReading = was })
+	known.Store(true)
+	r.live(owed3)
+	r.want("the link reads down", 0)
+	known.Store(false)
+	r.clk.pass(35 * time.Second)
+	r.want("35 s of reads that fail after down", 0)
+	if d := debts(r.e); !slices.Equal(d, []string{owed3}) {
+		t.Fatalf("owed %v, want %s", d, owed3)
+	}
+	up.Store(true)
+	known.Store(true)
+	r.clk.pass(100 * time.Millisecond)
+	r.want("the link reads up", 1, owed3)
+	// Not known after up is up: the series goes on.
+	known.Store(false)
+	r.clk.pass(2500 * time.Millisecond)
+	r.want("reads that fail after up", 2, owed3)
+	known.Store(true)
+	r.clk.pass(40 * time.Second)
+	r.want("the rest of the series", 4, owed3)
+	if d := debts(r.e); len(d) != 0 {
+		t.Fatalf("after the series: still owed %v", d)
 	}
 }

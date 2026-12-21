@@ -2,6 +2,7 @@ package rib
 
 import (
 	"fmt"
+	"maps"
 	"math/rand"
 	"net/netip"
 	"os"
@@ -229,12 +230,40 @@ type twinOp struct {
 	model func(w world)
 	// refused: the RIB must return an error, no op, and change nothing
 	refused bool
+	// link: a SyncInterfaces that changes one link and no mirror
+	link bool
 }
 
 type twinGen struct {
 	rng     *rand.Rand
 	w       world
 	mirrors map[int]Entry // index into twMirrors -> entry as last synced
+	links   Links         // as last synced; nil until the first SyncInterfaces
+}
+
+// twLinks are the interfaces a SyncInterfaces draws from: the owners of the
+// mirrors, the scopes of the link-local next hops (eth0, eth1), and three
+// that own nothing and that nothing is scoped to.
+var twLinks = []config.LogicalIf{{Device: "eth0"}, {Device: "eth1"}, {Device: "eth2"}, {Device: "eth3"},
+	{Device: "eth5"}, {Device: "eth9"}, {Device: "br0"}, {Device: "bond0"}, {Device: "eth0", VLAN: 100}}
+
+// twLinkTable is the table each of them starts in: where its mirrors are.
+func twLinkTable(lif config.LogicalIf) string {
+	if lif.Device == "eth5" {
+		return "red"
+	}
+	return "main"
+}
+
+// syncedMirrors is the mirror set as last synced, in twMirrors order.
+func (g *twinGen) syncedMirrors() []Entry {
+	var ents []Entry
+	for i := range twMirrors {
+		if e, ok := g.mirrors[i]; ok {
+			ents = append(ents, e)
+		}
+	}
+	return ents
 }
 
 func (g *twinGen) pick(n int) int { return g.rng.Intn(n) }
@@ -559,6 +588,37 @@ func (g *twinGen) next() twinOp {
 				}
 			}}
 
+	case k < 88: // SyncInterfaces: one link changes, the mirrors stay
+		links := Links{}
+		if g.links == nil {
+			for _, lif := range twLinks {
+				links[lif] = Link{Table: twLinkTable(lif), Eligible: true}
+			}
+		}
+		for lif, l := range g.links {
+			links[lif] = l
+		}
+		lif := twLinks[rng.Intn(len(twLinks))]
+		l, present := links[lif]
+		what := "flips"
+		switch n := rng.Intn(8); {
+		case !present:
+			links[lif], what = Link{Table: twLinkTable(lif), Eligible: rng.Intn(2) == 0}, "appears"
+		case n == 0:
+			delete(links, lif)
+			what = "leaves"
+		case n == 1:
+			l.Table = map[string]string{"main": "red", "red": "main"}[l.Table]
+			links[lif], what = l, "moves to "+l.Table
+		default:
+			l.Eligible = !l.Eligible
+			links[lif] = l
+		}
+		ents := g.syncedMirrors()
+		return twinOp{name: fmt.Sprintf("SyncInterfaces %s.%d %s", lif.Device, lif.VLAN, what), link: true,
+			run:   func(r *RIB) ([]Op, string) { o, _ := r.SyncInterfaces(ents, links); return o, "" },
+			model: func(w world) { g.links = links }}
+
 	case k < 94: // SyncConnected: one mirror in or out, or on another interface
 		next := map[int]Entry{}
 		for i, e := range g.mirrors {
@@ -828,10 +888,20 @@ func checkIndex(r *RIB, settled bool) error {
 	for tname, t := range r.tables {
 		touched += len(t.touched)
 		want := map[netip.Addr]int32{}
+		users := map[netip.Addr]map[*Entry]struct{}{}
+		scoped := map[config.LogicalIf]map[netip.Prefix]int32{}
+		mirrored := map[netip.Prefix]struct{}{}
 		for _, bySrc := range t.cands {
 			for _, e := range bySrc {
 				if e.Source == SourceConnected || e.Source == SourceLocal {
+					mirrored[e.Prefix] = struct{}{}
 					continue
+				}
+				if e.NextHopIf.Device != "" {
+					if scoped[e.NextHopIf] == nil {
+						scoped[e.NextHopIf] = map[netip.Prefix]int32{}
+					}
+					scoped[e.NextHopIf][e.Prefix]++
 				}
 				nhs := e.NextHops
 				if len(nhs) == 0 && e.NextHop.IsValid() {
@@ -845,10 +915,21 @@ func checkIndex(r *RIB, settled bool) error {
 				}
 				for _, nh := range nhs {
 					if nh.IsValid() && !(nh.Is6() && nh.IsLinkLocalUnicast()) {
-						want[nh.WithZone("")]++
+						a := nh.WithZone("")
+						want[a]++
+						if users[a] == nil {
+							users[a] = map[*Entry]struct{}{}
+						}
+						users[a][e] = struct{}{}
 					}
 				}
 			}
+		}
+		if !maps.Equal(mirrored, t.mirrored) && len(mirrored)+len(t.mirrored) != 0 {
+			return fmt.Errorf("table %s: the index holds mirrors at %v, the candidates at %v", tname, t.mirrored, mirrored)
+		}
+		if !maps.EqualFunc(scoped, t.scoped, maps.Equal) && len(scoped)+len(t.scoped) != 0 {
+			return fmt.Errorf("table %s: the scoped next hops are counted as %v, the candidates name %v", tname, t.scoped, scoped)
 		}
 		if len(want) != len(t.nh) {
 			return fmt.Errorf("table %s: index holds %d next hops, the candidates name %d", tname, len(t.nh), len(want))
@@ -858,9 +939,17 @@ func checkIndex(r *RIB, settled bool) error {
 			if !ok || ref.refs != n {
 				return fmt.Errorf("table %s: next hop %s: index refs %d (present %v), candidates %d", tname, a, ref.refs, ok, n)
 			}
+			if !maps.Equal(ref.users, users[a]) {
+				return fmt.Errorf("table %s: next hop %s: index users %v, candidates %v", tname, a, ref.users, users[a])
+			}
 			conn := int16(-1)
 			for p, bySrc := range t.cands {
 				if bySrc.get(SourceConnected) != nil && p.Contains(a) && int16(p.Bits()) > conn {
+					conn = int16(p.Bits())
+				}
+			}
+			for p := range t.blocked { // an unavailable subnet is a boundary too
+				if p.Contains(a) && int16(p.Bits()) > conn {
 					conn = int16(p.Bits())
 				}
 			}
@@ -932,6 +1021,7 @@ func lookupByScan(r *RIB, tableName string, ip netip.Addr) (Match, bool) {
 type twinTotals struct {
 	ops, rejected    int
 	fast, full, base uint64
+	scoped           uint64 // of the fast ones: a link or mirror change settled in scope
 	verified         uint64
 	// operations after which the fast RIB had: a discard installed from a
 	// discard candidate; a next-hop route installed as a discard because its
@@ -945,6 +1035,11 @@ type twinTotals struct {
 	// ... and the same three for a tunnel route
 	tunnels, tunBlocked, tunPartial int
 	refused                         int
+	// link changes that settled, and that settled nothing (the link owns no
+	// connected prefix and scopes no next hop, or its usability is unchanged)
+	linkSettled, linkQuiet int
+	// operations after which a connected prefix was unavailable
+	unavailable int
 }
 
 // runTwins drives the three RIBs with operations from rng until nops have been
@@ -981,10 +1076,10 @@ func runTwins(t testing.TB, rng *rand.Rand, nops int, stop func() bool) twinTota
 	for tries := 0; tot.ops < nops && tries < nops*6 && !stop(); tries++ {
 		op := g.next()
 		next := g.w.clone()
-		savedMirrors := g.mirrors
+		savedMirrors, savedLinks := g.mirrors, g.links
 		op.model(next)
 		if !next.shallow(8) {
-			g.mirrors = savedMirrors
+			g.mirrors, g.links = savedMirrors, savedLinks
 			tot.rejected++
 			continue
 		}
@@ -1028,6 +1123,31 @@ func runTwins(t testing.TB, rng *rand.Rand, nops int, stop func() bool) twinTota
 		}
 		if fast.settles != full.settles || ver.settles != full.settles {
 			fail("settle counts: fast %d, full %d, verified %d", fast.settles, full.settles, ver.settles)
+		}
+		if op.link {
+			// A link that reaches no route settles nothing, in any of the
+			// three (the settle counts were compared above), and has no ops.
+			if fast.settles == before {
+				tot.linkQuiet++
+				if len(oFast) != 0 {
+					fail("a link change that settled nothing returned %d ops", len(oFast))
+				}
+				// ... and was right not to: all three skip the settle by the
+				// same rule, so ask one of them for the settle it skipped.
+				full.dirty = true
+				if owed := full.settle(nil); len(owed) != 0 {
+					fail("a link change settled nothing, and a full settle after it changes the FIB:\n%s", renderOps(owed))
+				}
+				full.settles--
+			} else {
+				tot.linkSettled++
+			}
+		}
+		for _, tb := range fast.tables {
+			if len(tb.blocked) != 0 {
+				tot.unavailable++
+				break
+			}
 		}
 		if op.refused {
 			tot.refused++
@@ -1251,7 +1371,7 @@ func runTwins(t testing.TB, rng *rand.Rand, nops int, stop func() bool) twinTota
 		t.Fatalf("the reference RIB took the fast path %d times", s.Fast)
 	}
 	s := fast.Stats()
-	tot.fast, tot.full, tot.base, tot.verified = s.Fast, s.FullResolver, s.FullBase, verified
+	tot.fast, tot.full, tot.base, tot.scoped, tot.verified = s.Fast, s.FullResolver, s.FullBase, s.Scoped, verified
 	if verified != s.Fast {
 		t.Fatalf("the fast path answered %d settles, the cross-check saw %d", s.Fast, verified)
 	}
@@ -1280,6 +1400,7 @@ func TestLeafFastPathMatchesFullSettle(t *testing.T) {
 		sum.fast += tot.fast
 		sum.full += tot.full
 		sum.base += tot.base
+		sum.scoped += tot.scoped
 		sum.verified += tot.verified
 		sum.discards += tot.discards
 		sum.inherited += tot.inherited
@@ -1291,21 +1412,26 @@ func TestLeafFastPathMatchesFullSettle(t *testing.T) {
 		sum.tunBlocked += tot.tunBlocked
 		sum.tunPartial += tot.tunPartial
 		sum.refused += tot.refused
+		sum.linkSettled += tot.linkSettled
+		sum.linkQuiet += tot.linkQuiet
+		sum.unavailable += tot.unavailable
 		if t.Failed() {
 			t.Fatalf("seed %d", seed)
 		}
 	}
-	t.Logf("%d operations (%d more rejected as circular or deep): %d fast settles, %d full for a covering prefix, %d full for a connected or distance change",
-		sum.ops, sum.rejected, sum.fast, sum.full, sum.base)
+	t.Logf("%d operations (%d more rejected as circular or deep): %d incremental settles (%d of them scoped to a link or mirror change), %d full for a covering prefix, %d full for a distance change",
+		sum.ops, sum.rejected, sum.fast, sum.scoped, sum.full, sum.base)
 	t.Logf("discards: installed after %d operations, inherited by a next-hop route after %d, one ECMP member left out after %d; %d refused entries",
 		sum.discards, sum.inherited, sum.partial, sum.refused)
 	t.Logf("leaks: installed after %d operations, a route unresolved for one after %d, one ECMP member left out after %d",
 		sum.leaks, sum.blocked, sum.leakPartial)
 	t.Logf("tunnel routes: installed after %d operations, a route unresolved for one after %d, one ECMP member left out after %d",
 		sum.tunnels, sum.tunBlocked, sum.tunPartial)
+	t.Logf("links: %d changes settled, %d settled nothing; a connected prefix was unavailable after %d operations",
+		sum.linkSettled, sum.linkQuiet, sum.unavailable)
 	// The test is worth nothing if one side of it never ran.
-	if sum.fast < uint64(sum.ops/10) || sum.full < uint64(sum.ops/20) || sum.base < uint64(sum.ops/40) {
-		t.Fatalf("the generator no longer exercises all three settle paths: %+v", sum)
+	if sum.fast < uint64(sum.ops/10) || sum.full < uint64(sum.ops/20) || sum.base < uint64(sum.ops/100) || sum.scoped < uint64(sum.ops/40) {
+		t.Fatalf("the generator no longer exercises all four settle paths: %+v", sum)
 	}
 	if sum.discards < sum.ops/4 || sum.inherited < sum.ops/20 || sum.partial < sum.ops/100 || sum.refused < sum.ops/200 {
 		t.Fatalf("the generator no longer exercises discard routes: %+v", sum)
@@ -1315,6 +1441,9 @@ func TestLeafFastPathMatchesFullSettle(t *testing.T) {
 	}
 	if sum.tunnels < sum.ops/4 || sum.tunBlocked < sum.ops/20 || sum.tunPartial < sum.ops/100 {
 		t.Fatalf("the generator no longer exercises tunnel routes: %+v", sum)
+	}
+	if sum.linkSettled < sum.ops/200 || sum.linkQuiet < sum.ops/200 || sum.unavailable < sum.ops/20 {
+		t.Fatalf("the generator no longer exercises link changes: %+v", sum)
 	}
 }
 

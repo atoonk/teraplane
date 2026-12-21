@@ -7,7 +7,8 @@
 # The protocol never negotiates buffer sizes (a mismatched peer is a misconfiguration nobody can
 # detect from the ring), so the receive-side chain reassembly is covered by internal/memif's unit
 # tests, not here. The memif interface's own mtu is still the egress check: 9100 bytes toward the
-# peer draws Frag Needed 9000.
+# peer draws Frag Needed 9000. m0 is routed only while a peer is connected (its link is the peer),
+# so every check toward the peer has one connected first.
 #
 #   hostA 10.0.0.10 ─ e444a teraplane m0 (memif master 10.2.0.1) ═ shm ═ memif-peer 10.2.0.100
 source "$(dirname "$0")/../lib/common.sh"
@@ -60,10 +61,18 @@ info "at hostA: $N datagrams, $F at IP length 9000, $BAD bad checksums"
 [ "$BAD" -eq 0 ] && pass "checksums valid (payload intact)" || fail "$BAD bad checksums"
 grep -q "ttl 63" <<<"$DEC" && pass "the packets were routed (TTL 64 -> 63)" || fail "TTL not decremented"
 
+# m0 is routed only while a peer is connected, and from the up hold (1 s) after
+# it connects: its connected 10.2.0.0/24 is not in the table before that.
+m0_routed() {
+	rc "$SOCK" -json show interfaces 2>/dev/null | python3 -c '
+import json,sys
+sys.exit(0 if any(i["name"] == "m0" and i.get("eligible") for i in json.load(sys.stdin)) else 1)'
+}
+
 section "hostA -> teraplane -> peer: five 9000-byte packets read back from the ring byte-for-byte"
-"$PEER" -socket "$MSOCK" -id 0 -buffer-size 10240 -recv 3s >"$RUNDIR/peer2.out" 2>"$RUNDIR/peer2.err" &
+"$PEER" -socket "$MSOCK" -id 0 -buffer-size 10240 -recv 5s >"$RUNDIR/peer2.out" 2>"$RUNDIR/peer2.err" &
 PPID2=$!; _PIDS+=("$PPID2")
-sleep 0.8
+expect_eventually "m0 is routed once the peer is connected" 3 m0_routed
 innns $T-a python3 -c "
 from scapy.all import *
 p=IP(src='10.0.0.10',dst='10.2.0.100')/UDP(sport=6601,dport=4444)/Raw(bytes((i*7+3)&0xff for i in range(8972)))
@@ -86,8 +95,12 @@ sys.exit(0 if good==5 else 1)
 PY
 
 section "the memif egress MTU is enforced: a 9100-byte DF packet toward the peer draws Frag Needed 9000"
+"$PEER" -socket "$MSOCK" -id 0 -buffer-size 10240 -recv 4s >/dev/null 2>&1 &
+PPID3=$!; _PIDS+=("$PPID3")
+expect_eventually "m0 is routed again with a peer" 3 m0_routed
 CAPP="$RUNDIR/pmtu.pcap"; capture $T-a eth0 "icmp" "$CAPP"
 innns $T-a ping -c2 -i0.3 -W1 -M do -s 9072 10.2.0.100 >/dev/null 2>&1; sleep 0.3; stop_capture
+wait "$PPID3" 2>/dev/null
 pcap_has "hostA receives Frag Needed naming the memif interface's mtu 9000" "$CAPP" "need to frag \(mtu 9000\)"
 export ST=$(api "$SOCK" http://x/v1/state/interfaces)
 python3 - <<'PY' && pass "m0: no rx-drops, no tx-drops, rx and tx both moved" || fail "m0 counted a drop or an oversize (see the line above)"

@@ -150,6 +150,30 @@ lacp_drops() {
 	rc "$1" show counters 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk -v why="$why" '$1 == "drop" && $2 == why { n = $3 } END { print n + 0 }'
 }
 
+# drop_count <socket> <why> : the `drop <why>` counter (0 when not shown).
+drop_count() {
+	rc "$1" show counters 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk -v why="$2" '$1 == "drop" && $2 == why { n = $3 } END { print n + 0 }'
+}
+
+# bond_oper <socket> <bond> : whether routing may use the bond, and why not,
+# as the API reads them: "True/" for a bond in use, "False/lacp" for one whose
+# partner has agreed to no member, "False/hold-up" inside the up hold.
+# Routing follows the bundle: an LACP bond with no member distributing is not
+# eligible, so its connected subnet and the routes through it are withdrawn.
+bond_oper() {
+	api "$1" "http://x/v1/state/interfaces/$2" | python3 -c 'import sys, json
+r = json.load(sys.stdin)["result"]
+print("%s/%s" % (r.get("eligible"), r.get("operReason") or ""))' 2>/dev/null
+}
+bond_oper_is() { [ "$(bond_oper "$1" "$2")" = "$3" ]; }
+
+# routes_have <socket> <prefix> / routes_lack <socket> <prefix> : the prefix
+# is (not) in the FIB as `show routes` prints it; neither is read off a
+# failed query.
+bond_fib_rows() { local o; o=$(rc "$1" show routes 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g') && [ -n "$o" ] && echo "$o"; }
+routes_have() { local o; o=$(bond_fib_rows "$1") || return 1; grep -qE "^${2//./\\.} " <<<"$o"; }
+routes_lack() { local o; o=$(bond_fib_rows "$1") || return 1; ! grep -qE "^${2//./\\.} " <<<"$o"; }
+
 # udp_flows <ns> <src> <dst> [first source port] : 64 UDP flows, 3 packets each
 # (192 packets), which differ in source port only.
 udp_flows() {

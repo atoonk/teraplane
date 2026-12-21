@@ -124,7 +124,6 @@ type sampler struct {
 
 	// Edge-detector state from the previous tick.
 	bgp         map[string]string // neighbor address -> session state
-	link        map[string]bool   // interface -> operational link
 	flowsFull   uint64
 	flowsIsFull bool
 	natOOP      uint64
@@ -149,7 +148,7 @@ func (s *Server) StartSampler() {
 
 func newSampler(s *Server) *sampler {
 	return &sampler{s: s, ifs: map[string]*series{}, total: newSeries(), prev: map[string]counters{},
-		bgp: map[string]string{}, link: map[string]bool{}, coll: map[string]*collectorEdge{},
+		bgp: map[string]string{}, coll: map[string]*collectorEdge{},
 		done: make(chan struct{})}
 }
 
@@ -339,30 +338,9 @@ func (sm *sampler) edges(first bool, ifs []api.Interface, flows api.FlowState, n
 		}
 	}
 
-	seen = map[string]bool{}
-	for _, i := range ifs {
-		var up bool
-		switch i.Driver {
-		case "memif":
-			up = i.MemifConnected
-		case "vhostuser":
-			up = i.VhostConnected
-		case "dpdk":
-			up = i.DpdkLinkUp
-		default:
-			continue // carrier not polled here: afpacket and afxdp ports report theirs as runner notices (LinkChange)
-		}
-		seen[i.Name] = true
-		if was, ok := sm.link[i.Name]; ok && was != up {
-			out = append(out, pendingEvent{api.EventLink, api.LinkEvent{Interface: i.Name, Driver: i.Driver, Up: up}})
-		}
-		sm.link[i.Name] = up
-	}
-	for n := range sm.link {
-		if !seen[n] {
-			delete(sm.link, n)
-		}
-	}
+	// A port's link is not compared here: the runner publishes every change
+	// of every port's link itself (runner.LinkChange, notices), whatever the
+	// driver, and is its one publisher.
 
 	// The counter-backed detectors: a condition holds while its counter
 	// grows between ticks and clears when it stops. The first tick only

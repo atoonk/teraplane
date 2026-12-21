@@ -89,7 +89,7 @@ func (r *Runner) openDpdkQueues(cfg *config.Config, name string, rx, tx int, por
 	// Forget the device before closing it: DPDK reuses port ids, so a stats
 	// read through a stale handle could otherwise answer for whatever port
 	// was opened next.
-	r.closeAll = append(r.closeAll, func() error { r.dpdkDevs.Delete(name); return dev.Close() })
+	r.closeAll = append(r.closeAll, func() error { r.forgetDpdk(name); return dev.Close() })
 	out := make([]ioPort, tx)
 	ports := make([]*pktio.Port, tx)
 	for q := 0; q < tx; q++ {
@@ -151,6 +151,11 @@ func (r *Runner) openDpdkDevice(cfg *config.Config, name string, rx, tx int) (*p
 	}
 
 	dpdkEALStarted.Store(true)
+	// The physical restart of the port: Open waits up to 9 s for a carrier
+	// (which is why a PMD is given no grace, operGracePMD), and a grace the
+	// port has, as a netdev or from the opening before, runs from here, not
+	// from when the monitor reads the link (operAttachLocked).
+	r.markLinkOpen(name)
 	dev, err := pktdpdk.Open(device, opts...)
 	if mtu := portMaxMTU(cfg, name); err != nil && mtu < r.PoolMTUCeiling() {
 		// The PMD's own ceiling may be below the largest MTU this tier can
@@ -250,6 +255,13 @@ func (r *Runner) openDpdkDevice(cfg *config.Config, name string, rx, tx int) (*p
 		r.injectPorts[r.Ports[name]] = true
 	}
 	r.dpdkDevs.Store(name, dev)
+	r.mapMu.Lock()
+	if r.dpdkLinks == nil {
+		r.dpdkLinks = map[string]dpdkLink{}
+	}
+	r.dpdkLinks[name] = dpdkLink{device: device, devargs: devargs, driver: info.Driver, kernelIfIndex: info.KernelIfIndex,
+		read: dev.Link}
+	r.mapMu.Unlock()
 	return dev, nil
 }
 
@@ -348,7 +360,7 @@ func (r *Runner) openMultiDpdk(cfg *config.Config, ifNames []string) (ioPort, er
 		p := pktio.NewPort(n, dev)
 		ports[i] = p
 		r.trackPktioPort(uint16(i), p) // TxDrops/RxOversize/KernelRxDrops
-		r.closeAll = append(r.closeAll, func() error { r.dpdkDevs.Delete(n); return p.Close() })
+		r.closeAll = append(r.closeAll, func() error { r.forgetDpdk(n); return p.Close() })
 		r.logDpdkOpen(n, dev, p, queues, queues)
 	}
 	r.logPktioStatsAtClose(ports)
@@ -380,8 +392,11 @@ func (r *Runner) PortRestartBlocker() string {
 
 // DpdkPort reports an open dpdk device's identity and its port counters
 // for `show interfaces`: what the PMD is, whether the kernel still has a
-// netdev for it, the link as seen at open, and the drops the NIC itself
-// counts (frames it had no descriptor for, and errors).
+// netdev for it, the link as the PMD reports it now (Device.Link; as seen at
+// open when it does not answer), and the drops the NIC itself counts (frames
+// it had no descriptor for, and errors). The API's carrier is the link
+// monitor's reading (LinkReading), not this: a PMD over a kernel interface
+// reports its link up whatever the interface's is.
 func (r *Runner) DpdkPort(name string) (DpdkPortInfo, bool) {
 	v, ok := r.dpdkDevs.Load(name)
 	if !ok {
@@ -395,6 +410,9 @@ func (r *Runner) DpdkPort(name string) (DpdkPortInfo, bool) {
 		Coexists:  info.Coexists,
 		LinkUp:    info.LinkUp,
 		SpeedMbps: info.SpeedMbps,
+	}
+	if up, speed, err := dev.Link(); err == nil {
+		out.LinkUp, out.SpeedMbps = up, speed
 	}
 	if st, err := dev.PortStats(); err == nil {
 		out.Missed = st.Missed

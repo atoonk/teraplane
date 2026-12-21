@@ -41,13 +41,9 @@ orig=$(nbmac)
 
 section "hostB legitimately moves to a new MAC and announces it (unsolicited NA, override)"
 NEW=02:aa:bb:cc:dd:ef
-innns $T-b ip link set eth0 down
+# The MAC changes with the link up, as a failover announcement does. A carrier flap is a different
+# case: teraplane then forgets what it learned on the port, and a later announcement has nothing to update.
 innns $T-b ip link set eth0 address $NEW
-innns $T-b sysctl -qw net.ipv6.conf.eth0.dad_transmits=0 2>/dev/null   # skip DAD delay on the re-added address
-innns $T-b ip link set eth0 up
-innns $T-b ip -6 addr replace 2001:db8:b::10/64 dev eth0               # link-down drops v6 addresses; restore
-innns $T-b ip -6 route replace default via 2001:db8:b::1 2>/dev/null
-sleep 0.5
 # unsolicited Neighbor Advertisement with Override, from the new MAC, to all-nodes
 innns $T-b python3 -c "from scapy.all import *
 na=Ether(src='$NEW',dst='33:33:00:00:00:01')/IPv6(src='2001:db8:b::10',dst='ff02::1')/ICMPv6ND_NA(tgt='2001:db8:b::10',R=0,S=0,O=1)/ICMPv6NDOptDstLLAddr(lladdr='$NEW')

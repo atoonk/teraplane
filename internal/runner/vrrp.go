@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
-	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -97,9 +96,11 @@ type vrrpWant struct {
 	port   uint16 // what a frame for it names as its port (Runner.TxPort)
 	owner  bool   // the addresses are the interface's own
 	accept bool   // answer pings to the virtual addresses while Active
-	// Where its link state is read: a bond (the bundle's state), a kernel
-	// netdev (operstate), or neither, and then the link counts as up.
-	bond, netdev string
+	// Where its link state is read (config.LinkAt): a bond (the bundle's
+	// state), a kernel netdev, a port whose link the runner reads itself (a
+	// dpdk, memif or vhost-user port), or none, and then the link counts as
+	// up.
+	bond, netdev, linkPort string
 	// An IRB has no link of its own. It is up while a port of its bridge
 	// domain is: bridged says it is an IRB, ports are where those are read.
 	bridged bool
@@ -123,9 +124,9 @@ type vrrpLink = config.Link
 
 // vrrpTrack is a tracked interface (`track <interface> [decrement <n>]`).
 type vrrpTrack struct {
-	name         string
-	bond, netdev string // where its link is read, as for the router's own
-	off          bool   // not in the configuration: down
+	name                   string
+	bond, netdev, linkPort string // where its link is read, as for the router's own
+	off                    bool   // not in the configuration: down
 	// An irb unit is tracked through the ports of its bridge domain: up
 	// while one of them is.
 	bridged bool
@@ -137,7 +138,7 @@ type vrrpTrack struct {
 
 func (t *vrrpTrack) up(r *Runner) bool {
 	if t.bridged {
-		// A port whose link cannot be read (a DPDK port on vfio) is no
+		// A port whose link cannot be read (a tunnel, a port never read) is no
 		// evidence here: tracking was asked for to follow the ports that
 		// say, and such a port would hold the interface up for good.
 		for _, p := range t.ports {
@@ -147,7 +148,7 @@ func (t *vrrpTrack) up(r *Runner) bool {
 		}
 		return false
 	}
-	return !t.off && r.vrrpLinkIsUp(t.bond, t.netdev)
+	return !t.off && r.vrrpLinkIsUp(vrrpLink{Bond: t.bond, Netdev: t.netdev, Port: t.linkPort})
 }
 
 // sig is everything about a virtual router that cannot change under a running
@@ -479,15 +480,13 @@ func (s *vrrpSink) queued(out []vrrpPkt) []vrrpPkt {
 // ---- configuration to virtual routers ----
 
 // vrrpLinkOf says where the link state of the interface under a virtual
-// router is read. The rule is the Linux Control Plane's (engine/lcp_carrier):
-// a bond is its bundle, a port on a kernel netdev is that netdev, and an
-// interface with nothing to read (memif, vhost-user, a DPDK port on vfio)
-// counts as up. For a vfio port that is a limit, not a choice: the driver
-// reads its link when the port is opened and has no call to read it later,
-// so a virtual router on one does not see the cable pulled and relies on the
-// other router's advertisements stopping.
-func vrrpLinkOf(cfg *config.Config, name string) (bond, netdev string) {
-	return config.LinkOf(cfg, name)
+// router is read (config.LinkAt): a bond is its bundle, a port on a kernel
+// netdev is that netdev, a dpdk, memif or vhost-user port is the runner's raw
+// reading of it (LinkReading: its PMD, the netdev under it, its peer), and an
+// interface with nothing to read (a tunnel, a dpdk virtual device with no
+// interface under it) counts as up.
+func vrrpLinkOf(cfg *config.Config, name string) vrrpLink {
+	return config.LinkAt(cfg, name)
 }
 
 // vrrpSource4 picks the address IPv4 advertisements are sent from: an address
@@ -618,7 +617,7 @@ func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (net
 			}
 			return
 		}
-		bond, netdev := vrrpLinkOf(cfg, name)
+		link := vrrpLinkOf(cfg, name)
 		var ports []vrrpLink
 		stale := false
 		if name == config.IRBDevice {
@@ -660,7 +659,8 @@ func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (net
 					out = append(out, vt)
 					continue
 				}
-				vt.bond, vt.netdev = vrrpLinkOf(cfg, t.Interface)
+				l := vrrpLinkOf(cfg, t.Interface)
+				vt.bond, vt.netdev, vt.linkPort = l.Bond, l.Netdev, l.Port
 				// Validation refuses a track of an interface that is not
 				// there; one that got here all the same holds the router
 				// rather than being read as up.
@@ -710,7 +710,7 @@ func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (net
 						key:  key,
 						cfg:  vrrp.Config{VRID: uint8(v), Addrs: addrs},
 						ifID: ifID, port: port, accept: !g.NoAccept,
-						bond: bond, netdev: netdev,
+						bond: link.Bond, netdev: link.Netdev, linkPort: link.Port,
 						bridged: name == config.IRBDevice, ports: ports,
 						follows: true, lead: vrrpKey{llif, lvrid, lv6}, bits: bits,
 					})
@@ -737,7 +737,7 @@ func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (net
 						Pseudo: fixed && g.Checksum == config.VRRPChecksumPseudo, FixedForm: fixed,
 					},
 					ifID: ifID, port: port, owner: owner, accept: !g.NoAccept,
-					bond: bond, netdev: netdev, tracks: tracksOf(g),
+					bond: link.Bond, netdev: link.Netdev, linkPort: link.Port, tracks: tracksOf(g),
 					bridged: name == config.IRBDevice, ports: ports,
 				})
 			}
@@ -887,52 +887,67 @@ func (r *Runner) vrrpLinkUp(rt *vrrpRouter) bool {
 		}
 		return false
 	}
-	return r.vrrpLinkIsUp(rt.bond, rt.netdev)
+	return r.vrrpLinkIsUp(vrrpLink{Bond: rt.bond, Netdev: rt.netdev, Port: rt.linkPort})
 }
 
 // vrrpPortUp reads the link of one port of a bridge domain. readable is false
-// for a port that has no link state to read, which counts as up.
+// for a port that has no link state to read, or that was never read (not read
+// yet in this runner): either counts as up, and is no evidence that the domain
+// is. A port that was read and is not known now (a read that failed, a port
+// restart under way) is what it last read (vrrpReading).
 func (r *Runner) vrrpPortUp(p vrrpLink) (up, readable bool) {
-	switch {
-	case p.Memif != "":
-		if c, ok := r.MemifConnected(p.Memif); ok {
-			return c, true
-		}
-		return true, false
-	case p.Vhost != "":
-		if c, ok := r.VhostConnected(p.Vhost); ok {
-			return c, true
-		}
-		return true, false
-	case p.Bond == "" && p.Netdev == "":
-		return true, false
+	if p.Bond != "" {
+		return r.vrrpLinkIsUp(p), true
 	}
-	return r.vrrpLinkIsUp(p.Bond, p.Netdev), true
+	if up, known := r.vrrpReading(p); known {
+		return up, true
+	}
+	return true, false
 }
 
-// vrrpLinkIsUp reads a link where vrrpLinkOf said it is read.
-func (r *Runner) vrrpLinkIsUp(bond, netdev string) bool {
-	switch {
-	case bond != "":
+// vrrpReading is the raw reading of a link (portLinkAt) and, while it is not
+// known, the last reading that was: a link VRRP saw go down stays down until a
+// read says it is up, and one it saw up stays up until a read says it is down.
+// A read that fails is no news of the link; taking it for up would hand the
+// group back to a router whose uplink is still dead, and taking it for down
+// would take one out whose link never went. known is false only for a link
+// never read here, where each caller keeps its own rule.
+func (r *Runner) vrrpReading(l vrrpLink) (up, known bool) {
+	up, known = r.portLinkAt(l)
+	r.vrrpSeenMu.Lock()
+	defer r.vrrpSeenMu.Unlock()
+	if known {
+		if r.vrrpSeen == nil {
+			r.vrrpSeen = map[config.Link]bool{}
+		}
+		r.vrrpSeen[l] = up
+		return up, true
+	}
+	up, known = r.vrrpSeen[l]
+	return up, known
+}
+
+// vrrpLinkIsUp reads a link where vrrpLinkOf said it is read: a bond by its
+// bundle, anything else by its raw reading (vrrpReading), which goes down the
+// moment the link does and up the moment it is back, with no hold: VRRP has
+// its own timers. A link never read (nothing to read, not read yet) counts as
+// up: a virtual router is not held down, nor its priority lowered, by a link
+// nobody has read, and one on a dead link relies on the other router's
+// advertisements stopping, as it always has. A link that was read and is not
+// known now is what it last read.
+func (r *Runner) vrrpLinkIsUp(l vrrpLink) bool {
+	if l.Bond != "" {
 		// The bundle's state, which for an LACP bond is the protocol's
 		// answer. Unknown until the bond monitor has looked: down.
 		r.bondMu.Lock()
-		up := r.bondUp[bond]
+		up := r.bondUp[l.Bond]
 		r.bondMu.Unlock()
 		return up
-	case netdev == "":
-		return true
-	case r.linkState != nil:
-		return r.linkState(netdev)
 	}
-	// A netdev that does not say (a TUN, a dummy) reads "unknown", and a name
-	// that is no netdev reads nothing: both count as up, as for a twin.
-	b, err := os.ReadFile("/sys/class/net/" + netdev + "/operstate")
-	if err != nil {
-		return true
+	if up, known := r.vrrpReading(l); known {
+		return up
 	}
-	s := strings.TrimSpace(string(b))
-	return s == "up" || s == "unknown"
+	return true
 }
 
 // vrrpTracked reads the tracked interfaces of a virtual router: the first one

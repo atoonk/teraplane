@@ -1188,3 +1188,37 @@ func TestDHCPRunnerWaitingReleaseAndAnotherPort(t *testing.T) {
 		}
 	})
 }
+
+// A memif port with no peer is no way out for a RELEASE: it waits, as on a
+// netdev with no carrier, and does not count as given. A reading that is not
+// known is no way out either. The RELEASE leaves once the peer is back.
+func TestDHCPRunnerReleaseWaitsForAMemifPeer(t *testing.T) {
+	memifSrc := func(eth0 string) string {
+		return strings.Replace(dhcpSrc(eth0), "eth0 { driver afpacket; ",
+			"eth0 { driver memif; mac 02:00:00:00:00:a0; memif { socket /run/a.sock; } ", 1)
+	}
+	d := bound(t, memifSrc("dhcp;"))
+	d.knowServer()
+	d.r.linkState = func(string) bool { return true } // no kernel netdev says otherwise
+	setLinkReading(d.r, "eth0", linkSrcMemif, false)
+	d.r.SetDHCP(vrrpParse(t, memifSrc("")))
+	if len(d.sent) != 0 || len(d.r.dhcp.pending) != 1 {
+		t.Fatalf("%d frames sent with the peer gone, %d waiting; want none sent, one waiting", len(d.sent), len(d.r.dhcp.pending))
+	}
+	clearLinkReading(d.r, "eth0")
+	d.now = d.now.Add(time.Second)
+	d.r.dhcpTurn(nil)
+	if len(d.sent) != 0 || len(d.r.dhcp.pending) != 1 {
+		t.Fatal("sent while the memif's link is not known")
+	}
+	setLinkReading(d.r, "eth0", linkSrcMemif, true)
+	d.now = d.now.Add(time.Second)
+	d.r.dhcpTurn(nil)
+	fs := d.toServer()
+	if len(fs) != 1 || len(d.r.dhcp.pending) != 0 {
+		t.Fatalf("peer back: %d frames to the server, %d waiting; want the one RELEASE", len(fs), len(d.r.dhcp.pending))
+	}
+	if m, err := dhcpv4.FromBytes(fs[0].Data[42:]); err != nil || m.MessageType() != dhcpv4.MessageTypeRelease {
+		t.Fatalf("not a RELEASE: %v %v", m, err)
+	}
+}

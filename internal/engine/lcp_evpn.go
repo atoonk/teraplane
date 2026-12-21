@@ -730,6 +730,9 @@ func (e *Engine) lcpEVPNSync(m *lcpManager) {
 		return
 	}
 	run.SetLcpEVPN(out)
+	// An irb unit whose domain gained its first remote VTEP or lost its
+	// last is re-derived (operirb.go).
+	e.noteEVPNTunnels(out)
 	if m.log != nil {
 		m.log.Debug("lcp: evpn fdb synced", "domains", len(out), "remote-macs", macs)
 	}
