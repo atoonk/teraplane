@@ -135,6 +135,13 @@ type lcpPair struct {
 	master   int
 	vrfTable uint32
 	noKTable bool
+
+	// leaseRoute is set once a DHCP lease's default route has been put on
+	// this twin, for good: what the importer must skip (lcpLeaseDefault) can
+	// still be on its way from the kernel after the route is gone. gone is
+	// set, under cntMu, when the device was deleted outside teraplane.
+	leaseRoute atomic.Bool
+	gone       bool
 }
 
 // lcpKRoute names the kernel route an imported prefix mirrors: Linux keys a
@@ -663,6 +670,7 @@ func (e *Engine) stopLinuxCPLocked() {
 	}
 	waitLinksGone(closed, 2*time.Second, m.log)
 	e.lcp = nil
+	e.lcpLeased, e.lcpLeaseErr = nil, nil // the twins took their addresses with them
 	// The routes imported through the twins go with them. Linux drops a
 	// device's routes when the device goes, but the listener that would have
 	// carried those withdrawals is already stopped, so the RIB kept every one:
@@ -724,7 +732,7 @@ func (e *Engine) lcpTwinGone(m *lcpManager, p *lcpPair) {
 	}
 	// The discard routes of its kernel table were held here, if it was the
 	// table's first twin: the re-read hands them to the next.
-	p.noKTable = true
+	p.noKTable, p.gone = true, true
 	m.discardTablesChanged("twin " + p.host + " was deleted")
 	m.cntMu.Unlock()
 	e.lcpCommit(m, ps)
@@ -930,6 +938,7 @@ func (e *Engine) startLinuxCPLocked(cfg *config.Config, run *runner.Runner, log 
 	// tracking it.
 	e.startLCPEVPNLocked(m, cfg, log)
 	e.lcp = m
+	e.lcpLeasesLocked(m, cfg) // the leases the runner kept across a restart
 	run.SetPuntSink(m)
 	m.lcpBondAttach(run)
 	m.lcpLinkAttach(run)
@@ -1349,6 +1358,11 @@ func (e *Engine) lcpLink(m *lcpManager, u netlink.LinkUpdate) {
 	} else if f != p.linkFlags {
 		p.linkFlags = f
 		m.sweepWant = "twin " + p.host + " changed link state"
+		// The routes the kernel flushed include the default route of a lease:
+		// put it back once the link is up again (lcp_dhcp.go).
+		if f == lcpLinkStateFlags && p.leaseRoute.Load() && e.lcpLeaseRecheckPending.CompareAndSwap(false, true) {
+			lcpAsync(func() { e.lcpLeaseRecheck(m) })
+		}
 	}
 	if attrs.MasterIndex != p.master {
 		m.lcpMaster(p, attrs.MasterIndex)
@@ -1424,6 +1438,9 @@ type lcpPending struct {
 // other device ends the gateway route that was there, and the kernel sends no
 // deletion for it: the old route stayed in the dataplane and kept forwarding.
 func lcpParse(m *lcpManager, u netlink.RouteUpdate) (lcpPending, bool) {
+	if lcpLeaseDefault(m, &u.Route) {
+		return lcpPending{}, false // ours, not the daemon's (lcp_dhcp.go)
+	}
 	k := lcpKRoute{table: uint32(u.Table), metric: uint32(u.Priority)}
 	replaced := u.Type == unix.RTM_NEWROUTE && u.NlFlags&unix.NLM_F_REPLACE != 0
 	if p, c, ok := lcpRouteChange(m, u); ok {

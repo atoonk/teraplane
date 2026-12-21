@@ -88,7 +88,6 @@ func TestDHCPValidate(t *testing.T) {
 	bad := map[string]struct{ ifaces, want string }{
 		"ipv4 address": {`wan0 { driver afpacket; address 192.0.2.1/24; dhcp; }`, "exclusive"},
 		"bridge":       {`wan0 { driver afpacket; bridge-domain b; dhcp; } } bridge-domains { b { }`, "bridged"},
-		"linux-cp":     {`wan0 { driver afpacket; linux-cp on; dhcp; }`, "linux-cp"},
 		"bond member":  {`a { driver afpacket; dhcp; } b { driver afpacket; } bond0 { bond { member a; member b; } }`, "member of"},
 	}
 	for name, tc := range bad {
@@ -114,9 +113,12 @@ func TestDHCPValidate(t *testing.T) {
 		}
 	}
 	for name, ifaces := range map[string]string{
-		"ipv6 address": `wan0 { driver afpacket; address 2001:db8::1/64; dhcp; }`,
-		"bond":         `a { driver afpacket; } b { driver afpacket; } bond0 { dhcp; bond { member a; member b; } }`,
-		"bond vlan":    `a { driver afpacket; } b { driver afpacket; } bond0 { bond { member a; member b; } vlan 7 { dhcp; } }`,
+		"ipv6 address":  `wan0 { driver afpacket; address 2001:db8::1/64; dhcp; }`,
+		"bond":          `a { driver afpacket; } b { driver afpacket; } bond0 { dhcp; bond { member a; member b; } }`,
+		"bond vlan":     `a { driver afpacket; } b { driver afpacket; } bond0 { bond { member a; member b; } vlan 7 { dhcp; } }`,
+		"linux-cp":      `wan0 { driver afpacket; linux-cp on; dhcp; }`,
+		"linux-cp vlan": `wan0 { driver afpacket; linux-cp on; vlan 7 { linux-cp on; dhcp; } }`,
+		"linux-cp bond": `a { driver afpacket; } b { driver afpacket; } bond0 { linux-cp on; dhcp; bond { member a; member b; } }`,
 	} {
 		c := dhcpCfg(t, ifaces)
 		if err := Validate(c); err != nil {
@@ -242,8 +244,9 @@ func TestDHCPOnIRBRefusedUnbound(t *testing.T) {
 
 func TestDHCPOnIRBUnitRefused(t *testing.T) {
 	for name, tc := range map[string]struct{ unit, bd, want string }{
-		"address": {"dhcp; address 192.0.2.1/24;", "", "dhcp and the IPv4 address"},
-		"vxlan":   {"dhcp;", "vxlan { vni 5000; local 10.1.0.1; remote 10.1.0.2; }", "irb vlan 10: dhcp is not supported on the gateway of a VXLAN bridge domain (bd1)"},
+		"address":  {"dhcp; address 192.0.2.1/24;", "", "dhcp and the IPv4 address"},
+		"linux-cp": {"dhcp; linux-cp on;", "", "irb vlan 10: dhcp is not supported with linux-cp on an irb unit"},
+		"vxlan":    {"dhcp;", "vxlan { vni 5000; local 10.1.0.1; remote 10.1.0.2; }", "irb vlan 10: dhcp is not supported on the gateway of a VXLAN bridge domain (bd1)"},
 	} {
 		if err := Validate(irbDHCPCfg(t, tc.unit, tc.bd)); !strings.Contains(problems(err), tc.want) {
 			t.Errorf("%s: want %q, got %v", name, tc.want, err)

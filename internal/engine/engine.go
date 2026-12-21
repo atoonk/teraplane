@@ -234,6 +234,14 @@ type Engine struct {
 	// a reader after Close stops at vrrpClosed.
 	dhcpLeases  map[config.LogicalIf]dhcp.Lease
 	dhcpPending atomic.Bool
+	// lcpLeased is what each linux-cp twin holds because of a lease, and
+	// lcpLeaseErr the last failure to write it, so one is logged once
+	// (lcp_dhcp.go). Under mu.
+	lcpLeased   map[config.LogicalIf]lcpLease
+	lcpLeaseErr map[config.LogicalIf]lcpLeaseWarned
+	// lcpLeaseRecheckPending: a twin's link came back up and a re-check of its
+	// lease is queued (lcp_dhcp.go).
+	lcpLeaseRecheckPending atomic.Bool
 	// bfdStatus is the sessions as last read, per peer and table, one per
 	// session the config asks for (zero for one not running): what the
 	// static routes with bfd follow (bfd.go). bfdClients names what asks for
@@ -1991,6 +1999,8 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 	run.SetDHCP(old) // as at the end of applyAll: the leases against old's addresses
 	run.DHCPReassert()
 	e.dhcpSyncLocked(old)
+	// The twins, which the commit's steps left alone (dhcp.go): as old has them.
+	e.lcpLeasesLocked(e.lcp, old)
 	// routes + mirrors revert declaratively: resync the RIB to the old
 	// config and apply the delta (self-inverting, no per-op bookkeeping).
 	// Every step is undone by now: the irb units take what they are owed.
