@@ -26,16 +26,20 @@
 // thirds of its time waiting while its receive ring overflowed: 3.1 Mpps on
 // one worker instead of 9.3.
 //
-// Why wait when an attempt took nothing but frames are outstanding: the wire
-// is the bottleneck, and the ring will have room once it sends what it holds.
+// Why wait when an attempt took nothing but frames are outstanding: the ring
+// will have room once the hardware finishes with what it holds, usually
+// because the wire is the bottleneck. It is not proof of that: a link that
+// went down with frames in the ring also takes nothing, and then the waits
+// run to the cap.
 // At 10G a 1500-byte frame leaves every 1.2 us, so 32 descriptors come back
 // every ~40 us; immediate retries alone still dropped 2202 frames in the
 // WireGuard run. With nothing outstanding the ring will never free anything,
 // so waiting on it would only turn a dead queue into a stall.
 //
-// The cost is bounded: at most Attempts calls per burst, and at most
-// Attempts-1 waits, so a burst holds its worker for no more than about
-// 150 us plus the calls themselves.
+// The cost is bounded in calls, not in time: at most Attempts calls per
+// burst, and at most Attempts-1 waits of at least Wait each. A wait yields
+// the worker (runtime.Gosched), so it can take longer than Wait: about 13 us
+// was measured on the X550 rig, some 200 us for a burst that uses every wait.
 package txretry
 
 import (
