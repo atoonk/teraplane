@@ -1990,8 +1990,23 @@ type HostStackCounters struct {
 	Injected    uint64 `json:"injected,omitempty"`
 	SuperFrames uint64 `json:"superFrames,omitempty"`
 	SendErrors  uint64 `json:"sendErrors,omitempty"`
+	// QueueHighWater is the deepest the egress queue (2048 packets) has
+	// been. InjectBatches counts the commands that carried packets into the
+	// graph and InjectPackets the packets in them: their ratio is the mean
+	// batch, 1 at a trickle and up to 64 under a burst.
+	QueueHighWater uint64 `json:"queueHighWater,omitempty"`
+	// GraphQueueHighWater is the deepest the queue of packets waiting for
+	// the forwarding graph (4096) has been, and DropGraphQueueFull the
+	// packets dropped because it was full.
+	GraphQueueHighWater uint64 `json:"graphQueueHighWater,omitempty"`
+	DropGraphQueueFull  uint64 `json:"dropGraphQueueFull,omitempty"`
+	InjectBatches       uint64 `json:"injectBatches,omitempty"`
+	InjectPackets       uint64 `json:"injectPackets,omitempty"`
 
-	DropQueueFull   uint64 `json:"dropQueueFull,omitempty"`
+	DropQueueFull uint64 `json:"dropQueueFull,omitempty"`
+	// DropRefused counts packets for the graph that the dataplane had no
+	// buffer for; its own drop counters give the reason.
+	DropRefused     uint64 `json:"dropRefused,omitempty"`
 	DropMalformed   uint64 `json:"dropMalformed,omitempty"`
 	DropSuperFrame  uint64 `json:"dropSuperFrame,omitempty"`
 	DropNoDataplane uint64 `json:"dropNoDataplane,omitempty"`

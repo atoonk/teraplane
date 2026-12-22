@@ -262,3 +262,78 @@ routing { neighbor 10.64.0.2 02:11:22:33:44:55; table main { } }
 		t.Fatalf("detached port egress = %s, want no-netdev", st)
 	}
 }
+
+// TestHostStackEgressThroughIRBResolvesToTheGraph: a destination reached through an
+// irb unit has no port of its own. The bridge domain picks the member the
+// neighbor's MAC was learned on and that member adds its VLAN tag, so the only
+// way out is the forwarding graph: the resolver must answer TunnelIfIndex, as
+// it does for a tunnel, and not a netdev to write the frame to.
+//
+// It used to hand back the gateway's untagged header with the kernel ifindex
+// of port 0, the value a BVI's unused port field reads as. Every packet the
+// host stack sent to a neighbor on an irb unit then left the first port of the
+// configuration, untagged: a BGP session on an irb unit came up only when the
+// domain's member was that port, untagged. The routed port here sorts first
+// (port 0) so neither member is it.
+func TestHostStackEgressThroughIRBResolvesToTheGraph(t *testing.T) {
+	const peerMAC = "02:11:22:33:44:55"
+	if os.Geteuid() != 0 {
+		t.Skip("requires root: creates veths and AF_XDP sockets")
+	}
+	defer robustness.LockE2E()()
+	routed := hseVeth(t, "hse5", 1)
+	plain := hseVeth(t, "hse6", 1)
+	tagged := hseVeth(t, "hse7", 1)
+	r := startRouter(t, fmt.Sprintf(`system { hostname t; }
+interfaces {
+    %s { driver afxdp; generic; queues 1; mtu 1504; address 10.67.0.1/24; }
+    %s { driver afxdp; generic; queues 1; mtu 1504; bridge-domain bd1; }
+    %s { driver afxdp; generic; queues 1; mtu 1504; vlan 100 { bridge-domain bd2; } }
+    irb {
+        unit 1 { address 10.68.0.1/24; address 2001:db8:68::1/64; }
+        unit 2 { address 10.69.0.1/24; address 2001:db8:69::1/64; }
+    }
+}
+bridge-domains {
+    bd1 { l3-interface irb.1; }
+    bd2 { l3-interface irb.2; }
+}
+routing {
+    neighbor 10.67.0.2 %[4]s;
+    neighbor 10.68.0.2 %[4]s;
+    neighbor 2001:db8:68::2 %[4]s;
+    neighbor 10.69.0.2 %[4]s;
+    neighbor 2001:db8:69::2 %[4]s;
+    table main { }
+}
+`, routed, plain, tagged, peerMAC))
+
+	if port, ok := r.PortIndex(routed); !ok || port != 0 {
+		t.Fatalf("the routed port must be port 0 for this test to mean anything, got %d (%v)", port, ok)
+	}
+	ifi, err := net.InterfaceByName(routed)
+	if err != nil {
+		t.Fatalf("ifindex of %s: %v", routed, err)
+	}
+	// Control: a neighbor on the routed port still resolves to its netdev.
+	if l2, idx, st := r.ResolveEgressInTable(netip.MustParseAddr("10.67.0.2"), "main"); st != dataplane.EgressOK || idx != ifi.Index || len(l2) != 14 {
+		t.Fatalf("routed port egress = %s ifindex %d l2 % x, want ok on ifindex %d with a 14-byte header", st, idx, l2, ifi.Index)
+	}
+	for _, c := range []struct{ name, peer string }{
+		{"untagged member, IPv4", "10.68.0.2"},
+		{"untagged member, IPv6", "2001:db8:68::2"},
+		{"VLAN member, IPv4", "10.69.0.2"},
+		{"VLAN member, IPv6", "2001:db8:69::2"},
+	} {
+		l2, idx, st := r.ResolveEgressInTable(netip.MustParseAddr(c.peer), "main")
+		if st != dataplane.EgressOK {
+			t.Errorf("%s: egress to %s = %s, want ok", c.name, c.peer, st)
+			continue
+		}
+		if idx != TunnelIfIndex || l2 != nil {
+			t.Errorf("%s: egress to %s = ifindex %d (port 0 is %d) l2 % x, want TunnelIfIndex and no header: "+
+				"the frame would be written to a port's netdev past the bridge domain",
+				c.name, c.peer, idx, ifi.Index, l2)
+		}
+	}
+}

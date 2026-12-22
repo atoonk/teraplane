@@ -171,6 +171,10 @@ type Dataplane struct {
 	// reason: a per-dispatch NodeByName lookup on a hot path.
 	ip4LookupNode NodeID
 	ip6LookupNode NodeID
+	// ip4LocalLookupNode / ip6LocalLookupNode are the entries for a packet
+	// the router originated that names its table (localtable.go).
+	ip4LocalLookupNode NodeID
+	ip6LocalLookupNode NodeID
 
 	// ip4RewriteNode / ip6RewriteNode are the rewrite graph entries, cached for
 	// the software GSO segmenter (gso.go): segments re-enter the rewrite node

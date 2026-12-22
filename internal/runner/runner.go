@@ -355,6 +355,11 @@ type Runner struct {
 	// for tunnel adjacency, which a dpdk port must not get. Written only
 	// during Start (openDpdkDevice), read lock-free thereafter.
 	injectPorts map[uint16]bool
+
+	// hostInjFibs is InjectHostBatch's scratch (the table each packet of the
+	// burst in hand is looked up in), kept so a burst allocates nothing.
+	hostInjMu   sync.Mutex
+	hostInjFibs []int64
 	// fibReady is set by the first ApplyRoutes: before it the FIB is empty
 	// and its "no route" means nothing. Read by resolveLocalUDPEgress.
 	fibReady atomic.Bool
@@ -3359,7 +3364,9 @@ func (r *Runner) DelLCPNeighbor(ifID uint16, ip netip.Addr) {
 // TunnelIfIndex is the sentinel ifindex ResolveEgress* reports when the
 // destination leaves through a userspace tunnel: there is no kernel netdev to
 // send on, so the caller must inject the packet into the forwarding graph
-// (Runner.InjectLocalBatch) and let the graph encrypt it.
+// (Runner.InjectHostBatch) and let the graph encrypt it. The same answer is
+// given for every other destination only the graph can reach: one behind an
+// irb unit or a GRE tunnel, or a dpdk port with no kernel netdev.
 const TunnelIfIndex = -1
 
 // ResolveEgressInTable resolves the Ethernet header and kernel ifindex to reach
@@ -3368,8 +3375,9 @@ const TunnelIfIndex = -1
 // that table's FIB. A status other than dataplane.EgressOK says why no header
 // could be built -- the caller counts and logs by reason, because a session
 // that will never come up (EgressNoNetdev) and one waiting on ARP
-// (EgressPending) need different operator responses. Runs a worker-0
-// round-trip, so callers cache.
+// (EgressPending) need different operator responses. EgressStopped is a
+// runner whose workers have exited: not an answer about dst, and not one to
+// cache. Runs a worker-0 round-trip, so callers cache.
 func (r *Runner) ResolveEgressInTable(dst netip.Addr, table string) (l2 []byte, ifIndex int, st dataplane.EgressStatus) {
 	if table == "" {
 		table = "main"
@@ -3379,25 +3387,39 @@ func (r *Runner) ResolveEgressInTable(dst netip.Addr, table string) (l2 []byte, 
 		return nil, 0, dataplane.EgressNoTable
 	}
 	var port uint16
+	var graph bool
+	// The closure may not run at all (ExecEach skips stopped workers, and
+	// during a port restart a caller can still hold the stopped runner). The
+	// zero EgressStatus is EgressOK, with port 0 and no header: the one
+	// answer an unrun closure must never be read as.
+	st = dataplane.EgressStopped
 	if dst.Is4() {
 		r.execWorker0(func(dp *dataplane.Dataplane) {
-			l2, port, st = dp.ResolveEgressL2(dp.V4FibIndex(fib), be32(dst))
+			l2, port, graph, st = dp.ResolveEgressL2(dp.V4FibIndex(fib), be32(dst))
 		})
 	} else {
 		a16 := dst.As16()
 		r.execWorker0(func(dp *dataplane.Dataplane) {
-			l2, port, st = dp.ResolveEgressL2v6(dp.V6FibIndex(fib), (*dataplane.IP6)(&a16))
+			l2, port, graph, st = dp.ResolveEgressL2v6(dp.V6FibIndex(fib), (*dataplane.IP6)(&a16))
 		})
 	}
 	if st != dataplane.EgressOK {
 		return nil, 0, st
 	}
-	if r.tunnelPorts[port] || r.injectPorts[port] {
-		// Reachable only through the graph (a userspace tunnel, or a dpdk
-		// port this process owns outright with no kernel netdev). The
-		// caller must inject rather than write to a socket; report that
-		// plainly instead of handing back a kernel ifindex that does not
-		// exist.
+	if graph || r.tunnelPorts[port] || r.injectPorts[port] {
+		// Reachable only through the graph: an irb unit (the bridge domain
+		// picks the member port and its VLAN tag), a GRE tunnel, a userspace
+		// tunnel, or a dpdk port this process owns outright with no kernel
+		// netdev. The caller must inject rather than write to a socket;
+		// report that plainly instead of handing back a kernel ifindex that
+		// does not exist, or one that is another interface's.
+		//
+		// The graph looks the injected packet up again, and by default in
+		// the table of the interface that owns its SOURCE address
+		// (InjectLocalBatch), not in the table resolved here. They differ
+		// when a neighbor in one table is addressed from an address of
+		// another (a local-address): a caller that knows the neighbor's
+		// table says so in its InjectHostBatch entry.
 		return nil, TunnelIfIndex, dataplane.EgressOK
 	}
 	pif := r.portIfIndexes()
@@ -3415,16 +3437,125 @@ func (r *Runner) ResolveEgressInTable(dst netip.Addr, table string) (l2 []byte, 
 // paid per packet — critical for TX-heavy host-stack traffic. The pkts backing
 // bytes are copied into dataplane buffers before this returns, so the caller may
 // reuse the slice.
-func (r *Runner) InjectLocalBatch(pkts [][]byte) {
+//
+// It reports how many packets entered the graph, and errDataplaneStopped when
+// no worker took the burst, as InjectLocalFromBatch does.
+func (r *Runner) InjectLocalBatch(pkts [][]byte) (accepted int, err error) {
 	if len(pkts) == 0 {
-		return
+		return 0, nil
 	}
+	ran := false
 	r.execWorker0(func(dp *dataplane.Dataplane) {
+		ran = true
 		for _, p := range pkts {
-			dp.InjectLocal(p)
+			if dp.InjectLocal(p) {
+				accepted++
+			}
 		}
 	})
+	if !ran {
+		return 0, errDataplaneStopped
+	}
+	return accepted, nil
 }
+
+// HostInject is one packet of the host stack for the forwarding graph, and
+// how its routing table is chosen. InTable false: the table of the interface
+// that owns the packet's source address, as InjectLocalBatch does. InTable
+// true: the table named by Table ("" is main), whatever address the packet is
+// sent from, which is what a packet for a BGP neighbor configured in that
+// table needs. Naming main is not the same as naming nothing: a packet
+// sourced from an address of a VRF and named main is looked up in main.
+type HostInject struct {
+	IP      []byte
+	Table   string
+	InTable bool
+}
+
+// HostInjectResult accounts for every packet of one InjectHostBatch: the
+// four counts add up to the number submitted.
+type HostInjectResult struct {
+	Accepted int // entered the graph
+	Refused  int // dropped by the dataplane before lookup (no buffer, oversize), counted in its drops
+	NoTable  int // named a table this runner does not have; not injected
+	Stopped  int // no worker took the burst
+}
+
+// InjectHostBatch hands a burst of host-stack packets to the forwarding
+// graph in ONE command on one worker, in the order given, each in the table
+// its entry asks for. One round trip for the burst is the point: a command
+// per packet costs ten times the packet, and the host stack's single egress
+// queue backs up behind it.
+//
+// Only a table's identity goes to the worker. The names are resolved here,
+// against this runner's tables, for each burst; the lookup is the graph's
+// own, when it dispatches the packet, so a route or interface command queued
+// behind this call changes the answer and cannot leave a packet holding a
+// stale one. The bytes are copied into dataplane buffers before this
+// returns, so the caller may reuse pkts.
+//
+// A runner whose workers have exited answers Stopped for the whole burst,
+// the packets naming a table it lacks included: it says nothing about its
+// tables that a caller should act on.
+func (r *Runner) InjectHostBatch(pkts []HostInject) (res HostInjectResult) {
+	if len(pkts) == 0 {
+		return res
+	}
+	// The resolved tables are scratch kept across bursts. One burst at a
+	// time uses it; the command below is sequenced one at a time anyway.
+	r.hostInjMu.Lock()
+	defer r.hostInjMu.Unlock()
+	fibs := r.hostInjFibs[:0]
+	r.mapMu.RLock()
+	var last string
+	var lastFib dataplane.FibID
+	lastOK, haveLast := false, false
+	for i := range pkts {
+		fib := hostInjBySource
+		if p := &pkts[i]; p.InTable {
+			if !haveLast || p.Table != last {
+				last, haveLast = p.Table, true
+				lastFib, lastOK = r.FibIDs[tableOr(p.Table)]
+			}
+			fib = hostInjNoTable
+			if lastOK {
+				fib = int64(lastFib)
+			}
+		}
+		fibs = append(fibs, fib)
+	}
+	r.mapMu.RUnlock()
+	r.hostInjFibs = fibs
+
+	accepted, missing := 0, 0
+	ran := r.ExecOne(func(dp *dataplane.Dataplane) {
+		for i := range pkts {
+			var ok bool
+			switch fib := fibs[i]; fib {
+			case hostInjNoTable:
+				missing++
+				continue
+			case hostInjBySource:
+				ok = dp.InjectLocal(pkts[i].IP)
+			default:
+				ok = dp.InjectLocalInTable(pkts[i].IP, dataplane.FibID(fib))
+			}
+			if ok {
+				accepted++
+			}
+		}
+	})
+	if !ran {
+		return HostInjectResult{Stopped: len(pkts)}
+	}
+	return HostInjectResult{Accepted: accepted, NoTable: missing, Refused: len(pkts) - accepted - missing}
+}
+
+// What InjectHostBatch's scratch holds for a packet in place of a FibID.
+const (
+	hostInjBySource int64 = -1 // no table named: the source address's
+	hostInjNoTable  int64 = -2 // a table named that this runner lacks
+)
 
 // LocalInject is one router-originated IP packet with the interface whose
 // table it must route in. See dataplane.InjectLocalFrom.
@@ -3473,7 +3604,7 @@ func (r *Runner) PingSend(table string, dst netip.Addr, seq uint16) string {
 	if !ok {
 		return "no such table"
 	}
-	note := ""
+	note := "dataplane stopped" // what an unrun closure leaves: never "sent"
 	r.execWorker0(func(dp *dataplane.Dataplane) {
 		note = dp.PingSend(dp.V4FibIndex(fib), be32(dst), seq)
 	})
