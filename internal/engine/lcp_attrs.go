@@ -3,6 +3,7 @@ package engine
 import (
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 
 	"github.com/atoonk/teraplane/internal/config"
@@ -46,7 +47,43 @@ func (e *Engine) syncLinuxCPAttrsLocked(m *lcpManager, old, cfg *config.Config) 
 	// with every address in the namespace each time (the link is filtered in
 	// userspace), so a commit on a router with N twins read N*N addresses
 	// under the engine lock: 15 s at 4000 VLAN twins, for a hostname change.
-	held, dumped := twinAddrsByLink()
+	// The leases first: what they put on a twin is then in that read, and a
+	// leased address deleted by hand comes back below like a configured one.
+	// One read serves both, unless the leases took an address off a twin.
+	addrs := &lcpAddrRead{}
+	e.lcpLeasesReadLocked(m, cfg, addrs)
+	held, dumped := addrs.get()
+	// haveOf is what a twin holds, from the one read or, when that failed or
+	// was interrupted, from a read of the twin alone: an incomplete answer
+	// would re-add (and so re-announce) addresses that are there.
+	haveOf := func(link netlink.Link) map[netip.Prefix]bool {
+		if dumped {
+			return held[link.Attrs().Index]
+		}
+		have := map[netip.Prefix]bool{}
+		if cur, err := lcpAddrList(link, netlink.FAMILY_ALL); err == nil {
+			for _, a := range cur {
+				if pfx, ok := netlinkPrefix(a.IPNet); ok {
+					have[pfx] = true
+				}
+			}
+		}
+		return have
+	}
+	type twinAddrs struct {
+		p    *lcpPair
+		link netlink.Link
+		want []netip.Prefix
+		have map[netip.Prefix]bool
+	}
+	var twins []twinAddrs
+	// took: an address was removed that had others of the twin in its
+	// network. Linux removes the secondaries of a primary with it, and says
+	// so only to those who listen: what the twins hold is read again before
+	// anything is added, and the leases are gone over once more at the end
+	// (the address of a lease can be such a secondary, and its default route
+	// goes with it).
+	took := false
 	for _, p := range pairs {
 		dev, vid := p.lif.Device, p.lif.VLAN
 		ifc := cfg.Interfaces[dev]
@@ -84,19 +121,10 @@ func (e *Engine) syncLinuxCPAttrsLocked(m *lcpManager, old, cfg *config.Config) 
 		}
 
 		want := addrsOf(cfg, dev, vid)
-		have := held[link.Attrs().Index]
-		if !dumped {
-			// The one dump failed or was interrupted: an incomplete answer
-			// would re-add (and so re-announce) addresses that are there.
-			have = map[netip.Prefix]bool{}
-			if cur, err := lcpAddrList(link, netlink.FAMILY_ALL); err == nil {
-				for _, a := range cur {
-					if pfx, ok := netlinkPrefix(a.IPNet); ok {
-						have[pfx] = true
-					}
-				}
-			}
+		if l, ok := e.lcpLeased[p.lif]; ok && l.vif == p.vif && l.addr.IsValid() {
+			want = append(slices.Clone(want), l.addr)
 		}
+		have := haveOf(link)
 		if old != nil {
 			for _, a := range addrsOf(old, dev, vid) {
 				if containsPrefix(want, a) || !have[a] {
@@ -105,18 +133,39 @@ func (e *Engine) syncLinuxCPAttrsLocked(m *lcpManager, old, cfg *config.Config) 
 				if err := netlink.AddrDel(link, &netlink.Addr{IPNet: prefixIPNet(a)}); err != nil {
 					e.lcpProblem(m.log, "lcp: remove twin address", "iface", p.name,
 						"host", p.host, "addr", a, "err", err)
+					continue
+				}
+				for b := range have {
+					took = took || a.Addr().Is4() && b != a && b.Addr().Is4() && b.Masked() == a.Masked()
 				}
 			}
 		}
-		for _, a := range want {
+		twins = append(twins, twinAddrs{p, link, want, have})
+	}
+	if took {
+		var err error
+		held, err = twinAddrsByLink()
+		dumped = err == nil
+	}
+	for _, t := range twins {
+		have := t.have
+		if took {
+			have = haveOf(t.link)
+		}
+		for _, a := range t.want {
 			if have[a] {
 				continue // AddrReplace would re-announce it to every daemon on each commit
 			}
-			if err := addLinkAddr(link, a); err != nil {
-				e.lcpProblem(m.log, "lcp: add twin address", "iface", p.name,
-					"host", p.host, "addr", a, "err", err)
+			if err := addLinkAddr(t.link, a); err != nil {
+				e.lcpProblem(m.log, "lcp: add twin address", "iface", t.p.name,
+					"host", t.p.host, "addr", a, "err", err)
 			}
 		}
+	}
+	if took {
+		// The lease's address is back (it is among want); its default route,
+		// and the record of both, are the lease sync's.
+		e.lcpLeasesLocked(m, cfg)
 	}
 }
 
@@ -124,11 +173,11 @@ func (e *Engine) syncLinuxCPAttrsLocked(m *lcpManager, old, cfg *config.Config) 
 var lcpAddrList = netlink.AddrList
 
 // twinAddrsByLink is every address in the namespace, by link index, from one
-// dump. ok is false when the dump did not complete.
-func twinAddrsByLink() (byLink map[int]map[netip.Prefix]bool, ok bool) {
+// dump, or why the dump did not complete.
+func twinAddrsByLink() (byLink map[int]map[netip.Prefix]bool, err error) {
 	all, err := lcpAddrList(nil, netlink.FAMILY_ALL)
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
 	byLink = map[int]map[netip.Prefix]bool{}
 	for _, a := range all {
@@ -143,7 +192,7 @@ func twinAddrsByLink() (byLink map[int]map[netip.Prefix]bool, ok bool) {
 		}
 		m[pfx] = true
 	}
-	return byLink, true
+	return byLink, nil
 }
 
 // rehomeLCPRoutesLocked moves a twin into the table its interface was just
