@@ -298,8 +298,11 @@ func (e *Engine) bfdSyncLocked(eff *config.Config) {
 	run.ApplyRoutes(ops)
 	e.publishRouteEvent(rib.SourceStatic, ops)
 	// A redistributed static route is announced while it is installed
-	// (redistributeRoutes): announced again with what is usable now.
-	e.vrrpReoriginateLocked(eff)
+	// (redistributeRoutes): announced again with what is usable now, by the
+	// origin check, which runs once e.mu is released. Not here: inside a
+	// commit this runs before the commit installs its export policies, and
+	// a route it newly announced went out under the old ones.
+	e.requestOriginCheck()
 }
 
 // bfdGuardLocked is the BFD authorisation of the static routes, checked
@@ -373,10 +376,11 @@ func (e *Engine) bfdGuardLocked(eff *config.Config, links rib.Links) {
 		run.ApplyRoutes(ops)
 	}
 	e.publishRouteEvent(rib.SourceStatic, ops)
-	if !e.applying {
-		// Announced again without them; a commit announces at its end.
-		e.vrrpReoriginateLocked(eff)
-	}
+	// Announced again without them by the origin check, once e.mu is
+	// released: in a commit this runs after its steps but before it installs
+	// its export policies (syncMirrorsLocked), where originating would
+	// announce under the old ones.
+	e.requestOriginCheck()
 }
 
 // bfdFollowLocked syncs the sessions after the connected networks moved (a

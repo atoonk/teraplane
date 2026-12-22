@@ -286,6 +286,9 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 // router's address on its own link. The negotiated address family follows the
 // neighbor address (IPv4 or IPv6 unicast).
 func (m *Manager) addPeer(ip netip.Addr, n *config.BGPNeighbor) error {
+	if err := peerAddFault(ip); err != nil {
+		return err
+	}
 	m.readdPeer(ip.String()) // before AddPeer: its IDLE may reach the watch first
 	src := m.listenFor(ip)   // the connected source (auto)
 	if n.LocalAddress.IsValid() {

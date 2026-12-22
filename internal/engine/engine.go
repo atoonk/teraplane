@@ -125,6 +125,9 @@ type Engine struct {
 	// whoever called it (operview.go). Under mu.
 	connSlots   []rib.ConnectedSlot
 	connChanged []string
+	// connOwned is the connected networks of connSlots that have an owner,
+	// for what `redistribute connected` announces (origin.go). Under mu.
+	connOwned map[connKey]bool
 	// operLogDue is the changes of eligibility the last sync found, logged
 	// once e.mu is released (operLogFlush) by operLog, made once. Under mu;
 	// operLog has its own lock.
@@ -256,15 +259,29 @@ type Engine struct {
 	// still be undone, so nothing that follows the connected networks ends a
 	// BFD session then (bfdFollowLocked). Under mu.
 	applying bool
-	// floatWatch/floatPending/floatAnnounced are the floating static routes' BGP
-	// announcement (floating.go): whether the config announces any, whether a
-	// check is waiting, and the winners announced last (under mu).
-	floatWatch     atomic.Bool
-	floatPending   atomic.Bool
-	floatAnnounced map[string][]netip.Prefix
+	// originWatch/originPending/originated are what the BGP speakers
+	// originate (origin.go): whether the config redistributes anything,
+	// whether a check is waiting, and the routes each table's speaker was
+	// last handed (under mu).
+	originWatch   atomic.Bool
+	originPending atomic.Bool
+	originated    map[string][]bgp.Route
+	// originStale: the tables whose speaker refused the last routes it was
+	// handed, in part or whole, so has to be handed them again (under mu).
+	originStale map[string]bool
+	// originStaleAny: originStale is not empty, read without mu by
+	// requestOriginCheck. originRetry/originBackoff are the one retry of the
+	// stale tables and its current step (originRetryLocked; under mu).
+	originStaleAny atomic.Bool
+	originRetry    *time.Timer
+	originBackoff  time.Duration
+	// originTried is, per stale table, the routes the speaker last refused:
+	// the same routes are not tried again before the retry (originCheckLocked).
+	// Under mu.
+	originTried map[string][]bgp.Route
 	// originateHook, set by tests, receives what a table's speaker would be
 	// handed instead of the speaker (originateLocked).
-	originateHook func(table string, routes []bgp.Route)
+	originateHook func(table string, routes []bgp.Route) error
 	// wgNodes/wgFailed/wgLog are the static-wireguard twins of the tailscale
 	// trio above: one running node per `driver wireguard` interface, why a
 	// configured one could not start, and the logger captured at
@@ -936,11 +953,11 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	// branch — a BGP change coinciding with a port restart must not be dropped.
 	// Non-fatal by design (logs warnings; never aborts a commit).
 	bgpProblems := e.reconcileBGPLocked(old, eff)
-	// The floating static routes' announcement, against the RIB the commit
-	// left and the configuration it applies (not yet published): a table the
-	// reconcile above did not originate is re-originated if its winners moved
-	// (floating.go).
-	e.floatCheckLocked(eff)
+	// What the speakers originate, against the RIB the commit left and the
+	// configuration it applies (not yet published): a table the reconcile
+	// above did not originate is originated again if what it redistributes
+	// moved (origin.go).
+	e.originCheckLocked(eff)
 	// And the next hops an interface in its up hold asks for: the commit
 	// may have configured new ones on it (operprime.go).
 	e.primeRefreshLocked(eff)
@@ -1346,8 +1363,9 @@ func (e *Engine) restartRunner(old *config.Config) error {
 			e.reinstallRoutes(back, old)
 			// The restored runner holds no virtual address yet, and no BGP
 			// reconcile follows this return: the speakers stop announcing
-			// what the stopped one held.
-			e.vrrpReoriginateLocked(old)
+			// what the stopped one held (the origin check, once e.mu is
+			// released).
+			e.requestOriginCheck()
 			e.replayTailscale(back)    // running tailnet nodes are runtime state too
 			e.replayWireguard(back)    // and wireguard nodes
 			e.replayLinuxCP(back, old) // the RESTORED runner ran `old`, not the candidate
@@ -1413,7 +1431,7 @@ func (e *Engine) replayHostStack(r *runner.Runner) {
 func (e *Engine) reinstallRoutes(run *runner.Runner, eff *config.Config) {
 	_ = e.syncRoutesFromConfig(eff)
 	run.ApplyRoutes(e.rib.ReinstallOps())
-	e.requestFloatCheck() // a fresh runner, the same RIB: re-checked all the same
+	e.requestOriginCheck() // a fresh runner, the same RIB: re-checked all the same
 	// re-push API-driven LB backends to the fresh runner (its program() set only
 	// the config seeds); e.run already points at `run`, so the recompute targets it.
 	if len(e.lbAgents) > 0 {
@@ -2011,7 +2029,7 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 	// above already has these in its delta.
 	ops = append(ops, e.rib.InstalledAt(addressPrefixes(cfg))...)
 	run.ApplyRoutes(ops)
-	e.requestFloatCheck() // the floating routes' winners as the undo left them
+	e.requestOriginCheck() // what the speakers originate, as the undo left the RIB
 	// And the BFD sessions: a DHCP step may have handed the runner the
 	// rejected configuration's (dhcpSyncLocked).
 	e.bfdSyncLocked(old)

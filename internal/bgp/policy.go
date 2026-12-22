@@ -117,6 +117,9 @@ type generation struct {
 func (m *Manager) syncPolicies(old, cfg *config.BGPConfig) error {
 	m.polGen++
 	next, err := m.buildGeneration(cfg, m.polGen)
+	if err == nil {
+		err = policyBuildFault()
+	}
 	if err != nil {
 		// Nothing was assigned, so nothing changed: the previously committed
 		// filters are still enforcing. That is the best available outcome --

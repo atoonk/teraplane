@@ -81,7 +81,7 @@ func (e *Engine) StartBGP(log *slog.Logger) error {
 	for _, p := range e.applyBGPLocked(nil, full) {
 		e.BootProblem(p)
 	}
-	e.floatCheckLocked(full) // the floating routes' announcement watched from boot
+	e.originCheckLocked(full) // what the speakers originate, watched from boot
 	return nil
 }
 
@@ -329,6 +329,16 @@ func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 			// what makes the next commit repair it.
 			if !reflect.DeepEqual(oldInst.cfg, inst.cfg) || !samePrefixes(oldInst.listenNets, inst.listenNets) ||
 				!m.PeersInSync(inst.cfg) {
+				// What no longer qualifies leaves first, under the policies
+				// the peers were told it with: a relaxed export would
+				// otherwise announce it before the origination below
+				// withdraws it (origin.go). If the speaker refuses, the
+				// origination is retried (originStale) and the policies
+				// change all the same: a peer can then see such a route for
+				// a moment, as it can when a filter fails to install.
+				if err := e.withdrawObsoleteLocked(t, m, e.originRoutesLocked(new, t, inst.listenNets)); err != nil && e.bgpLog != nil {
+					e.bgpLog.Warn("bgp: obsolete routes could not be withdrawn before the policies changed", "table", t, "err", err)
+				}
 				if err := m.SetListens(inst.listenNets); err != nil {
 					if e.bgpLog != nil {
 						e.bgpLog.Warn("bgp: listen addresses", "table", t, "err", err)
@@ -346,7 +356,7 @@ func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 					reported[t] = true
 				}
 			}
-			e.originateLocked(new, t, m, inst.listenNets)
+			_ = e.originateLocked(new, t, m, inst.listenNets)
 		default: // global param changed (or no old to compare): restart this speaker
 			e.bgpStopSpeakerLocked(t)
 			e.clearBGPTableLocked(t)
@@ -453,7 +463,7 @@ func (e *Engine) startInstanceLocked(table string, inst bgpInstance, full *confi
 			}
 		}
 	}
-	e.originateLocked(full, table, m, inst.listenNets)
+	_ = e.originateLocked(full, table, m, inst.listenNets)
 	if e.bgpLog != nil {
 		e.bgpLog.Info("bgp up", "table", table, "local-as", inst.cfg.LocalAS,
 			"router-id", inst.cfg.RouterID, "neighbors", len(inst.cfg.Neighbors))
@@ -463,12 +473,17 @@ func (e *Engine) startInstanceLocked(table string, inst bgpInstance, full *confi
 
 // bgpStopSpeakerLocked stops one table's speaker and retires its generation, so a
 // push that speaker had already queued cannot land after this returns. Every stop
-// goes through here for that reason. The caller holds e.mu.
+// goes through here for that reason. What the speaker was last handed goes
+// with it (e.originated): a speaker started again has nothing yet. The caller
+// holds e.mu.
 func (e *Engine) bgpStopSpeakerLocked(table string) {
 	if m := e.bgpMgrs[table]; m != nil {
 		m.Stop()
 		delete(e.bgpMgrs, table)
 	}
+	delete(e.originated, tableKey(table))
+	delete(e.originTried, tableKey(table))
+	e.originFreshLocked(tableKey(table))
 	// Initialised here and not only where the speakers are, because this is
 	// reached on shutdown and from the lease loop for engines that never applied
 	// a BGP config at all -- and a nil map write is a panic on a goroutine that
@@ -504,7 +519,7 @@ func (e *Engine) clearBGPTableLocked(table string) {
 	if r := e.run.Load(); r != nil {
 		r.ApplyRoutes(ops)
 	}
-	e.requestFloatCheck() // a floating route the learned routes shadowed may win now
+	e.requestOriginCheck() // a static route the learned routes shadowed may win now
 }
 
 // redistributeRoutes computes the routes a table's speaker originates into BGP,
@@ -533,11 +548,16 @@ func (e *Engine) clearBGPTableLocked(table string) {
 // (staticEntry): announced with none, it would draw traffic this router
 // drops. bfdSyncLocked announces again when that changes.
 //
-// A static route with a configured distance is announced while it wins its
-// prefix (floating, Engine.floatingActiveLocked; nil: always), since it can
-// lose it to another source (floating.go).
+// What the configuration allows is announced only while the RIB has it
+// (origin.go): a static route, discard included, while it wins its prefix
+// (static, Engine.staticActiveLocked), and a connected network, held ones
+// included, while an interface routing may use owns it (connected,
+// Engine.connectedOwnedLocked). nil: the configuration alone. Neither adds
+// a prefix the configuration does not name: a leased subnet is not
+// announced.
 func redistributeRoutes(full *config.Config, table string, listenNets, held []netip.Prefix,
-	usable func(table string, nh netip.Addr) bool, floating func(table string, pfx netip.Prefix) bool) []bgp.Route {
+	usable func(table string, nh netip.Addr) bool,
+	static, connected func(table string, pfx netip.Prefix) bool) []bgp.Route {
 	bg := full.Routing.BGP
 	if bg == nil || len(bg.Redistribute) == 0 {
 		return nil
@@ -556,8 +576,14 @@ func redistributeRoutes(full *config.Config, table string, listenNets, held []ne
 	for _, k := range bg.Redistribute {
 		kinds[k] = true
 	}
-	seen := map[netip.Prefix]bool{}
-	var out []bgp.Route
+	// Sized for the table's routes: the origin check computes this on every
+	// change of the RIB, and growing them was most of its cost.
+	n := len(held)
+	if t := full.Routing.Tables[table]; t != nil && kinds["static"] {
+		n += len(t.Routes)
+	}
+	seen := make(map[netip.Prefix]bool, n)
+	out := make([]bgp.Route, 0, n)
 	add := func(p netip.Prefix) {
 		p = p.Masked()
 		if seen[p] {
@@ -599,9 +625,8 @@ func redistributeRoutes(full *config.Config, table string, listenNets, held []ne
 							continue
 						}
 					}
-					// A route with a distance only while it wins its prefix
-					// (floating.go).
-					if floating != nil && announcedWhileWinning(rt) && !floating(table, pfx) {
+					// Only while it wins its prefix (origin.go).
+					if static != nil && !static(table, pfx) {
 						continue
 					}
 					add(pfx)
@@ -610,22 +635,28 @@ func redistributeRoutes(full *config.Config, table string, listenNets, held []ne
 		}
 	}
 	if kinds["connected"] {
+		// Only while an interface that is up owns it (origin.go).
+		addOwned := func(p netip.Prefix) {
+			if connected == nil || connected(table, p) {
+				add(p)
+			}
+		}
 		for _, ifc := range full.Interfaces {
 			if tableKey(ifc.Table) == table {
 				for _, a := range ifc.Addrs {
-					add(a)
+					addOwned(a)
 				}
 			}
 			for _, sub := range ifc.VLANs {
 				if tableKey(sub.Table) == table {
 					for _, a := range sub.Addrs {
-						add(a)
+						addOwned(a)
 					}
 				}
 			}
 		}
 		for _, p := range held {
-			add(p)
+			addOwned(p)
 		}
 	}
 	return out
@@ -636,7 +667,7 @@ func redistributeRoutes(full *config.Config, table string, listenNets, held []ne
 // does not hold now (held, Engine.vrrpSubnets): the route of a Backup, which
 // has no way to that next hop. Announced, it would draw the traffic to the
 // router that cannot forward it. The Active Router announces it, and the two
-// change places when the virtual router does (vrrpReoriginateLocked).
+// change places when the virtual router does (requestOriginCheck).
 func vrrpAway(full *config.Config, table string, held []netip.Prefix) func(config.Route) bool {
 	var brought []netip.Prefix
 	groups := func(tbl string, vr map[uint8]*config.VRRPGroup) {
@@ -730,22 +761,39 @@ func (e *Engine) bgpOnBest(table string, epoch uint64) func([]bgp.Route) {
 				ebgp = append(ebgp, er)
 			}
 		}
-		for _, s := range []struct {
-			name   string
-			routes []EphemeralRoute
-		}{{ebgpSource, ebgp}, {ibgpSource, ibgp}} {
-			err := e.ephemeralApplyTableGuarded(s.name, table, s.routes, current)
-			if errors.Is(err, errStaleWriter) {
-				return // this speaker was stopped while we waited; its table is not ours
-			}
-			if err != nil && e.bgpLog != nil {
-				e.bgpLog.Warn("bgp: could not install learned routes into the RIB",
-					"table", table, "source", s.name, "routes", len(s.routes), "err", err)
-			}
+		// Both halves under one hold of e.mu: a push is one change of the
+		// RIB. Between them a prefix moving from eBGP to iBGP had neither,
+		// and an origin check that got the lock there originated the static
+		// route standing behind them, to withdraw it again at once.
+		if !e.applyBGPHalves(table, ebgp, ibgp, current) {
+			return // this speaker was stopped while we waited; its table is not ours
 		}
 		e.pushEligibility(table, routes)
-		e.requestFloatCheck() // after both halves: a floating route may have won or lost
+		e.requestOriginCheck() // after both halves: a static route may have won or lost
 	}
+}
+
+// applyBGPHalves writes one push of table's speaker into the eBGP and iBGP
+// sources, both under one hold of e.mu, while current says the speaker is
+// still the table's. false: it is not (errStaleWriter), and nothing was
+// written.
+func (e *Engine) applyBGPHalves(table string, ebgp, ibgp []EphemeralRoute, current func() bool) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, s := range []struct {
+		name   string
+		routes []EphemeralRoute
+	}{{ebgpSource, ebgp}, {ibgpSource, ibgp}} {
+		err := e.ephemeralApplyTableGuardedLocked(s.name, table, s.routes, current)
+		if errors.Is(err, errStaleWriter) {
+			return false
+		}
+		if err != nil && e.bgpLog != nil {
+			e.bgpLog.Warn("bgp: could not install learned routes into the RIB",
+				"table", table, "source", s.name, "routes", len(s.routes), "err", err)
+		}
+	}
+	return true
 }
 
 // pushEligibility compiles this table's per-destination forwarding eligibility

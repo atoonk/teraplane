@@ -111,7 +111,7 @@ func (e *Engine) vrrpSync1Locked(eff *config.Config, force bool) {
 	}
 	if !missed && sameVRRPAddrs(now, e.vrrpAddrs) {
 		if force {
-			e.vrrpReoriginateLocked(eff)
+			e.requestOriginCheck()
 		}
 		return
 	}
@@ -119,7 +119,10 @@ func (e *Engine) vrrpSync1Locked(eff *config.Config, force bool) {
 	ops := e.syncConnectedLocked(eff)
 	run.ApplyRoutes(append(ops, e.rib.InstalledAt(lost)...))
 	e.publishConnectedEvent("vrrp", nil, ops)
-	e.vrrpReoriginateLocked(eff)
+	// The subnet a following virtual router brings is announced while it is
+	// Active (redistributeRoutes): announced again by the origin check, once
+	// e.mu is released (origin.go).
+	e.requestOriginCheck()
 	// The subnet a following virtual router brings is a connected network:
 	// BFD peers in it resolve, or no longer.
 	e.bfdFollowLocked(eff)
@@ -138,24 +141,6 @@ func (e *Engine) vrrpSubnets(eff *config.Config, table string) []netip.Prefix {
 	}
 	slices.SortFunc(out, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
 	return out
-}
-
-// vrrpReoriginateLocked gives every BGP speaker the set `redistribute
-// connected` announces now. A commit computes that set from the configuration;
-// a following virtual router changes it between commits, each time it takes
-// over or stands down. Without this the subnet it brings would be announced
-// from the next commit on, by whichever router that commit found Active, and
-// never withdrawn. A BFD session that comes or goes changes what `redistribute
-// static` announces the same way (bfdSyncLocked). Caller holds e.mu.
-func (e *Engine) vrrpReoriginateLocked(eff *config.Config) {
-	if len(e.bgpMgrs) == 0 {
-		return
-	}
-	for t, inst := range bgpPlan(eff) {
-		if m := e.bgpMgrs[t]; m != nil {
-			e.originateLocked(eff, t, m, inst.listenNets)
-		}
-	}
 }
 
 func sameVRRPAddrs(a, b map[config.LogicalIf][]netip.Prefix) bool {
