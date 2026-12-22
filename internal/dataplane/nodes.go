@@ -800,6 +800,17 @@ func NewForwarder(cfg Config) *Dataplane {
 
 	dp.txNode = dp.AddNode("tx", txFn)
 	dp.dropNode = dp.AddNode("drop", dropFn)
+	// ip4-local-lookup / ip6-local-lookup (localtable.go): the lookup of a
+	// packet the router originated for a table it names. Their arcs are the
+	// ordinary lookup's. Nothing depends on a node's id (arcs and entry
+	// points are resolved by name); it only orders the per-node statistics,
+	// where these two come after the nodes that were there before them.
+	dp.ip4LocalLookupNode = dp.AddNode("ip4-local-lookup", ip4LocalLookupFn,
+		Arc(NextForward, "ip4-rewrite"), Arc(NextDrop, "drop"),
+		Arc(lookupNextMpls, "mpls-imposition"))
+	dp.ip6LocalLookupNode = dp.AddNode("ip6-local-lookup", ip6LocalLookupFn,
+		Arc(NextForward, "ip6-rewrite"), Arc(NextDrop, "drop"),
+		Arc(lookupNextMpls, "mpls-imposition"))
 	dp.Build()
 	// Build linked every registered feature into its arc by name; this takes
 	// the ones that start Off back out (feature_arc.go).

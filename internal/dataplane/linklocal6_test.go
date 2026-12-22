@@ -433,13 +433,13 @@ func TestIPv6HostStackEgressHoldsScope(t *testing.T) {
 		{"link-local", IP6{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x66}},
 		{"multicast", IP6{0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01}},
 	} {
-		if l2, port, st := dp.ResolveEgressL2v6(0, &c.dst); st != EgressNoRoute {
+		if l2, port, _, st := dp.ResolveEgressL2v6(0, &c.dst); st != EgressNoRoute {
 			t.Errorf("%s: resolved status=%v port=%d l2=%x, want no route", c.name, st, port, l2)
 		}
 	}
 	global := nh6
 	global[15] = 0x77
-	if _, port, st := dp.ResolveEgressL2v6(0, &global); st != EgressOK || port != 1 {
+	if _, port, _, st := dp.ResolveEgressL2v6(0, &global); st != EgressOK || port != 1 {
 		t.Errorf("a global still resolves via the default route: status=%v port=%d", st, port)
 	}
 }

@@ -21,7 +21,10 @@ const Headroom = 64
 // the BufferID: nodes look it up in the pool's parallel metadata array.
 //
 // NextHop is the "opaque" field: ip4-lookup writes its conclusion here and
-// ip4-rewrite reads it, so no node ever re-does upstream work.
+// ip4-rewrite reads it, so no node ever re-does upstream work. It has a
+// second meaning for one hop: between InjectLocalInTable and the local
+// lookup node it holds the FibID of the table to look the packet up in,
+// which that node clears before it writes its own conclusion (localtable.go).
 type PacketBuffer struct {
 	DataOff  uint16 // start of live packet data within the buffer
 	Length   uint16 // live packet bytes IN THIS buffer (the first buffer of a chain)

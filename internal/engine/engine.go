@@ -142,7 +142,8 @@ type Engine struct {
 	host     *hoststack.Stack
 	hostLns  []net.Listener // demo listeners bound on the stack (echo, HTTP)
 	hostDone chan struct{}  // closed to stop the egress pump, which owns the queue and the wire socket
-	// hostPumped is closed by the egress pump when it has sent its last packet.
+	// hostPumped is closed by the egress pump when it has sent its last
+	// packet and the graph consumer it started has injected its last.
 	hostPumped chan struct{}
 	// owed are the announcements of commits that a link has not had yet, or
 	// not as often as it is to have them (announce_owed.go). owedPolling

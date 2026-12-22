@@ -21,7 +21,7 @@ func TestHostPumpSendsTheClosingPackets(t *testing.T) {
 	}()
 	var got []byte
 	start := time.Now()
-	go pumpHostPkts(out, done, pumped, func(p hostPkt) { got = append(got, p.ip[0]) })
+	go pumpHostPkts(out, done, pumped, func(p hostPkt) { got = append(got, p.ip[0]) }, func() {})
 	select {
 	case <-pumped:
 	case <-time.After(5 * time.Second):
@@ -50,7 +50,7 @@ func TestHostPumpStopsUnderLoad(t *testing.T) {
 		}
 	}()
 	close(done)
-	go pumpHostPkts(out, done, pumped, func(hostPkt) { time.Sleep(time.Millisecond) })
+	go pumpHostPkts(out, done, pumped, func(hostPkt) { time.Sleep(time.Millisecond) }, func() {})
 	select {
 	case <-pumped:
 	case <-time.After(hostDrainMax + 2*time.Second):
