@@ -50,6 +50,9 @@ func ip4LocalFn(dp *Dataplane, n *Node, in *Frame) {
 				switch {
 				case !reply:
 					nexts[i] = NextDrop
+				case dp.ifs.entries[m.InputIf].greTun != nil:
+					m.NextHop = dp.ifs.entries[m.InputIf].greTun.adjV4
+					nexts[i] = localNextGREReply
 				case dp.isBVI(m.InputIf):
 					m.OutputIf = m.InputIf
 					nexts[i] = localNextBvi
@@ -77,7 +80,10 @@ func ip4LocalFn(dp *Dataplane, n *Node, in *Frame) {
 			continue
 		}
 		if dp.icmpLocal4(id, m) {
-			if dp.isBVI(m.InputIf) { // echo reply from a BVI: bridge it back
+			if tun := dp.ifs.entries[m.InputIf].greTun; tun != nil {
+				m.NextHop = tun.adjV4
+				nexts[i] = localNextGREReply
+			} else if dp.isBVI(m.InputIf) { // echo reply from a BVI: bridge it back
 				m.OutputIf = m.InputIf
 				nexts[i] = localNextBvi
 			} else {
@@ -113,6 +119,9 @@ func ip6LocalFn(dp *Dataplane, n *Node, in *Frame) {
 				switch {
 				case !reply:
 					nexts[i] = NextDrop
+				case dp.ifs.entries[m.InputIf].greTun != nil:
+					m.NextHop = dp.ifs.entries[m.InputIf].greTun.adjV6
+					nexts[i] = localNext6GREReply
 				case dp.isBVI(m.InputIf):
 					m.OutputIf = m.InputIf
 					nexts[i] = localNext6Bvi
@@ -140,7 +149,10 @@ func ip6LocalFn(dp *Dataplane, n *Node, in *Frame) {
 			continue
 		}
 		if dp.icmpLocal6(id, m) {
-			if dp.isBVI(m.InputIf) { // echo reply from a BVI: bridge it back into the domain
+			if tun := dp.ifs.entries[m.InputIf].greTun; tun != nil {
+				m.NextHop = tun.adjV6
+				nexts[i] = localNext6GREReply
+			} else if dp.isBVI(m.InputIf) { // echo reply from a BVI: bridge it back into the domain
 				m.OutputIf = m.InputIf
 				nexts[i] = localNext6Bvi
 			} else {
@@ -186,6 +198,9 @@ func (dp *Dataplane) icmpLocal4(id BufferID, m *PacketBuffer) bool {
 		copy(ip[12:16], ip[16:20])
 		copy(ip[16:20], tmp[:])
 		ip[8] = 64
+		if dp.ifs.entries[m.InputIf].greTun != nil {
+			ip[8]++
+		} // midchain decrements the inner TTL
 		ip[10], ip[11] = 0, 0
 		binary.BigEndian.PutUint16(ip[10:12], ChecksumIPv4(ip))
 		dp.echoL2Return(buf, m)
@@ -225,6 +240,9 @@ func (dp *Dataplane) icmpLocal6(id BufferID, m *PacketBuffer) bool {
 		copy(ip[8:24], ip[24:40])
 		copy(ip[24:40], tmp[:])
 		ip[7] = 64
+		if dp.ifs.entries[m.InputIf].greTun != nil {
+			ip[7]++
+		} // midchain decrements the inner hop limit
 		icmp[0] = icmp6EchoReply
 		putICMP6Checksum(ip, icmp)
 		dp.echoL2Return(buf, m)

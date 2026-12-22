@@ -641,3 +641,31 @@ func TestGRETunnelInVRF(t *testing.T) {
 		t.Fatal("buffer leak")
 	}
 }
+
+func TestGRELocalEchoReplies(t *testing.T) {
+	dp, _ := greRig(t)
+	v4 := mkEcho4(ingressIP, 42, 7)[EthHeaderLen:]
+	v6 := mkEcho6(0, mkIP6(0x2001, 0xdb8, 2), mkIP6(0x2001, 0xdb8, 1), greNbrMAC, greUnderlayMAC)
+	v6 = v6[len(v6)-IPv6HeaderLen-16:]
+	for _, tc := range []struct {
+		proto       uint16
+		request     []byte
+		offset, ttl int
+		reply       byte
+	}{
+		{greProtoIPv4, v4, IPv4HeaderLen, 8, icmp4EchoReply},
+		{greProtoIPv6, v6, IPv6HeaderLen, 7, icmp6EchoReply},
+	} {
+		out, m := inject(t, dp, 1, greArrival(tc.request, tc.proto))
+		if out == nil || m.OutputIf != 1 {
+			t.Fatalf("no underlay reply for %#x: %v", tc.proto, dp.Drops)
+		}
+		inner := checkOuterGRE(t, out, tc.proto)
+		if inner[tc.offset] != tc.reply || inner[tc.ttl] != 64 {
+			t.Fatalf("wrong echo reply: %x", inner)
+		}
+		if tc.proto == greProtoIPv4 && !ChecksumValid(inner[:IPv4HeaderLen]) {
+			t.Fatal("bad inner checksum")
+		}
+	}
+}
