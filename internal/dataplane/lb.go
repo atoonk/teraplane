@@ -478,11 +478,16 @@ func Lb4Fn(dp *Dataplane, n *Node, in *Frame) {
 				bePort = v.backends[be].port // the backend replies from this port
 				vipPort = dport              // restore this on the return path
 			}
+			rk := natSessKey{proto: proto, srcA: v.backends[be].addr, dstA: src, srcP: bePort, dstP: sport}
+			if !t.dnat.forward(rk, v.addr, vipPort, tcpFlagsAt(data, l3+ihl, proto), now) {
+				// Never forward a translation without the reverse mapping.
+				m.Error = ErrFiltered
+				nexts[i] = NextDrop
+				continue
+			}
 			dp.natRewrite(data, l3, ihl, proto, true,
 				natTarget{addr: v.backends[be].addr, port: v.backends[be].port, hasPort: v.backends[be].port != 0},
 				m.GSOType != 0)
-			rk := natSessKey{proto: proto, srcA: v.backends[be].addr, dstA: src, srcP: bePort, dstP: sport}
-			t.dnat.forward(rk, v.addr, vipPort, tcpFlagsAt(data, l3+ihl, proto), now)
 			// nexts[i] stays NextForward: ip4-lookup routes to the backend.
 		} else {
 			m.NextHop = v.backends[be].adj
