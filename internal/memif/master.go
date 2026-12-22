@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/atoonk/teraplane/internal/dataplane"
+	"github.com/atoonk/teraplane/internal/shmguard"
 	"github.com/atoonk/teraplane/internal/sockpath"
 	"golang.org/x/sys/unix"
 )
@@ -496,7 +497,7 @@ func (p *Port) handshake(mc *msgConn) (*conn, error) {
 				return nil, fmt.Errorf("region %d size %d out of range (1..%d)", reg.Index, reg.Size, MaxRegionSize)
 			}
 			var st unix.Stat_t
-			if err := unix.Fstat(fd, &st); err != nil {
+			if err := shmguard.Stat(fd, &st); err != nil {
 				unix.Close(fd)
 				return nil, fmt.Errorf("fstat region %d: %w", reg.Index, err)
 			}

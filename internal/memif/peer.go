@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/atoonk/teraplane/internal/shmguard"
 	"golang.org/x/sys/unix"
 )
 
@@ -152,13 +153,17 @@ func (p *Peer) allocRegion(log2 uint8) error {
 	bufOffset := 2 * n * stride
 	regionSize := bufOffset + p.bufSize*p.ringSize*2*n
 
-	fd, err := unix.MemfdCreate("teraplane-memif", unix.MFD_CLOEXEC)
+	fd, err := unix.MemfdCreate("teraplane-memif", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
 	if err != nil {
 		return fmt.Errorf("memfd_create: %w", err)
 	}
 	if err := unix.Ftruncate(fd, int64(regionSize)); err != nil {
 		unix.Close(fd)
 		return fmt.Errorf("ftruncate: %w", err)
+	}
+	if err := shmguard.Seal(fd); err != nil {
+		unix.Close(fd)
+		return err
 	}
 	mem, err := unix.Mmap(fd, 0, regionSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
