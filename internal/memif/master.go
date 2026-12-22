@@ -411,6 +411,15 @@ func (p *Port) serve(mc *msgConn) {
 	mc.close()
 }
 
+// A peer may disconnect at any point. Only a validated INIT authorizes
+// resource setup and CONNECT, even when the interface has no secret.
+func allowedAfterHello(msg MsgType, initialized bool) bool {
+	if !initialized {
+		return msg == MsgInit || msg == MsgDisconnect
+	}
+	return msg != MsgInit
+}
+
 // handshake runs the master side of the connection setup (memif socket.c).
 func (p *Port) handshake(mc *msgConn) (*conn, error) {
 	maxIdx := MaxS2MRingIndex
@@ -430,6 +439,7 @@ func (p *Port) handshake(mc *msgConn) (*conn, error) {
 	// (regions) or opened (interrupt eventfds) — an aborted handshake must not
 	// leak. Only a successful MsgConnect clears the flag (and hands c back).
 	success := false
+	initialized := false
 	defer func() {
 		if !success {
 			c.unmap()
@@ -448,7 +458,14 @@ func (p *Port) handshake(mc *msgConn) (*conn, error) {
 			}
 			return nil, fmt.Errorf("short control message: %d bytes (want %d)", len(buf), MsgSize)
 		}
-		switch msgTypeOf(buf) {
+		msg := msgTypeOf(buf)
+		if !allowedAfterHello(msg, initialized) {
+			if fd >= 0 {
+				unix.Close(fd)
+			}
+			return nil, fmt.Errorf("out-of-order memif message %v: expected one INIT before setup", msg)
+		}
+		switch msg {
 		case MsgInit:
 			if fd >= 0 {
 				unix.Close(fd) // INIT carries no fd; a hostile one would leak
@@ -469,6 +486,7 @@ func (p *Port) handshake(mc *msgConn) (*conn, error) {
 			if err := mc.send(encodeAck(), -1); err != nil {
 				return nil, err
 			}
+			initialized = true
 		case MsgAddRegion:
 			reg := decodeAddRegion(buf)
 			if fd < 0 {
