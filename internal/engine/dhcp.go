@@ -166,6 +166,24 @@ type dhcpDefault struct {
 // leases claim one the first interface has it, and the next has it once that
 // lease goes. First is by device name, then by VLAN ID as a number, the order
 // the configuration lists VLANs in: eth0, eth0.2, eth0.100, eth1.
+//
+// The first is taken whatever the state of its link: with two uplinks in one
+// table, the lease of one that is down keeps the default. Two things choose
+// with this rule, the RIB (dhcpEntries) and the twins' kernel default
+// (lcpLeaseWant, lcp_dhcp.go), and the rule is to change for both together.
+//
+// They are not given the same leases, so they do not always choose the same
+// uplink. The RIB is given every lease; the twins' side only the leases of
+// interfaces that have a twin, because a default route in the kernel needs a
+// device there. With `eth0 { dhcp; }` and `eth1 { dhcp; linux-cp on; }` in one
+// table the RIB's default goes by eth0 and the kernel's by eth1's twin: what
+// the router forwards leaves one way and the host's own traffic the other.
+//
+// The twins' side has one more rule that the RIB has no use for: where the
+// twins of two tables sit in one kernel table (a table with no kernel VRF is
+// in the kernel's main), the lease of the table that kernel table belongs to
+// has the kernel's default before any other, whatever the names
+// (lcpLeaseWant). The RIB keeps one default per table and nothing meets there.
 func dhcpDefaults(eff *config.Config, leases map[config.LogicalIf]dhcp.Lease) []dhcpDefault {
 	lifs := slices.SortedFunc(maps.Keys(leases), func(a, b config.LogicalIf) int {
 		return cmp.Or(cmp.Compare(a.Device, b.Device), cmp.Compare(a.VLAN, b.VLAN))

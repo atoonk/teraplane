@@ -136,12 +136,17 @@ type lcpPair struct {
 	vrfTable uint32
 	noKTable bool
 
-	// leaseRoute is set once a DHCP lease's default route has been put on
-	// this twin, for good: what the importer must skip (lcpLeaseDefault) can
-	// still be on its way from the kernel after the route is gone. gone is
-	// set, under cntMu, when the device was deleted outside teraplane.
-	leaseRoute atomic.Bool
-	gone       bool
+	// leaseRoutes names the default routes of DHCP leases this twin holds or
+	// held, the last lcpLeaseRoutesKept of them: what the importer must skip
+	// (lcpLeaseDefault, lcp_dhcp.go). Written under e.mu, each change a new
+	// list; the netlink goroutine reads it without.
+	leaseRoutes atomic.Pointer[[]lcpLeaseRouteID]
+	// lease is set while a lease is on this twin or asked onto it: its link
+	// and its VRF are then followed for it (lcpLink).
+	lease atomic.Bool
+	// gone is set when the device was deleted outside teraplane (lcpTwinGone):
+	// the twin then holds nothing of a lease. Under cntMu.
+	gone bool
 }
 
 // lcpKRoute names the kernel route an imported prefix mirrors: Linux keys a
@@ -213,6 +218,18 @@ type lcpManager struct {
 	// with the reason: the kernel deleted a nexthop object (lcpNexthopWatch),
 	// or a commit moved a twin to another table. A doorbell, like evpnTrig.
 	sweepTrig chan string
+
+	// leaseNL is the netlink socket the default routes of DHCP leases are
+	// read through, with strict checking so that the kernel filters the dump
+	// (leaseRouteRead, lcp_dhcp.go); nil until the first read. Under e.mu.
+	leaseNL *netlink.Handle
+	// leaseNoStrict: the kernel has no strict checking, and no such read is
+	// made. Said once by this manager, so once more after each rebuild of
+	// linux-cp. Under e.mu.
+	leaseNoStrict bool
+	// leaseRecheckPending: a twin's link came back up, or its VRF changed,
+	// and a re-check of the leases is queued for this manager (lcp_dhcp.go).
+	leaseRecheckPending atomic.Bool
 
 	// wires maps a kernel netdev to the trunk pairs whose link it is part of
 	// (lcp_carrier.go). Fixed at start.
@@ -670,7 +687,9 @@ func (e *Engine) stopLinuxCPLocked() {
 	}
 	waitLinksGone(closed, 2*time.Second, m.log)
 	e.lcp = nil
-	e.lcpLeased, e.lcpLeaseErr = nil, nil // the twins took their addresses with them
+	e.lcpLeased, e.lcpLeaseErr, e.lcpLeaseStale, e.lcpLeaseMend = nil, nil, nil, nil // the twins took their addresses with them
+	e.lcpLeaseRetryLocked(m, false)                                                  // and there is nothing left to write again
+	m.leaseClose()
 	// The routes imported through the twins go with them. Linux drops a
 	// device's routes when the device goes, but the listener that would have
 	// carried those withdrawals is already stopped, so the RIB kept every one:
@@ -1360,12 +1379,15 @@ func (e *Engine) lcpLink(m *lcpManager, u netlink.LinkUpdate) {
 		m.sweepWant = "twin " + p.host + " changed link state"
 		// The routes the kernel flushed include the default route of a lease:
 		// put it back once the link is up again (lcp_dhcp.go).
-		if f == lcpLinkStateFlags && p.leaseRoute.Load() && e.lcpLeaseRecheckPending.CompareAndSwap(false, true) {
-			lcpAsync(func() { e.lcpLeaseRecheck(m) })
+		if f == lcpLinkStateFlags && p.lease.Load() {
+			e.lcpLeaseRing(m)
 		}
 	}
-	if attrs.MasterIndex != p.master {
-		m.lcpMaster(p, attrs.MasterIndex)
+	// A twin moved to another VRF, or out of one, with no change of its link
+	// state: the kernel flushed its routes all the same, and the default route
+	// of its lease belongs in the table it is in now.
+	if attrs.MasterIndex != p.master && m.lcpMaster(p, attrs.MasterIndex) && p.lease.Load() {
+		e.lcpLeaseRing(m)
 	}
 	if !p.hasMAC {
 		return

@@ -132,8 +132,9 @@ var lcpMasterTable = func(ifindex int) (table uint32, known bool) {
 // lcpMaster records the device a twin was enslaved to, or released from. An
 // operator who keeps a kernel VRF per Teraplane table enslaves each twin to
 // one (`ip link set lcp-eno2 master vrf-red`), and that is the table a daemon
-// then installs the VRF's discard routes in. Runs on the netlink goroutine.
-func (m *lcpManager) lcpMaster(p *lcpPair, master int) {
+// then installs the VRF's discard routes in. It reports whether the twin's
+// kernel table changed. Runs on the netlink goroutine.
+func (m *lcpManager) lcpMaster(p *lcpPair, master int) (moved bool) {
 	var vrf uint32
 	known := true
 	if master != 0 {
@@ -149,9 +150,10 @@ func (m *lcpManager) lcpMaster(p *lcpPair, master int) {
 	}
 	p.vrfTable, p.noKTable = vrf, master != 0 && vrf == 0
 	if p.kernelTable() == before {
-		return
+		return false
 	}
 	m.discardTablesChanged("twin " + p.host + " changed kernel VRF")
+	return true
 }
 
 // discardTablesChanged forgets which pair holds each kernel table's discard

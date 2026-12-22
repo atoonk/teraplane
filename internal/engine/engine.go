@@ -237,14 +237,30 @@ type Engine struct {
 	// a reader after Close stops at vrrpClosed.
 	dhcpLeases  map[config.LogicalIf]dhcp.Lease
 	dhcpPending atomic.Bool
-	// lcpLeased is what each linux-cp twin holds because of a lease, and
-	// lcpLeaseErr the last failure to write it, so one is logged once
-	// (lcp_dhcp.go). Under mu.
-	lcpLeased   map[config.LogicalIf]lcpLease
+	// The leases on the linux-cp twins (lcp_dhcp.go). All under mu, and all
+	// given up when linux-cp stops (stopLinuxCPLocked).
+	//
+	// lcpLeased is what each twin holds because of a lease.
+	lcpLeased map[config.LogicalIf]lcpLease
+	// lcpLeaseErr is the last warning logged for each twin, and when: a
+	// refused write, a failed read or a default route it cannot be given is
+	// logged once a minute at most, and the same one once an hour.
 	lcpLeaseErr map[config.LogicalIf]lcpLeaseWarned
-	// lcpLeaseRecheckPending: a twin's link came back up and a re-check of its
-	// lease is queued (lcp_dhcp.go).
-	lcpLeaseRecheckPending atomic.Bool
+	// lcpLeaseStale is what a twin still holds of a lease because the kernel
+	// refused to remove it: an address or a default route per entry, never
+	// both, removed by a later sync.
+	lcpLeaseStale map[config.LogicalIf][]lcpLease
+	// lcpLeaseMend is the twins an address of a lease was taken off whose
+	// configured addresses are still to be checked: the kernel removes a
+	// primary's secondaries with it.
+	lcpLeaseMend map[config.LogicalIf]bool
+	// lcpLeaseRetry is the timer that runs the sync again after the kernel
+	// refused a write of a lease to a twin, or a read of the twins failed;
+	// nil when none is set.
+	lcpLeaseRetry lcpTimer
+	// lcpLeaseRetryIn is the wait lcpLeaseRetry was last set with: the next
+	// is twice as long, and it is zero again after a sync with nothing refused.
+	lcpLeaseRetryIn time.Duration
 	// bfdStatus is the sessions as last read, per peer and table, one per
 	// session the config asks for (zero for one not running): what the
 	// static routes with bfd follow (bfd.go). bfdClients names what asks for
