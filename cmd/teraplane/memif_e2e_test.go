@@ -92,7 +92,16 @@ func dialPeer(t *testing.T, sock string, id uint32) *memif.Peer {
 	return pr
 }
 
+// waitPeer waits until dev's peer is connected and routing uses the port.
 func waitPeer(t *testing.T, eng *engine.Engine, dev string) {
+	t.Helper()
+	waitConnected(t, eng, dev)
+	waitRouting(t, eng, config.LogicalIf{Device: dev})
+}
+
+// waitConnected waits until dev's peer is connected, and no longer: routing
+// uses the port only after the up hold.
+func waitConnected(t *testing.T, eng *engine.Engine, dev string) {
 	t.Helper()
 	// Generous on purpose: the loop returns as soon as the peer is up, so this
 	// costs nothing when the box is idle. Two seconds was a bet that it is,
@@ -101,7 +110,6 @@ func waitPeer(t *testing.T, eng *engine.Engine, dev string) {
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if c, ok := eng.Runner().MemifConnected(dev); ok && c {
-			waitRouting(t, eng, config.LogicalIf{Device: dev})
 			return
 		}
 		time.Sleep(2 * time.Millisecond)
@@ -226,7 +234,8 @@ routing { table main { } }
 		t.Fatalf("connect: %v", err)
 	}
 	defer pr.Close()
-	waitPeer(t, eng, "memif0")
+	// The API reports the peer at once, not after the up hold.
+	waitConnected(t, eng, "memif0")
 
 	ifs, _ = cl.Interfaces(ctx)
 	if m := ifByName(ifs, "memif0"); m == nil || !m.MemifConnected {
