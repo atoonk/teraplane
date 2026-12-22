@@ -12,7 +12,8 @@ SRV=198.51.100.10   # behind the peer, reached only by the default route
 LANH=10.0.1.10      # a host on the router's LAN
 
 # dnsmasq_start <ns> <dev> : dnsmasq serving 192.0.2.50 to .60 on <dev>, with
-# 192.0.2.1 as the router. Its log is $DNSMASQ_LOG.
+# 192.0.2.1 as the router. Its log is $DNSMASQ_LOG. DNSMASQ_EXTRA, when a lab
+# sets it, is more dnsmasq options (a reservation, say).
 DNSMASQ_LOG=""
 dnsmasq_start() {
 	DNSMASQ_LOG="$RUNDIR/dnsmasq.log"
@@ -20,7 +21,7 @@ dnsmasq_start() {
 	ip netns exec "$1" /usr/sbin/dnsmasq --keep-in-foreground --conf-file=/dev/null --port=0 --user=root \
 		--interface="$2" --bind-interfaces --dhcp-authoritative \
 		--dhcp-range=$DHCP_LOW,$DHCP_HIGH,255.255.255.0,2m --dhcp-option=option:router,$DHCP_GW \
-		--dhcp-leasefile="$RUNDIR/dnsmasq.leases" --pid-file="$RUNDIR/dnsmasq.pid" \
+		${DNSMASQ_EXTRA:-} --dhcp-leasefile="$RUNDIR/dnsmasq.leases" --pid-file="$RUNDIR/dnsmasq.pid" \
 		--log-dhcp --log-facility="$DNSMASQ_LOG" >"$RUNDIR/dnsmasq.out" 2>&1 &
 	_PIDS+=("$!")
 	wait_for 5 grep -q "DHCP, IP range" "$DNSMASQ_LOG" || { fail "dnsmasq did not start: $(tail -3 "$RUNDIR/dnsmasq.out" "$DNSMASQ_LOG")"; return 1; }

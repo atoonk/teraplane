@@ -275,8 +275,10 @@ func validateDHCP(c *Config, addf func(string, ...any)) {
 		if bridge != "" {
 			addf("%s: dhcp is not supported on a bridged interface", where)
 		}
-		if lcp {
-			addf("%s: dhcp is not supported with linux-cp", where)
+		// A port, a VLAN or a bond keeps the lease on its twin (engine/lcp_dhcp.go).
+		// An irb unit has no twin of its own to hold it.
+		if lcp && name == IRBDevice {
+			addf("%s: dhcp is not supported with linux-cp on an irb unit", where)
 		}
 		if len(d.ClientID) > 254 {
 			addf("%s: dhcp client-id is too long", where)

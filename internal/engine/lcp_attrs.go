@@ -3,6 +3,7 @@ package engine
 import (
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 
 	"github.com/atoonk/teraplane/internal/config"
@@ -46,6 +47,9 @@ func (e *Engine) syncLinuxCPAttrsLocked(m *lcpManager, old, cfg *config.Config) 
 	// with every address in the namespace each time (the link is filtered in
 	// userspace), so a commit on a router with N twins read N*N addresses
 	// under the engine lock: 15 s at 4000 VLAN twins, for a hostname change.
+	// The leases first: what they put on a twin is then in that read, and a
+	// leased address deleted by hand comes back below like a configured one.
+	e.lcpLeasesLocked(m, cfg)
 	held, dumped := twinAddrsByLink()
 	for _, p := range pairs {
 		dev, vid := p.lif.Device, p.lif.VLAN
@@ -84,6 +88,9 @@ func (e *Engine) syncLinuxCPAttrsLocked(m *lcpManager, old, cfg *config.Config) 
 		}
 
 		want := addrsOf(cfg, dev, vid)
+		if l, ok := e.lcpLeased[p.lif]; ok && l.vif == p.vif {
+			want = append(slices.Clone(want), l.addr)
+		}
 		have := held[link.Attrs().Index]
 		if !dumped {
 			// The one dump failed or was interrupted: an incomplete answer

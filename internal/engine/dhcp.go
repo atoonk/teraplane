@@ -21,7 +21,8 @@ import (
 // runner rings a bell when a lease changes and the engine reads them all.
 // Each lease is the connected and local entries of its address
 // (mirrorsLocked), and, unless `no-default-route`, a default route through
-// the router it names: the source `dhcp`.
+// the router it names: the source `dhcp`. On an interface with a linux-cp twin
+// the lease is written onto the twin as well (lcp_dhcp.go).
 
 const (
 	// sourceDHCP is the RIB source of the default routes leases give.
@@ -47,7 +48,7 @@ func (e *Engine) dhcpAttachLocked(run *runner.Runner) {
 // starts at most one reader.
 func (e *Engine) dhcpBell() {
 	if e.dhcpPending.CompareAndSwap(false, true) {
-		go e.dhcpSync()
+		lcpAsync(e.dhcpSync)
 	}
 }
 
@@ -59,7 +60,13 @@ func (e *Engine) dhcpSync() {
 	if e.vrrpClosed {
 		return
 	}
-	e.dhcpSyncLocked(e.active.Load().Effective)
+	eff := e.active.Load().Effective
+	e.dhcpSyncLocked(eff)
+	// The twins follow the leases here, outside a commit, and at the end of
+	// one (syncLinuxCPAttrsLocked) or of its undo: not in the middle of one,
+	// where the runner keeps the lease until the commit stands and the twin
+	// keeps its address with it.
+	e.lcpLeasesLocked(e.lcp, eff)
 }
 
 // dhcpSyncLocked reads the leases the runner holds and makes the RIB agree.
@@ -147,18 +154,24 @@ func (e *Engine) dhcpMirrors(eff *config.Config) []rib.Entry {
 	return out
 }
 
-// dhcpEntries is the dhcp source for an effective config and the leases: a
-// default route through each lease's router, in its interface's table, except
+// dhcpDefault is the lease whose router is the default of a table.
+type dhcpDefault struct {
+	lif    config.LogicalIf
+	table  string
+	router netip.Addr
+}
+
+// dhcpDefaults is the leases that give a default route: one per table, except
 // with no-default-route. A table holds one route per prefix, so where two
 // leases claim one the first interface has it, and the next has it once that
 // lease goes. First is by device name, then by VLAN ID as a number, the order
 // the configuration lists VLANs in: eth0, eth0.2, eth0.100, eth1.
-func dhcpEntries(eff *config.Config, leases map[config.LogicalIf]dhcp.Lease) []rib.Entry {
+func dhcpDefaults(eff *config.Config, leases map[config.LogicalIf]dhcp.Lease) []dhcpDefault {
 	lifs := slices.SortedFunc(maps.Keys(leases), func(a, b config.LogicalIf) int {
 		return cmp.Or(cmp.Compare(a.Device, b.Device), cmp.Compare(a.VLAN, b.VLAN))
 	})
 	seen := map[string]bool{}
-	var out []rib.Entry
+	var out []dhcpDefault
 	for _, lif := range lifs {
 		l := leases[lif]
 		d, table := dhcpConfigured(eff, lif)
@@ -166,8 +179,18 @@ func dhcpEntries(eff *config.Config, leases map[config.LogicalIf]dhcp.Lease) []r
 			continue
 		}
 		seen[table] = true
-		out = append(out, rib.Entry{Table: table, Prefix: netip.PrefixFrom(netip.IPv4Unspecified(), 0),
-			NextHop: l.Router, Source: sourceDHCP})
+		out = append(out, dhcpDefault{lif, table, l.Router})
+	}
+	return out
+}
+
+// dhcpEntries is the dhcp source for an effective config and the leases: a
+// default route through each lease's router, in its interface's table.
+func dhcpEntries(eff *config.Config, leases map[config.LogicalIf]dhcp.Lease) []rib.Entry {
+	var out []rib.Entry
+	for _, d := range dhcpDefaults(eff, leases) {
+		out = append(out, rib.Entry{Table: d.table, Prefix: netip.PrefixFrom(netip.IPv4Unspecified(), 0),
+			NextHop: d.router, Source: sourceDHCP})
 	}
 	return out
 }
