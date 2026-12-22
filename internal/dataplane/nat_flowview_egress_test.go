@@ -358,11 +358,11 @@ func TestNATEgressFilterSharesTheFlow(t *testing.T) {
 				t.Fatalf("invariants: %s", v[0])
 			}
 
-			if got := termHits(t, dp, "pub-out", "out-new"); got != 0 {
-				t.Errorf("pub-out read %d outbound packets of a live conversation as new", got)
+			if got := termHits(t, dp, "pub-out", "out-new"); got != 1 {
+				t.Errorf("pub-out read %d outbound packets as new, want just the opener", got)
 			}
-			if got := termHits(t, dp, "pub-out", "out-est"); got != 3 {
-				t.Errorf("pub-out matched %d packets as established, want 3", got)
+			if got := termHits(t, dp, "pub-out", "out-est"); got != 2 {
+				t.Errorf("pub-out matched %d packets as established, want 2", got)
 			}
 			if got := termHits(t, dp, "sub-in", "in-est"); got != 3 {
 				t.Errorf("sub-in matched %d returns as established, want 3", got)

@@ -1121,7 +1121,7 @@ func (dp *Dataplane) aclEval(chain []*compiledACL, pol *fwdPolicyState, m *Packe
 			// after nat44, with the outside tuple in its source.
 			nv = dp.natSourceViewFor(data, l3, ihl, uint8(proto))
 		}
-		tr = dp.flowLookup(dp.flows, data, l3, ihl, uint8(proto), uint32(dp.v4FibForIf(m.InputIf).ID), &pf, nv)
+		tr = dp.flowLookup(dp.flows, data, l3, ihl, uint8(proto), uint32(dp.v4FibForIf(m.InputIf).ID), &pf, nv, dir)
 	}
 	v := aclContinue
 	if len(chain) != 0 {
@@ -1591,7 +1591,7 @@ func (dp *Dataplane) aclEval6(chain []*compiledACL, pol *fwdPolicyState, m *Pack
 		(dir == aclIngress && dp.aclTrackAll(m.InputIf)))
 	if tracked {
 		tr = dp.flowLookup6(dp.flows6, data, l3, l4off, proto8,
-			uint32(dp.ifFib6(m.InputIf).ID), &pf)
+			uint32(dp.ifFib6(m.InputIf).ID), &pf, dir)
 	}
 	v := aclContinue
 	if len(chain) != 0 {
