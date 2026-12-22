@@ -17,7 +17,27 @@ import (
 // The returned stop ends the worker, and the VRRP monitor if a config with
 // virtual routers started one, and the DHCP clients and BFD sessions.
 func NewTestRunner(dp *dataplane.Dataplane) (r *Runner, stop func()) {
-	w := newWorker(0, dp, &idlePort{}, -1)
+	return newTestRunner(dp, &idlePort{})
+}
+
+// NewBusyTestRunner is NewTestRunner with a worker that never parks, so its
+// mailbox is served at once, as the mailbox of a worker with traffic is. For
+// tests in other packages that load or measure the round trip itself: over
+// the idle port a command waits out the port's park (milliseconds), which
+// says nothing about a router. It keeps a CPU busy until stop.
+func NewBusyTestRunner(dp *dataplane.Dataplane) (r *Runner, stop func()) {
+	return newTestRunner(dp, busyPort{})
+}
+
+// busyPort is a port with no packets whose Read returns at once.
+type busyPort struct{}
+
+func (busyPort) Read(*dataplane.Dataplane, *dataplane.Frame, int) int { return 0 }
+func (busyPort) Write(*dataplane.Dataplane, *dataplane.Frame)         {}
+func (busyPort) Close() error                                         { return nil }
+
+func newTestRunner(dp *dataplane.Dataplane, io ioPort) (r *Runner, stop func()) {
+	w := newWorker(0, dp, io, -1)
 	go w.run(dataplane.MaxFrame)
 	r = &Runner{Workers: []*Worker{w}, greTuns: map[string]greTunState{}, bviAddrs: map[uint16][]netip.Prefix{},
 		poolBufSize: config.PoolBufSizeDefault, vxlanApplied: map[string]*appliedVXLAN{},
@@ -29,6 +49,23 @@ func NewTestRunner(dp *dataplane.Dataplane) (r *Runner, stop func()) {
 // DHCP requests) in place of the workers, for tests in other packages that
 // play the far end. Set it before the first frame is sent.
 func (r *Runner) SetTestSlowTx(fn func([]dataplane.RawFrame)) { r.slowTx = fn }
+
+// SetTestGraphOnlyPorts marks ports as having no kernel netdev to write to,
+// as a dpdk port this process owns outright is: what the host stack sends by
+// one of them is injected into the forwarding graph. For tests in other
+// packages. Set it before the first packet.
+func (r *Runner) SetTestGraphOnlyPorts(ports ...uint16) {
+	r.injectPorts = map[uint16]bool{}
+	for _, p := range ports {
+		r.injectPorts[p] = true
+	}
+}
+
+// SetTestPortIfIndexes gives ports a kernel ifindex (port i gets idx[i]; 0 is
+// none), as Start does for ports opened on a netdev: what the host stack
+// sends by one of them is written to that netdev instead of injected. For
+// tests in other packages. Set it before the first packet.
+func (r *Runner) SetTestPortIfIndexes(idx ...int) { r.portIfIndex.Store(&idx) }
 
 // SetTestBFDTx makes fn take the BFD control packets the sessions send (IP
 // packets, with the interface they leave by) in place of the workers, for tests

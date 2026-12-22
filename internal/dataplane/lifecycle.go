@@ -16,10 +16,9 @@ package dataplane
 
 // rewriteArc returns the precomputed rewrite egress arc for a complete,
 // non-midchain adjacency: a loopback egress goes to the family's loopback arc
-// (RewriteNextLoop / Rewrite6NextLoop), an IPv4 BVI egress to RewriteNextBvi
-// (IRB is IPv4-only, and ip6-rewrite has no BVI arc — a v6 BVI adjacency reads
-// as plain tx, matching the prior per-packet behavior), else RewriteNextTx (the
-// common routed case, == 0 in both node arc maps). Midchain adjacencies ignore
+// (RewriteNextLoop / Rewrite6NextLoop), a BVI egress to the family's BVI arc
+// (RewriteNextBvi / Rewrite6NextBvi), else RewriteNextTx (the common routed
+// case, == 0 in both node arc maps). Midchain adjacencies ignore
 // this (they are classified by the Midchain flag first). The rewrite node reads
 // the cached result instead of calling isBVI/isLoopback per packet.
 func (dp *Dataplane) rewriteArc(a *Adjacency) uint8 {

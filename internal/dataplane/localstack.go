@@ -88,12 +88,15 @@ func (dp *Dataplane) puntLocalToTap(id BufferID, m *PacketBuffer) bool {
 // recirculated into ip4-lookup / ip6-lookup so the graph does the FIB lookup,
 // neighbor resolution, L2 rewrite, and transmit — reusing the whole forwarding
 // path. The lookup table is chosen by the interface that owns the packet's source
-// address (so a reply routes in the same VRF it was received on). Runs on the
+// address (so a reply routes in the same VRF it was received on);
+// InjectLocalInTable is for a sender that knows another. Runs on the
 // worker-0 goroutine, funneled from the stack's egress goroutine by the runner.
 // The packet is marked local: the rewrite does not decrement its TTL / hop
 // limit (a TTL of 1 or 0 is still refused), so it leaves as the originator set it.
-func (dp *Dataplane) InjectLocal(ip []byte) {
-	dp.injectLocal(ip, 0, false)
+//
+// It reports whether the packet entered the graph, as InjectLocalFrom does.
+func (dp *Dataplane) InjectLocal(ip []byte) bool {
+	return dp.injectLocal(ip, localBySource, 0, 0)
 }
 
 // InjectLocalFrom is InjectLocal with the input interface chosen by the
@@ -107,12 +110,32 @@ func (dp *Dataplane) InjectLocal(ip []byte) {
 // lookup (no buffer, oversize, not IP), counted under Drops; a caller that
 // counts what it sent must not count those.
 func (dp *Dataplane) InjectLocalFrom(ip []byte, inputIf uint16) bool {
-	return dp.injectLocal(ip, inputIf, true)
+	return dp.injectLocal(ip, localFromIf, inputIf, 0)
 }
 
-func (dp *Dataplane) injectLocal(ip []byte, inputIf uint16, explicit bool) bool {
+// localEntry is how an injected packet's input interface and routing table
+// are chosen.
+type localEntry uint8
+
+const (
+	localBySource localEntry = iota // both from the interface that owns the source address
+	localFromIf                     // the caller names the input interface; the table is that interface's
+	localInTable                    // the caller names the table; the input interface is the source address's owner
+)
+
+// injectLocal copies ip into a buffer and sends it to its family's lookup
+// node: the ordinary one, or for localInTable the local-table one, which
+// looks the packet up in table (InjectLocalInTable, localtable.go). inputIf
+// is read for localFromIf only, table for localInTable only.
+func (dp *Dataplane) injectLocal(ip []byte, how localEntry, inputIf uint16, table FibID) bool {
 	if len(ip) < 20 {
 		dp.Drops[ErrBadVersion]++
+		return false
+	}
+	if ip[0]>>4 == 6 && len(ip) < 40 {
+		// Shorter than the IPv6 header: the source address below and the
+		// destination the lookup node reads would lie past its end.
+		dp.Drops[ErrBadLength]++
 		return false
 	}
 	id, ok := dp.Pool.Alloc()
@@ -132,17 +155,23 @@ func (dp *Dataplane) injectLocal(ip []byte, inputIf uint16, explicit bool) bool 
 	var to NodeID
 	switch ip[0] >> 4 {
 	case 4:
-		if !explicit {
+		if how != localFromIf {
 			inputIf = dp.ifForAddr4(binary.BigEndian.Uint32(ip[12:16]))
 		}
 		to = dp.ip4LookupNode
+		if how == localInTable {
+			to = dp.ip4LocalLookupNode
+		}
 	case 6:
-		if !explicit {
+		if how != localFromIf {
 			var src IP6
 			copy(src[:], ip[8:24])
 			inputIf = dp.ifForAddr6(src)
 		}
 		to = dp.ip6LookupNode
+		if how == localInTable {
+			to = dp.ip6LocalLookupNode
+		}
 	default:
 		dp.Pool.Free(id)
 		dp.Drops[ErrBadVersion]++
@@ -151,6 +180,9 @@ func (dp *Dataplane) injectLocal(ip []byte, inputIf uint16, explicit bool) bool 
 	m := dp.Pool.Meta(id)
 	m.Reset(uint16(off), uint16(n), inputIf)
 	m.L3Off = 0 // bare IP sits at DataOff
+	if how == localInTable {
+		m.NextHop = uint32(table) // read, and cleared, by the local lookup node
+	}
 	dp.Pool.MarkLocal(id)
 	dp.injectTo(to, id)
 	return true
@@ -287,12 +319,30 @@ func (s EgressStatus) String() string {
 // resolution; runs on the worker goroutine. Used by the host stack's GSO egress,
 // which sends super-frames straight to the wire and so must build the L2 header
 // itself (bypassing the forwarding graph).
-func (dp *Dataplane) ResolveEgressL2(fibIdx uint16, dst uint32) (l2 []byte, port uint16, st EgressStatus) {
+//
+// graph reports a destination that header and port do not describe: one the
+// forwarding graph alone can reach (adjViaGraph). The caller injects the bare
+// packet instead; l2 is nil and port is 0.
+func (dp *Dataplane) ResolveEgressL2(fibIdx uint16, dst uint32) (l2 []byte, port uint16, graph bool, st EgressStatus) {
 	adj, _, st := dp.egressAdj4(fibIdx, dst)
 	if st != EgressOK {
-		return nil, 0, st
+		return nil, 0, false, st
 	}
-	return append([]byte(nil), adj.L2[:adj.L2Len]...), adj.Port, EgressOK
+	if adjViaGraph(adj) {
+		return nil, 0, true, EgressOK
+	}
+	return append([]byte(nil), adj.L2[:adj.L2Len]...), adj.Port, false, EgressOK
+}
+
+// adjViaGraph reports an adjacency whose rewrite is not a frame for its Port:
+// the egress is a BVI (the frame is bridged into the domain, where the MAC
+// table picks the member and the member adds its VLAN tag), a loopback pair,
+// or a tunnel (the rewrite is an encapsulation header and the outer packet is
+// looked up again). Port is not the way out of any of these: a BVI has no
+// port and reads 0, so a sender that wrote the rewrite to that port's netdev
+// put the gateway's frames, untagged, on whichever port came first.
+func adjViaGraph(adj *Adjacency) bool {
+	return adj.Midchain || adj.rwArc != RewriteNextTx
 }
 
 // egressAdj4 is the resolution behind ResolveEgressL2 and
@@ -307,6 +357,12 @@ func (dp *Dataplane) egressAdj4(fibIdx uint16, dst uint32) (adj *Adjacency, plen
 		return nil, 0, EgressNoTable
 	}
 	adjIdx, plen := dp.v4Fibs[fibIdx].LookupPlen(dst)
+	// A next-table leak is followed as the lookup nodes follow it. It used
+	// to read as no route: a neighbor whose table reaches it through a leak
+	// could not be resolved at all.
+	for d := 0; fwdKind(adjIdx) == fwdNextTable && d < nextTableMaxDepth; d++ {
+		adjIdx, plen = dp.v4Fibs[fwdNextTableTarget(adjIdx)].LookupPlen(dst)
+	}
 	if adjIdx == 0 {
 		return nil, 0, EgressNoRoute
 	}
@@ -426,13 +482,16 @@ func (dp *Dataplane) V6FibOfIf(ifID uint16) uint16 {
 // ResolveEgressL2v6 is the IPv6 counterpart of ResolveEgressL2: it resolves the
 // Ethernet header + egress port to reach an IPv6 dst in the given v6 FIB,
 // triggering ND if unresolved. Used by the host stack's egress for IPv6 BGP
-// sessions.
-func (dp *Dataplane) ResolveEgressL2v6(fibIdx uint16, dst *IP6) (l2 []byte, port uint16, st EgressStatus) {
+// sessions. graph is as for ResolveEgressL2.
+func (dp *Dataplane) ResolveEgressL2v6(fibIdx uint16, dst *IP6) (l2 []byte, port uint16, graph bool, st EgressStatus) {
 	adj, _, st := dp.egressAdj6(fibIdx, dst)
 	if st != EgressOK {
-		return nil, 0, st
+		return nil, 0, false, st
 	}
-	return append([]byte(nil), adj.L2[:adj.L2Len]...), adj.Port, EgressOK
+	if adjViaGraph(adj) {
+		return nil, 0, true, EgressOK
+	}
+	return append([]byte(nil), adj.L2[:adj.L2Len]...), adj.Port, false, EgressOK
 }
 
 // egressAdj6 is the IPv6 twin of egressAdj4.

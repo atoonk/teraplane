@@ -34,25 +34,26 @@ routing {
 	e.mu.Unlock()
 
 	addr := netip.MustParseAddr
-	if got := e.tableForDst(addr("10.0.0.2")); got != "red" {
-		t.Errorf("VRF peer .2: got %q want red", got)
-	}
-	if got := e.tableForDst(addr("10.0.0.3")); got != "main" {
-		t.Errorf("plain peer .3: got %q want main", got)
-	}
-	if got := e.tableForDst(addr("2001:db8::2")); got != "red" {
-		t.Errorf("VRF v6 peer: got %q want red", got)
-	}
-	if got := e.tableForDst(addr("10.9.9.9")); got != "main" {
-		t.Errorf("unknown dst: got %q want main", got)
+	for _, c := range []struct {
+		what, dst, table string
+		isPeer           bool
+	}{
+		{"VRF peer .2", "10.0.0.2", "red", true},
+		{"plain peer .3", "10.0.0.3", "main", true},
+		{"VRF v6 peer", "2001:db8::2", "red", true},
+		{"unknown dst", "10.9.9.9", "main", false},
+	} {
+		if got, isPeer := e.peerTableForDst(addr(c.dst)); got != c.table || isPeer != c.isPeer {
+			t.Errorf("%s: got %q, peer %v; want %q, peer %v", c.what, got, isPeer, c.table, c.isPeer)
+		}
 	}
 
-	// Disabling BGP clears the map -> everything is main again.
+	// Disabling BGP clears the map -> everything is main again, and nobody's.
 	e.mu.Lock()
 	e.buildPeerTableLocked(nil)
 	e.mu.Unlock()
-	if got := e.tableForDst(addr("10.0.0.2")); got != "main" {
-		t.Errorf("after clear, .2: got %q want main", got)
+	if got, isPeer := e.peerTableForDst(addr("10.0.0.2")); got != "main" || isPeer {
+		t.Errorf("after clear, .2: got %q, peer %v; want main, not a peer", got, isPeer)
 	}
 }
 
