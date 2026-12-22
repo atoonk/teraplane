@@ -62,7 +62,13 @@ func installHostStackHooks() {
 		if err != nil {
 			return nil, fmt.Errorf("bgp listen: bad address %q: %w", address, err)
 		}
-		return hostStack.Load().ListenTCP(netip.AddrPortFrom(addr, uint16(port)))
+		ap := netip.AddrPortFrom(addr, uint16(port))
+		l, err := hostStack.Load().ListenTCP(ap)
+		if fn := listenTest.Load(); fn != nil && err == nil {
+			(*fn)(true, ap)
+			return recordedListener{l, ap, *fn}, nil
+		}
+		return l, err
 	}
 	gobgpsrv.HostDial = func(ctx context.Context, laddr, raddr string) (net.Conn, error) {
 		host, portStr, err := net.SplitHostPort(raddr)
@@ -93,4 +99,32 @@ func installHostStackHooks() {
 		}
 		return hostStack.Load().DialContextTCP(ctx, ap)
 	}
+}
+
+// listenTest, when set, is told of every listener a speaker opens and
+// closes (tests). For every speaker of the process, and not an option of one
+// (as WithTestAddPeer is): the speaker's listen hook above is the process's,
+// and is not told which speaker asks.
+var listenTest atomic.Pointer[func(opened bool, at netip.AddrPort)]
+
+// SetTestListen has fn told of every listener any speaker opens (opened) or
+// closes from here on. Nil removes it. Tests only.
+func SetTestListen(fn func(opened bool, at netip.AddrPort)) {
+	if fn == nil {
+		listenTest.Store(nil)
+		return
+	}
+	listenTest.Store(&fn)
+}
+
+// recordedListener tells fn when it is closed.
+type recordedListener struct {
+	net.Listener
+	at netip.AddrPort
+	fn func(opened bool, at netip.AddrPort)
+}
+
+func (l recordedListener) Close() error {
+	l.fn(false, l.at)
+	return l.Listener.Close()
 }

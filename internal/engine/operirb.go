@@ -404,3 +404,16 @@ func (e *Engine) noteEVPNTunnels(domains map[string]runner.LcpEVPNDomain) {
 	e.evpnLearned.Store(&evpnView{learned: now, gone: gone})
 	e.operBell()
 }
+
+// irbReason is why an irb unit that is not eligible is not, in a port's
+// terms: the layer below it is down when every member it follows was read
+// down or is in its up hold (or it has none), and it is not known when a
+// member only keeps a decision made before (unreadable, restarting).
+func irbReason(d irbDomain, view func(config.LogicalIf) runner.OperLink) runner.OperReason {
+	for _, m := range d.members {
+		if l := view(m.lif); m.follow && !l.Eligible && !l.Reason.Lost() {
+			return runner.OperReasonUnreadable
+		}
+	}
+	return runner.OperReasonLowerLayerDown
+}

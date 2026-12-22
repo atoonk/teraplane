@@ -40,7 +40,20 @@ func (s *Server) gatherBGP() api.BGPState {
 		out.Filters = append(out.Filters, fh)
 	}
 	for _, n := range s.engine.BGPNeighbors() {
+		var heldSince string
+		var heldSecs int64
+		if !n.HeldSince.IsZero() {
+			heldSince = n.HeldSince.UTC().Format(time.RFC3339)
+			heldSecs = int64(time.Since(n.HeldSince) / time.Second)
+		}
 		out.Neighbors = append(out.Neighbors, api.BGPNeighborInfo{
+			Held:               n.Held,
+			HeldInterfaces:     n.HeldIfs,
+			HeldSince:          heldSince,
+			HeldSecs:           heldSecs,
+			NotStarted:         n.NotStarted,
+			NotStartedRetrying: n.NotStartedRetried,
+
 			Address:        n.Address,
 			PeerAS:         n.PeerAS,
 			Table:          n.Table,
@@ -169,9 +182,14 @@ func (s *Server) bgpClear(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, api.KindValidation, "neighbor is required", nil)
 		return
 	}
-	if err := s.engine.ClearBGPPeer(req.Neighbor, req.Soft); err != nil {
+	note, err := s.engine.ClearBGPPeer(req.Neighbor, req.Soft)
+	if err != nil {
 		fail(w, 404, api.KindValidation, err.Error(), nil)
 		return
 	}
-	respond(w, 200, map[string]string{"status": "cleared"})
+	out := map[string]string{"status": "cleared"}
+	if note != "" {
+		out["note"] = note // held for its link: the clear did not start it
+	}
+	respond(w, 200, out)
 }

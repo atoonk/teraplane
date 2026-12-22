@@ -150,6 +150,16 @@ func (m *Manager) Neighbors() []NeighborState {
 		}
 		out = append(out, ns)
 	})
+	// And the neighbors kept out of the speaker, which it does not list.
+	listed := make(map[string]bool, len(out))
+	for _, ns := range out {
+		listed[ns.Address] = true
+	}
+	for _, ns := range m.outStates() {
+		if !listed[ns.Address] {
+			out = append(out, ns)
+		}
+	}
 	return out
 }
 
@@ -227,7 +237,13 @@ type Session struct {
 	// raises the limit. Read from the admin state, as Neighbors does.
 	PrefixLimitTripped bool
 	// Down is when the session last left ESTABLISHED (zero if never known).
+	// For a neighbor held out of the speaker it is when the hold began,
+	// which is when its session ended. For one that is out only for its
+	// prefix limit, or whose add is owed, it is the zero time: when its
+	// session ended is not kept.
 	Down time.Time
+	// Held is why the neighbor is held out of the speaker ("" if it is not).
+	Held string
 }
 
 // Sessions returns every peer's session state. Unlike Neighbors it does not
@@ -250,6 +266,16 @@ func (m *Manager) Sessions() []Session {
 		}
 		out = append(out, s)
 	})
+	listed := make(map[string]bool, len(out))
+	for _, s := range out {
+		listed[s.Address] = true
+	}
+	for _, ns := range m.outStates() {
+		if !listed[ns.Address] {
+			out = append(out, Session{Address: ns.Address, State: ns.SessionState, Held: ns.Held,
+				PrefixLimitTripped: ns.ShutdownReason != "", Down: ns.HeldSince})
+		}
+	}
 	return out
 }
 
@@ -266,6 +292,21 @@ type NeighborState struct {
 	// not). A peer that tripped its prefix limit reads IDLE like any other, and
 	// this is the difference between that and one that simply never came up.
 	ShutdownReason string
+	// Held is why the neighbor is held out of the speaker (its link is one
+	// routing does not use: "link down on eth1"), and HeldSince since when;
+	// "" when it is not. It reads IDLE, and is no administrative shutdown.
+	Held      string
+	HeldSince time.Time
+	// NotStarted is why a configured neighbor that is neither held nor shut
+	// down is not in the speaker: the add the speaker refused, which is
+	// tried again. "" for every other neighbor. NotStartedRetried says the
+	// add is tried again by itself; false for one that waits for the commit
+	// that installs its filters. HeldIfs is the interfaces a held neighbor
+	// waits for, by name; the engine, which decides the hold, fills it in.
+	NotStarted        string
+	NotStartedRetried bool
+	HeldIfs           []string
+
 	SessionState   string
 	Received       uint64 // prefixes in adj-rib-in
 	Accepted       uint64 // prefixes accepted
@@ -431,7 +472,26 @@ type PrefixLimitState struct {
 //
 // Soft=true re-runs policy on what the peer already sent instead, which is the
 // other half of `clear bgp` on every other implementation.
+//
+// A neighbor kept out of the speaker (hold.go) has no session to clear. One
+// its prefix limit keeps out is let back in, and added unless it is held: a
+// clear never starts a held session, and the hold's release then finds no
+// limit in its way.
 func (m *Manager) ClearPeer(peer netip.Addr, soft bool) error {
+	// A configured neighbor the speaker does not have: kept out, or one
+	// whose add was refused (after an earlier clear, say) and is owed.
+	// There is no peer to enable; it is added, unless it is held.
+	if m.neighbors[peer] != nil && !m.configuredPeers()[peer] {
+		if soft {
+			return fmt.Errorf("neighbor %s has no session to re-run policy on", peer)
+		}
+		m.mu.Lock()
+		delete(m.limitOut, peer)
+		m.mu.Unlock()
+		// Its own add only: what another neighbor is owed is not this
+		// clear's to report, and stays owed.
+		return m.level()[peer]
+	}
 	if soft {
 		return m.s.ResetPeer(m.ctx, &api.ResetPeerRequest{
 			Address: peer.String(), Soft: true, Direction: api.ResetPeerRequest_BOTH})
@@ -443,7 +503,15 @@ func (m *Manager) ClearPeer(peer netip.Addr, soft bool) error {
 // ResetPeer hard-resets a peer's session: it drops at once, the routes the peer
 // sent are withdrawn, and the session reconnects the normal way. reason is sent
 // to the peer in the Cease notification.
+//
+// A neighbor kept out of the speaker (hold.go) has no session: nothing to do.
 func (m *Manager) ResetPeer(peer netip.Addr, reason string) error {
+	m.mu.RLock()
+	_, configured := m.neighbors[peer]
+	m.mu.RUnlock()
+	if configured && !m.configuredPeers()[peer] {
+		return nil // kept out, or its add owed: as ClearPeer reads it
+	}
 	return m.s.ResetPeer(m.ctx, &api.ResetPeerRequest{Address: peer.String(), Soft: false, Communication: reason})
 }
 
@@ -459,10 +527,14 @@ func (m *Manager) ShutdownReason(peer netip.Addr) string {
 			}
 			switch p.State.AdminState {
 			case api.PeerState_PFX_CT:
-				reason = "shut down: it exceeded its prefix limit"
+				reason = shutdownPrefixLimit
 			case api.PeerState_DOWN:
 				reason = "administratively down"
 			}
 		})
 	return reason
 }
+
+// shutdownPrefixLimit is the ShutdownReason of a neighbor its prefix limit
+// shut down.
+const shutdownPrefixLimit = "shut down: it exceeded its prefix limit"

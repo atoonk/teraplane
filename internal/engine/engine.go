@@ -279,6 +279,33 @@ type Engine struct {
 	// the same routes are not tried again before the retry (originCheckLocked).
 	// Under mu.
 	originTried map[string][]bgp.Route
+	// operLost is the interfaces the last sample found not eligible for a
+	// reason that says the link is down or in its up hold, with that reason
+	// (runner.OperReason.Lost): what a link hold is decided from. Under mu.
+	operLost map[config.LogicalIf]runner.OperReason
+	// bgpHolds is each directly connected BGP neighbor as last decided
+	// (bgphold.go), under mu. bgpHoldWait: a commit is being applied, and
+	// decides once it stands or is undone. bgpHoldRetry is the timer after
+	// a speaker refused, and bgpHoldRetryIn its wait. bgpHoldHook, when
+	// set, is given the held neighbors by table as well, after the speakers
+	// (tests, which run it with no speaker).
+	bgpHolds       map[peerKey]*bgpHold
+	bgpSrcs        map[peerKey]netip.Addr // the source each neighbor was last decided with (bgpSourcesLocked)
+	bgpHoldWait    bool
+	bgpHoldRetry   *time.Timer
+	bgpHoldRetryIn time.Duration
+	bgpHoldRefused string // the refusal last logged, once per wait
+	bgpHoldHook    func(held map[string]map[netip.Addr]string) error
+	// bgpHoldPending: an enforcement of the holds is rung and has not run
+	// yet (bgpHoldRing).
+	bgpHoldPending atomic.Bool
+	// bgpHoldRetryTrace, when set before a retry timer is, hears that
+	// timer fire ("fired", before it takes the lock) and find itself
+	// replaced ("replaced") (tests).
+	bgpHoldRetryTrace func(what string)
+	// bgpStartOpts is given to every speaker this engine starts, after its
+	// own options (tests).
+	bgpStartOpts []bgp.StartOption
 	// originateHook, set by tests, receives what a table's speaker would be
 	// handed instead of the speaker (originateLocked).
 	originateHook func(table string, routes []bgp.Route) error
@@ -889,6 +916,18 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	prev := e.active.Load()
 	old := prev.Effective
 
+	// The link holds of the BGP neighbors are decided once, when the commit
+	// stands (reconcileBGPLocked) or has been undone, and not at each sync
+	// of its steps (bgphold.go). However this function is left before the
+	// commit stands (an error, a panic), the wait ends with it, and the
+	// holds are decided against the configuration that is still active.
+	e.bgpHoldWait = true
+	defer func() {
+		if e.bgpHoldWait {
+			e.bgpHoldWait = false
+			e.bgpHoldSyncLocked(e.active.Load().Effective)
+		}
+	}()
 	var lcpFailed []string
 	portRestart := false
 	for _, c := range changes {
@@ -952,6 +991,7 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	// enable/disable the block). Runs unconditionally after the port/apply
 	// branch — a BGP change coinciding with a port restart must not be dropped.
 	// Non-fatal by design (logs warnings; never aborts a commit).
+	e.bgpHoldWait = false
 	bgpProblems := e.reconcileBGPLocked(old, eff)
 	// What the speakers originate, against the RIB the commit left and the
 	// configuration it applies (not yet published): a table the reconcile
