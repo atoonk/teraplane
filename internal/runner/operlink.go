@@ -193,14 +193,22 @@ var operLossRevs atomic.Uint64
 // A loss believed takes a new stamp (OperLink.LossRev), published with the
 // decision: whoever reads the port up again later still sees that it was
 // lost since the last time it looked. A stamp that was owed and is due is
-// issued first (operStampDueLocked). Caller holds linkMu.
+// issued first (operStampDueLocked).
+//
+// With the decision unchanged, one more change is published and rung for:
+// the reason of a link that is not eligible starting or ceasing to say the
+// link is lost (OperReason.Lost: not-present read as no carrier next, or the
+// reverse). Its readers decide from that (OperLink.Reason), and nothing else
+// would tell them. No other change of the reason is. Caller holds linkMu.
 func (r *Runner) operNoteLocked(m *operMachine, c operChange) {
-	r.operStampDueLocked(m)
+	r.operStampDueLocked(m) // may publish, which is what was is read from
+	was := m.rungLost
 	r.operPrimeLocked(m)
-	if !c.eligible {
+	st := m.status()
+	if !c.eligible && (!st.Eligible && st.Reason.Lost()) == was {
 		return
 	}
-	if !m.status().Eligible {
+	if c.eligible && !st.Eligible {
 		r.operStampLocked(m)
 	}
 	r.operStoreLocked()
@@ -283,7 +291,9 @@ func (r *Runner) operPublishStampLocked() {
 func (r *Runner) operStoreLocked() {
 	v := make(map[string]OperLink, len(r.operMachines))
 	for name, m := range r.operMachines {
-		v[name] = OperLink{Eligible: m.status().Eligible, LossRev: m.lossRev, PrimeRev: r.operPrime[m].rev}
+		st := m.status()
+		m.rungLost = !st.Eligible && st.Reason.Lost()
+		v[name] = OperLink{Eligible: st.Eligible, LossRev: m.lossRev, PrimeRev: r.operPrime[m].rev, Reason: st.Reason}
 	}
 	r.operView.Store(&v)
 }
@@ -308,6 +318,26 @@ type OperLink struct {
 	// none: its link reads up and routing may not use it yet. A new one for
 	// every hold, and gone when the hold ends either way (operprime.go).
 	PrimeRev uint64
+	// Reason is why Eligible is what it is, as the view was published: at
+	// every change of Eligible and at the start and end of every up hold.
+	// It tells a link read down (carrier, admin-down, ...) or up and in its
+	// hold from one that is merely not known (unreadable, restarting, ...);
+	// a reader that needs the reason of this moment asks PortStateOf.
+	Reason OperReason
+}
+
+// Lost says whether r is a reading that routing may not use the link: it was
+// read down (or is gone, or its bundle is short), or it reads up again and
+// waits out its up hold. Every other reason of a link that is not eligible
+// keeps a decision made before and says nothing of the link now.
+func (r OperReason) Lost() bool {
+	switch r {
+	case OperReasonCarrier, OperReasonAdminDown, OperReasonDormant, OperReasonTesting,
+		OperReasonLowerLayerDown, OperReasonGone, OperReasonDisconnected,
+		OperReasonLACP, OperReasonMinLinks, OperReasonHoldUp:
+		return true
+	}
+	return false
 }
 
 // operRing rings the hook if a revision was recorded since it last rang. The

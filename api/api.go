@@ -702,13 +702,18 @@ type BondEvent struct {
 	To     string `json:"to"`
 }
 
-// BGPNeighborEvent is a session state transition of one neighbor.
+// BGPNeighborEvent is a session state transition of one neighbor, or, with
+// Reason set and no From or To, the router holding the neighbor out of its
+// speaker because routing uses none of its links ("held: link down on
+// eth1"), or releasing it ("hold released"), with those Interfaces.
 type BGPNeighborEvent struct {
-	Address string `json:"address"`
-	PeerAS  uint32 `json:"peerAS"`
-	Table   string `json:"table,omitempty"`
-	From    string `json:"from"`
-	To      string `json:"to"`
+	Address    string   `json:"address"`
+	PeerAS     uint32   `json:"peerAS"`
+	Table      string   `json:"table,omitempty"`
+	From       string   `json:"from,omitempty"`
+	To         string   `json:"to,omitempty"`
+	Reason     string   `json:"reason,omitempty"`
+	Interfaces []string `json:"interfaces,omitempty"`
 }
 
 // LinkEvent is an operational link change on a port whose backend reports
@@ -1433,6 +1438,24 @@ type BGPNeighborInfo struct {
 	// ShutdownReason says why an IDLE session is down when the speaker shut it
 	// down deliberately -- a tripped prefix limit reads IDLE like anything else.
 	ShutdownReason string `json:"shutdownReason,omitempty"`
+	// Held says why the router keeps the session down itself: routing uses
+	// none of the links of a directly connected neighbor ("link down on
+	// eth1", "bond0 below min-links", "eth1 is up, in hold-up").
+	// HeldInterfaces is those links' interfaces, HeldSince since when
+	// (RFC 3339), and HeldSecs for how long, by the router's clock, as
+	// UptimeSecs is. The session starts by itself when a link is used again;
+	// it is not an administrative shutdown.
+	Held           string   `json:"held,omitempty"`
+	HeldInterfaces []string `json:"heldInterfaces,omitempty"`
+	HeldSince      string   `json:"heldSince,omitempty"`
+	HeldSecs       int64    `json:"heldSecs,omitempty"`
+	// NotStarted says why a neighbor that is neither held nor shut down has
+	// no session yet: the speaker refused it. NotStartedRetrying says the
+	// router tries again by itself; without it the neighbor waits for the
+	// commit that installs its filters.
+	NotStarted         string `json:"notStarted,omitempty"`
+	NotStartedRetrying bool   `json:"notStartedRetrying,omitempty"`
+
 	Address        string `json:"address"`
 	PeerAS         uint32 `json:"peerAS"`
 	Table          string `json:"table,omitempty"`          // configured VRF ("" = main)

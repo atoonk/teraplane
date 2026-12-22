@@ -939,8 +939,15 @@ func clearBGPNeighbor(ctx context.Context, c *client.Client, args []string) erro
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	if err := c.ClearBGPPeer(ctx, ip, *soft); err != nil {
+	note, err := c.ClearBGPNeighbor(ctx, ip, *soft)
+	if err != nil {
 		return err
+	}
+	if note != "" {
+		// Held for its link: a prefix-limit shutdown is lifted, and the
+		// session is not started.
+		fmt.Printf("cleared %s: %s\n", ip, note)
+		return nil
 	}
 	if *soft {
 		fmt.Printf("re-ran policy on the routes exchanged with %s (no session reset)\n", ip)
@@ -2815,7 +2822,7 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 				table = "main"
 			}
 			fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%d\t%d\t%d/%d\n",
-				n.Address, n.PeerAS, table, n.SessionState, uptimeStr(n.UptimeSecs),
+				n.Address, n.PeerAS, table, bgpStateStr(n), uptimeStr(n.UptimeSecs),
 				n.Received, n.Accepted, n.MsgRcvd, n.MsgSent)
 		}
 		return nil
@@ -3564,9 +3571,17 @@ func bgpNeighborDetail(tw *tabwriter.Writer, bs api.BGPState, n api.BGPNeighborI
 	fmt.Fprintf(tw, "peer:\t%s  (AS %d, %s)\n", n.Address, n.PeerAS, kind)
 	fmt.Fprintf(tw, "local:\tAS %d  router-id %s\n", bs.LocalAS, bs.RouterID)
 	fmt.Fprintf(tw, "table:\t%s\n", table)
-	fmt.Fprintf(tw, "state:\t%s\n", n.SessionState)
+	fmt.Fprintf(tw, "state:\t%s\n", bgpStateStr(n))
 	fmt.Fprintf(tw, "uptime:\t%s\n", uptimeStr(n.UptimeSecs))
-	fmt.Fprintf(tw, "timers:\thold %ds, keepalive %ds, negotiated-hold %ds\n", n.HoldTime, n.Keepalive, n.NegotiatedHold)
+	switch {
+	case n.Held != "" && n.ShutdownReason != "":
+		// Two things keep it down, and the link alone will not start it.
+		fmt.Fprintf(tw, "\tit starts when %s and the shutdown below is cleared\n", bgpHeldUntil(n))
+	case n.Held != "":
+		fmt.Fprintf(tw, "\tnot shut down: it starts by itself when %s\n", bgpHeldUntil(n))
+	default:
+		fmt.Fprintf(tw, "timers:\thold %ds, keepalive %ds, negotiated-hold %ds\n", n.HoldTime, n.Keepalive, n.NegotiatedHold)
+	}
 	fmt.Fprintf(tw, "prefixes:\treceived %d, accepted %d, rejected %d\n", n.Received, n.Accepted, n.Received-n.Accepted)
 	fmt.Fprintf(tw, "messages:\treceived %d, sent %d\n", n.MsgRcvd, n.MsgSent)
 	// The first question after "why is this session up but empty?" is which
@@ -3594,7 +3609,7 @@ func bgpNeighborDetail(tw *tabwriter.Writer, bs api.BGPState, n api.BGPNeighborI
 		switch {
 		case l.Tripped:
 			// Not "ok": the count is zero because the session was torn down.
-			state = "EXCEEDED (session shut down, held until cleared)"
+			state = "EXCEEDED (session shut down until cleared)"
 		case l.Over && l.WarnOnly:
 			state = "OVER THE LIMIT (warn-only, session left up)"
 		case l.Over:
@@ -3614,6 +3629,40 @@ func bgpNeighborDetail(tw *tabwriter.Writer, bs api.BGPState, n api.BGPNeighborI
 	}
 	fmt.Fprintf(tw, "\t`show bgp neighbor %s filters` shows the chain actually enforcing\n",
 		n.Address)
+}
+
+// bgpStateStr is a neighbor's session state as the tables show it. One the
+// router holds down itself because routing uses none of its links says so,
+// in the words `show interfaces` has for the link, and for how long it has
+// been held, by the router's clock: "IDLE (link down on eth1, held 12s)",
+// "IDLE (bond0 below min-links, held 12s)", "IDLE (eth1 is up, in hold-up;
+// held 3s)". One the speaker refused says why, and "retrying" only when the
+// router tries again by itself: not when it waits for a commit.
+func bgpStateStr(n api.BGPNeighborInfo) string {
+	switch {
+	case n.NotStarted != "" && n.NotStartedRetrying:
+		return fmt.Sprintf("%s (not started: %s, retrying)", n.SessionState, n.NotStarted)
+	case n.NotStarted != "":
+		return fmt.Sprintf("%s (not started: %s)", n.SessionState, n.NotStarted)
+	case n.Held == "":
+		return n.SessionState
+	case n.HeldSince == "":
+		return fmt.Sprintf("%s (%s)", n.SessionState, n.Held)
+	}
+	sep := ", "
+	if strings.Contains(n.Held, ", ") {
+		sep = "; " // a reason with a comma of its own
+	}
+	return fmt.Sprintf("%s (%s%sheld %s)", n.SessionState, n.Held, sep, time.Duration(n.HeldSecs)*time.Second)
+}
+
+// bgpHeldUntil is what a held neighbor waits for, with its interfaces named:
+// "eth1 is up and routed again", "eth1 or eth2 is up and routed again".
+func bgpHeldUntil(n api.BGPNeighborInfo) string {
+	if len(n.HeldInterfaces) == 0 {
+		return "its link is up and routed again"
+	}
+	return strings.Join(n.HeldInterfaces, " or ") + " is up and routed again"
 }
 
 // uptimeStr renders a session uptime (seconds) compactly, or "-" when down.
@@ -4408,6 +4457,9 @@ func eventSummary(ev api.Event) string {
 	case api.EventBGPNeighbor:
 		var e api.BGPNeighborEvent
 		if json.Unmarshal(ev.Data, &e) == nil {
+			if e.Reason != "" && e.From == "" && e.To == "" {
+				return fmt.Sprintf("  %s AS%d (%s): %s", e.Address, e.PeerAS, e.Table, e.Reason)
+			}
 			return fmt.Sprintf("  %s AS%d (%s): %s -> %s", e.Address, e.PeerAS, e.Table, e.From, e.To)
 		}
 	case api.EventBond:

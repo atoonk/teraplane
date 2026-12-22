@@ -35,6 +35,36 @@ type Manager struct {
 	// peer IP -> the filter names attached, for `show bgp neighbor <ip>`.
 	neighborImport map[netip.Addr][]string
 	neighborExport map[netip.Addr][]string
+	// neighbors is the configured neighbors (Start, Reconcile), and
+	// peerSource the address each one in the speaker was added with. held
+	// and limitOut are the configured neighbors kept out of the speaker
+	// (hold.go).
+	//
+	// neighbors is written by Reconcile under mu and read without it by
+	// the calls the engine serializes under its own lock with Reconcile
+	// (SetHeld, ClearPeer): mu is for the readers that are not (the views).
+	neighbors  map[netip.Addr]*config.BGPNeighbor
+	peerSource map[netip.Addr]netip.Addr
+	held       map[netip.Addr]Hold
+	limitOut   map[netip.Addr]bool
+	// sources is the address each neighbor is to be added with, when the
+	// engine has said (SetSources). Under the engine's lock.
+	sources map[netip.Addr]netip.Addr
+	// owed says the speaker may not hold the neighbors it should: an add
+	// or a delete failed, or the held ones were planned and not enforced
+	// yet (hold.go). Under the engine's lock, like every call that sets it.
+	owed bool
+	// notDone is what the last level could not do, by neighbor, and the
+	// adds Start and Reconcile were refused since, for the views
+	// (NeighborState.NotStarted). Under mu.
+	notDone map[netip.Addr]error
+	// addPeerTest, when set, is called with every neighbor the speaker is
+	// about to be given, and its error refuses the neighbor
+	// (WithTestAddPeer; tests).
+	addPeerTest func(netip.Addr) error
+	// delPeerTest, when set, is called with every neighbor the speaker is
+	// about to delete (WithTestDeletePeer; tests).
+	delPeerTest func(netip.Addr)
 	// prefixLimits is each peer's configured limit, and prefixLimitWarned how far
 	// it has been reported -- latched so a peer over its limit is one log line
 	// per crossing rather than one per push.
@@ -194,7 +224,7 @@ const (
 // addresses (auto-derived connected sources plus any per-neighbor local-address)
 // paired with their interface subnet, so the speaker can source each session --
 // and thus advertise next-hop-self -- from the router's address on the peer's link.
-func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.Stack, log *slog.Logger, onBest func([]Route)) (*Manager, error) {
+func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.Stack, log *slog.Logger, onBest func([]Route), opts ...StartOption) (*Manager, error) {
 	UseHostStack(stack)
 	s := gobgpsrv.NewBgpServer()
 	go s.Serve()
@@ -224,12 +254,17 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 		neighborIBGP:      neighborIBGPOf(cfg),
 		neighborImport:    impF,
 		neighborExport:    expF,
+		neighbors:         cfg.Neighbors,
+		peerSource:        map[netip.Addr]netip.Addr{},
 		prefixLimits:      prefixLimitsOf(cfg.Neighbors),
 		prefixLimitWarned: map[netip.Addr]limitLevel{},
 		multipath:         cfg.Multipath,
 	}
 	m.peerUp = map[string]bool{}
 	m.peerGone = map[string]peerTomb{}
+	for _, o := range opts {
+		o(m) // before any neighbor is added
+	}
 	m.pushes = newCoalescer(bgpQuietWindow, bgpMaxPushDelay, m.pushBest)
 	m.pushes.rest = bgpPushRest
 	// POLICIES FIRST, then peers. gobgp boots with no policy and a default of
@@ -255,8 +290,13 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 			"session on it would accept and advertise everything")
 	} else {
 		for _, ip := range sortedNeighborIPs(cfg.Neighbors) {
+			if m.out(ip) {
+				continue // held: it starts when the hold ends (SetHeld)
+			}
 			if err := m.addPeer(ip, cfg.Neighbors[ip]); err != nil {
 				log.Warn("bgp: add peer", "peer", ip, "err", err)
+				m.owed = true // made again by the next SetHeld
+				m.noteNotDone(ip, fmt.Errorf("add %s: %w", ip, err))
 			}
 		}
 	}
@@ -289,12 +329,14 @@ func (m *Manager) addPeer(ip netip.Addr, n *config.BGPNeighbor) error {
 	if err := peerAddFault(ip); err != nil {
 		return err
 	}
-	m.readdPeer(ip.String()) // before AddPeer: its IDLE may reach the watch first
-	src := m.listenFor(ip)   // the connected source (auto)
-	if n.LocalAddress.IsValid() {
-		src = n.LocalAddress.String() // explicit local-address wins
+	if m.addPeerTest != nil {
+		if err := m.addPeerTest(ip); err != nil {
+			return err
+		}
 	}
-	return m.s.AddPeer(m.ctx, &api.AddPeerRequest{Peer: &api.Peer{
+	m.readdPeer(ip.String()) // before AddPeer: its IDLE may reach the watch first
+	src := m.sourceFor(ip, n)
+	err := m.s.AddPeer(m.ctx, &api.AddPeerRequest{Peer: &api.Peer{
 		Conf: &api.PeerConf{
 			NeighborAddress: ip.String(),
 			PeerAsn:         n.PeerAS,
@@ -303,6 +345,26 @@ func (m *Manager) addPeer(ip netip.Addr, n *config.BGPNeighbor) error {
 		Transport: &api.Transport{LocalAddress: src},
 		AfiSafis:  []*api.AfiSafi{afiSafiFor(ip, n)},
 	}})
+	if err == nil {
+		a, _ := netip.ParseAddr(src) // "" (no listen of its family) is no address
+		m.mu.Lock()
+		m.peerSource[ip] = a
+		m.mu.Unlock()
+	}
+	return err
+}
+
+// sourceFor is the address a session to ip is sourced from when it is added
+// now: the one the engine gave for it (SetSources), else the neighbor's
+// explicit local-address, else the connected source (listenFor).
+func (m *Manager) sourceFor(ip netip.Addr, n *config.BGPNeighbor) string {
+	if src := m.sources[ip]; src.IsValid() {
+		return src.String() // as the engine decided (SetSources)
+	}
+	if n.LocalAddress.IsValid() {
+		return n.LocalAddress.String()
+	}
+	return m.listenFor(ip)
 }
 
 // afiSafiFor builds the peer's single address family, carrying its prefix limit.
@@ -487,6 +549,9 @@ func (m *Manager) Reconcile(old, new *config.BGPConfig) error {
 	// happens to touch that neighbor. What the speaker really has is the only
 	// honest baseline.
 	actual := m.configuredPeers()
+	// The neighbors kept out of the speaker on purpose (hold.go) are not
+	// missing from it: none is added below.
+	m.reconcileOut(old, new)
 
 	// ORDER MATTERS, and it is: remove peers, install filters, add peers.
 	//
@@ -519,13 +584,15 @@ func (m *Manager) Reconcile(old, new *config.BGPConfig) error {
 		}
 	}
 	for ip := range old.Neighbors {
-		if _, still := new.Neighbors[ip]; !still {
+		// One the speaker does not have (it was held) needs no delete.
+		if _, still := new.Neighbors[ip]; !still && actual[ip] {
 			if err := m.deletePeer(ip); err != nil {
 				errs = append(errs, fmt.Errorf("del %s: %w", ip, err))
 			}
 		}
 	}
 	m.mu.Lock()
+	m.neighbors = new.Neighbors
 	m.neighborTable = neighborTableOf(new.Neighbors)
 	m.neighborIBGP = neighborIBGPOf(new)
 	m.neighborImport, m.neighborExport = neighborFiltersOf(new.Neighbors)
@@ -547,23 +614,39 @@ func (m *Manager) Reconcile(old, new *config.BGPConfig) error {
 	}
 	sort.Slice(toAdd, func(i, j int) bool { return toAdd[i].Less(toAdd[j]) })
 	for _, ip := range toAdd {
-		// Only into filters that cover this peer. If the generation carrying its
-		// statements could not be installed, the running one predates the peer
-		// and would let it through unfiltered -- so the session waits for the
+		// Not one that is kept out (held, or out for its prefix limit:
+		// SetHeld adds it, as it is configured then), and only into
+		// filters that cover it. If the generation carrying its statements
+		// could not be installed, the running one predates the peer and
+		// would let it through unfiltered -- so the session waits for the
 		// next commit instead, which PeersInSync guarantees will come.
-		if m.assigned == nil || m.assigned.covered[ip] == "" {
-			errs = append(errs, fmt.Errorf("add %s: not added -- the running filters do "+
-				"not cover this neighbor, and an unfiltered session is worse than none", ip))
-			continue
+		err := m.admit(ip, new.Neighbors[ip])
+		if err != nil {
+			errs = append(errs, err)
 		}
-		if err := m.addPeer(ip, new.Neighbors[ip]); err != nil {
-			errs = append(errs, fmt.Errorf("add %s: %w", ip, err))
-		}
+		m.noteNotDone(ip, err) // listed as not started from now, not from the next SetHeld
 	}
 	if len(errs) > 0 {
+		m.owed = true // what could not be added or deleted: the next SetHeld
 		return fmt.Errorf("reconcile: %w", errors.Join(errs...))
 	}
 	return nil
+}
+
+// noteNotDone records why ip's add was refused, for the views, or with nil
+// that it was not: what level records for every neighbor, said here by
+// Start and Reconcile for the ones they add themselves.
+func (m *Manager) noteNotDone(ip netip.Addr, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err == nil {
+		delete(m.notDone, ip)
+		return
+	}
+	if m.notDone == nil {
+		m.notDone = map[netip.Addr]error{}
+	}
+	m.notDone[ip] = err
 }
 
 // sortedNeighborIPs gives a deterministic neighbor order (stable policy output).
@@ -577,12 +660,18 @@ func sortedNeighborIPs(m map[netip.Addr]*config.BGPNeighbor) []netip.Addr {
 }
 
 func (m *Manager) deletePeer(ip netip.Addr) error {
+	if m.delPeerTest != nil {
+		m.delPeerTest(ip)
+	}
 	if err := m.s.DeletePeer(m.ctx, &api.DeletePeerRequest{Address: ip.String()}); err != nil {
 		return err
 	}
 	// gobgp drops the peer's paths inside DeletePeer but reports no state
 	// change for it: the routes leave the RIB as urgently as a lost session's.
 	m.forgetPeer(ip.String())
+	m.mu.Lock()
+	delete(m.peerSource, ip)
+	m.mu.Unlock()
 	if m.pushes != nil {
 		m.pushes.urgent()
 	}
@@ -605,20 +694,27 @@ func (m *Manager) configuredPeers() map[netip.Addr]bool {
 }
 
 // PeersInSync reports whether the speaker holds exactly the configured neighbor
-// set. The engine checks it each commit so a peer lost to a half-failed
-// reconcile is re-added on the next commit rather than staying lost until that
-// neighbor's config happens to change.
+// set, less the neighbors kept out of it on purpose (hold.go). The engine
+// checks it each commit so a peer lost to a half-failed reconcile is re-added
+// on the next commit rather than staying lost until that neighbor's config
+// happens to change.
+//
+// A neighbor that is to be kept out and is still there (planned, and not
+// deleted yet) is no reason for a reconcile, which would build the filters
+// anew for a configuration that did not change: SetHeld deletes it.
 func (m *Manager) PeersInSync(cfg *config.BGPConfig) bool {
 	actual := m.configuredPeers()
-	if len(actual) != len(cfg.Neighbors) {
-		return false
-	}
+	want := 0
 	for ip := range cfg.Neighbors {
-		if !actual[ip] {
+		switch {
+		case m.out(ip) && !actual[ip]:
+		case !actual[ip]:
 			return false
+		default:
+			want++
 		}
 	}
-	return true
+	return len(actual) == want
 }
 
 // tableForNeighbor returns the routing table a peer's routes belong in ("" =
@@ -648,4 +744,13 @@ func (m *Manager) isIBGP(ip netip.Addr) bool {
 func (m *Manager) Stop() {
 	m.cancel()
 	m.s.Stop()
+}
+
+// AddedSource is the address the speaker was given neighbor peer with; false
+// for a neighbor it does not have.
+func (m *Manager) AddedSource(peer netip.Addr) (netip.Addr, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	a, ok := m.peerSource[peer]
+	return a, ok
 }

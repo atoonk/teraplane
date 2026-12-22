@@ -77,6 +77,7 @@ func (e *Engine) operLinksLocked(eff *config.Config) rib.Links {
 	}
 	links := make(rib.Links)
 	primes := map[config.LogicalIf]uint64{}
+	lost := map[config.LogicalIf]runner.OperReason{}
 	add := func(lif config.LogicalIf, table string, follow bool, view func(config.LogicalIf) runner.OperLink) {
 		if run != nil && !run.IfPresent(lif) {
 			return
@@ -96,6 +97,9 @@ func (e *Engine) operLinksLocked(eff *config.Config) rib.Links {
 		links[lif] = rib.Link{Table: table, Eligible: l.Eligible, LossRev: l.LossRev}
 		if l.PrimeRev != 0 {
 			primes[lif] = l.PrimeRev // its next hops are asked for (operprime.go)
+		}
+		if !l.Eligible && l.Reason.Lost() {
+			lost[lif] = l.Reason // read down, or up and in its hold (bgphold.go)
 		}
 	}
 	// Every interface but the irb units first: an irb unit's new stamp is
@@ -142,6 +146,9 @@ func (e *Engine) operLinksLocked(eff *config.Config) rib.Links {
 		}
 		l := runner.OperLink{Eligible: s.Eligible, LossRev: s.lossRev, PrimeRev: s.primeRev}
 		irbLinks[lif] = l
+		if !s.Eligible {
+			l.Reason = irbReason(topo[lif], view)
+		}
 		return l
 	}
 	if e.irbTrack == nil {
@@ -171,6 +178,7 @@ func (e *Engine) operLinksLocked(eff *config.Config) rib.Links {
 	}
 	e.operLinks = links
 	e.operPrimes = primes
+	e.operLost = lost
 	e.irbOper.Store(&irbOper)
 	e.irbLinks.Store(&irbLinks)
 	return links
@@ -224,6 +232,11 @@ func (e *Engine) feedConnectedLocked(eff *config.Config, links rib.Links) []rib.
 	mirrors := e.mirrorsLocked(eff)
 	ops, slots := e.rib.SyncInterfaces(mirrors, links)
 	e.operFed = links
+	// The directly connected BGP neighbors follow the same links: one with
+	// no link routing uses is held out of its speaker (bgphold.go). Decided
+	// here; its removal from the speaker, which can take seconds, is rung
+	// and runs after the caller has applied the ops returned below.
+	e.bgpHoldFeedLocked(eff)
 	// What the connected networks did, for the caller's route event
 	// (publishConnectedEvent). A commit publishes none: the next sync
 	// overwrites it.
@@ -276,7 +289,6 @@ var reconciledTestHook atomic.Pointer[func(*Engine)]
 //   - DHCP: the default route of a lease is chosen among the leases without
 //     regard to their links (dhcpEntries), and no client is told its link
 //     came back;
-//   - BGP: no session is reset or told to fall over;
 //   - BFD: a session is not moved to another interface that carries its
 //     peer's subnet.
 func (e *Engine) operSyncLocked(eff *config.Config) {

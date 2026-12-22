@@ -543,8 +543,19 @@ func (c *Client) BGPPeerRoutes(ctx context.Context, ip string, advertised bool) 
 // ClearBGPPeer lifts an administrative shutdown on a peer (soft=false), or
 // re-runs policy on what has already been exchanged with it (soft=true).
 func (c *Client) ClearBGPPeer(ctx context.Context, ip string, soft bool) error {
+	_, err := c.ClearBGPNeighbor(ctx, ip, soft)
+	return err
+}
+
+// ClearBGPNeighbor is ClearBGPPeer with the router's note: set when the
+// clear did not start the session because the neighbor is held for its link.
+func (c *Client) ClearBGPNeighbor(ctx context.Context, ip string, soft bool) (note string, err error) {
 	body := map[string]any{"neighbor": ip, "soft": soft}
-	return c.do(ctx, "POST", "/v1/bgp/clear", body, nil, nil)
+	var out struct {
+		Note string `json:"note"`
+	}
+	err = c.do(ctx, "POST", "/v1/bgp/clear", body, &out, nil)
+	return out.Note, err
 }
 
 // BGPPeerFilters returns the filter chain the speaker is RUNNING for a peer.

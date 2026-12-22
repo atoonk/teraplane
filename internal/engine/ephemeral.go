@@ -501,6 +501,7 @@ func (e *Engine) Close() {
 		e.originRetry = nil
 	}
 	e.owed = nil // and nothing is announced into a link that comes up later
+	e.bgpHoldCloseLocked()
 	if e.leaseStop != nil {
 		close(e.leaseStop)
 		e.leaseStop = nil

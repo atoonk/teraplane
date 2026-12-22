@@ -307,6 +307,7 @@ type operMachine struct {
 	lossRev     uint64    // the stamp of the last loss believed (operNoteLocked), zero for none
 	lossAt      time.Time // when lossRev was issued (operStampLocked)
 	lossOwed    bool      // a loss came within operLossCoalesce of lossAt: its stamp is issued at the window's end
+	rungLost    bool      // not eligible for a reason that says the link is lost, as last published (operStoreLocked)
 }
 
 // newOperMachine is the state of an attachment nothing is known of: a cold

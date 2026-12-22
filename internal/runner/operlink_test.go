@@ -323,8 +323,11 @@ func TestOperFailedReadRetains(t *testing.T) {
 	clk.advance(time.Millisecond)
 	eventually(t, "eligible at the end of the second hold", func() bool { return r.OperEligible(operEth0) })
 	k.processed(t)
-	if r.OperRevision() != rev+2 || rings.Load() != 2 {
-		t.Fatalf("revision %d (was %d), %d rings; want two changes", r.OperRevision(), rev, rings.Load())
+	// The two changes of the decision, and two of what the reason says of
+	// the link with the decision unchanged: in its up hold, then unreadable
+	// (which says nothing of it), then in its hold again.
+	if r.OperRevision() != rev+4 || rings.Load() != 4 {
+		t.Fatalf("revision %d (was %d), %d rings; want four changes", r.OperRevision(), rev, rings.Load())
 	}
 }
 
