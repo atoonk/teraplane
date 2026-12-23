@@ -676,8 +676,12 @@ type BFDEvent struct {
 }
 
 // DHCPEvent is a state change of one DHCP client. States are init, selecting,
-// requesting, bound, renewing and rebinding. Address and Router are the
-// lease the client holds after the change, empty when it holds none.
+// requesting, bound, renewing and rebinding, and two of a daemon that started
+// with the lease of before its restart: rebooting (it asks for that address,
+// and uses none until the server says yes) and unconfirmed (no server
+// answered, and `reuse-lease-if-silent` has the lease used for what is left of
+// it). Address and Router are the lease the client holds after the change,
+// empty when it holds none.
 type DHCPEvent struct {
 	Interface string `json:"interface"` // eth0, or eth0.100 for a VLAN
 	From      string `json:"from"`
@@ -2837,7 +2841,9 @@ type DHCPState struct {
 }
 
 // DHCPInfo is one DHCP client. Address, Router and Server are empty and the
-// times 0 while it holds no lease.
+// times 0 while it holds no lease. A client that is rebooting asks for the
+// lease of before the restart and holds none; one that is unconfirmed uses
+// that lease, which the server has not confirmed.
 type DHCPInfo struct {
 	Interface string `json:"interface"` // eth0, or eth0.100 for a VLAN
 	State     string `json:"state"`

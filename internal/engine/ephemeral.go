@@ -496,6 +496,9 @@ func (e *Engine) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.vrrpClosed = true // a runner that stops after this rings for nobody
+	if e.dhcpSave != nil {
+		e.dhcpSave.close() // the writing ends; the stop that follows has the last word (dhcpSaver.last)
+	}
 	if e.originRetry != nil {
 		e.originRetry.Stop() // the speakers stop below: nothing to retry
 		e.originRetry = nil

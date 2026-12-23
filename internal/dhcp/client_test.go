@@ -3,6 +3,7 @@ package dhcp
 import (
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -475,5 +476,426 @@ func TestNakBacksOff(t *testing.T) {
 	c.Receive(swapPorts(reply(r, dhcpv4.MessageTypeNak, "", 0)), now)
 	if w := c.Wake(); w.After(now) {
 		t.Fatalf("NAK after a lease: restart at %v, want at once", w.Sub(now))
+	}
+}
+
+// prevLease is what a client held before the daemon restarted.
+var prevLease = Lease{Addr: netip.MustParsePrefix("192.0.2.10/24"), Router: netip.MustParseAddr("192.0.2.1"), Server: server,
+	Duration: time.Hour, T1: 30 * time.Minute, T2: 52*time.Minute + 30*time.Second, Since: t0.Add(-time.Minute)}
+
+// rebooting is a client that started with the lease of before a restart.
+func rebooting(t *testing.T) (*Client, *dhcpv4.DHCPv4) {
+	t.Helper()
+	c := newClient(0)
+	c.Resume(prevLease, false)
+	c.Start(t0)
+	return c, one(t, c)
+}
+
+// INIT-REBOOT (RFC 2131 3.2): the address in option 50, no server identifier,
+// a zero ciaddr, to everyone. Nothing of the lease is in use until an ACK.
+func TestRebootRequest(t *testing.T) {
+	c := newClient(0)
+	c.Resume(prevLease, false)
+	c.Start(t0)
+	if c.State() != Rebooting {
+		t.Fatal(c.State())
+	}
+	fs := c.Frames()
+	if len(fs) != 1 || len(c.Unicast()) != 0 {
+		t.Fatalf("%d broadcast frames, want 1 and no unicast packet", len(fs))
+	}
+	m, src, dst := sent(t, fs[0])
+	if m.MessageType() != dhcpv4.MessageTypeRequest || !m.RequestedIPAddress().Equal(net.ParseIP("192.0.2.10")) ||
+		m.GetOneOption(dhcpv4.OptionServerIdentifier) != nil || !m.ClientIPAddr.IsUnspecified() ||
+		src != zeroAddr || dst != allOnes || !m.IsBroadcast() || !equalMAC(m.ClientHWAddr) ||
+		m.GetOneOption(dhcpv4.OptionClientIdentifier) == nil {
+		t.Fatalf("bad INIT-REBOOT request %v from %v to %v", m, src, dst)
+	}
+	if _, ok := c.Lease(); ok {
+		t.Fatal("the lease of before is in use before an ACK")
+	}
+	if l, ok := c.Saved(); !ok || l != prevLease {
+		t.Fatalf("saved %+v %v, want the lease it asks for", l, ok)
+	}
+	if w := c.Wake(); w != t0.Add(4*time.Second) {
+		t.Fatalf("next wake %v after the start, want 4 s", w.Sub(t0))
+	}
+}
+
+func TestRebootAck(t *testing.T) {
+	c, r := rebooting(t)
+	now := t0.Add(50 * time.Millisecond)
+	c.Receive(swapPorts(reply(r, dhcpv4.MessageTypeAck, "192.0.2.10", 7200)), now)
+	l, ok := c.Lease()
+	if c.State() != Bound || !ok || l.Addr != prevLease.Addr || l.Since != now || l.Duration != 2*time.Hour || l.T1 != time.Hour {
+		t.Fatalf("state %s lease %+v ok %v", c.State(), l, ok)
+	}
+	if s, ok := c.Saved(); !ok || s != l {
+		t.Fatalf("saved %+v, want the lease the ACK gave", s)
+	}
+}
+
+// The server may give another address than the one asked for.
+func TestRebootAckOtherAddress(t *testing.T) {
+	c, r := rebooting(t)
+	c.Receive(swapPorts(reply(r, dhcpv4.MessageTypeAck, "192.0.2.77", 3600)), t0)
+	if l, ok := c.Lease(); c.State() != Bound || !ok || l.Addr != netip.MustParsePrefix("192.0.2.77/24") {
+		t.Fatalf("state %s lease %+v", c.State(), l)
+	}
+}
+
+// A NAK ends it: the lease is forgotten and the client discovers at once, and
+// does not ask for the address again.
+func TestRebootNak(t *testing.T) {
+	c, r := rebooting(t)
+	c.Receive(swapPorts(reply(r, dhcpv4.MessageTypeNak, "", 0)), t0)
+	if c.State() != Init {
+		t.Fatal(c.State())
+	}
+	if _, ok := c.Saved(); ok {
+		t.Fatal("a refused lease is kept")
+	}
+	c.Advance(t0)
+	m := one(t, c)
+	if m.MessageType() != dhcpv4.MessageTypeDiscover || m.GetOneOption(dhcpv4.OptionRequestedIPAddress) != nil {
+		t.Fatalf("after a NAK: %v, want a DISCOVER with no option 50", m)
+	}
+}
+
+// With no answer: the request again at 4 s, then, at 12 s, a DISCOVER that
+// names the address as a preference (RFC 2131 4.4.1). The lease is still the
+// one to keep on disk.
+func TestRebootSilence(t *testing.T) {
+	c, _ := rebooting(t)
+	type msg struct {
+		at   time.Duration
+		typ  dhcpv4.MessageType
+		want string
+	}
+	var got []msg
+	for s := time.Duration(1); s <= 15; s++ {
+		c.Advance(t0.Add(s * time.Second))
+		for _, f := range all(c) {
+			m, _, _ := sent(t, f)
+			got = append(got, msg{s, m.MessageType(), m.RequestedIPAddress().String()})
+		}
+	}
+	if len(got) != 2 || got[0].typ != dhcpv4.MessageTypeRequest || got[0].at != 4 ||
+		got[1].typ != dhcpv4.MessageTypeDiscover || got[1].at != 12 || got[1].want != "192.0.2.10" {
+		t.Fatalf("messages %+v, want a REQUEST at 4 s and a DISCOVER for 192.0.2.10 at 12 s", got)
+	}
+	if c.State() != Selecting {
+		t.Fatal(c.State())
+	}
+	if l, ok := c.Saved(); !ok || l != prevLease {
+		t.Fatalf("saved %+v %v, want the lease still asked for", l, ok)
+	}
+}
+
+// An OFFER means nothing to a client that asks for what it had.
+func TestRebootIgnoresOffer(t *testing.T) {
+	c, r := rebooting(t)
+	c.Receive(swapPorts(reply(r, dhcpv4.MessageTypeOffer, "192.0.2.10", 3600)), t0)
+	if c.State() != Rebooting || len(all(c)) != 0 {
+		t.Fatal(c.State())
+	}
+}
+
+// Releasing what was never confirmed sends nothing, and forgets it.
+func TestRebootRelease(t *testing.T) {
+	c, _ := rebooting(t)
+	c.Release(t0)
+	if len(all(c)) != 0 || c.State() != Init {
+		t.Fatalf("state %s, frames queued", c.State())
+	}
+	if _, ok := c.Saved(); ok {
+		t.Fatal("a released lease is kept")
+	}
+}
+
+// A client that was never given a lease has none to keep.
+func TestSavedNone(t *testing.T) {
+	c := newClient(0)
+	if _, ok := c.Saved(); ok {
+		t.Fatal("saved a lease from nothing")
+	}
+	c.Start(t0)
+	if _, ok := c.Saved(); ok {
+		t.Fatal("saved a lease while discovering")
+	}
+	bind(t, newClient(0), 3600) // a bound client's lease is the one saved
+	c = newClient(0)
+	bind(t, c, 3600)
+	if l, ok := c.Saved(); !ok || l.Addr != netip.MustParsePrefix("192.0.2.10/24") {
+		t.Fatalf("saved %+v %v", l, ok)
+	}
+}
+
+// silent is a client that resumed prev with `reuse` set, and heard nothing for
+// the INIT-REBOOT tries (4 s, then the switch at 12 s); the clock is at 12 s.
+func silent(t *testing.T, prev Lease) (*Client, *dhcpv4.DHCPv4) {
+	t.Helper()
+	c := newClient(0)
+	c.Resume(prev, true)
+	c.Start(t0)
+	req := one(t, c)
+	for s := time.Duration(1); s <= 12; s++ {
+		c.Advance(t0.Add(s * time.Second))
+	}
+	all(c) // the second REQUEST
+	return c, req
+}
+
+// With the option and no answer, the lease of before is used for what is left
+// of it (RFC 2131 3.2): no DISCOVER, the address is in use, and the lease on
+// disk is the same one, with the instants it had.
+func TestUnconfirmedAfterSilence(t *testing.T) {
+	c, _ := silent(t, prevLease)
+	if c.State() != Unconfirmed {
+		t.Fatalf("state %s, want unconfirmed", c.State())
+	}
+	if l, ok := c.Lease(); !ok || l != prevLease {
+		t.Fatalf("lease %+v %v, want the one of before, as it was", l, ok)
+	}
+	if l, ok := c.Saved(); !ok || l != prevLease {
+		t.Fatalf("saved %+v %v", l, ok)
+	}
+}
+
+// It goes on asking for the lease, long before T1: a server that was not
+// there for the first tries (a port in STP, a server that restarts with us)
+// answers the next one. The wait doubles from 16 s to 64 s and stays there
+// (give or take a second); every message is the INIT-REBOOT REQUEST. That is
+// about 56 broadcast messages an hour for a client.
+func TestUnconfirmedKeepsAsking(t *testing.T) {
+	prev := prevLease
+	prev.Duration, prev.T1, prev.T2 = 24*time.Hour, 12*time.Hour, 21*time.Hour
+	c, _ := silent(t, prev)
+	var at []time.Duration
+	for s := time.Duration(13); s <= 3600; s++ {
+		c.Advance(t0.Add(s * time.Second))
+		for _, f := range all(c) {
+			m, src, dst := sent(t, f)
+			if m.MessageType() != dhcpv4.MessageTypeRequest || !m.RequestedIPAddress().Equal(net.ParseIP("192.0.2.10")) ||
+				m.GetOneOption(dhcpv4.OptionServerIdentifier) != nil || !m.ClientIPAddr.IsUnspecified() || src != zeroAddr || dst != allOnes {
+				t.Fatalf("at %d s: %v from %v to %v, want the INIT-REBOOT request", s, m, src, dst)
+			}
+			at = append(at, s)
+		}
+		if c.State() != Unconfirmed {
+			t.Fatalf("at %d s: %s", s, c.State())
+		}
+	}
+	if len(at) < 52 || len(at) > 60 {
+		t.Fatalf("%d requests in the first hour: %v", len(at), at)
+	}
+	prevAt := time.Duration(12)
+	for i, a := range at {
+		want := []time.Duration{16, 32, 64}[min(i, 2)]
+		if gap := a - prevAt; gap < want-1 || gap > want+2 { // a second of jitter, and the polling second
+			t.Fatalf("request %d at %d s, %d s after the last, want about %d", i, a, gap, want)
+		}
+		prevAt = a
+	}
+}
+
+// The option is off: a client that heard nothing discovers, as before.
+func TestUnconfirmedOffDiscovers(t *testing.T) {
+	c := newClient(0)
+	c.Resume(prevLease, false)
+	c.Start(t0)
+	for s := time.Duration(1); s <= 12; s++ {
+		c.Advance(t0.Add(s * time.Second))
+	}
+	if c.State() != Selecting {
+		t.Fatalf("state %s, want selecting", c.State())
+	}
+	if _, ok := c.Lease(); ok {
+		t.Fatal("the lease is in use with the option off")
+	}
+}
+
+// At the end of the lease the address is withdrawn and the client discovers,
+// with no preference for an address it lost; nothing is renewed at T1 or T2.
+func TestUnconfirmedEnds(t *testing.T) {
+	c, _ := silent(t, prevLease)
+	if w := c.Wake(); w.After(t0.Add(30 * time.Second)) {
+		t.Fatalf("next wake %v after the start", w.Sub(t0))
+	}
+	end := prevLease.Since.Add(prevLease.Duration)
+	for s := t0.Add(13 * time.Second); s.Before(end); s = s.Add(time.Second) {
+		c.Advance(s)
+		for _, ip := range c.Unicast() {
+			t.Fatalf("a unicast packet at %v: %d bytes", s.Sub(t0), len(ip))
+		}
+		all(c)
+	}
+	if _, ok := c.Lease(); !ok {
+		t.Fatal("the lease is gone before its end")
+	}
+	c.Advance(end)
+	if _, ok := c.Lease(); ok || c.State() == Unconfirmed {
+		t.Fatalf("state %s at the end of the lease", c.State())
+	}
+	c.Advance(end)
+	m := one(t, c)
+	if m.MessageType() != dhcpv4.MessageTypeDiscover || m.GetOneOption(dhcpv4.OptionRequestedIPAddress) != nil {
+		t.Fatalf("after the end: %v", m)
+	}
+}
+
+// The server comes back and says yes: a normal lease from then on.
+func TestUnconfirmedAck(t *testing.T) {
+	c, _ := silent(t, prevLease)
+	at := t0.Add(30 * time.Second) // the request that follows the switch, 16 s after it
+	c.Advance(at)
+	req := one(t, c)
+	c.Receive(swapPorts(reply(req, dhcpv4.MessageTypeAck, "192.0.2.10", 7200)), at)
+	l, ok := c.Lease()
+	if c.State() != Bound || !ok || l.Since != at || l.Duration != 2*time.Hour {
+		t.Fatalf("state %s lease %+v", c.State(), l)
+	}
+	if s, ok := c.Saved(); !ok || s != l {
+		t.Fatalf("saved %+v, want the new lease", s)
+	}
+}
+
+// An ACK to one of the INIT-REBOOT requests, late, is as good.
+func TestUnconfirmedLateAck(t *testing.T) {
+	c, req := silent(t, prevLease)
+	c.Receive(swapPorts(reply(req, dhcpv4.MessageTypeAck, "192.0.2.10", 3600)), t0.Add(13*time.Second))
+	if l, ok := c.Lease(); c.State() != Bound || !ok || l.Since != t0.Add(13*time.Second) {
+		t.Fatalf("state %s lease %+v", c.State(), l)
+	}
+}
+
+// A NAK, at any moment, takes the address away at once.
+func TestUnconfirmedNak(t *testing.T) {
+	c, req := silent(t, prevLease)
+	c.Receive(swapPorts(reply(req, dhcpv4.MessageTypeNak, "", 0)), t0.Add(14*time.Second))
+	if _, ok := c.Lease(); ok || c.State() != Init {
+		t.Fatalf("state %s after a NAK", c.State())
+	}
+	if _, ok := c.Saved(); ok {
+		t.Fatal("a refused lease is kept")
+	}
+	c.Advance(t0.Add(14 * time.Second))
+	if m := one(t, c); m.MessageType() != dhcpv4.MessageTypeDiscover || m.GetOneOption(dhcpv4.OptionRequestedIPAddress) != nil {
+		t.Fatalf("after a NAK: %v", m)
+	}
+}
+
+// Never an address from a lease that is over by the time the tries end, or
+// that is dated after now (a clock that was set back): it discovers.
+func TestUnconfirmedNotUsed(t *testing.T) {
+	for name, since := range map[string]time.Time{
+		"ended during the tries": t0.Add(-time.Hour + 5*time.Second),
+		"already over":           t0.Add(-2 * time.Hour),
+		"dated in the future":    t0.Add(time.Minute),
+	} {
+		t.Run(name, func(t *testing.T) {
+			prev := prevLease
+			prev.Since = since
+			c := newClient(0)
+			c.Resume(prev, true)
+			c.Start(t0)
+			for s := time.Duration(1); s <= 12; s++ {
+				c.Advance(t0.Add(s * time.Second))
+			}
+			if _, ok := c.Lease(); ok || c.State() == Unconfirmed {
+				t.Fatalf("state %s: a lease that cannot be used is used", c.State())
+			}
+		})
+	}
+}
+
+// An infinite lease is never withdrawn, and is still asked for.
+func TestUnconfirmedInfinite(t *testing.T) {
+	prev := prevLease
+	prev.Duration, prev.T1, prev.T2 = infinite, 0, 0
+	c, _ := silent(t, prev)
+	n := 0
+	for d := 13 * time.Second; d < 3*24*time.Hour; d += time.Second {
+		c.Advance(t0.Add(d))
+		n += len(all(c))
+	}
+	if _, ok := c.Lease(); !ok || c.State() != Unconfirmed || c.Wake().IsZero() || n < 3*24*50 {
+		t.Fatalf("state %s, %d requests in 3 days", c.State(), n)
+	}
+}
+
+// The end of the lease is held in the monotonic clock from the switch on, as
+// the instants of a lease that was bound are: a wall clock that is set
+// afterwards moves neither the end nor what is written to disk.
+func TestUnconfirmedInstantsAreMonotonic(t *testing.T) {
+	now := time.Now()
+	prev := prevLease
+	prev.Since = now.Add(-time.Minute).Round(0) // as read from a file: no monotonic reading
+	c := newClient(0)
+	c.Resume(prev, true)
+	c.Start(now)
+	for s := time.Duration(1); s <= 12; s++ {
+		c.Advance(now.Add(s * time.Second))
+	}
+	all(c)
+	l, ok := c.Lease()
+	if !ok || c.State() != Unconfirmed {
+		t.Fatalf("state %s", c.State())
+	}
+	if !strings.Contains(c.exp.String(), "m=") || !strings.Contains(l.Since.String(), "m=") {
+		t.Fatalf("end %v and since %v have no monotonic reading", c.exp, l.Since)
+	}
+	if !l.Since.Equal(prev.Since) || !c.exp.Equal(prev.Since.Add(prev.Duration)) {
+		t.Fatalf("end %v and since %v are not the instants of the file", c.exp, l.Since)
+	}
+}
+
+// Giving back an address that was in use gives it back to the server.
+func TestUnconfirmedRelease(t *testing.T) {
+	c, _ := silent(t, prevLease)
+	c.Release(t0.Add(time.Minute))
+	us := c.Unicast()
+	if len(us) != 1 || c.State() != Init {
+		t.Fatalf("%d releases, state %s", len(us), c.State())
+	}
+	if m, _, dst := sent(t, c.Broadcast(us[0])); m.MessageType() != dhcpv4.MessageTypeRelease || dst != server {
+		t.Fatalf("%v to %v", m, dst)
+	}
+}
+
+// Refused says whether the server said no (a NAK) to the lease of before, as
+// against a lease that ran out or was never answered.
+func TestRefusedTellsNakFromSilenceAndExpiry(t *testing.T) {
+	c, r := rebooting(t)
+	if c.Refused() {
+		t.Fatal("refused before anything was said")
+	}
+	c.Receive(swapPorts(reply(r, dhcpv4.MessageTypeNak, "", 0)), t0)
+	c.Advance(t0) // the DISCOVER that follows, in the same turn
+	if c.State() != Selecting || !c.Refused() {
+		t.Fatalf("state %s refused %v after a NAK, want selecting and refused", c.State(), c.Refused())
+	}
+
+	c = newClient(0)
+	c.Resume(prevLease, false)
+	c.Start(t0)
+	for s := time.Duration(1); s <= 12; s++ {
+		c.Advance(t0.Add(s * time.Second))
+	}
+	if c.State() != Selecting || c.Refused() {
+		t.Fatalf("state %s refused %v after silence", c.State(), c.Refused())
+	}
+
+	c, req := silent(t, prevLease)
+	c.Receive(swapPorts(reply(req, dhcpv4.MessageTypeNak, "", 0)), t0.Add(14*time.Second))
+	if !c.Refused() {
+		t.Fatal("a NAK of an unconfirmed lease is not refused")
+	}
+
+	c, _ = silent(t, prevLease)
+	c.Advance(prevLease.Since.Add(prevLease.Duration))
+	if c.State() != Init || c.Refused() {
+		t.Fatalf("state %s refused %v at the end of the lease", c.State(), c.Refused())
 	}
 }

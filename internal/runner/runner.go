@@ -1748,6 +1748,7 @@ func start(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, 
 		// SetDHCP, the last step, takes them: a Start that failed before it
 		// left the carry whole for the restore.
 		r.dhcp.carry, r.dhcp.late = carry.clients, carry.pending
+		r.dhcp.saved = carry.saved
 	}
 	r.SetDHCP(cfg) // after the workers: it writes to them
 	return r, nil

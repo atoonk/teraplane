@@ -57,6 +57,9 @@ type Engine struct {
 	candidate *config.Config
 	confPath  string // persisted on commit ("" = no persistence)
 	stateDir  string // daemon state root ("" = none), for feature files like geoip
+	// dhcpSave keeps the DHCP leases in the state directory across a restart
+	// (dhcp_file.go); nil with no state directory.
+	dhcpSave *dhcpSaver
 
 	// workloads is the daemon's runtime-workload capability, set once at boot
 	// by whichever workload controller is running (-kubeconfig today;
@@ -441,6 +444,7 @@ func New(boot *config.Config, run *runner.Runner, confPath, stateDir string) *En
 		e.ring = ring{dir: filepath.Join(stateDir, "commits")}
 		e.ephBootID = readBootID()
 		e.ephPending = loadPortRecords(e.portsPath(), e.ephBootID)
+		e.dhcpSave = newDHCPSaver(filepath.Join(stateDir, dhcpFileName))
 	}
 	if v := envknob.Get("RIB_VERIFY"); v != "" {
 		e.rib.SetVerify(ribVerifier(v))

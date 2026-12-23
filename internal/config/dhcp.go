@@ -11,6 +11,7 @@ import (
 //
 //	dhcp {
 //	    no-default-route;
+//	    reuse-lease-if-silent;
 //	    client-id 01:52:54:00:12:34:56;
 //	    hostname cpe-paris;
 //	    vendor-class teraplane;
@@ -20,6 +21,11 @@ import (
 type DHCPConfig struct {
 	// NoDefaultRoute keeps the leased router from becoming 0.0.0.0/0.
 	NoDefaultRoute bool `json:"noDefaultRoute,omitempty"`
+	// ReuseLeaseIfSilent: when the daemon starts with the lease it held
+	// before, and no server answers the request for it, that lease is used for
+	// what is left of its term (RFC 2131 3.2) instead of a DISCOVER. Off, the
+	// address waits for a server.
+	ReuseLeaseIfSilent bool `json:"reuseLeaseIfSilent,omitempty"`
 	// ClientID is option 61 as written; ParseClientID gives the bytes.
 	ClientID string `json:"clientId,omitempty"`
 	// Hostname is option 12; empty means the system hostname, if set.
@@ -63,11 +69,16 @@ func cloneDHCP(d *DHCPConfig) *DHCPConfig {
 // setDHCPLeaf applies one statement of a dhcp block: the words of a line in
 // the file, or the tail of a set path.
 func setDHCPLeaf(d *DHCPConfig, w []string) error {
-	if w[0] == "no-default-route" {
+	switch w[0] {
+	case "no-default-route", "reuse-lease-if-silent":
 		if len(w) != 1 {
-			return fmt.Errorf("dhcp: no-default-route takes no value")
+			return fmt.Errorf("dhcp: %s takes no value", w[0])
 		}
-		d.NoDefaultRoute = true
+		if w[0] == "no-default-route" {
+			d.NoDefaultRoute = true
+		} else {
+			d.ReuseLeaseIfSilent = true
+		}
 		return nil
 	}
 	if len(w) != 2 {
@@ -126,6 +137,8 @@ func pathDHCP(dst **DHCPConfig, rest []string, o op) error {
 		switch leaf[0] {
 		case "no-default-route":
 			(*dst).NoDefaultRoute = false
+		case "reuse-lease-if-silent":
+			(*dst).ReuseLeaseIfSilent = false
 		case "client-id":
 			(*dst).ClientID = ""
 		case "hostname":
@@ -161,6 +174,9 @@ func printDHCP(b *strings.Builder, indent string, d *DHCPConfig) {
 	fmt.Fprintf(b, "%sdhcp {\n", indent)
 	if d.NoDefaultRoute {
 		fmt.Fprintf(b, "%s    no-default-route;\n", indent)
+	}
+	if d.ReuseLeaseIfSilent {
+		fmt.Fprintf(b, "%s    reuse-lease-if-silent;\n", indent)
 	}
 	if d.ClientID != "" {
 		fmt.Fprintf(b, "%s    client-id %s;\n", indent, d.ClientID)
