@@ -932,6 +932,19 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 		return Result{}, err
 	}
 
+	// A boot warning can be a hard error when the timer tries to commit
+	// the saved config. Refuse the timer before applying anything. Stacked
+	// confirmed commits retain the original target, not the interim config.
+	if opts.ConfirmSeconds > 0 {
+		target := e.active.Load().Effective
+		if e.confirm.timer != nil {
+			target = e.confirm.prev.Effective()
+		}
+		if err := config.Validate(target); err != nil {
+			return Result{}, fmt.Errorf("cannot arm confirmed commit: rollback target fails validation: %w; correct the running configuration with a plain commit first", err)
+		}
+	}
+
 	// ONE snapshot of the post-commit world, taken before anything is applied.
 	// Effective() deep-copies the whole tree, and applyOne used to call it per
 	// change — an N-change commit paid N+10 full copies. Taking it once is also
