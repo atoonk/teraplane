@@ -12,6 +12,16 @@ func TestHandshakeInitOrder(t *testing.T) {
 		{MsgAddRing, false, true},
 		{MsgConnect, false, true},
 		{MsgDisconnect, true, true},
+		// Every other type in the protocol, and one outside it. A slave never
+		// sends these. Before INIT the predicate refuses them; after INIT it
+		// passes them on and the handshake's own switch refuses them as
+		// unexpected (TestHandshakeRefusesSetupWithoutInit shows both on the
+		// socket).
+		{MsgNone, false, true},
+		{MsgAck, false, true},
+		{MsgHello, false, true},
+		{MsgConnected, false, true},
+		{MsgType(0x7fff), false, true},
 	} {
 		for _, initialized := range []bool{false, true} {
 			want := tt.before

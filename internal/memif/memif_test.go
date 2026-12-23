@@ -52,7 +52,7 @@ func waitConnected(t *testing.T, port *Port) {
 
 func openMaster(t *testing.T, name string, id uint32) *Port {
 	t.Helper()
-	sock := filepath.Join(t.TempDir(), name+".sock")
+	sock := filepath.Join(sockDir(t), name+".sock") // short: see sockDir
 	p, err := Open(Config{Name: name, Socket: sock, ID: id, Mode: ModeEthernet})
 	if err != nil {
 		t.Fatalf("open master: %v", err)
