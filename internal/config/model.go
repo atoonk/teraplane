@@ -142,6 +142,9 @@ func NormalizeACLFamily(s string) (canonical string, ok bool) {
 // two that drift. It does NOT mean every field is legal everywhere: a
 // forwarding decision is made once for a flow and then held, so only the
 // first-packet, flow-stable fields are accepted there (see MatchScope).
+//
+// A new match field must also be handled in termOpens (acl_warning.go), which
+// otherwise takes a term that has it for one that matches every packet.
 type ACLMatch struct {
 	Family      string        `json:"family,omitempty"` // "" inherits the filter's; inet|inet6|bridge|any
 	Source      *netip.Prefix `json:"source,omitempty"`

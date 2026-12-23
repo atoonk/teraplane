@@ -281,6 +281,7 @@ func (dp *Dataplane) encapVXLAN4(m *PacketBuffer, buf []byte, tun *vxlanTunnel) 
 	// local VTEP's table (rebindVXLANUnderlays), as a GRE tunnel is to its own
 	// (encapRelookupIf).
 	m.InputIf = tun.ifID
+	dp.unsteerOuter(m)
 	return true
 }
 

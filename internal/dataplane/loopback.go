@@ -67,6 +67,11 @@ func loopbackOutputFn(dp *Dataplane, n *Node, in *Frame) {
 			continue
 		}
 		dp.TxPerIf[m.OutputIf]++
+		// This is where it leaves the interface it came in by. The peer looks
+		// at it as a packet of its own, in its own table.
+		if dp.flowAsks(id) {
+			dp.flowPassed(id, p.Bytes(id, m), int(m.L3Off), m.InputIf)
+		}
 		m.InputIf = peerPort // re-enter on the peer's port; ethernet-input reclassifies
 		m.L3Off = 0
 		m.NextHop = 0

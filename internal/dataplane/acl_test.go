@@ -2,6 +2,8 @@ package dataplane
 
 import (
 	"encoding/binary"
+	"fmt"
+	"sort"
 	"testing"
 	"time"
 )
@@ -578,5 +580,39 @@ func TestACLTinyFragmentSynEvasionFailsClosed(t *testing.T) {
 	binary.BigEndian.PutUint16(h[10:12], ChecksumIPv4(h))
 	if out, _ := inject(t, dp, 0, full); out == nil {
 		t.Fatal("a first fragment long enough to hold the flags must classify normally (permit), not be dropped")
+	}
+}
+
+// A filter with stateless terms only, on an interface nothing tracks, ends at
+// the verdict of its terms. Nothing that comes after it for other packets is
+// for this one, and what the operator can see is the same with a mark waiting
+// somewhere in the pool, which sends it the long way.
+func TestStatelessFilterIsTheSameWhileAPacketWaits(t *testing.T) {
+	filters := []ACLSpec{{Name: "f", Rules: []ACLRuleSpec{dport("web", protoTCP, 80, true), dport("ssh", protoTCP, 22, false)}},
+		{Name: "g", Rules: []ACLRuleSpec{dport("dns", protoTCP, 53, true)}},
+		{Name: "h", HasDefault: true, DefaultPermit: true}}
+	var got [2]string
+	for i, longWay := range []bool{false, true} {
+		dp := aclRig(t, ACLConfig{MaxIf: 1, HasIn: true, HasOut: true, Filters: filters, Attach: map[uint16]ACLAttach{
+			0: {Ingress: []string{"f", "g"}}, 1: {Egress: []string{"h"}}}})
+		h := NewFlowTable(64, 1_000_000)
+		dp.InitFlowsFromHandle(h)
+		if longWay {
+			dp.Pool.setWaits(BufferID(dp.Pool.Cap()-1), waitsV4) // not a buffer these packets get
+		}
+		verdicts := ""
+		for _, port := range []uint16{80, 22, 53, 443} {
+			o, _ := inject(t, dp, 0, mkL4(aLan, aWan, protoTCP, 1, port))
+			verdicts += fmt.Sprint(o != nil, " ")
+		}
+		stats, denies := dp.ACLStats()
+		sort.Slice(stats, func(a, b int) bool { return stats[a].Filter+stats[a].Term < stats[b].Filter+stats[b].Term })
+		got[i] = fmt.Sprint(verdicts, stats, denies, dp.Drops, h.Stats().Active, dp.TxPackets)
+	}
+	if got[0] != got[1] {
+		t.Fatalf("the two ways differ:\n%s\n%s", got[0], got[1])
+	}
+	if want := "true false true false "; got[0][:len(want)] != want {
+		t.Fatalf("verdicts and counters: %s", got[0])
 	}
 }

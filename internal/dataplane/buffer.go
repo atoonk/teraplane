@@ -97,6 +97,18 @@ type BufferPool struct {
 	// free paths and the rewrite nodes pay one compare in the common case.
 	local     []bool
 	localLive int
+	// waits marks a packet that an input permitted and whose conversation is
+	// not admitted yet (flow_admit.go): waitsNone, or the family of its flow
+	// key. For IPv4 the key itself, as the input evaluated it, is in
+	// arriveKey: an array of its own, so that a packet that does not wait
+	// never touches it. The key is evidence, not a hint, and so its lifetime
+	// is the packet's: the mark dies on every path that recycles the buffer,
+	// and a fresh arrival overwrites it. waitsLive is what steeredLive is to
+	// steered. arriveKey is allocated with the first output filter or
+	// translation rule (keepArrivals); there are no marks before that.
+	waits     []uint8
+	waitsLive int
+	arriveKey []sessKey
 	dbg       *poolDebug // nil unless EnableDebug: ownership checks + poison-on-free
 	// external: the arena is caller-owned I/O memory (UMEM); frames circulate
 	// through kernel rings the pool cannot see. Set by NewExternalPool.
@@ -167,6 +179,7 @@ func NewBufferPool(nBuffers, bufSize int) *BufferPool {
 		chain:   make([]chainRec, nBuffers),
 		steered: make([]uint16, nBuffers),
 		local:   make([]bool, nBuffers),
+		waits:   make([]uint8, nBuffers),
 	}
 	for i := range p.free {
 		// LIFO: hand out low IDs first so recently-freed (cache-warm) buffers
@@ -200,6 +213,7 @@ func NewExternalPool(mem []byte, frameSize int) *BufferPool {
 		chain:    make([]chainRec, n), // keep chain ops safe (GSO postdates e30645b)
 		steered:  make([]uint16, n),
 		local:    make([]bool, n),
+		waits:    make([]uint8, n),
 		external: true,
 	}
 }
@@ -249,9 +263,9 @@ func (p *BufferPool) LoanIn(id BufferID) {
 // out a frame the dataplane does not own panics (transmitting a freed or
 // foreign frame). No-op without debug.
 func (p *BufferPool) LoanOut(id BufferID) {
-	if p.localLive != 0 {
-		p.unmarkLocal(id) // the frame leaves the pool's control; a later reuse of the id starts unmarked
-	}
+	// The frame leaves the pool's control; a later reuse of the id starts with
+	// no sidecar state.
+	p.forget(id)
 	if p.dbg == nil {
 		return
 	}
@@ -266,9 +280,7 @@ func (p *BufferPool) LoanOut(id BufferID) {
 // (frames pulled from the backend's own pools for future Alloc). Free would
 // panic here under debug because the frame was never loaned in.
 func (p *BufferPool) Park(id BufferID) {
-	if p.localLive != 0 {
-		p.unmarkLocal(id)
-	}
+	p.forget(id)
 	if p.dbg != nil && p.dbg.held(id) {
 		panic("BufferPool: Park of a dataplane-owned frame (use Free)")
 	}
@@ -319,6 +331,9 @@ func (p *BufferPool) Free(id BufferID) {
 	if p.localLive != 0 {
 		p.unmarkLocal(id)
 	}
+	if p.waitsLive != 0 {
+		p.unwait(id)
+	}
 	p.free = append(p.free, id)
 }
 
@@ -342,6 +357,11 @@ func (p *BufferPool) FreeN(ids []BufferID) {
 			p.unmarkLocal(id)
 		}
 	}
+	if p.waitsLive != 0 {
+		for _, id := range ids {
+			p.unwait(id)
+		}
+	}
 	p.free = append(p.free, ids...)
 }
 
@@ -361,6 +381,9 @@ func (p *BufferPool) FreeChain(id BufferID) {
 		}
 		if p.localLive != 0 {
 			p.unmarkLocal(id)
+		}
+		if p.waitsLive != 0 {
+			p.unwait(id)
 		}
 		p.free = append(p.free, id)
 		if next == 0 {
@@ -442,12 +465,77 @@ func (p *BufferPool) unsteer(id BufferID) {
 	}
 }
 
-// unsteerAll also drops every local mark: it is the bulk reset of the sidecars.
+// forget drops all sidecar state of one buffer that leaves the graph by a
+// path that is not a free.
+func (p *BufferPool) forget(id BufferID) {
+	if p.steeredLive != 0 {
+		p.unsteer(id)
+	}
+	if p.localLive != 0 {
+		p.unmarkLocal(id)
+	}
+	if p.waitsLive != 0 {
+		p.unwait(id)
+	}
+}
+
+// The values of BufferPool.waits.
+const (
+	waitsNone uint8 = iota
+	waitsV4         // the flow key it arrived under is in arriveKey
+	waitsV6         // nothing translates IPv6: its key is read from the packet
+
+	// waitsOpening is added to either for a packet that opens a TCP connection.
+	waitsOpening uint8 = 1 << 7
+)
+
+// keepArrivals makes room for the arrival keys. Not on the packet path.
+func (p *BufferPool) keepArrivals() {
+	if p.arriveKey == nil {
+		p.arriveKey = make([]sessKey, len(p.meta))
+	}
+}
+
+// setWaits marks a packet as waiting for an admission.
+func (p *BufferPool) setWaits(id BufferID, kind uint8) {
+	if p.waits[id] == waitsNone {
+		p.waitsLive++
+	}
+	p.waits[id] = kind
+}
+
+// unwait drops a buffer's mark, and with it the key it vouches for.
+func (p *BufferPool) unwait(id BufferID) {
+	if p.waits[id] != waitsNone {
+		p.waits[id] = waitsNone
+		p.waitsLive--
+	}
+}
+
+// waiting reports whether a packet's conversation waits for an admission; one
+// compare when no packet does.
+func (p *BufferPool) waiting(id BufferID) bool {
+	return p.waitsLive != 0 && p.waits[id] != waitsNone
+}
+
+// inheritWaits gives a GSO segment its super-frame's mark and key.
+func (p *BufferPool) inheritWaits(to, from BufferID) {
+	if !p.waiting(from) {
+		return
+	}
+	p.setWaits(to, p.waits[from])
+	p.arriveKey[to] = p.arriveKey[from]
+}
+
+// unsteerAll also drops every local mark and every waiting one: it is the bulk
+// reset of the sidecars.
 func (p *BufferPool) unsteerAll() {
 	clear(p.steered)
 	p.steeredLive = 0
 	clear(p.local)
 	p.localLive = 0
+	clear(p.waits)
+	p.waitsLive = 0
 }
 
 // MarkLocal flags a buffer as router-originated: the rewrite nodes leave its

@@ -46,7 +46,7 @@ const (
 // produced the CGNAT wheel bugs: a zeroed record must be distinguishable from
 // a live one without relying on any field's value being an impossible index.
 const (
-	flowStPublished = uint32(1) << 3 // record is live and reachable through the index
+	flowStPublished = uint32(1) << 3 // the slot holds a conversation; set before it can be found (createInit)
 	flowStDying     = uint32(1) << 4 // claimed by a sweeper; nobody else may reclaim or re-file
 	flowStSeenReply = uint32(1) << 5 // traffic observed in the reverse direction
 	flowStFinFwd    = uint32(1) << 6
@@ -67,10 +67,16 @@ const (
 	// counters are a packet count, not an evaluation count (flowCommitG).
 	flowStInFwd = uint32(1) << 11
 	flowStInRev = uint32(1) << 12
-	// The original direction has passed a tracked output chain. An
-	// ingress observation alone must not satisfy its established term.
-	flowStOutFwd  = uint32(1) << 13
-	flowStProtoSh = 24 // bits 31..24: IP protocol
+	// flowStAdmitted: a packet of this conversation, in either direction, has
+	// passed the forwarding filters. This is what `state established` asks; a
+	// record without it is one the router has observed and nothing more
+	// (flow_admit.go). Never cleared while the record lives.
+	flowStAdmitted = uint32(1) << 13
+	// flowStSynAdmitted: one of those packets was an opening SYN. TCP only.
+	// Without it an admitted connection is one picked up in its middle, and an
+	// opening SYN on it is a new connection. Never cleared either.
+	flowStSynAdmitted = uint32(1) << 14
+	flowStProtoSh     = 24 // bits 31..24: IP protocol
 )
 
 // Coarse TCP state. Enough to pick a timeout class and to answer "is this
@@ -143,8 +149,8 @@ type flowRecG[A flowAddr[A]] struct {
 // record, so a table of a million flows spends 48 MB on it.
 //
 // All fields are atomics: workers add to the counters under the shard READ
-// lock, and the interim walk (a control-plane goroutine) writes the snapshot
-// fields with no lock at all.
+// lock, and the interim walk (a control-plane goroutine) reads the counters and
+// writes the snapshot fields under the same one.
 type flowExpSide struct {
 	revPkts    atomic.Uint32 // packets in the reply direction
 	expPkts    atomic.Uint32 // record totals as of the last export
@@ -155,6 +161,11 @@ type flowExpSide struct {
 	expBytes    atomic.Uint64
 	expRevBytes atomic.Uint64
 	lastExport  atomic.Uint32 // store-relative seconds of the last record; 0 = never
+	// fwdHash is the hash of the record's forward key, written when the record
+	// is filed (flowWheelG.insert) and cleared when it goes. It is how the
+	// interim walk, which has only an index, finds the index entry that says
+	// whether there is a finished record behind it, before it reads any of it.
+	fwdHash atomic.Uint32
 }
 
 const (
@@ -419,38 +430,75 @@ func (ft *flowTableG[A]) expReset(idx uint32, tos uint8) {
 	side.expBytes.Store(0)
 	side.expRevBytes.Store(0)
 	side.lastExport.Store(0)
+	side.fwdHash.Store(0)
 	side.flags.Store(uint32(tos) << expFlagsTosSh)
+}
+
+// expFiled notes under which forward hash a record is filed, or 0 when it goes.
+func (ft *flowTableG[A]) expFiled(idx, h uint32) {
+	if x := ft.exp; x != nil {
+		x.at(idx).fwdHash.Store(h)
+	}
 }
 
 // create inserts a new flow in the initiator's orientation. Returns idxNil if
 // the table is at capacity or the index shard is full.
 //
-// Ordering is load-bearing and mirrors the CGNAT create path: fill the record,
-// mark it published, insert the REVERSE entry first and the forward entry
-// second. A reply arriving between the two inserts then finds its flow; the
-// opposite order would let it miss and create a duplicate.
+// Ordering is load-bearing: fill the record, mark it published, then insert its
+// two index entries, in an order that does not depend on which end is the
+// initiator (keyFirst). Two workers can create the same conversation from
+// opposite ends at the same moment. Both then try the same entry first, one
+// gets it, and the other backs out having put nothing in the index. If each
+// began with its own reverse entry, each could hold the entry the other needs
+// next, and both would back out: two packets let through, and no conversation in
+// the table for the answer to either.
 func (ft *flowTableG[A]) create(k sessKeyG[A], inIf uint16, nowSec uint32, tcpFlags uint8, hasTCP bool) uint32 {
-	return ft.createInit(k, inIf, nowSec, tcpFlags, hasTCP, nil)
+	return ft.createInit(k, inIf, nowSec, tcpFlags, hasTCP, nil, nil)
 }
 
-// createInit is create with a hook that runs on the new record BEFORE it is
-// filed in the timer wheel.
+// createInit is create with two hooks, one before the record can be seen by
+// anybody and one after it is the conversation's.
 //
-// That ordering is the whole point. Filing in the wheel is what makes a record
-// visible to a sweeper, and a sweeper may claim it, reclaim it, and hand the
-// slab index straight back to another worker's create. Anything the creator
-// writes to the record after that lands in a flow that now belongs to someone
-// else. The race soak caught exactly this: an operator `clear flows` running
-// against live traffic, freeing a record between create() returning and the
-// caller stamping its classification onto it.
+// A record passes through three states on its way in:
 //
-// So every field a creator wants to set — first-packet counters, the
-// classifier slot, the initial application word — is set here, while nothing
-// else can reach the record. After create returns, the record is like any
-// other established flow: only touched under the shard lock, after
-// re-validating that it is still the same flow.
+//	private  No index entry. Only the creator can reach it, and it writes
+//	         plainly: the tuple, the first packet's counters and marks, the
+//	         forwarding decision, the export sidecar (private hook).
+//	indexed  From the first index entry on. Packets on other workers find it,
+//	         under the lock of the entry they came by, and treat it as any
+//	         flow: they count, move the TCP state, admit it, all with atomics.
+//	         But it is filed in no chain of the wheel (wheelSlot is idxNil),
+//	         and it is still the creator's: the second entry can turn out to
+//	         be taken, and then the creator takes the first one back and frees
+//	         the record. So nobody else may file it, claim it, export it, or
+//	         keep it past the lock. expedite, claim and the interim export
+//	         check for this; the sweeps and clear come by the wheel and cannot
+//	         meet it.
+//	filed    After wheel.insert. A sweeper may claim it and hand the slab index
+//	         to another worker's create at any moment, so from here on the
+//	         creator has no more right to it than anybody: it is only touched
+//	         under the shard lock, after checking that it is still the same
+//	         flow.
+//
+// A private record can be reached by its slab index all the same, by a walk of
+// the slab, and one that loses its first entry is freed without anybody having
+// found it. So a walk that does more than print has to go by the index entry
+// (exportInterim).
+//
+// What another worker did to an indexed record that is then taken back is lost
+// with it, as if the conversation had been cleared just after: it happens only
+// while an older record of the same conversation is being torn down. An
+// admission can be among it (flow_admit.go). Then the packet has passed the
+// filters and its conversation is not established. An opener that is sent again
+// makes up for it. A TCP connection in its middle does not open again: its next
+// segments are invalid where a filter asks, and it may not go on until the two
+// ends connect anew.
+//
+// created runs between the second entry and the filing, when the conversation
+// is certainly this record's. It is for what must not happen for a record that
+// is taken back, the classifier slot. No index lock is held.
 func (ft *flowTableG[A]) createInit(k sessKeyG[A], inIf uint16, nowSec uint32, tcpFlags uint8, hasTCP bool,
-	init func(f *flowRecG[A], idx uint32)) uint32 {
+	private, created func(f *flowRecG[A], idx uint32)) uint32 {
 	idx := ft.slab.alloc()
 	if idx == idxNil {
 		ft.full.Add(1)
@@ -477,11 +525,17 @@ func (ft *flowTableG[A]) createInit(k sessKeyG[A], inIf uint16, nowSec uint32, t
 	f.state.Store(st)
 
 	revKey, fwdKey := ft.index.key.keyOf(f, true), ft.index.key.keyOf(f, false)
+	fwdHash := fwdKey.hash()
+	if revKey == fwdKey {
+		f.state.Or(flowStSymmetric)
+	}
+	if private != nil {
+		private(f, idx)
+	}
 	if revKey == fwdKey {
 		// A symmetric tuple: one entry serves both directions. Inserting twice
 		// would replace the first entry and leave the accounting one short.
-		f.state.Or(flowStSymmetric)
-		if ok, _ := ft.index.insertNew(fwdKey, idx, false); !ok {
+		if ok, _ := ft.index.insertNew(fwdKey, fwdHash, idx, false); !ok {
 			ft.slab.free(idx)
 			ft.collide.Add(1)
 			return idxNil
@@ -492,15 +546,21 @@ func (ft *flowTableG[A]) createInit(k sessKeyG[A], inIf uint16, nowSec uint32, t
 		// leave the loser's record published but unreachable (see insertNew).
 		// Losing the race is an ordinary outcome: back out and report no
 		// index — the caller's next packet finds the winner's flow.
-		if ok, taken := ft.index.insertNew(revKey, idx, true); !ok {
+		first, second, firstRev := fwdKey, revKey, false
+		firstHash, secondHash := fwdHash, revKey.hash()
+		if keyFirst(revKey, secondHash, fwdKey, fwdHash) {
+			first, second, firstRev = revKey, fwdKey, true
+			firstHash, secondHash = secondHash, firstHash
+		}
+		if ok, taken := ft.index.insertNew(first, firstHash, idx, firstRev); !ok {
 			ft.slab.free(idx)
 			if !taken {
 				ft.collide.Add(1)
 			}
 			return idxNil
 		}
-		if ok, taken := ft.index.insertNew(fwdKey, idx, false); !ok {
-			ft.index.remove(revKey)
+		if ok, taken := ft.index.insertNew(second, secondHash, idx, !firstRev); !ok {
+			ft.index.remove(first)
 			ft.slab.free(idx)
 			if !taken {
 				ft.collide.Add(1)
@@ -508,15 +568,29 @@ func (ft *flowTableG[A]) createInit(k sessKeyG[A], inIf uint16, nowSec uint32, t
 			return idxNil
 		}
 	}
-	// Last chance to touch the record privately: the wheel insert below
-	// publishes it to every sweeper.
-	if init != nil {
-		init(f, idx)
+	if created != nil {
+		created(f, idx)
 	}
-	ft.wheel.insert(ft, idx, nowSec)
+	// The creator's last word: from here a sweeper may take the record. It is
+	// filed by the state it is in now, which a packet on another worker may
+	// have moved since the first index entry.
+	ft.wheel.insert(ft, idx, fwdHash, nowSec)
 	ft.created.Add(1)
 	ft.countProto(k.proto(), +1)
 	return idx
+}
+
+// keyFirst orders the two keys of a conversation: for a key and its mirror
+// exactly one of the two calls is true, whoever asks. ha and hb are their
+// hashes.
+func keyFirst[A flowAddr[A]](a sessKeyG[A], ha uint32, b sessKeyG[A], hb uint32) bool {
+	if ha != hb {
+		return ha < hb
+	}
+	if a.ports != b.ports {
+		return a.ports < b.ports
+	}
+	return a.addrs.srcAddr().Less(b.addrs.srcAddr())
 }
 
 func (ft *flowTableG[A]) countProto(proto uint8, d int64) {
@@ -605,6 +679,10 @@ func (ft *flowTableG[A]) claim(idx uint32) bool {
 		sh.mu.Unlock()
 		return false
 	}
+	if f.wheelSlot == idxNil {
+		sh.mu.Unlock()
+		return false // not filed yet: its creator's (createInit)
+	}
 	// Unlink FIRST, unbounded, and refuse the claim if it fails: this caller
 	// goes on to free the record, and a freed record left in a chain is how
 	// that chain acquires a pointer to a slot that later belongs to another
@@ -634,6 +712,9 @@ func (ft *flowTableG[A]) reclaimWhy(idx uint32, reason uint8) {
 		ft.index.remove(ft.index.key.keyOf(f, true))
 	}
 	ft.countProto(proto, -1)
+	// Before the slab has the slot back: another worker can have a new record in
+	// it a moment later, filed, and this would take that one's hash away.
+	ft.expFiled(idx, 0)
 	ft.slab.free(idx)
 }
 

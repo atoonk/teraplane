@@ -132,8 +132,11 @@ func TestFlowConcurrentLifecycle(t *testing.T) {
 	if v := ft.Verify(); len(v) != 0 {
 		t.Fatalf("invariants after the run: %d violations, first: %s", len(v), v[0])
 	}
-	// Everything must drain: walk the clock well past every timeout class.
-	for s := int64(0); s < 900; s++ {
+	// Everything must drain: walk the clock well past every timeout class, and a
+	// revolution of the wheel further. The sweeper's clock ran ahead of the
+	// workers', so a record can have been filed behind it, and is met again only
+	// when the wheel comes round.
+	for s := int64(0); s < 9100; s++ {
 		ft.sweepControlPlane(1_000_000 + s)
 	}
 	if n := ft.active(); n != 0 {
@@ -182,42 +185,28 @@ func TestFlowCreateRaceSameTuple(t *testing.T) {
 			}(w)
 		}
 		wg.Wait()
-		// One winner is the common outcome. ZERO is also legal: when both
-		// racers have half-inserted, each sees the other's entry and both back
-		// out — the conversation goes untracked for that packet and the next
-		// one creates cleanly. What must NEVER happen is two records, or a
-		// table Verify can fault.
+		// One winner, never none: a packet has been let through, and its
+		// conversation has to be there for the answer. And never two records,
+		// or a table Verify can fault.
 		n := ft.active()
-		if n > 1 {
+		if n != 1 {
 			t.Fatalf("round %d: %d records for one conversation", round, n)
 		}
 		if v := ft.Verify(); len(v) != 0 {
 			t.Fatalf("round %d: %s", round, v[0])
 		}
-		if n == 1 {
-			// Both orientations must resolve to the single winner.
-			fwd := makeSessKey(flowProtoTCP, 0x0a000001, 0x0a000002, 1234, 443, 0)
-			i1, _, sh1, ok1 := ft.lookup(fwd)
-			if !ok1 {
-				t.Fatalf("round %d: forward lookup missed", round)
-			}
-			ft.release(sh1)
-			rev := makeSessKey(flowProtoTCP, 0x0a000002, 0x0a000001, 443, 1234, 0)
-			i2, _, sh2, ok2 := ft.lookup(rev)
-			if !ok2 || i2 != i1 {
-				t.Fatalf("round %d: reverse lookup ok=%v idx=%d, want %d", round, ok2, i2, i1)
-			}
-			ft.release(sh2)
+		// Both orientations must resolve to the single winner.
+		fwd := makeSessKey(flowProtoTCP, 0x0a000001, 0x0a000002, 1234, 443, 0)
+		i1, _, sh1, ok1 := ft.lookup(fwd)
+		if !ok1 {
+			t.Fatalf("round %d: forward lookup missed", round)
 		}
-		// After the dust settles, a single create must succeed — the backout
-		// left nothing behind that blocks it.
-		if n == 0 {
-			if ft.create(makeSessKey(flowProtoTCP, 0x0a000001, 0x0a000002, 1234, 443, 0), 1, 6, tcpFlagSYN, true) == idxNil {
-				t.Fatalf("round %d: create after mutual backout refused", round)
-			}
-			if v := ft.Verify(); len(v) != 0 {
-				t.Fatalf("round %d after recreate: %s", round, v[0])
-			}
+		ft.release(sh1)
+		rev := makeSessKey(flowProtoTCP, 0x0a000002, 0x0a000001, 443, 1234, 0)
+		i2, _, sh2, ok2 := ft.lookup(rev)
+		if !ok2 || i2 != i1 {
+			t.Fatalf("round %d: reverse lookup ok=%v idx=%d, want %d", round, ok2, i2, i1)
 		}
+		ft.release(sh2)
 	}
 }

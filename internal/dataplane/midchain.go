@@ -104,6 +104,17 @@ func (dp *Dataplane) encapMidchain4(m *PacketBuffer, buf []byte) bool {
 func (dp *Dataplane) encapRelookupIf(m *PacketBuffer, adj *Adjacency) {
 	if adj.IfID != 0 {
 		m.InputIf = adj.IfID
+		dp.unsteerOuter(m)
+	}
+}
+
+// unsteerOuter drops NAT's record of where the inner packet arrived
+// (steerLookup): the outer packet is the tunnel's own. Left in place, an output
+// filter on the underlay would look the outer packet up as something that came
+// from the subscriber's interface.
+func (dp *Dataplane) unsteerOuter(m *PacketBuffer) {
+	if dp.Pool.steeredLive != 0 {
+		dp.Pool.unsteer(dp.Pool.idOf(m))
 	}
 }
 

@@ -1175,6 +1175,10 @@ func mplsImposeFn(dp *Dataplane, n *Node, in *Frame) {
 			nexts[i] = NextDrop
 			continue
 		}
+		// The labelled path does not visit the output filter nodes.
+		if dp.flowAsks(id) {
+			dp.flowPassed(id, p.Bytes(id, m), int(m.L3Off), m.InputIf)
+		}
 		// IP TTL decrement (this hop), then copy into every imposed label.
 		var ttl uint8
 		if v6 {

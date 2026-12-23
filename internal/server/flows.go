@@ -127,6 +127,7 @@ func (s *Server) stateFlows(w http.ResponseWriter, r *http.Request) {
 			Source:    netip.AddrPortFrom(f.Src, f.SrcPort).String(),
 			Dest:      netip.AddrPortFrom(f.Dst, f.DstPort).String(),
 			State:     f.State,
+			Admission: f.Admission,
 			Packets:   f.Packets,
 			Bytes:     f.Bytes,
 			AgeSec:    f.AgeSec,

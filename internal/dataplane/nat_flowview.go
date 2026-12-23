@@ -67,19 +67,17 @@ func (dp *Dataplane) natOutsideIngress(ifID uint16) bool {
 // price of the ACL running before NAT, and it buys a state answer that is right
 // rather than one that is cheap.
 //
-// It deliberately does NOT mirror two things natReturnCg does, and both are
-// product behaviour rather than detail:
+// A packet from a remote the inside host has no session with is resolved as
+// well when endpoint-independent filtering will deliver it (natMappingView): it
+// is the first packet of a conversation with that host, and is recorded as one.
+// The table has no admitted record of it, so it reads as `new`, and a filter
+// that permits only established connections still refuses it. That is stricter
+// than the NAT, and peer-to-peer through such a filter needs a term of its own.
 //
-//   - Endpoint-independent filtering. natReturnCg may ADMIT a new remote to a
-//     live mapping (RFC 4787 REQ-8, the STUN premise); this only ever finds
-//     sessions that already exist. So an EIF-admitted packet reads as `new`,
-//     and an established-only filter on the public interface denies traffic NAT
-//     would have delivered. The firewall being stricter than the NAT is the
-//     safe direction, but it does mean peer-to-peer through such a filter needs
-//     a term of its own.
-//   - ICMP errors. natICMPErrorIn resolves an error from the packet quoted
-//     inside it (RFC 5508); the flow layer does not track non-echo ICMP at all,
-//     so an error reads as `new` here. See the ICMP note in the ACL docs.
+// ICMP errors are not resolved. natICMPErrorIn finds an error's session in the
+// packet quoted inside it (RFC 5508); the flow layer does not track non-echo
+// ICMP at all, so an error reads as `new` here. See the ICMP note in the ACL
+// docs.
 //
 // Read-only: it asks the same tables natTranslate would, in the same order,
 // deriving the tuple the same way, and touches neither the packet nor any
@@ -122,7 +120,7 @@ func (dp *Dataplane) natInsideViewFor(data []byte, l3, ihl int, proto uint8) nat
 	se, _, rev, sh, ok := t.cg.find(cgMakeKey(proto, src, dst, sport, dport, 0))
 	if !ok || !rev {
 		release(sh)
-		return natInsideView{}
+		return dp.natMappingView(t, proto, dst, dport)
 	}
 	v := natInsideView{addr: se.inAddr, port: se.inPort,
 		hasPort: se.state.Load()&cgStateHasPort != 0, valid: true}
@@ -134,6 +132,59 @@ func (dp *Dataplane) natInsideViewFor(data []byte, l3, ihl int, proto uint8) nat
 		v.scope, v.hasScope = uint32(fib.ID), true
 	}
 	return v
+}
+
+// natMappingView is natInsideViewFor for a packet that has no session yet: the
+// inside socket behind the external one it is addressed to, when nat44 is about
+// to deliver it there and open a session (natReturnCg: endpoint-independent
+// filtering is on, the socket has a mapping, and a rule still covers its host).
+// Without it the first packet of a new remote would be recorded under the
+// outside address, and every later one, and the answer, under the inside one.
+//
+// Two of nat44's conditions cannot be asked here without taking what they
+// guard: the subscriber's session quota and a free session slot. Nor is this
+// atomic with what follows. So this is a prediction, and the input's
+// permit admits nothing yet, whether or not the router has output filters:
+// natCheckArrival decides after nat44. If nat44 decided otherwise, the record
+// under the inside address stays behind, observed and not admitted, until it
+// idles out: `show flows` lists it with the packets that were counted on it.
+func (dp *Dataplane) natMappingView(t *natTable, proto uint8, dst uint32, dport uint16) natInsideView {
+	if !t.cg.eif.Load() {
+		return natInsideView{}
+	}
+	hp, ok := t.cg.mappingByExternal(proto, dst, dport)
+	if !ok || t.masqFor(hp.inAddr, hp.vrf) == nil {
+		return natInsideView{}
+	}
+	v := natInsideView{addr: hp.inAddr, port: hp.inPort,
+		hasPort: proto == protoTCP || proto == protoUDP || proto == protoICMP, valid: true}
+	if fib := dp.v4FibForIf(hp.retIf); fib != nil {
+		v.scope, v.hasScope = uint32(fib.ID), true
+	}
+	return v
+}
+
+// natCheckArrival compares a packet from a `nat outside` interface, after
+// nat44, with the conversation it was recorded under at the input, which was
+// resolved a node earlier from the same tables (natInsideViewFor). They agree
+// unless the session or the mapping went or changed hands in between, or nat44
+// refused a new session. Then the packet that goes on is not one of that
+// conversation, and must not admit it. If they agree and no interface has an
+// output filter, this is the last word, and it is admitted here.
+func (dp *Dataplane) natCheckArrival(id BufferID, m *PacketBuffer) {
+	p := dp.Pool
+	if p.waits[id]&^waitsOpening != waitsV4 {
+		return
+	}
+	data, l3 := p.Bytes(id, m), int(m.L3Off)
+	ihl := int(data[l3]&0x0f) * 4
+	k := p.arriveKey[id]
+	tup, ok := natParseTuple(data, l3, ihl, data[l3+9], natOutside)
+	if !ok || tup.dst != k.addrs.dst || tup.dport != k.dstPort() || uint32(dp.v4FibForIf(m.InputIf).ID) != k.scope() {
+		p.unwait(id)
+	} else if !dp.hasOutFilter {
+		dp.flowPassed(id, data, l3, m.InputIf)
+	}
 }
 
 // natEgressDir is the direction an egress filter on outIf evaluates a packet
@@ -166,9 +217,9 @@ func (dp *Dataplane) natEgressDir(outIf, inIf uint16) aclDirection {
 // carrying a pool address and a live external port as its source. nat44 has no
 // rule for that source and forwards it as it is, and on the wire it is the
 // translated packet of the subscriber who holds the mapping, so it resolves to
-// that subscriber's conversation. Nothing here admits it (the inside ingress
-// filter and the route did), and the answer to it is source validation on the
-// inside interface, not this lookup.
+// that subscriber's conversation, and an output filter that permits it admits
+// that one. What keeps such a packet out is source validation on the inside
+// interface, not this lookup.
 //
 // The scope is not touched. An outbound packet is still attributed to the
 // interface it arrived on, which is the inside one and the table the flow was

@@ -364,6 +364,7 @@ func (dp *Dataplane) segmentChain(id BufferID, m *PacketBuffer, mtu uint16, out 
 			NextHop: m.NextHop,
 		}
 		p.inheritSteer(sid, id) // a segment answers where its super-frame arrived
+		p.inheritWaits(sid, id) // and admits the conversation it belongs to
 		out[i] = sid
 	}
 	dp.GSO.FramesSegmented++

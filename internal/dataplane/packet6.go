@@ -385,8 +385,13 @@ func ip6RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 				nexts[i] = RewriteNextDrop // inner too big for the tunnel MTU (ICMPv6 PTB sent)
 				continue
 			}
+			// As in ip4RewriteFn: the inner packet leaves here.
+			l3, inIf := int(m.DataOff)+int(m.L3Off), m.InputIf
 			if adj.OuterV6 { // GRE over IPv6: v6 inner in an outer IPv6, re-lookup in ip6
 				if dp.encapMidchainOuter6(m, p.Data(id), true) {
+					if dp.flowAsks(id) {
+						dp.flowPassed(id, p.Data(id), l3, inIf)
+					}
 					if adj.stackedAdj != 0 { // stacked: skip the underlay lookup
 						m.NextHop = adj.stackedAdj
 						nexts[i] = Rewrite6NextEncap6Stacked
@@ -404,6 +409,9 @@ func ip6RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 				continue
 			}
 			if dp.encapMidchain6(m, p.Data(id)) {
+				if dp.flowAsks(id) {
+					dp.flowPassed(id, p.Data(id), l3, inIf)
+				}
 				nexts[i] = Rewrite6NextEncap
 			} else {
 				if m.Error == ErrTTLExpired {

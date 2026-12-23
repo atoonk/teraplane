@@ -18,8 +18,8 @@ import "sync/atomic"
 //     never expires anything at all (natsweep.go:1-30).
 //   - A pending bitmap so a budget-limited visit is retried in the next tick
 //     rather than waiting a full revolution.
-//   - Every filing goes through linkLocked/unlinkLocked, and a record records
-//     WHERE it is filed (wheelSlot). Pushing onto a second chain without
+//   - Every filing goes through linkLockedAvoiding and unlinkLocked, and a
+//     record records WHERE it is filed (wheelSlot). Pushing onto a second chain without
 //     unlinking from the first is commit be4aec0's session-wrap bug: the old
 //     chain is severed and, when the two slots coincide, the record becomes
 //     its own successor and is freed once per lap.
@@ -133,33 +133,34 @@ func slotFor(nowSec, deadline uint32) uint32 {
 	return ((nowSec + ahead) / flowTickSec) % flowWheelSlots
 }
 
-// insert files a new record. Takes the shard write lock itself.
-func (w *flowWheelG[A]) insert(ft *flowTableG[A], idx uint32, nowSec uint32) {
-	f := ft.slab.at(idx)
-	h := ft.index.key.keyOf(f, false).hash()
+// insert files a new record, for its creator. h is the hash of its forward
+// key. Takes the shard write lock itself.
+func (w *flowWheelG[A]) insert(ft *flowTableG[A], idx, h, nowSec uint32) {
 	sh := ft.index.shardFor(h)
 	sh.mu.Lock()
-	w.linkLocked(ft, idx, nowSec)
+	w.linkLockedAvoiding(ft, w.shardOfHash(h), idx, nowSec, idxNil)
+	ft.expFiled(idx, h)
 	sh.mu.Unlock()
+}
+
+// shardOfHash is the wheel shard of a record whose forward key hashes to h.
+func (w *flowWheelG[A]) shardOfHash(h uint32) *flowWheelShard {
+	return &w.shards[(h>>24)&(flowWheelShards-1)]
 }
 
 // wheelShardOf maps a record to its wheel shard — the same shard its forward
 // key indexes into, so one lock covers both.
 func (w *flowWheelG[A]) shardOf(ft *flowTableG[A], idx uint32) *flowWheelShard {
 	f := ft.slab.at(idx)
-	h := ft.index.key.keyOf(f, false).hash()
-	return &w.shards[(h>>24)&(flowWheelShards-1)]
+	return w.shardOfHash(ft.index.key.keyOf(f, false).hash())
 }
 
-// linkLocked files a record into the slot its deadline implies. The caller
-// holds the record's index shard write lock. A record must be unlinked first —
-// linkLocked asserts that by refusing to file a record that claims to be filed
-// somewhere already.
-func (w *flowWheelG[A]) linkLocked(ft *flowTableG[A], idx uint32, nowSec uint32) {
-	w.linkLockedAvoiding(ft, idx, nowSec, idxNil)
-}
-
-// linkLockedAvoiding files a record, never into the slot named by `vacating`.
+// linkLockedAvoiding files a record into the slot its deadline implies, never
+// into the slot named by `vacating` (idxNil: any). The caller holds the record's
+// index shard write lock, and ws is the wheel shard that goes with it. A record
+// must be unlinked first: this asserts that by refusing to file a record that
+// claims to be filed somewhere already. Only its creator files a record for the
+// first time (createInit).
 //
 // The sweeper re-files a live record it just unlinked, and its deadline is
 // frequently within the same 8-second tick it is being swept from — the slot
@@ -168,7 +169,7 @@ func (w *flowWheelG[A]) linkLocked(ft *flowTableG[A], idx uint32, nowSec uint32)
 // timeout is 300s would then live for over two hours. Bumping one slot forward
 // costs at most one tick of imprecision on the expiry deadline and is what
 // makes the lazy wheel actually lazy rather than leaky.
-func (w *flowWheelG[A]) linkLockedAvoiding(ft *flowTableG[A], idx uint32, nowSec, vacating uint32) {
+func (w *flowWheelG[A]) linkLockedAvoiding(ft *flowTableG[A], ws *flowWheelShard, idx uint32, nowSec, vacating uint32) {
 	f := ft.slab.at(idx)
 	if f.wheelSlot != idxNil {
 		return // already filed; the sweeper re-files on visit
@@ -190,7 +191,6 @@ func (w *flowWheelG[A]) linkLockedAvoiding(ft *flowTableG[A], idx uint32, nowSec
 	if slot == vacating {
 		slot = (slot + 1) % flowWheelSlots
 	}
-	ws := w.shardOf(ft, idx)
 	f.wheelNext = ws.slots[slot]
 	ws.slots[slot] = idx
 	f.wheelSlot = slot
@@ -316,7 +316,7 @@ func (ft *flowTableG[A]) sweepSlot(shard, slot uint32, nowSec uint32, budget int
 	// pointer dance, the walk now only DECIDES, and every structural change
 	// goes through the same unlink/link pair the rest of the wheel uses —
 	// which is what the design claimed all along ("every filing goes through
-	// linkLocked/unlinkLocked"). The cost is a second traversal of at most
+	// linkLockedAvoiding and unlinkLocked"). The cost is a second traversal of at most
 	// `budget` records; the benefit is that there is exactly one place where a
 	// chain is edited.
 	var doomed []uint32
@@ -375,7 +375,7 @@ func (ft *flowTableG[A]) sweepSlot(shard, slot uint32, nowSec uint32, budget int
 			continue
 		}
 		if ft.wheel.unlinkLocked(ft, r, 0) {
-			ft.wheel.linkLockedAvoiding(ft, r, nowSec, slot)
+			ft.wheel.linkLockedAvoiding(ft, ws, r, nowSec, slot)
 		}
 	}
 	if idx != idxNil {
@@ -439,18 +439,33 @@ func trailingZeros64(x uint64) int {
 // re-checks liveness under the lock because between the decision and the lock
 // a sweeper may have claimed and freed the record (commit f6d20d1).
 func (ft *flowTableG[A]) expedite(idx uint32, nowSec uint32, wantKey sessKeyG[A]) {
-	f := ft.slab.at(idx)
 	h := wantKey.hash()
 	sh := ft.index.shardFor(h)
 	sh.mu.Lock()
-	st := f.state.Load()
-	if st&flowStPublished == 0 || st&flowStDying != 0 || ft.index.key.keyOf(f, false) != wantKey {
-		sh.mu.Unlock()
+	ft.expediteLocked(sh, h, idx, nowSec, wantKey)
+	sh.mu.Unlock()
+}
+
+// expediteLocked is expedite under the lock of wantKey's shard, sh. The forward
+// index entry is asked for before the record is read: seen under this lock it
+// proves that the record is allocated and, since a claim takes it out first,
+// that nobody is tearing it down (presentLocked).
+//
+// A record that is filed nowhere is one its creator has not finished with
+// (createInit), and is left alone. The creator may still take it back and free
+// it, and a freed record in a chain is what the wheel must never have; or it
+// files it, a moment from now, by the state this packet has just given it.
+func (ft *flowTableG[A]) expediteLocked(sh *idxShard, h, idx, nowSec uint32, wantKey sessKeyG[A]) {
+	if !ft.index.presentLocked(sh, h, idx, false, h&sh.mask) {
 		return
 	}
-	ft.wheel.unlinkLocked(ft, idx, flowUnlinkWalkBudget)
-	ft.wheel.linkLocked(ft, idx, nowSec)
-	sh.mu.Unlock()
+	f := ft.slab.at(idx)
+	if f.wheelSlot == idxNil || ft.index.key.keyOf(f, false) != wantKey {
+		return
+	}
+	if ft.wheel.unlinkLocked(ft, idx, flowUnlinkWalkBudget) {
+		ft.wheel.linkLockedAvoiding(ft, ft.wheel.shardOfHash(h), idx, nowSec, idxNil)
+	}
 }
 
 // clear reclaims every flow matching the predicate, driving the ordinary sweep

@@ -481,6 +481,7 @@ func (dp *Dataplane) SetNAT(c NATConfig) {
 		}
 	}
 	dp.nat = t
+	dp.Pool.keepArrivals() // for packets whose conversation the input reads through a translation
 }
 
 // PoolAddr is one address of a cgnat rule's pool, 0 for a rule that names its
@@ -571,12 +572,16 @@ func Nat44Fn(dp *Dataplane, n *Node, in *Frame) {
 		if t == nil || int(m.InputIf) >= len(roles) || roles[m.InputIf] == natNone {
 			continue // the cheap path: no NAT on this interface
 		}
-		switch dp.natTranslate(id, m, roles[m.InputIf], t, now, nowSec) {
+		role := roles[m.InputIf]
+		switch dp.natTranslate(id, m, role, t, now, nowSec) {
 		case natDone: // translated + counted inside natTranslate
 		case natDrop:
 			nexts[i] = NextDrop
 		default:
 			dp.Nat.Passthrough++
+		}
+		if role == natOutside && nexts[i] == NextForward && p.waiting(id) {
+			dp.natCheckArrival(id, m)
 		}
 	}
 	dp.EnqueueByNext(n, in, &nexts)

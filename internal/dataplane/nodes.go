@@ -26,6 +26,8 @@ const (
 // ip4-rewrite arcs: the third arc diverts packets whose adjacency has no
 // resolved next-hop MAC to the ip4-arp resolution node; the fourth takes
 // packets addressed to the router itself to the local node (ICMP echo).
+// An arc that takes a packet out of the router has to admit its
+// conversation: see flow_admit.go.
 const (
 	RewriteNextTx uint8 = iota
 	RewriteNextDrop
@@ -69,6 +71,9 @@ const localNext6Bvi uint8 = 3
 // any packet routed into the tunnel.
 const localNextGREReply uint8 = 5
 const localNext6GREReply uint8 = 4
+
+// The arcs of ip6-rewrite follow. An arc that takes a packet out of the router
+// has to admit its conversation: see flow_admit.go.
 
 // Rewrite6NextEncap is ip6-rewrite's midchain arc: an IPv6 inner packet
 // encapsulated in an outer IPv4 header (GRE) re-enters ip4-lookup (outer is v4).
@@ -324,8 +329,15 @@ func ip4RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 				nexts[i] = RewriteNextDrop
 				continue
 			}
+			// A tunnel's inner packet leaves here: from the next node on, only
+			// the outer packet is looked at. The encapsulation writes in front
+			// of the inner header, so that is still there afterwards.
+			l3, inIf := int(m.DataOff)+int(m.L3Off), m.InputIf
 			if adj.OuterV6 { // GRE over IPv6: encap in an outer IPv6, re-lookup in ip6
 				if dp.encapMidchainOuter6(m, p.Data(id), false) {
+					if dp.flowAsks(id) {
+						dp.flowPassed(id, p.Data(id), l3, inIf)
+					}
 					if adj.stackedAdj != 0 { // stacked: skip the underlay lookup
 						m.NextHop = adj.stackedAdj
 						nexts[i] = RewriteNextEncap6Stacked
@@ -345,6 +357,9 @@ func ip4RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 				continue
 			}
 			if dp.encapMidchain4(m, p.Data(id)) {
+				if dp.flowAsks(id) {
+					dp.flowPassed(id, p.Data(id), l3, inIf)
+				}
 				nexts[i] = RewriteNextEncap
 			} else {
 				if m.Error == ErrTTLExpired {

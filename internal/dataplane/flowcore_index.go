@@ -172,8 +172,9 @@ func (ix *recIndex[T, KY, K]) insert(k KY, recIdx uint32, rev bool) bool {
 // WINNER's entries by key — a transient where a live conversation loses its
 // index and looks new again. Refusing the second insert lets the loser back
 // out cleanly instead.
-func (ix *recIndex[T, KY, K]) insertNew(k KY, recIdx uint32, rev bool) (ok, taken bool) {
-	h := k.hash()
+//
+// h is k's hash, which a creator needs for more than this.
+func (ix *recIndex[T, KY, K]) insertNew(k KY, h, recIdx uint32, rev bool) (ok, taken bool) {
 	sh := ix.shardFor(h)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()

@@ -302,8 +302,8 @@ func termHits(t *testing.T, dp *Dataplane, filter, term string) uint64 {
 }
 
 // One conversation through the NAT and all four filters is one flow record,
-// under the subscriber's tuple, and the outside egress filter sees it as the
-// conversation the ingress filter admitted.
+// under the subscriber's tuple, and the outside egress filter finds that
+// record: its first packet is new there, and the rest are established.
 func TestNATEgressFilterSharesTheFlow(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -375,10 +375,7 @@ func TestNATEgressFilterSharesTheFlow(t *testing.T) {
 }
 
 // The filters are still filters. A packet from outside that belongs to no
-// conversation is denied at the outside ingress, and an established-only
-// egress filter on the outside interface (no `new` term) lets a subscriber's
-// first packet out, because the ingress filter has admitted the conversation
-// by the time the packet reaches it.
+// conversation is denied at the outside ingress.
 func TestNATEgressFilterStillFilters(t *testing.T) {
 	dp, fh := natFlowRig(t)
 	ext := extPortOf(t, dp, mkUDPPol(lanHost, wanHost, 7000, 53))

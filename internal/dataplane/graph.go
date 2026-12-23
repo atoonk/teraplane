@@ -367,6 +367,10 @@ type Dataplane struct {
 	// acl-input (ingress) and acl-output (egress) nodes.
 	acl *aclState
 
+	// hasOutFilter: some interface has an output filter, so an input's permit
+	// is not the last word and admission waits for the exit (flow_admit.go).
+	hasOutFilter bool
+
 	// flowSec is this vector's wall clock in unix seconds, stamped once per
 	// frame by the ACL node so per-packet flow work never reads the clock.
 	flowSec int64
