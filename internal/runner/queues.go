@@ -115,3 +115,9 @@ func nicRxQueues(name string) (int, error) {
 	}
 	return n, nil
 }
+
+// QueuesDefaulted reports whether this runner took the queue count of the
+// port name from the hardware, its configuration giving none. A count the
+// configuration gives is a promise the runner keeps or fails on; one it took
+// itself may be narrowed to fit (reconcileQueues).
+func (r *Runner) QueuesDefaulted(name string) bool { return r.queuesDefaulted[name] }

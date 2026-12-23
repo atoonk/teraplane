@@ -388,6 +388,10 @@ type Runner struct {
 	// change while the runner lives, so an mtu above what it carries is
 	// refused at commit (PoolMTUCeiling).
 	poolBufSize int
+	// queuesDefaulted names the ports whose queue count this runner's start
+	// took from the hardware, the configuration giving none (resolveQueues).
+	// Written once, before the workers start.
+	queuesDefaulted map[string]bool
 
 	// AF_PACKET handles and AF_XDP ports by physical port, for the kernel's
 	// own RX drop counters (KernelRxDrops). Both backends report cumulative
@@ -1218,6 +1222,31 @@ func Start(cfg *config.Config, frameSize int) (*Runner, error) {
 // restart: carry is what the one that stopped handed over (DHCPHandOver), and
 // nil is none. A Start that fails has taken nothing from it.
 func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner, error) {
+	return start(cfg, frameSize, carry, 0, false)
+}
+
+// StartRecovering is StartCarrying for the runner that puts back the
+// configuration a port restart could not replace. minPoolBuf is the packet
+// buffer size of the runner that was stopped (PoolBufSize), and the new one
+// is given buffers at least that large.
+//
+// A runner's buffers are sized from the configuration it starts on and stay
+// that size, so the one that was stopped can have had larger buffers than its
+// configuration now asks for: an mtu lowered by a live commit leaves them as
+// they were, and an mtu that runner took live (the rollback of that commit,
+// when it is a confirmed one) is still to be taken by the one that recovers.
+// The buffer size is what is kept. What each port takes below it
+// (PortMTUCeiling) is whatever the port gives when it is opened again.
+//
+// A start writes into cfg (the queue counts it resolves, resolveQueues), so
+// a second attempt after one that failed is given a copy of its own.
+func StartRecovering(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int) (*Runner, error) {
+	return start(cfg, frameSize, carry, minPoolBuf, true)
+}
+
+// start is Start. minPoolBuf is a lower bound on the packet buffer size (0:
+// none), and recovering says the start is StartRecovering's.
+func start(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, recovering bool) (*Runner, error) {
 	if frameSize <= 0 {
 		frameSize = 256
 	}
@@ -1251,7 +1280,7 @@ func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner
 		mplsLabelApplied: map[uint32]string{},
 
 		frameSize:   frameSize,
-		poolBufSize: config.PoolBufSize(cfg),
+		poolBufSize: max(config.PoolBufSize(cfg), minPoolBuf),
 	}
 	// deterministic ID assignment: main=0, others sorted at boot; later
 	// creations append (create-only, never reused → IDs stay stable)
@@ -1293,6 +1322,13 @@ func StartCarrying(cfg *config.Config, frameSize int, carry *DHCPCarry) (*Runner
 	// change: one classifier built, sixteen workers started, and fifteen of
 	// them silently classifying nothing.
 	defaulted := resolveQueues(cfg, ifNames)
+	r.queuesDefaulted = defaulted
+	if recovering {
+		if err := recoveryStartFault(); err != nil {
+			r.close()
+			return nil, err
+		}
+	}
 
 	// port -> kernel ifindex, published for the host stack's GSO egress
 	// (ResolveEgressInTable). Built here, in the one loop that assigns port
@@ -3942,6 +3978,13 @@ func (r *Runner) ApplyRoutes(ops []rib.Op) {
 
 func (r *Runner) SetNeighbor(cfg *config.Config, ip netip.Addr, mac config.MAC) error {
 	if _, err := config.ResolveNextHop(cfg, "", ip); err != nil {
+		if lls := (config.LinkLocalScopedError{}); errors.As(err, &lls) {
+			// A neighbor a commit would have been refused for, so this is
+			// the rollback of a confirmed commit putting back one that a
+			// boot started on (applyNeighbor): not installed there, and not
+			// installed here.
+			return nil
+		}
 		return err
 	}
 	r.Exec(func(dp *dataplane.Dataplane) { _ = r.applyNeighbor(dp, cfg, ip, mac) })

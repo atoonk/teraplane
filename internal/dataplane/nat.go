@@ -1119,6 +1119,19 @@ func (dp *Dataplane) NATRuleStats() []NATRuleStat {
 	return out
 }
 
+// NATMasqueradeFor names the masquerade rule this worker translates src by,
+// for a packet that arrives in table (an unscoped rule takes any table).
+func (dp *Dataplane) NATMasqueradeFor(src, table uint32) (rule string, ok bool) {
+	if dp.nat == nil {
+		return "", false
+	}
+	m := dp.nat.masqFor(src, table)
+	if m == nil || m.rule >= len(dp.nat.rules) {
+		return "", false
+	}
+	return dp.nat.rules[m.rule].Name, true
+}
+
 // NATSessionInfo is one PAT session, for `show nat sessions`.
 type NATSessionInfo struct {
 	Proto   uint8

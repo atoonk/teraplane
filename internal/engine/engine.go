@@ -757,23 +757,53 @@ func (e *Engine) Validate() ([]config.Change, error) {
 }
 
 func (e *Engine) validateLocked() ([]config.Change, error) {
+	changes, _, err := e.planLocked(false)
+	return changes, err
+}
+
+// planLocked validates the candidate and plans the changes that lead to it.
+//
+// restore is false for every candidate somebody wrote: an edit, a loaded
+// file, a `rollback n`, an API call. Those get config.Validate, all of it.
+//
+// It is true for one candidate nobody wrote: the configuration that was
+// running when a confirmed commit was made, which the engine kept and now
+// puts back because the commit was not confirmed. A router can be running a
+// configuration that Validate refuses: a boot starts on problems that are
+// confined to one object each (config.ValidateBoot) and programs those
+// objects as they are written. Validate would refuse to put such a
+// configuration back, on exactly the router whose operator is repairing the
+// problem from far away, so it is checked the way the boot that started it
+// checked it, and tolerated is what that check warns about. The rollback
+// gives those objects what a boot of the configuration gives them, which is
+// not always nothing: a masquerade over the cap translates every range, a
+// BGP neighbor that cannot be dialled is in the speaker. Nothing else
+// differs: the plan, its refusals (preflightLocked) and the apply are the
+// commit's.
+func (e *Engine) planLocked(restore bool) (changes []config.Change, tolerated []string, err error) {
 	eff := e.candidate.Effective()
-	if err := config.Validate(eff); err != nil {
-		return nil, err
+	if restore {
+		tolerated, err = config.ValidateBoot(eff)
+	} else {
+		err = config.Validate(eff)
 	}
-	changes := config.Diff(e.active.Load().Effective, eff)
+	if err != nil {
+		return nil, nil, err
+	}
+	changes, err = e.preflightLocked(config.Diff(e.active.Load().Effective, eff))
+	return changes, tolerated, err
+}
+
+// preflightLocked refuses a plan the running dataplane cannot take, before
+// anything is applied, and writes what a port restart costs into it.
+func (e *Engine) preflightLocked(changes []config.Change) ([]config.Change, error) {
 	// DPDK's EAL is configured once per process, by the first dpdk port that
 	// opens. After that a `system dpdk` change has no way to take effect --
 	// a port restart reopens the ports against the EAL that already exists
 	// -- so the commit is refused with the fix, rather than reported as
 	// applied while the daemon runs on the old settings.
 	run := e.run.Load()
-	portRestart := false
-	for _, c := range changes {
-		if c.PortRestart {
-			portRestart = true
-		}
-	}
+	portRestart := restartsPorts(changes)
 	// Say what the restart costs on this router, next to the reason the diff
 	// gave: the plan is the only place an operator sees it before committing.
 	if portRestart && run != nil {
@@ -799,7 +829,7 @@ func (e *Engine) validateLocked() ([]config.Change, error) {
 		}
 	}
 	for _, c := range changes {
-		if c.Kind == config.KindDPDK && runner.DPDKEALStarted() {
+		if c.Kind == config.KindDPDK && dpdkEALStarted() {
 			return nil, fmt.Errorf("%s: DPDK's environment (EAL) is configured once per process "+
 				"and this daemon has already started it; stop %s, change the config file, and start it again", c.Path, DaemonName)
 		}
@@ -842,6 +872,11 @@ type CommitOpts struct {
 	// still the one named. Nil for the daemon's own commits, which are not
 	// racing an operator for a generation they read earlier.
 	Expect *Precondition
+	// restore is set by the engine alone, for the one commit that puts back
+	// the configuration a confirmed commit replaced (autoRollback). That
+	// configuration was running, so it is checked as a boot checks it
+	// (config.ValidateBoot): see planLocked.
+	restore bool
 }
 
 // Result is what a commit did, assembled while the engine lock is still held.
@@ -889,7 +924,7 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 		return Result{}, err
 	}
 	// prepare: validate everything before mutating anything
-	changes, err := e.validateLocked()
+	changes, tolerated, err := e.planLocked(opts.restore)
 	if err != nil {
 		return Result{}, err
 	}
@@ -932,14 +967,33 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 		return Result{}, err
 	}
 
-	// ONE snapshot of the post-commit world, taken before anything is applied.
-	// Effective() deep-copies the whole tree, and applyOne used to call it per
-	// change — an N-change commit paid N+10 full copies. Taking it once is also
-	// the posture the design asks for: apply against a fixed snapshot rather
-	// than re-reading a candidate that nothing should be moving underneath.
+	// eff is the post-commit world, one copy: the checks below and every
+	// step of the apply read it, and nothing re-reads a candidate that
+	// should not be moving underneath. (planLocked validated a copy of its
+	// own.) Effective() deep-copies the whole tree, so it is not taken per
+	// change.
 	eff := e.candidate.Effective()
 	prev := e.active.Load()
 	old := prev.Effective
+
+	// A commit that is waiting to be confirmed has a rollback owed to it,
+	// and this commit, whatever its kind, must not leave that rollback
+	// impossible if it fails (pendingRollbackBlockerLocked).
+	if err := e.pendingRollbackBlockerLocked(eff, changes); err != nil {
+		return Result{}, err
+	}
+
+	// What the timer of this commit would restore (rollbackTargetLocked),
+	// read before the commit is published. The timer puts it back as a boot
+	// would start it (planLocked), so a boot warning in it does not stop the
+	// rollback; what would stop it is refused here, before anything is
+	// applied and before a timer is promised.
+	back := e.rollbackTargetLocked()
+	if opts.ConfirmSeconds > 0 {
+		if err := e.rollbackBlockerLocked(back.Effective(), eff, changes); err != nil {
+			return Result{}, err
+		}
+	}
 
 	// The link holds of the BGP neighbors are decided once, when the commit
 	// stands (reconcileBGPLocked) or has been undone, and not at each sync
@@ -954,14 +1008,7 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 		}
 	}()
 	var lcpFailed []string
-	portRestart := false
-	for _, c := range changes {
-		if c.PortRestart {
-			portRestart = true
-			break
-		}
-	}
-	if portRestart {
+	if restartsPorts(changes) {
 		if err := e.restartRunner(old); err != nil {
 			return Result{}, err
 		}
@@ -1123,15 +1170,11 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 			"this commit is not in the rollback ring, so it cannot be rolled back to: %v", err))
 	}
 
-	// any successful commit disarms a pending confirm; a new ConfirmSeconds
-	// arms the timer against THIS commit's predecessor. Unless that one is
-	// itself waiting to be confirmed: then the timer keeps the configuration
-	// that one would have gone back to, the last one nobody has to confirm.
-	// Going back to the predecessor made an unconfirmed commit permanent.
-	back := prev.Config
-	if e.confirm.timer != nil {
-		back = e.confirm.prev
-	}
+	// Any successful commit disarms a pending confirm; a new ConfirmSeconds
+	// arms the timer against back (rollbackTargetLocked, read above): this
+	// commit's predecessor, or, when that one was itself waiting to be
+	// confirmed, the configuration it would have gone back to, the last one
+	// nobody has to confirm.
 	e.disarmConfirmLocked()
 	if opts.ConfirmSeconds > 0 {
 		e.armConfirmLocked(back, newActive.Generation,
@@ -1149,6 +1192,15 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	warnings := warningsFor(newActive.Effective)
 	for _, w := range warnings {
 		slog.Warn("configuration warning", "generation", newActive.Generation, "detail", w)
+	}
+
+	// The rollback of a confirmed commit brought these back with the
+	// configuration they are in. Said in the log, as the boot that started
+	// on them said it (cmd/teraplane) and at the same level; nobody is
+	// waiting for this commit's result.
+	for _, w := range tolerated {
+		slog.Error("configuration problem: the rollback restored it as a boot of this configuration "+
+			"starts it, and the next commit will refuse it", "generation", newActive.Generation, "detail", w)
 	}
 
 	res := Result{Committed: true, Changes: changes, Generation: newActive.Generation,
@@ -1255,6 +1307,236 @@ func apiChanges(cs []config.Change) []api.Change {
 
 // --- commit-confirmed -------------------------------------------------------
 
+// rollbackTargetLocked is the configuration the timer of a confirmed commit
+// made now would restore: the running one, unless a confirmed commit is
+// waiting, whose own way back stays (a second confirmed commit must not make
+// the first permanent).
+func (e *Engine) rollbackTargetLocked() *config.Config {
+	if e.confirm.timer != nil {
+		return e.confirm.prev
+	}
+	return e.active.Load().Config
+}
+
+// rollbackNameLocked names the rollback of the commit about to be made, for
+// a refusal: where it goes back to differs when a confirmed commit is
+// waiting.
+func (e *Engine) rollbackNameLocked() string {
+	if e.confirm.timer == nil {
+		return "the rollback of this commit"
+	}
+	return fmt.Sprintf("the rollback of this commit (to the configuration before generation %d, "+
+		"which is waiting to be confirmed)", e.confirm.generation)
+}
+
+// rollbackBlockerLocked says why the rollback of the confirmed commit about
+// to be applied could not put target back, or nil. target is what the timer
+// would restore (rollbackTargetLocked), cand is what the commit applies, and
+// forward is the commit's plan.
+//
+// The rollback is a commit from cand to target (back, below), checked as a
+// boot checks target. What would refuse it before it applies anything is
+// refused here, before this commit applies anything and before a timer is
+// promised. Each check below stands on its own.
+//
+// The dataplane's own refusals (preflightLocked) are asked of the dataplane
+// the rollback will meet, which is the one running now only if this commit
+// does not restart the ports:
+//
+//   - forward keeps the ports, back keeps them: the runner, its packet
+//     buffers and its ports are the ones running now, and back is held to
+//     them. An irb mtu above what the buffers carry, which a boot programs
+//     as written and a live change refuses, is found here.
+//   - forward keeps the ports, back restarts them: the same runner, so what
+//     stops a restart (a dpdk device that opens once) is known now. The
+//     restart builds buffers and ports from target: no mtu limit applies.
+//   - forward restarts the ports, back keeps them: the rollback meets a
+//     runner built from cand, with packet buffers sized from cand
+//     (config.PoolBufSize). The mtus back raises are held to that size and
+//     not to the buffers running now, which may be larger or smaller. What a
+//     port of that runner takes below the buffer size (PortMTUCeiling) is
+//     fixed when its backend opens and is not known.
+//   - forward restarts the ports, back restarts them: the rollback builds
+//     buffers and ports again from target, as the boot of target did.
+//
+// Not known here, in the last two: whether a dpdk device the commit opens
+// for the first time can be opened twice in one process, which decides
+// whether a back that restarts the ports can run. That is the device's
+// driver, read from the device once it has been probed
+// (Runner.PortRestartBlocker). Such a rollback, and any other the dataplane
+// refuses for a reason seen only then, is refused when the timer fires and
+// reported as a failed rollback (autoRollback).
+func (e *Engine) rollbackBlockerLocked(target, cand *config.Config, forward []config.Change) error {
+	const lead = "cannot arm confirmed commit: "
+	rollback := e.rollbackNameLocked()
+	back := config.Diff(cand, target)
+
+	// target passes what a boot checks. A configuration that was running
+	// always does (a boot or a commit took it), so nothing reaches this
+	// today; it stays so that a saved configuration a later release's boot
+	// would refuse is found when the timer is asked for, not when it fires.
+	if _, err := config.ValidateBoot(target); err != nil {
+		return fmt.Errorf(lead+"the configuration %s restores does not pass the checks a boot makes "+
+			"(%w), so that rollback cannot be promised; commit without -confirm", rollback, err)
+	}
+
+	// DPDK's environment, when this commit starts it (dpdkStartBlocks).
+	if dpdkStartBlocks(forward, cand, dpdkEALStarted(), back) {
+		return fmt.Errorf(lead+"it opens this daemon's first dpdk port, which starts DPDK's environment "+
+			"(EAL), and the environment is configured once per process: %s would have to change the "+
+			"`system dpdk` settings and could not. Commit the `system dpdk` settings on their own "+
+			"first, and when that commit stands make the port change under -confirm", rollback)
+	}
+
+	// The runner stays: back against the buffers and ports that are running.
+	if !restartsPorts(forward) {
+		if run := e.run.Load(); run != nil && !restartsPorts(back) {
+			portCeiling := func(dev string) (int, bool) { return run.PortMTUCeiling(dev) }
+			if c, mtu, ceiling, ok := mtuAbove(back, run.PoolMTUCeiling(), portCeiling); ok {
+				return fmt.Errorf(lead+"%s would have to put %s back at %d, and the running dataplane "+
+					"carries at most %d there, so this change cannot be made under -confirm; commit "+
+					"it without -confirm", rollback, c.Path, mtu, ceiling)
+			}
+		}
+		if _, err := e.preflightLocked(back); err != nil {
+			return fmt.Errorf(lead+"%s would be refused, so this change cannot be made under "+
+				"-confirm: %w", rollback, err)
+		}
+	}
+
+	// The runner is replaced and back keeps the new one: back's mtus against
+	// the buffers cand is given.
+	if restartsPorts(forward) && !restartsPorts(back) {
+		ceiling := config.PoolMTUCeiling(config.PoolBufSize(cand))
+		if c, mtu, _, ok := mtuAbove(back, ceiling, nil); ok {
+			advice := ""
+			if keep, ok := smallestMTUCarrying(mtu); ok {
+				advice = fmt.Sprintf("Keep an interface mtu of %d or more in this commit, make", keep)
+			} else {
+				advice = "Make"
+			}
+			return fmt.Errorf(lead+"%s would have to put %s back at %d, and after this commit's port "+
+				"restart the packet buffers would carry at most %d: they are sized from the largest "+
+				"mtu in the configuration, and a rollback that changes only an mtu does not restart "+
+				"the ports. %s the mtu change in a separate commit, or commit without -confirm",
+				rollback, c.Path, mtu, ceiling, advice)
+		}
+	}
+	return nil
+}
+
+// mtuAbove finds the first mtu a plan sets above what the dataplane carries:
+// poolCeiling for every interface, and what portCeiling gives for a port
+// whose backend takes less (nil: not known). It is preflightLocked's rule
+// for a plan that keeps the ports.
+func mtuAbove(plan []config.Change, poolCeiling int, portCeiling func(dev string) (int, bool)) (c config.Change, mtu, ceiling int, found bool) {
+	for _, c := range plan {
+		if c.Kind != config.KindMTU || c.If == nil {
+			continue
+		}
+		mtu := c.If.MTU
+		if mtu <= 0 {
+			mtu = 1500
+		}
+		if mtu > poolCeiling {
+			return c, mtu, poolCeiling, true
+		}
+		if portCeiling != nil {
+			if cap, ok := portCeiling(c.If.Device); ok && mtu > cap {
+				return c, mtu, cap, true
+			}
+		}
+	}
+	return config.Change{}, 0, 0, false
+}
+
+// smallestMTUCarrying is the smallest interface mtu that gives a
+// configuration packet buffers carrying mtu, from the buffer sizes
+// themselves (config.PoolBufSizeFor); false when no size carries it.
+func smallestMTUCarrying(mtu int) (int, bool) {
+	size := config.PoolBufSizeFor(mtu)
+	if config.PoolMTUCeiling(size) < mtu {
+		return 0, false
+	}
+	keep := mtu
+	for keep > 1 && config.PoolBufSizeFor(keep-1) == size {
+		keep--
+	}
+	return keep, true
+}
+
+// restartsPorts reports whether a plan closes and reopens the ports.
+func restartsPorts(changes []config.Change) bool {
+	return slices.ContainsFunc(changes, func(c config.Change) bool { return c.PortRestart })
+}
+
+// changesDPDK reports whether a plan changes `system dpdk`.
+func changesDPDK(changes []config.Change) bool {
+	return slices.ContainsFunc(changes, func(c config.Change) bool { return c.Kind == config.KindDPDK })
+}
+
+// hasDPDKPort reports whether a configuration has a dpdk port to open.
+func hasDPDKPort(c *config.Config) bool {
+	for _, ifc := range c.Interfaces {
+		if ifc != nil && ifc.Driver == "dpdk" {
+			return true
+		}
+	}
+	return false
+}
+
+// dpdkEALStarted is runner.DPDKEALStarted; a variable so that a test can say
+// the environment is running without a dpdk port.
+var dpdkEALStarted = runner.DPDKEALStarted
+
+// dpdkStartBlocks reports whether a commit would start DPDK's environment
+// under a rollback that has to change `system dpdk`. forward is the commit's
+// plan, cand the configuration it applies, started whether the environment
+// is running, and owed the plan of the rollback in question: the commit's
+// own (rollbackBlockerLocked) or that of a confirmed commit that is waiting
+// (pendingRollbackBlockerLocked).
+//
+// The environment is configured by the first dpdk port this process tries to
+// open, whether or not the port opens, and `system dpdk` cannot change after
+// (preflightLocked refuses it from then on). So: the environment is not
+// running, the commit restarts the ports with a dpdk port in cand, and owed
+// changes `system dpdk`. With the environment running, a rollback that
+// changes `system dpdk` is refused by preflightLocked and this is not asked.
+func dpdkStartBlocks(forward []config.Change, cand *config.Config, started bool, owed []config.Change) bool {
+	return !started && restartsPorts(forward) && hasDPDKPort(cand) && changesDPDK(owed)
+}
+
+// pendingRollbackBlockerLocked says why the commit about to be applied (cand,
+// by the plan forward) would leave the confirmed commit that is waiting
+// without its rollback, or nil. It is asked of every commit, ordinary ones
+// too: a commit that fails leaves the earlier one waiting, timer and all,
+// whatever kind of commit it was. (One that succeeds confirms it, or takes
+// its way back over: rollbackBlockerLocked.)
+//
+// owed is the waiting commit's rollback as things stand, from the running
+// configuration to what the timer restores: what a failure of this commit
+// leaves to be done. Each check below stands on its own.
+func (e *Engine) pendingRollbackBlockerLocked(cand *config.Config, forward []config.Change) error {
+	if e.confirm.timer == nil {
+		return nil // no rollback is owed
+	}
+	owed := config.Diff(e.active.Load().Effective, e.rollbackTargetLocked().Effective())
+
+	// DPDK's environment (dpdkStartBlocks). rollbackBlockerLocked asks the
+	// same of the rollback from cand, which differs: a commit that takes the
+	// `system dpdk` change out again and whose first dpdk port does not open
+	// leaves the running configuration, the environment started, and owed.
+	if dpdkStartBlocks(forward, cand, dpdkEALStarted(), owed) {
+		return fmt.Errorf("cannot commit: a commit is waiting to be confirmed (generation %d) and its "+
+			"rollback changes the `system dpdk` settings; this commit opens the daemon's first dpdk "+
+			"port, which starts DPDK's environment (EAL) for the life of the process even if the port "+
+			"does not open, and that rollback could then not run. Confirm the waiting commit and "+
+			"commit this again, or let it expire and make the change again (the rollback replaces "+
+			"the candidate)", e.confirm.generation)
+	}
+	return nil
+}
+
 func (e *Engine) armConfirmLocked(prev *config.Config, gen uint64, d time.Duration) {
 	e.confirm.prev = prev
 	e.confirm.generation = gen
@@ -1332,7 +1614,8 @@ func (e *Engine) PendingConfirmDetail() (deadline time.Time, generation uint64, 
 
 // autoRollback fires when a confirmed commit's timer expires: the last
 // configuration that was not waiting to be confirmed re-commits through the
-// ordinary path.
+// ordinary path, checked as the boot that started it would check it
+// (CommitOpts.restore).
 func (e *Engine) autoRollback(deadline time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1342,7 +1625,7 @@ func (e *Engine) autoRollback(deadline time.Time) {
 	prev := e.confirm.prev
 	e.disarmConfirmLocked()
 	e.candidate = prev.Clone()
-	if _, err := e.commitLocked(CommitOpts{Comment: "auto-rollback: confirm timeout"},
+	if _, err := e.commitLocked(CommitOpts{Comment: "auto-rollback: confirm timeout", restore: true},
 		api.EventAutoRollback); err != nil {
 		// The timer is already disarmed, so PendingConfirm now reports nothing
 		// pending and a status poll cannot tell this apart from a rollback that
@@ -1397,6 +1680,7 @@ func (e *Engine) CommitAt(n int) (CommitRecord, error) { return e.ring.nth(n) }
 func (e *Engine) restartRunner(old *config.Config) error {
 	cur := e.run.Load()
 	fs := cur.FrameSize()
+	pool := cur.PoolBufSize() // the buffer size the recovery below keeps
 	// The new runner's BFD sessions start over: the peers must hear AdminDown
 	// first, not a Down they would act on. A daemon exit (Stop alone) is silent.
 	cur.BFDAdminDown()
@@ -1414,18 +1698,39 @@ func (e *Engine) restartRunner(old *config.Config) error {
 	cur.Stop()
 	next, err := runner.StartCarrying(want, fs, leases)
 	if err != nil {
-		back, err2 := runner.StartCarrying(old, fs, leases)
+		// The runner that puts `old` back keeps the buffer size of the one
+		// that was stopped (runner.StartRecovering): a commit waiting to be
+		// confirmed may have lowered an mtu on it live, and its rollback
+		// raises the mtu again on buffers that have to carry it. If the
+		// recovery does not start on those, a runner on the buffers the
+		// configuration asks for is better than none.
+		//
+		// Each attempt starts on a copy of `old` of its own. A start writes
+		// the queue counts it resolves into the configuration it is given;
+		// `old` is the active configuration's, which nothing may write
+		// into, and a second attempt handed what the first left would read
+		// a count the hardware gave as one the operator wrote. ran is the
+		// copy the runner that started was given, for the replays below.
+		ran := old.Clone()
+		back, err2 := runner.StartRecovering(ran, fs, leases, pool)
+		if err2 != nil && pool > config.PoolBufSize(old) {
+			slog.Warn("port restart recovery: the previous configuration did not start on the packet "+
+				"buffers it was running with; starting it on the size it asks for, so an mtu above "+
+				"that now needs a restart", "buffers", pool, "configured", config.PoolBufSize(old), "err", err2)
+			ran = old.Clone()
+			back, err2 = runner.StartCarrying(ran, fs, leases)
+		}
 		if err2 == nil {
 			e.run.Store(back)
 			e.vrrpAttachLocked(back) // before the routes: the mirrors follow this runner now
 			e.dhcpAttachLocked(back)
-			e.bfdAttachLocked(back, old)
+			e.bfdAttachLocked(back, ran)
 			e.operAttachLocked(back)
 			e.replayEphemeralPorts(back)
 			if len(e.k8sSvcs) > 0 {
 				back.SetLBServices(e.k8sSvcs)
 			}
-			e.reinstallRoutes(back, old)
+			e.reinstallRoutes(back, ran)
 			// The restored runner holds no virtual address yet, and no BGP
 			// reconcile follows this return: the speakers stop announcing
 			// what the stopped one held (the origin check, once e.mu is
@@ -1433,7 +1738,7 @@ func (e *Engine) restartRunner(old *config.Config) error {
 			e.requestOriginCheck()
 			e.replayTailscale(back)    // running tailnet nodes are runtime state too
 			e.replayWireguard(back)    // and wireguard nodes
-			e.replayLinuxCP(back, old) // the RESTORED runner ran `old`, not the candidate
+			e.replayLinuxCP(back, ran) // the restored runner ran `old` (its copy, ran), not the candidate
 			e.replayHostStack(back)
 			if np := e.netpolLocked(); np != nil {
 				np.Invalidate() // restored runner is fresh too
