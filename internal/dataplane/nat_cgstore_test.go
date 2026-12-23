@@ -835,3 +835,22 @@ func TestCGIdle(t *testing.T) {
 		t.Fatal("cgIdle")
 	}
 }
+
+// A targeted clear walks every slot. Its clock can be older than the
+// last packet on a session owned by a different subscriber.
+func TestCGStoreClearPreservesConcurrentTouch(t *testing.T) {
+	st := newTestStore(t, 1024)
+	const other = 0x0a000006
+	target, _ := st.create(mkReq(protoUDP, lanHost, 1111, wanHost, 53, 0))
+	kept, _ := st.create(mkReq(protoUDP, other, 2222, wanHost, 53, 0))
+	if target == nil || kept == nil {
+		t.Fatal("create failed")
+	}
+	kept.touch(10, 64)
+	if n := st.Clear(lanHost, 9); n != 1 {
+		t.Fatalf("cleared %d sessions, want 1", n)
+	}
+	if n := st.Clear(other, 10); n != 1 {
+		t.Fatalf("second subscriber has %d sessions, want 1", n)
+	}
+}
