@@ -29,7 +29,58 @@ const (
 	icmp6EchoReply = 129
 )
 
-// ip4-local / ip6-local arcs: NextForward -> tx, NextDrop -> drop.
+// echoReplyTTL is the TTL (IPv6: hop limit) an echo reply has on the wire.
+const echoReplyTTL = 64
+
+// echoTTL is the TTL to write into the reply to an echo request that arrived
+// on inIf. A reply that returns through a GRE tunnel is written one higher:
+// the encapsulation decrements the inner TTL of every packet it takes, a
+// locally generated one included (the tunnel is a routing hop, midchain.go),
+// so the reply is on the wire with echoReplyTTL like any other. Where a
+// capture on the tunnel interface sees transmitted packets (a tunnel over an
+// IPv4 underlay: midchain.go, gre.go; the IPv6-underlay encapsulation in
+// gre6.go captures nothing), it is taken before the decrement and shows 65.
+func (dp *Dataplane) echoTTL(inIf uint16) byte {
+	if dp.ifs.entries[inIf].greTun != nil {
+		return echoReplyTTL + 1
+	}
+	return echoReplyTTL
+}
+
+// echoNext4 is the arc an echo reply leaves ip4-local by, decided by the
+// interface its request arrived on (nodes.go has the arcs):
+//
+//   - a GRE tunnel has no port: the reply takes the tunnel's own midchain
+//     adjacency to ip4-rewrite, which encapsulates it and finds the egress;
+//   - a BVI has no port either: the reply is bridged into its domain;
+//   - anything else has a port, and the reply goes to tx.
+//
+// A userspace tunnel interface (WireGuard, Tailscale) needs no case: it has a
+// port of its own and leaves by tx.
+func (dp *Dataplane) echoNext4(m *PacketBuffer) uint8 {
+	if tun := dp.ifs.entries[m.InputIf].greTun; tun != nil {
+		m.NextHop = tun.adjV4
+		return localNextGREReply
+	}
+	if dp.isBVI(m.InputIf) { // echo reply from a BVI: bridge it back
+		m.OutputIf = m.InputIf
+		return localNextBvi
+	}
+	return NextForward
+}
+
+// echoNext6 is echoNext4 for ip6-local.
+func (dp *Dataplane) echoNext6(m *PacketBuffer) uint8 {
+	if tun := dp.ifs.entries[m.InputIf].greTun; tun != nil {
+		m.NextHop = tun.adjV6
+		return localNext6GREReply
+	}
+	if dp.isBVI(m.InputIf) { // echo reply from a BVI: bridge it back into the domain
+		m.OutputIf = m.InputIf
+		return localNext6Bvi
+	}
+	return NextForward
+}
 
 func ip4LocalFn(dp *Dataplane, n *Node, in *Frame) {
 	var nexts [MaxFrame]uint8
@@ -47,14 +98,10 @@ func ip4LocalFn(dp *Dataplane, n *Node, in *Frame) {
 		}
 		if dp.hasVRRP { // to a virtual address: a ping at most (vrrp.go)
 			if virtual, reply := dp.vrrpDeliver(id, m); virtual {
-				switch {
-				case !reply:
+				if reply {
+					nexts[i] = dp.echoNext4(m)
+				} else {
 					nexts[i] = NextDrop
-				case dp.isBVI(m.InputIf):
-					m.OutputIf = m.InputIf
-					nexts[i] = localNextBvi
-				default:
-					nexts[i] = NextForward
 				}
 				continue
 			}
@@ -77,12 +124,7 @@ func ip4LocalFn(dp *Dataplane, n *Node, in *Frame) {
 			continue
 		}
 		if dp.icmpLocal4(id, m) {
-			if dp.isBVI(m.InputIf) { // echo reply from a BVI: bridge it back
-				m.OutputIf = m.InputIf
-				nexts[i] = localNextBvi
-			} else {
-				nexts[i] = NextForward
-			}
+			nexts[i] = dp.echoNext4(m)
 		} else {
 			if m.Error == ErrLocalConsumed { // an echo reply the ping session claimed
 			} else if dp.localStack != nil { // punt to the userspace host stack (TCP/UDP to us)
@@ -110,14 +152,10 @@ func ip6LocalFn(dp *Dataplane, n *Node, in *Frame) {
 		}
 		if dp.hasVRRP { // to a virtual address: a ping at most (vrrp.go)
 			if virtual, reply := dp.vrrpDeliver(id, m); virtual {
-				switch {
-				case !reply:
+				if reply {
+					nexts[i] = dp.echoNext6(m)
+				} else {
 					nexts[i] = NextDrop
-				case dp.isBVI(m.InputIf):
-					m.OutputIf = m.InputIf
-					nexts[i] = localNext6Bvi
-				default:
-					nexts[i] = NextForward
 				}
 				continue
 			}
@@ -140,12 +178,7 @@ func ip6LocalFn(dp *Dataplane, n *Node, in *Frame) {
 			continue
 		}
 		if dp.icmpLocal6(id, m) {
-			if dp.isBVI(m.InputIf) { // echo reply from a BVI: bridge it back into the domain
-				m.OutputIf = m.InputIf
-				nexts[i] = localNext6Bvi
-			} else {
-				nexts[i] = NextForward
-			}
+			nexts[i] = dp.echoNext6(m)
 		} else {
 			if m.Error == ErrLocalConsumed { // an echo reply the ping session claimed
 			} else if dp.localStack != nil { // punt to the userspace host stack (TCP/UDP to us)
@@ -185,7 +218,7 @@ func (dp *Dataplane) icmpLocal4(id BufferID, m *PacketBuffer) bool {
 		copy(tmp[:], ip[12:16])
 		copy(ip[12:16], ip[16:20])
 		copy(ip[16:20], tmp[:])
-		ip[8] = 64
+		ip[8] = dp.echoTTL(m.InputIf)
 		ip[10], ip[11] = 0, 0
 		binary.BigEndian.PutUint16(ip[10:12], ChecksumIPv4(ip))
 		dp.echoL2Return(buf, m)
@@ -224,7 +257,7 @@ func (dp *Dataplane) icmpLocal6(id BufferID, m *PacketBuffer) bool {
 		copy(tmp[:], ip[8:24])
 		copy(ip[8:24], ip[24:40])
 		copy(ip[24:40], tmp[:])
-		ip[7] = 64
+		ip[7] = dp.echoTTL(m.InputIf)
 		icmp[0] = icmp6EchoReply
 		putICMP6Checksum(ip, icmp)
 		dp.echoL2Return(buf, m)
@@ -241,6 +274,10 @@ func (dp *Dataplane) icmpLocal6(id BufferID, m *PacketBuffer) bool {
 // echoL2Return turns the frame around: back out the ingress interface, and,
 // when the packet has an Ethernet header, to the sender's MAC from our port
 // MAC (tag shape untouched).
+//
+// OutputIf is the ingress interface's port. For a GRE tunnel that is 0xffff,
+// no port at all, and it is not where the reply leaves: echoNext4/6 send it
+// to the rewrite node, which sets the real egress after the encapsulation.
 //
 // L3Off == 0 means there is NO Ethernet header in the buffer: the packet came
 // from a userspace tunnel terminator, which hands us bare IP (tunnelrx.go).
