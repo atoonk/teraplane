@@ -2430,11 +2430,17 @@ type FlowExportTestResult struct {
 
 // Flow is one tracked conversation, in the initiator's orientation.
 type Flow struct {
-	Proto     string `json:"proto"`
-	Source    string `json:"source"`          // addr:port as the initiator sent it
-	Dest      string `json:"dest"`            // addr:port
-	Table     string `json:"table,omitempty"` // VRF, when not the default
-	State     string `json:"state"`           // new | syn-sent | established | closing | closed
+	Proto  string `json:"proto"`
+	Source string `json:"source"`          // addr:port as the initiator sent it
+	Dest   string `json:"dest"`            // addr:port
+	Table  string `json:"table,omitempty"` // VRF, when not the default
+	State  string `json:"state"`           // how far the transport has come: new | syn-sent | established | closing | closed
+	// Admission is what the filters make of the conversation: observed (no
+	// packet of it has passed them, its packets are new or invalid), admitted
+	// (its packets are established), or pickup (a TCP connection admitted in
+	// its middle: established, but a SYN is new). Empty from a daemon that
+	// does not say.
+	Admission string `json:"admission,omitempty"`
 	Packets   uint32 `json:"packets"`
 	Bytes     uint64 `json:"bytes"`
 	AgeSec    uint32 `json:"ageSec"`

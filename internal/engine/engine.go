@@ -456,6 +456,14 @@ func New(boot *config.Config, run *runner.Runner, confPath, stateDir string) *En
 	for _, w := range warningsFor(a.Effective) {
 		slog.Warn("configuration warning", "generation", a.Generation, "detail", w)
 	}
+	// And, this once, the ones about filters, which a commit only repeats when
+	// they are new.
+	for _, w := range config.FilterWarnings(a.Effective) {
+		slog.Warn("configuration warning", "generation", a.Generation, "detail", w)
+	}
+	if note := config.EstablishedOnlyNote(a.Effective); note != "" {
+		slog.Info("configuration note", "generation", a.Generation, "detail", note)
+	}
 	// boot FIB programming: mirrors, statics and the tailnet ranges of
 	// tailscale interfaces into the RIB, selection output to the workers (the
 	// runner no longer programs routes itself)
@@ -743,11 +751,27 @@ func (e *Engine) DiscardIf(expect *Precondition) error {
 // Validate runs commit-check: full validation of the candidate plus the
 // plan, with zero side effects.
 // CandidateWarnings reports non-fatal notes about the CANDIDATE configuration,
-// so a `config check` says the same thing the commit would.
+// so a `config check` says what the commit would, and of its filters everything,
+// also what the running configuration has already (newFilterWarnings).
 func (e *Engine) CandidateWarnings() []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return warningsFor(e.candidate.Effective())
+	eff := e.candidate.Effective()
+	return append(warningsFor(eff), config.FilterWarnings(eff)...)
+}
+
+// newFilterWarnings is the filter warnings of cfg that prev did not have. One
+// that was repaired and comes back is new.
+func newFilterWarnings(prev, cfg *config.Config) []string {
+	now := config.FilterWarnings(cfg)
+	if len(now) == 0 {
+		return nil
+	}
+	had := map[string]bool{}
+	for _, w := range config.FilterWarnings(prev) {
+		had[w] = true
+	}
+	return slices.DeleteFunc(now, func(w string) bool { return had[w] })
 }
 
 func (e *Engine) Validate() ([]config.Change, error) {
@@ -1189,7 +1213,7 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	// committed through the API, restored from a file at boot, or applied by
 	// automation has no operator watching a terminal, and a capacity ceiling
 	// discovered months later is exactly the thing worth having a timestamp for.
-	warnings := warningsFor(newActive.Effective)
+	warnings := append(warningsFor(newActive.Effective), newFilterWarnings(prev.Effective, newActive.Effective)...)
 	for _, w := range warnings {
 		slog.Warn("configuration warning", "generation", newActive.Generation, "detail", w)
 	}

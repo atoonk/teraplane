@@ -250,6 +250,10 @@ const usageText = ` [-socket PATH] [-json] <command>
   trace [count]                         record the next count packets per worker (default 16) for show trace
   show flows [-src IP] [-dst IP] [-port N] [-proto tcp|udp|icmp|icmpv6] [-family inet|inet6] [-limit N]
                                         tracked flows: state, application, counters
+                                        observed: no packet has passed the filters, the next is new
+                                        admitted: a packet has passed, the next is established
+                                        pickup: admitted in mid-stream (TCP), established but for a SYN
+                                        STATE is how far the transport has come, not what filters decide
   clear flows <the same filters> | -all drop tracked flows; a stateful filter sees their packets as new
   show dpi                              application classification: engine, results, what got past it
   show applications [-known [-match S]] applications seen | names this build can classify
@@ -3839,7 +3843,7 @@ func showFlows(ctx context.Context, c *client.Client, args []string, jsonOut boo
 		anyPath = anyPath || f.Path != ""
 	}
 	w := tabwriter.NewWriter(os.Stdout, 2, 4, 2, ' ', 0)
-	hdr := "PROTO\tSOURCE\tDESTINATION\tSTATE"
+	hdr := "PROTO\tSOURCE\tDESTINATION\tSTATE\tADMISSION"
 	if anyApp {
 		hdr += "\tAPPLICATION"
 	}
@@ -3848,7 +3852,7 @@ func showFlows(ctx context.Context, c *client.Client, args []string, jsonOut boo
 	}
 	fmt.Fprintln(w, hdr+"\tPKTS\tBYTES\tAGE(s)\tIDLE(s)")
 	for _, f := range fl.Flows {
-		row := fmt.Sprintf("%s\t%s\t%s\t%s", f.Proto, f.Source, f.Dest, f.State)
+		row := fmt.Sprintf("%s\t%s\t%s\t%s\t%s", f.Proto, f.Source, f.Dest, f.State, flowAdmissionLabel(f))
 		if anyApp {
 			row += "\t" + flowAppLabel(f)
 		}
@@ -3909,6 +3913,14 @@ func errSuffix(s string) string {
 		return ""
 	}
 	return " (" + s + ")"
+}
+
+// flowAdmissionLabel renders what the filters make of a flow (api.Flow).
+func flowAdmissionLabel(f api.Flow) string {
+	if f.Admission == "" {
+		return "unknown" // a daemon that does not say
+	}
+	return f.Admission
 }
 
 // flowAppLabel renders a flow's classification for the table. The three cases

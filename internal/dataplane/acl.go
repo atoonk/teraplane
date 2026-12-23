@@ -407,6 +407,7 @@ func aclCompileSets(ca *compiledACL, r ACLRuleSpec) uint8 {
 func (dp *Dataplane) SetACL(c ACLConfig) {
 	if c.Empty() {
 		dp.acl = nil
+		dp.flowOutFilter(false)
 		return
 	}
 	st := &aclState{byName: map[string]*compiledACL{}, ctrByName: map[string]int{}}
@@ -481,6 +482,12 @@ func (dp *Dataplane) SetACL(c ACLConfig) {
 		}
 	}
 	dp.acl = st
+
+	out := false
+	for _, chain := range st.egress {
+		out = out || len(chain) != 0
+	}
+	dp.flowOutFilter(out)
 }
 
 // --- the feature nodes ------------------------------------------------------
@@ -532,6 +539,9 @@ func AclInputFn(dp *Dataplane, n *Node, in *Frame) {
 			pol = fwdByIf[m.InputIf]
 		}
 		if len(chain) == 0 && pol == nil && (int(m.InputIf) >= len(trackAll) || !trackAll[m.InputIf]) {
+			if p.waitsLive != 0 {
+				p.unwait(id)
+			}
 			continue
 		}
 		switch dp.aclEval(chain, pol, m, p.Bytes(id, m), aclIngress) {
@@ -573,38 +583,66 @@ func AclOutputFn(dp *Dataplane, n *Node, in *Frame) {
 			continue
 		}
 		outIf := dp.Adj[m.NextHop].IfID
-		if int(outIf) >= len(st.egress) {
-			continue
-		}
+		chain := st.egressChain(outIf)
 		// egress: reject collapses to a silent drop — the L2 header is already
 		// rewritten for the next hop, so there is no sender to notify here.
-		if chain := st.egress[outIf]; len(chain) > 0 {
-			switch dp.aclEval(chain, nil, m, p.Bytes(id, m), dp.natEgressDir(outIf, m.InputIf)) {
+		if len(chain) > 0 {
+			switch dp.aclEval(chain, nil, m, p.Bytes(id, m), dp.natEgressDir(outIf, dp.arrivedOn(id, m))) {
 			case aclContinue:
 			case aclDropMalformed: // fail closed: unclassifiable/evasive (m.Error set by aclEval)
 				nexts[i] = NextDrop
+				continue
 			default:
 				m.Error = ErrACLDeny
 				nexts[i] = NextDrop
+				continue
 			}
+		}
+		if dp.flowAsks(id) {
+			dp.flowPassed(id, p.Bytes(id, m), int(m.L3Off), m.InputIf)
 		}
 	}
 	dp.EnqueueByNext(n, in, &nexts)
 }
 
-// aclEgressAllow reports whether the egress ACL chain attached to logical
-// interface outIf permits the packet (true when none is attached). Shared by
-// the acl-output node and bvi-output (BVI egress bypasses the output arc, so
-// it applies the BVI's egress ACL itself).
-func (dp *Dataplane) aclEgressAllow(outIf uint16, m *PacketBuffer, data []byte) bool {
+// arrivedOn is BufferPool.rxIf without its load for the packets NAT has not
+// steered, which is all of them on most routers.
+func (dp *Dataplane) arrivedOn(id BufferID, m *PacketBuffer) uint16 {
+	if dp.Pool.steeredLive == 0 {
+		return m.InputIf
+	}
+	return dp.Pool.rxIf(id, m)
+}
+
+// egressChain is the filter chain on the way out of an interface, nil for
+// none.
+func (st *aclState) egressChain(outIf uint16) []*compiledACL {
+	if int(outIf) >= len(st.egress) {
+		return nil
+	}
+	return st.egress[outIf]
+}
+
+// aclEgressAllow is acl-output for one packet, for bvi-output: BVI egress
+// bypasses the output arc, so it applies the BVI's egress ACL itself. It
+// reports whether the chain attached to outIf permits the packet (true when
+// none is attached), and admits the conversation of one that passes.
+func (dp *Dataplane) aclEgressAllow(id BufferID, outIf uint16, m *PacketBuffer, data []byte) bool {
 	st := dp.acl
-	if st == nil || int(outIf) >= len(st.egress) {
+	if st == nil {
 		return true
 	}
-	chain := st.egress[outIf]
-	if len(chain) == 0 {
-		return true
+	chain := st.egressChain(outIf)
+	if len(chain) != 0 && !dp.aclEgressPermits(chain, id, outIf, m, data) {
+		return false
 	}
+	if dp.flowAsks(id) {
+		dp.flowPassed(id, data, int(m.L3Off), m.InputIf)
+	}
+	return true
+}
+
+func (dp *Dataplane) aclEgressPermits(chain []*compiledACL, id BufferID, outIf uint16, m *PacketBuffer, data []byte) bool {
 	// dispatch on the ethertype that sits just before L3 (IPv4 vs IPv6)
 	if l3 := int(m.L3Off); l3 >= 2 {
 		switch binary.BigEndian.Uint16(data[l3-2 : l3]) {
@@ -617,7 +655,7 @@ func (dp *Dataplane) aclEgressAllow(outIf uint16, m *PacketBuffer, data []byte) 
 			return true
 		}
 	}
-	return dp.aclEval(chain, nil, m, data, dp.natEgressDir(outIf, m.InputIf)) == aclContinue
+	return dp.aclEval(chain, nil, m, data, dp.natEgressDir(outIf, dp.arrivedOn(id, m))) == aclContinue
 }
 
 // AclInput6Fn / AclOutput6Fn are the IPv6 twins of the ACL feature nodes, on
@@ -659,6 +697,9 @@ func AclInput6Fn(dp *Dataplane, n *Node, in *Frame) {
 			pol = fwdByIf[m.InputIf]
 		}
 		if len(chain) == 0 && pol == nil && (int(m.InputIf) >= len(trackAll) || !trackAll[m.InputIf]) {
+			if p.waitsLive != 0 {
+				p.unwait(id)
+			}
 			continue
 		}
 		switch dp.aclEval6(chain, pol, m, p.Bytes(id, m), aclIngress) {
@@ -690,19 +731,22 @@ func AclOutput6Fn(dp *Dataplane, n *Node, in *Frame) {
 			continue
 		}
 		outIf := dp.Adj[m.NextHop].IfID
-		if int(outIf) >= len(st.egress) {
-			continue
-		}
+		chain := st.egressChain(outIf)
 		// egress reject collapses to a silent drop (post-rewrite: no sender)
-		if chain := st.egress[outIf]; len(chain) > 0 {
+		if len(chain) > 0 {
 			switch dp.aclEval6(chain, nil, m, p.Bytes(id, m), aclEgress) {
 			case aclContinue:
 			case aclDropMalformed: // fail closed: unclassifiable/evasive (m.Error set by aclEval6)
 				nexts[i] = NextDrop
+				continue
 			default:
 				m.Error = ErrACLDeny
 				nexts[i] = NextDrop
+				continue
 			}
+		}
+		if dp.flowAsks(id) {
+			dp.flowPassed(id, p.Bytes(id, m), int(m.L3Off), m.InputIf)
 		}
 	}
 	dp.EnqueueByNext(n, in, &nexts)
@@ -1104,8 +1148,16 @@ func (dp *Dataplane) aclEval(chain []*compiledACL, pol *fwdPolicyState, m *Packe
 	// Flow tracking, for chains that have a term needing it. A chain of purely
 	// stateless terms never reaches this and pays one predictable branch.
 	var tr flowTrack
+	throughNAT := false // the key is the one the packet will have after nat44
 	tracked := dp.flows != nil && (aclChainNeedsFlow(chain) || pol != nil ||
 		(dir == aclIngress && dp.aclTrackAll(m.InputIf)))
+	if !tracked && pol == nil && len(chain) != 0 && (!dp.hasOutFilter || dp.Pool.waitsLive == 0) {
+		// No flow is looked up for this packet and no policy steers it: the
+		// terms are all there is. The one other thing below that is for such a
+		// packet, on a router with output filters, is to clear a mark an earlier
+		// packet left on its buffer, and no buffer has one.
+		return dp.aclEvalTerms(chain, m, src, dst, proto, &pf)
+	}
 	if tracked {
 		// On a `nat outside` interface the wire tuple is the conversation's
 		// OUTSIDE view; the flow table knows it by its inside one. Resolve
@@ -1113,21 +1165,31 @@ func (dp *Dataplane) aclEval(chain []*compiledACL, pol *fwdPolicyState, m *Packe
 		// reads as `new` and an established-only filter on the public
 		// interface drops it (nat_flowview.go).
 		var nv natInsideView
+		scopeIf := m.InputIf
 		switch {
 		case dir == aclIngress && dp.natOutsideIngress(m.InputIf):
 			nv = dp.natInsideViewFor(data, l3, ihl, uint8(proto))
+			throughNAT = nv.valid
 		case dir == aclEgressTranslated:
 			// ... and the outbound half meets that interface's egress filter
-			// after nat44, with the outside tuple in its source.
+			// after nat44, with the outside tuple in its source. Its record is
+			// in the table it arrived in, which is not InputIf's when NAT sent
+			// its lookup to the table of the outside interface.
 			nv = dp.natSourceViewFor(data, l3, ihl, uint8(proto))
+			scopeIf = dp.Pool.rxIf(dp.Pool.idOf(m), m)
 		}
-		tr = dp.flowLookup(dp.flows, data, l3, ihl, uint8(proto), uint32(dp.v4FibForIf(m.InputIf).ID), &pf, nv)
+		tr = dp.flowLookup(dp.flows, data, l3, ihl, uint8(proto), uint32(dp.v4FibForIf(scopeIf).ID), &pf, nv)
 	}
 	v := aclContinue
 	if len(chain) != 0 {
 		v = dp.aclEvalTerms(chain, m, src, dst, proto, &pf)
 	}
 	if tracked {
+		// Whether this permit is the last word of the forwarding filters: at
+		// an output filter it is, and at the input when no interface has one.
+		// Not for a packet whose conversation was read through a translation:
+		// nat44 has yet to make that of it (natCheckArrival).
+		last := dir != aclIngress || !dp.hasOutFilter && !throughNAT
 		// The provisional permit (DESIGN-DPI.md §5.2): while classification is
 		// pending and an application term was skipped, a deny from any LATER
 		// term or the default converts to a permit — denying here would starve
@@ -1170,7 +1232,7 @@ func (dp *Dataplane) aclEval(chain []*compiledACL, pol *fwdPolicyState, m *Packe
 					flowHash4(data, l3), false, true, dst, nil, &pf)
 			}
 			pf.appSkipped = wasSkipped
-			dp.flowCommit(dp.flows, &tr, m, &pf, v == aclContinue, act, dir)
+			dp.flowCommit(dp.flows, &tr, m, &pf, v == aclContinue, act, dir, false)
 			if act == fwdActHold || act.walks() {
 				apply = pf.fwdDec // the commit may have adopted another worker's decision
 			}
@@ -1178,8 +1240,13 @@ func (dp *Dataplane) aclEval(chain []*compiledACL, pol *fwdPolicyState, m *Packe
 				v = aclDropPreset // the group said drop and had nothing eligible
 				m.Error = ErrNoForwardingMember
 			}
+			// The policy can drop what the filter permitted, so it is after
+			// its answer that the packet has passed.
+			if last && v == aclContinue && tr.valid && !tr.admitted {
+				dp.flows.admit(tr.key, flowAdmission(&pf))
+			}
 		} else {
-			dp.flowCommit(dp.flows, &tr, m, &pf, v == aclContinue, fwdActNone, dir)
+			dp.flowCommit(dp.flows, &tr, m, &pf, v == aclContinue, fwdActNone, dir, last)
 		}
 		// Classification, after the verdict and outside every lock. Observe
 		// only in M3: it records what the flow is and changes nothing.
@@ -1199,6 +1266,14 @@ func (dp *Dataplane) aclEval(chain []*compiledACL, pol *fwdPolicyState, m *Packe
 				v = aclDropPreset
 				m.Error = ErrNoForwardingMember
 			}
+		}
+	}
+	if dp.hasOutFilter || throughNAT {
+		switch permitted := tr.valid && v == aclContinue; {
+		case dir == aclIngress:
+			dp.flowArrived(m, permitted && !tr.admitted, tr.key, &pf)
+		case permitted && dp.Pool.waitsLive != 0:
+			dp.flowEvaluated(m, tr.key)
 		}
 	}
 	return v
@@ -1586,6 +1661,8 @@ func (dp *Dataplane) aclEval6(chain []*compiledACL, pol *fwdPolicyState, m *Pack
 			dp.geo.NoDB++
 		}
 	}
+	// No early return for stateless terms, as aclEval has: what is left without
+	// a flow is a few untaken branches, and there is no key to set aside.
 	var tr flowTrack6
 	tracked := dp.flows6 != nil && (aclChainNeedsFlow(chain) || pol != nil ||
 		(dir == aclIngress && dp.aclTrackAll(m.InputIf)))
@@ -1598,6 +1675,7 @@ func (dp *Dataplane) aclEval6(chain []*compiledACL, pol *fwdPolicyState, m *Pack
 		v = dp.aclEvalTerms6(chain, m, src, dst, proto, &pf)
 	}
 	if tracked {
+		last := dir != aclIngress || !dp.hasOutFilter
 		if pf.appSkipped && (v == aclDrop || v == aclReject) {
 			v = aclContinue
 			if dp.dpi != nil {
@@ -1621,7 +1699,7 @@ func (dp *Dataplane) aclEval6(chain []*compiledACL, pol *fwdPolicyState, m *Pack
 					flowHash6(data, l3), true, true, 0, &dst, &pf)
 			}
 			pf.appSkipped = wasSkipped
-			dp.flowCommit6(dp.flows6, &tr, m, &pf, v == aclContinue, act, dir)
+			dp.flowCommit6(dp.flows6, &tr, m, &pf, v == aclContinue, act, dir, false)
 			if act == fwdActHold || act.walks() {
 				apply = pf.fwdDec
 			}
@@ -1629,8 +1707,11 @@ func (dp *Dataplane) aclEval6(chain []*compiledACL, pol *fwdPolicyState, m *Pack
 				v = aclDropPreset
 				m.Error = ErrNoForwardingMember
 			}
+			if last && v == aclContinue && tr.valid && !tr.admitted { // see aclEval
+				dp.flows6.admit(tr.key, flowAdmission(&pf))
+			}
 		} else {
-			dp.flowCommit6(dp.flows6, &tr, m, &pf, v == aclContinue, fwdActNone, dir)
+			dp.flowCommit6(dp.flows6, &tr, m, &pf, v == aclContinue, fwdActNone, dir, last)
 		}
 		dp.dpiStep6(dp.flows6, &tr, data, l3, &pf)
 	} else if pol != nil && v == aclContinue {
@@ -1640,6 +1721,14 @@ func (dp *Dataplane) aclEval6(chain []*compiledACL, pol *fwdPolicyState, m *Pack
 				v = aclDropPreset
 				m.Error = ErrNoForwardingMember
 			}
+		}
+	}
+	if dp.hasOutFilter {
+		switch permitted := tr.valid && v == aclContinue; {
+		case dir == aclIngress:
+			dp.flowArrived6(m, permitted && !tr.admitted, &pf)
+		case permitted && dp.Pool.waitsLive != 0:
+			dp.Pool.unwait(dp.Pool.idOf(m)) // IPv6 leaves under the key it came with
 		}
 	}
 	return v

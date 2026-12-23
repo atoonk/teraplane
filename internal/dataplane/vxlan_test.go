@@ -516,3 +516,26 @@ func TestVXLANTunnelIDsRunOut(t *testing.T) {
 			"would decap into whatever interface id 0 is")
 	}
 }
+
+// A frame whose packet NAT has sent through another table is the tunnel's own
+// packet once it is encapsulated: the note of where the inner one arrived must
+// not follow it to the output filter of the underlay.
+func TestVXLANOuterArrivedOnTheTunnel(t *testing.T) {
+	dp, tunIf := vxlanRig(t)
+	id, _ := dp.Pool.Alloc()
+	m := dp.Pool.Meta(id)
+	pkt := bcastL4(0x0a000001, 0x0a000002, 1234, 5678)
+	copy(dp.Pool.Data(id)[Headroom:], pkt)
+	m.Reset(Headroom, uint16(len(pkt)), 0)
+	dp.Pool.steerLookup(m, 1)
+	if got := dp.Pool.rxIf(id, m); got != 0 {
+		t.Fatalf("setup: the frame arrived on %d", got)
+	}
+	if !dp.encapVXLAN4(m, dp.Pool.Data(id), dp.ifs.entries[tunIf].vxlanTun) {
+		t.Fatal("setup: not encapsulated")
+	}
+	if got := dp.Pool.rxIf(id, m); got != tunIf || dp.Pool.steeredLive != 0 {
+		t.Fatalf("the outer packet arrived on %d, want the tunnel, %d (%d steered)", got, tunIf, dp.Pool.steeredLive)
+	}
+	dp.Pool.Free(id)
+}

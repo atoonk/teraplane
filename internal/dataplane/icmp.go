@@ -88,6 +88,12 @@ func ip4LocalFn(dp *Dataplane, n *Node, in *Frame) {
 	for i := 0; i < in.N; i++ {
 		id := in.Buffers[i]
 		m := &p.meta[id]
+		// The router itself is an exit: no filter is left, and a reply does
+		// not always leave through the graph. It counts from here, whether or
+		// not a socket then accepts the packet.
+		if dp.flowAsks(id) {
+			dp.flowPassed(id, p.Bytes(id, m), int(m.L3Off), m.InputIf)
+		}
 		if dp.isVXLANArrival(m, p.Bytes(id, m)) { // UDP:4789 to us for a known tunnel -> decap
 			nexts[i] = localNextVXLAN
 			continue
@@ -146,6 +152,9 @@ func ip6LocalFn(dp *Dataplane, n *Node, in *Frame) {
 	for i := 0; i < in.N; i++ {
 		id := in.Buffers[i]
 		m := &p.meta[id]
+		if dp.flowAsks(id) { // see ip4LocalFn
+			dp.flowPassed(id, p.Bytes(id, m), int(m.L3Off), m.InputIf)
+		}
 		if dp.isGRE6Arrival(m, p.Bytes(id, m)) { // next-header-47 to us for a known tunnel -> decap
 			nexts[i] = localNext6GRE
 			continue

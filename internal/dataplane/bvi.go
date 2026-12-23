@@ -217,7 +217,7 @@ func bviOutput(dp *Dataplane, n *Node, in *Frame, filter bool) {
 		off := int(m.DataOff)
 		// egress ACL on the BVI: routed-into-the-domain traffic bypasses the
 		// acl-output node, so the BVI applies its own egress filter here.
-		if filter && dp.acl != nil && !dp.aclEgressAllow(bviID, m, p.Bytes(id, m)) {
+		if filter && dp.acl != nil && !dp.aclEgressAllow(id, bviID, m, p.Bytes(id, m)) {
 			m.Error = ErrACLDeny
 			nexts[i] = L2NextDrop
 			continue

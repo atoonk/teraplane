@@ -45,6 +45,8 @@ type flowTrackG[A flowAddr[A]] struct {
 	dpiSlot uint32
 	rev     bool // the packet is travelling against the flow's orientation
 	valid   bool // the packet has a usable 5-tuple at all
+	// admitted: the record was admitted when the lookup read it (flow_admit.go).
+	admitted bool
 	// tos is the packet's ToS/traffic-class byte, kept for the export sidecar
 	// on the create path (ipClassOfService). It sits in the padding.
 	tos uint8
@@ -54,9 +56,11 @@ type flowTrackG[A flowAddr[A]] struct {
 type flowTrack = flowTrackG[addr4]
 type flowTrack6 = flowTrackG[addr16]
 
-// flowMatch* are the connection states a `state` term matches on. Kept here
-// next to the flow hook rather than in pktFields so M2's term compiler and this
-// code can never disagree about what "established" means.
+// flowMatch* are the connection states a `state` term matches on: what a packet
+// is to the filters, by the admission of its conversation (flow_admit.go). They
+// are not the state `show flows` prints, which is how far the transport has come
+// (flowStateName): a TCP connection can have answered and be admitted nowhere,
+// or be admitted and have no answer. Its ADMISSION column is the one to compare.
 const (
 	flowMatchNew = iota
 	flowMatchEstablished
@@ -230,12 +234,7 @@ func flowLookupG[A flowAddr[A]](dp *Dataplane, ft *flowTableG[A], k sessKeyG[A],
 	idx, rev, sh, h, slot, hit := ft.lookupH(k)
 	tr.hash, tr.slot = h, slot
 	if !hit {
-		pf.flowState = flowMatchNew
-		if pf.hasTCP && pf.tcpFlags&tcpFlagSYN == 0 {
-			// TCP that is not a SYN and belongs to no known flow: the only
-			// meaningful definition of invalid this table can offer.
-			pf.flowState = flowMatchInvalid
-		}
+		pf.flowState = flowUnadmitted(pf)
 		// The first packet of a classifiable flow: classification has not
 		// started, but a permit will start it — application terms must skip
 		// (with the provisional conversion armed) rather than no-match, or an
@@ -247,7 +246,22 @@ func flowLookupG[A flowAddr[A]](dp *Dataplane, ft *flowTableG[A], k sessKeyG[A],
 	}
 	f := ft.at(idx)
 	tr.idx, tr.rev, tr.sh = idx, rev, sh
-	pf.flowState = flowMatchEstablished
+	// A record is not a permission. Until a packet of the conversation has
+	// passed the forwarding filters, a packet of it is judged like one the
+	// table knows nothing about, whichever way it travels and whoever's
+	// packet made the record. Everything else is still read from the record.
+	//
+	// Nor is one that was picked up in its middle permission to open it: an
+	// opening SYN is only part of a connection that an opening SYN has begun.
+	want := flowStAdmitted
+	if flowOpens(pf) {
+		want = flowStSynAdmitted
+	}
+	if tr.admitted = f.state.Load()&want != 0; tr.admitted {
+		pf.flowState = flowMatchEstablished
+	} else {
+		pf.flowState = flowUnadmitted(pf)
+	}
 	// The flow's standing Intent-Based Forwarding decision, read HERE because
 	// this is where the record is legitimately readable: the lookup holds the
 	// shard lock and the index entry it just found proves the record is still
@@ -269,14 +283,16 @@ func flowLookupG[A flowAddr[A]](dp *Dataplane, ft *flowTableG[A], k sessKeyG[A],
 
 // flowCommit is called after the verdict. A permitted packet creates or
 // touches its flow; a denied packet does neither, so policy decides what the
-// table ever learns about.
-func (dp *Dataplane) flowCommit(ft *flowTable, tr *flowTrack, m *PacketBuffer, pf *pktFields, permitted bool, act fwdAction, dir aclDirection) {
-	flowCommitG(dp, ft, tr, m, pf, permitted, false, act, dir != aclIngress)
+// table ever learns about. admit says that this permit is the last word of the
+// forwarding filters, so the conversation is established from here on
+// (flow_admit.go). A denied packet admits nothing and revokes nothing.
+func (dp *Dataplane) flowCommit(ft *flowTable, tr *flowTrack, m *PacketBuffer, pf *pktFields, permitted bool, act fwdAction, dir aclDirection, admit bool) {
+	flowCommitG(dp, ft, tr, m, pf, permitted, false, act, dir != aclIngress, admit)
 }
 
 // flowCommit6 is the IPv6 entry.
-func (dp *Dataplane) flowCommit6(ft *flowTable6, tr *flowTrack6, m *PacketBuffer, pf *pktFields, permitted bool, act fwdAction, dir aclDirection) {
-	flowCommitG(dp, ft, tr, m, pf, permitted, true, act, dir != aclIngress)
+func (dp *Dataplane) flowCommit6(ft *flowTable6, tr *flowTrack6, m *PacketBuffer, pf *pktFields, permitted bool, act fwdAction, dir aclDirection, admit bool) {
+	flowCommitG(dp, ft, tr, m, pf, permitted, true, act, dir != aclIngress, admit)
 }
 
 // flowCommitG is the shared body: create-or-touch, TCP state, classification
@@ -309,8 +325,11 @@ func (dp *Dataplane) flowCommit6(ft *flowTable6, tr *flowTrack6, m *PacketBuffer
 //     counted at ingress (flowStInFwd, flowStInRev);
 //   - an egress commit counts only while that mark is absent, which is the
 //     case when nothing evaluates the direction on the way in. Otherwise it
-//     refreshes the flow's last-seen time and does nothing else, and it leaves
+//     refreshes the flow's last-seen time and counts nothing, and it leaves
 //     tr.dpiSlot unset so that the feed after it is skipped too.
+//
+// Admission (admit) is apart from all of that and comes first: a packet that
+// was counted at the input is admitted at the output (flow_admit.go).
 //
 // The mark is per direction because the two directions arrive on different
 // interfaces, and one may have an ingress evaluation while the other has not.
@@ -319,7 +338,7 @@ func (dp *Dataplane) flowCommit6(ft *flowTable6, tr *flowTrack6, m *PacketBuffer
 // stops counting that direction (it stays alive and established, which is the
 // part that decides what is forwarded), and so do the packets of a direction
 // that reach the router over a second interface with no ingress evaluation.
-func flowCommitG[A flowAddr[A]](dp *Dataplane, ft *flowTableG[A], tr *flowTrackG[A], m *PacketBuffer, pf *pktFields, permitted bool, v6 bool, act fwdAction, egress bool) {
+func flowCommitG[A flowAddr[A]](dp *Dataplane, ft *flowTableG[A], tr *flowTrackG[A], m *PacketBuffer, pf *pktFields, permitted bool, v6 bool, act fwdAction, egress, admit bool) {
 	if !tr.valid {
 		return
 	}
@@ -352,50 +371,66 @@ func flowCommitG[A flowAddr[A]](dp *Dataplane, ft *flowTableG[A], tr *flowTrackG
 		return
 	}
 	if tr.idx == idxNil {
-		// Everything this worker sets on the new record is set inside the
-		// hook, which runs before the record is filed in the wheel and so
-		// before any sweeper can claim and free it. Writing to it after
-		// create() returns is a use-after-free that a concurrent clear will
-		// eventually find (createInit).
 		si := uint32(dpiNoSlot)
-		idx := ft.createInit(tr.key, m.InputIf, tr.nowSec, pf.tcpFlags, pf.hasTCP,
+		// The interface the packet arrived on, which is not InputIf's once NAT
+		// has sent the lookup to another interface's table.
+		inIf := m.InputIf
+		if egress {
+			inIf = dp.arrivedOn(dp.Pool.idOf(m), m)
+		}
+		// Everything this worker sets on the new record is set in the two
+		// hooks. Writing to it after create() returns is a use-after-free that
+		// a concurrent clear will eventually find (createInit).
+		idx := ft.createInit(tr.key, inIf, tr.nowSec, pf.tcpFlags, pf.hasTCP,
+			// Before anybody else can see it: whoever finds the record finds
+			// it with its first packet counted.
 			func(f *flowRecG[A], idx uint32) {
 				ft.expReset(idx, tr.tos)
 				ft.touch(f, idx, tr.nowSec, flowOctets(dp, m), false)
 				if !egress {
 					f.state.Or(flowStInFwd)
 				}
+				if admit {
+					f.state.Or(flowAdmission(pf))
+				}
 				if pf.hasTCP {
 					ft.noteTCPFlags(idx, pf.tcpFlags, false)
 				}
 				// The forwarding decision this flow was just given
-				// (docs/DESIGN-IBF.md), stamped here rather than after
-				// create() returns for the same reason everything else is:
-				// once the record is filed in the wheel a sweeper may free it.
+				// (docs/DESIGN-IBF.md): there from the start, so that nobody
+				// decides again.
 				if !pf.fwdDec.undecided() {
 					f.setDecisionInit(pf.fwdDec)
 				}
-				// This worker created the flow, so this worker owns its
-				// classification — for its whole life, including the free
-				// (dpi.go).
+				// Classification is pending from the first moment too, so an
+				// application term on another worker skips rather than misses.
+				if dp.dpi != nil {
+					f.app.Store(packApp(AppUnknown, AppUnknown, cstClassifying, uint8(dp.dpi.workerID), 0))
+				}
+			},
+			// Now that the conversation is this record's. This worker created
+			// the flow, so this worker owns its classification, for its whole
+			// life, including the free (dpi.go). Nobody else reads aux.
+			func(f *flowRecG[A], idx uint32) {
 				if dp.dpi == nil {
 					return
 				}
 				si = dpiBegin(dp.dpi, idx, tr.key, tr.nowSec)
+				f.aux = si
 				if si == dpiNoSlot {
 					// At capacity: finish the flow as unknown now rather than
 					// leaving it in a state that never resolves.
 					f.app.Store(packApp(AppUnknown, AppUnknown, cstUnknown, uint8(dp.dpi.workerID), 0))
-					f.aux = dpiNoSlot
-					return
 				}
-				f.aux = si
-				f.app.Store(packApp(AppUnknown, AppUnknown, cstClassifying, uint8(dp.dpi.workerID), 0))
 			})
 		if idx == idxNil {
-			// The create lost: no record was published, so the hook never ran
-			// and there is no classifier slot to release.
-			return // table full, index collision, or a lost create race
+			// The create lost, and there is no classifier slot to release:
+			// the table is full, or another worker made the record first, for
+			// a packet of its own. This packet has passed all the same.
+			if admit {
+				ft.admit(tr.key, flowAdmission(pf))
+			}
+			return
 		}
 		if si != dpiNoSlot {
 			tr.idx, tr.dpiSlot = idx, si
@@ -414,19 +449,34 @@ func flowCommitG[A flowAddr[A]](dp *Dataplane, ft *flowTableG[A], tr *flowTrackG
 	// alone does not (presentLocked). Only then is dereferencing it safe.
 	if !ft.index.presentLocked(sh, tr.hash, tr.idx, tr.rev, tr.slot) {
 		sh.mu.RUnlock()
-		return // reclaimed between the lookup and here
+		// Reclaimed between the lookup and here. Whatever else this packet had
+		// for the record is lost with it. But it has passed the filters, and
+		// if the conversation has a record again, that one has to know.
+		if admit {
+			ft.admit(tr.key, flowAdmission(pf))
+		}
+		return
 	}
 	f := ft.at(tr.idx)
 	st := f.state.Load()
 	if st&flowStPublished == 0 || st&flowStDying != 0 ||
 		ft.index.key.keyOf(f, tr.rev) != tr.key {
 		sh.mu.RUnlock()
-		return // gone, or the index now belongs to someone else
+		// Going, or the slot belongs to another conversation now: as above.
+		if admit {
+			ft.admit(tr.key, flowAdmission(pf))
+		}
+		return
 	}
 	rev := tr.rev
 	inMark := flowStInFwd
 	if rev {
 		inMark = flowStInRev
+	}
+	if admit {
+		if bits := flowAdmission(pf); st&bits != bits {
+			f.state.Or(bits)
+		}
 	}
 	if egress {
 		if st&inMark != 0 {

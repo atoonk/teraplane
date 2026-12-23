@@ -147,7 +147,8 @@ type FlowInfo struct {
 	SrcPort   uint16
 	DstPort   uint16
 	Scope     uint32
-	State     string
+	State     string // how far the transport has come (flowStateName)
+	Admission string // what the filters make of it (flowAdmissionName)
 	Packets   uint32
 	Bytes     uint64
 	AgeSec    uint32
@@ -262,6 +263,7 @@ func snapshotTable[A flowAddr[A]](ft *flowTableG[A], f FlowFilter, nowUnix int64
 			DstPort:   rec.dstP,
 			Scope:     rec.scope,
 			State:     flowStateName(st),
+			Admission: flowAdmissionName(st),
 			Packets:   rec.pkts.Load(),
 			Bytes:     rec.bytes.Load(),
 			AgeSec:    age,
@@ -293,6 +295,21 @@ func flowStateName(st uint32) string {
 		return "established"
 	}
 	return "new"
+}
+
+// flowAdmissionName renders what a `state` term makes of the conversation's
+// packets, from the same state word as flowStateName. "observed": the router has
+// a record, and no packet has passed the forwarding filters yet, so each is new
+// (or invalid). "admitted": they are established. "pickup": a TCP connection
+// that was admitted in its middle; it is established, and a SYN on it is new.
+func flowAdmissionName(st uint32) string {
+	switch {
+	case st&flowStAdmitted == 0:
+		return "observed"
+	case uint8(st>>flowStProtoSh) == flowProtoTCP && st&flowStSynAdmitted == 0:
+		return "pickup"
+	}
+	return "admitted"
 }
 
 // Clear reclaims flows matching the filter in BOTH families, through the
@@ -344,7 +361,14 @@ func setExporter[A flowAddr[A]](ft *flowTableG[A], e *FlowExporter) {
 	case e == nil:
 		ft.exp = nil
 	case ft.exp == nil:
-		ft.exp = &flowExpSlab{side: make([]flowExpSide, ft.slab.limit)}
+		x := &flowExpSlab{side: make([]flowExpSide, ft.slab.limit)}
+		// The flows that are there already (expFiled).
+		ft.index.walkEntries(func(idx uint32, rev bool) {
+			if !rev {
+				x.at(idx).fwdHash.Store(ft.index.key.keyOf(ft.at(idx), false).hash())
+			}
+		})
+		ft.exp = x
 	}
 }
 
@@ -402,40 +426,42 @@ func exportInterim[A flowAddr[A]](ft *flowTableG[A], cur *uint32, step int, acti
 		}
 		idx := *cur
 		*cur++
-		f := ft.at(idx)
-		st := f.state.Load()
-		if st&flowStPublished == 0 || st&flowStDying != 0 {
+		side := x.at(idx)
+		if last := side.lastExport.Load(); last != 0 && (nowSec < last || nowSec-last < activeSec) {
+			continue // not due, by the walk's own note: no need to look closer
+		}
+		// Whose is this slot? The index says so, not the record: it may be
+		// free, or a record that its creator is still making and may take
+		// back, with a packet counted on it already (createInit). An entry
+		// seen under its shard's lock proves that the record is allocated and
+		// that no claim has begun, and neither can change while the read lock
+		// is held, because a claim takes the entry out first and needs the
+		// write lock. A hash that belongs to an earlier record finds nothing.
+		// Nor does the 0 of a cleared slot, which is no sentinel: a key can hash
+		// to 0, and its record is found by it.
+		h := side.fwdHash.Load()
+		sh := ft.index.shardFor(h)
+		sh.mu.RLock()
+		if !ft.index.presentLocked(sh, h, idx, false, h&sh.mask) {
+			sh.mu.RUnlock()
 			continue
 		}
-		since := x.at(idx).lastExport.Load()
+		f := ft.at(idx)
+		since := side.lastExport.Load() // of this record, now that it is known to be one
 		if since == 0 {
 			since = f.created
 		}
-		if nowSec < since || nowSec-since < activeSec {
-			continue
-		}
-		// Only a flow that is actually ACTIVE: one with a packet inside the
-		// last activeSec. An idle one is the idle timeout's to report, with
-		// a proper end reason — and it will, since whatever it carried is
-		// still unreported. Without this every one-packet DNS query became
-		// an "active timeout" record at 60 s (its idle timeout is 300) and
-		// then died silently, the final having nothing left to say.
-		if last := f.lastSeen.Load(); nowSec < last || nowSec-last >= activeSec {
-			continue
-		}
-		// Under the forward shard's READ lock, re-checked: a reclaim needs the
-		// write lock (claim), so a record that is published and not dying
-		// here cannot be freed — and its index reused — while the snapshot
-		// below is taken. Without this the walk could stamp a stale snapshot
-		// onto a record that already belongs to a new flow.
-		sh := ft.index.shardFor(ft.index.key.keyOf(f, false).hash())
-		sh.mu.RLock()
-		st = f.state.Load()
-		if st&flowStPublished == 0 || st&flowStDying != 0 ||
-			ft.index.shardFor(ft.index.key.keyOf(f, false).hash()) != sh {
-			// Gone, or freed and reborn as a flow that lives in another
-			// shard between the hash above and the lock — whose lock this
-			// is not.
+		last := f.lastSeen.Load()
+		if f.wheelSlot == idxNil || // not finished
+			nowSec < since || nowSec-since < activeSec ||
+			// Only a flow that is actually ACTIVE: one with a packet inside
+			// the last activeSec. An idle one is the idle timeout's to report,
+			// with a proper end reason, and it will, since whatever it
+			// carried is still unreported. Without this every one-packet DNS
+			// query became an "active timeout" record at 60 s (its idle
+			// timeout is 300) and then died silently, the final having nothing
+			// left to say.
+			nowSec < last || nowSec-last >= activeSec {
 			sh.mu.RUnlock()
 			continue
 		}
@@ -444,7 +470,9 @@ func exportInterim[A flowAddr[A]](ft *flowTableG[A], cur *uint32, step int, acti
 		if ev.Packets == 0 && ev.RevPackets == 0 {
 			continue // idle since the last record: nothing to say yet
 		}
-		e.emit(f.scope^uint32(f.srcP), ev)
+		// The buffer is picked by the copy, not by the record: without the lock
+		// that slot can be another conversation's.
+		e.emit(ev.Scope^uint32(ev.SrcPort), ev)
 		emitted++
 	}
 	return emitted
