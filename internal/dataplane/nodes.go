@@ -61,7 +61,12 @@ const localNext6GRE uint8 = 2
 // out the port-less BVI. The IPv4 twin uses localNextBvi on ip4-local.
 const localNext6Bvi uint8 = 3
 
-// Reply over the tunnel's midchain rather than a physical TX port.
+// localNextGREReply (ip4-local's sixth arc) and localNext6GREReply (ip6-local's
+// fifth) return an echo reply through the GRE tunnel its request arrived on.
+// A tunnel interface has no port, so the reply cannot go straight to tx: it
+// goes to ip4-rewrite / ip6-rewrite carrying the tunnel's own midchain
+// adjacency, which encapsulates it and looks the outer destination up like
+// any packet routed into the tunnel.
 const localNextGREReply uint8 = 5
 const localNext6GREReply uint8 = 4
 
@@ -720,14 +725,14 @@ func NewForwarder(cfg Config) *Dataplane {
 	dp.AddNode("ip4-local", ip4LocalFn,
 		Arc(NextForward, "tx"), Arc(NextDrop, "drop"),
 		Arc(localNextBvi, "bvi-local-output"),
-		Arc(localNextVXLAN, "vxlan-input"), // UDP:4789 arrivals decapsulate (B3)
-		Arc(localNextGRE, "gre-input"),
-		Arc(localNextGREReply, "ip4-rewrite"))
+		Arc(localNextVXLAN, "vxlan-input"),    // UDP:4789 arrivals decapsulate (B3)
+		Arc(localNextGRE, "gre-input"),        // proto-47 arrivals decapsulate (GRE)
+		Arc(localNextGREReply, "ip4-rewrite")) // echo reply to a ping that came through a GRE tunnel
 	dp.AddNode("ip6-local", ip6LocalFn,
 		Arc(NextForward, "tx"), Arc(NextDrop, "drop"),
-		Arc(localNext6GRE, "gre6-input"), // proto-47 (GRE over IPv6) arrivals decapsulate
-		Arc(localNext6Bvi, "bvi-local-output"),
-		Arc(localNext6GREReply, "ip6-rewrite"))
+		Arc(localNext6GRE, "gre6-input"),       // proto-47 (GRE over IPv6) arrivals decapsulate
+		Arc(localNext6Bvi, "bvi-local-output"), // ICMPv6 echo reply from a BVI bridges into its domain
+		Arc(localNext6GREReply, "ip6-rewrite")) // echo reply to a ping that came through a GRE tunnel
 
 	// IPv6 chain, same shape as IPv4.
 	dp.ip6InputNode = dp.AddNode("ip6-input", ip6InputFn,

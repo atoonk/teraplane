@@ -68,7 +68,7 @@ A file lock serializes daemon-owning tests so concurrent runs don't collide.
 | 09 | fragments-mtu | oversize DF -> ICMP Frag Needed / Packet Too Big; a port ACL cannot be bypassed by fragmenting |
 | 10 | counters-show | drive known traffic, assert interfaces/counters/neighbors/nat/acl in text and JSON |
 | 11 | vxlan-l2-stretch | VXLAN L2 stretch (two daemons), MAC learning over VXLAN, UDP/4789 on the wire, v4+v6 tenant |
-| 12 | gre-over-ipv6 | GRE over an IPv6 underlay (two daemons), dual-stack inner, PMTUD |
+| 12 | gre-over-ipv6 | GRE over an IPv6 underlay (two daemons), dual-stack inner, PMTUD, a ping of the far router's own addresses through the tunnel |
 | 13 | vxlan-multi-vni | two VNIs over one underlay, VNI tenant isolation |
 | 14 | tunnel-negatives | GRE key mismatch, VXLAN VNI mismatch, spoofed-source GRE — all fail safely, no panic |
 | 15 | tunnel-plus-features | branch-VPN edge: GRE decap -> ingress ACL -> masquerade composed on one path |
@@ -89,7 +89,7 @@ A file lock serializes daemon-owning tests so concurrent runs don't collide.
 | 30 | robustness-rib | hostile-packet battery (no panic) + dynamic RIB agent (distance, recursive, TTL lease) |
 | 31 | vxlan-irb | route INTO a VXLAN-stretched segment via a BVI (L3 gateway for a VXLAN tenant) |
 | 32 | vxlan-multi-vtep | 3-VTEP full mesh, BUM head-end replication, full split-horizon (no broadcast storm) |
-| 33 | gre-kernel-interop | a teraplane GRE tunnel to a Linux kernel GRE peer, v4 inner both ways |
+| 33 | gre-kernel-interop | a teraplane GRE tunnel to a Linux kernel GRE peer, v4 inner both ways; the kernel peer pings teraplane's own addresses through the tunnel (v4 and v6 inner, also from a source with no return route) |
 | 34 | gre-hub-spoke | one hub, two spokes over GRE; spoke-to-spoke via the hub |
 | 35 | bridge-mixed-members | a bridge domain with a local port AND a VXLAN member AND a BVI |
 | 36 | nat-fragments | fragmented traffic through masquerade + static-nat, reassembly at the host |
