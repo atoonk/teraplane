@@ -65,8 +65,11 @@ const (
 	// packets are counted. A packet can meet the table a second time, at a
 	// stateful egress filter on the interface it leaves by, and the record's
 	// counters are a packet count, not an evaluation count (flowCommitG).
-	flowStInFwd   = uint32(1) << 11
-	flowStInRev   = uint32(1) << 12
+	flowStInFwd = uint32(1) << 11
+	flowStInRev = uint32(1) << 12
+	// The original direction has passed a tracked output chain. An
+	// ingress observation alone must not satisfy its established term.
+	flowStOutFwd  = uint32(1) << 13
 	flowStProtoSh = 24 // bits 31..24: IP protocol
 )
 

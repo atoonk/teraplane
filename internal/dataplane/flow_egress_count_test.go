@@ -238,8 +238,11 @@ func TestFlowCountedOncePerPacketV6(t *testing.T) {
 			t.Fatalf("after %d packets the flow counts %d", i+1, f.Packets)
 		}
 	}
-	if got := termHits(t, dp, "wan-out", "out-est"); got != 3 {
-		t.Fatalf("the egress filter matched %d packets as established, want 3", got)
+	if got := termHits(t, dp, "wan-out", "out-new"); got != 1 {
+		t.Fatalf("the egress filter matched %d packets as new, want 1", got)
+	}
+	if got := termHits(t, dp, "wan-out", "out-est"); got != 2 {
+		t.Fatalf("the egress filter matched %d packets as established, want 2", got)
 	}
 }
 
@@ -271,5 +274,21 @@ func TestFlowEgressFeedsTheClassifierOnce(t *testing.T) {
 				t.Fatalf("the classifier was fed %d times for 3 packets", w.Fed)
 			}
 		})
+	}
+}
+
+func TestFlowEgressRequiresPriorPermit(t *testing.T) {
+	dp, _ := countRig(t, ACLConfig{HasOut: true, Filters: countFilters, TrackAll: map[uint16]bool{0: true, 1: true},
+		Attach: map[uint16]ACLAttach{0: {Egress: []string{"lan-out"}}, 1: {Egress: []string{"wan-out"}}}})
+	for i := 0; i < 2; i++ {
+		if out, _ := inject(t, dp, 1, mkUDPPol(aWan, aLan, 1000, 53)); out != nil {
+			t.Fatalf("attempt %d: ingress observation counted as output permit", i+1)
+		}
+	}
+	if out, _ := inject(t, dp, 0, mkUDPPol(aLan, aWan, 2000, 53)); out == nil {
+		t.Fatal("permitted request dropped")
+	}
+	if out, _ := inject(t, dp, 1, mkUDPPol(aWan, aLan, 53, 2000)); out == nil {
+		t.Fatal("reply dropped")
 	}
 }

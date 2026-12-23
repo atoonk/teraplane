@@ -202,17 +202,17 @@ func flowPortsFor(data []byte, l4 int, proto uint8, pf *pktFields, v6 bool) ([2]
 // 92ns against 17ns untracked (~260 cyc, over gate G2); re-validating the
 // known index costs a lock and a key compare on a line the first probe already
 // pulled in.
-func (dp *Dataplane) flowLookup(ft *flowTable, data []byte, l3, ihl int, proto uint8, scope uint32, pf *pktFields, nv natInsideView) flowTrack {
+func (dp *Dataplane) flowLookup(ft *flowTable, data []byte, l3, ihl int, proto uint8, scope uint32, pf *pktFields, nv natInsideView, dir aclDirection) flowTrack {
 	k, ok := flowKeyFor(data, l3, ihl, proto, scope, pf, nv)
-	tr := flowLookupG(dp, ft, k, ok, proto, pf)
+	tr := flowLookupG(dp, ft, k, ok, proto, pf, dir)
 	tr.tos = data[l3+1]
 	return tr
 }
 
 // flowLookup6 is the IPv6 entry; l4 is the offset ipv6L4 walked to.
-func (dp *Dataplane) flowLookup6(ft *flowTable6, data []byte, l3, l4 int, proto uint8, scope uint32, pf *pktFields) flowTrack6 {
+func (dp *Dataplane) flowLookup6(ft *flowTable6, data []byte, l3, l4 int, proto uint8, scope uint32, pf *pktFields, dir aclDirection) flowTrack6 {
 	k, ok := flowKeyFor6(data, l3, l4, proto, scope, pf)
-	tr := flowLookupG(dp, ft, k, ok, proto, pf)
+	tr := flowLookupG(dp, ft, k, ok, proto, pf, dir)
 	tr.tos = data[l3]<<4 | data[l3+1]>>4 // traffic class straddles the first two bytes
 	return tr
 }
@@ -220,7 +220,7 @@ func (dp *Dataplane) flowLookup6(ft *flowTable6, data []byte, l3, l4 int, proto 
 // flowLookupG is the shared body: one implementation of "resolve this packet's
 // flow and fill the match state", stenciled per family.
 func flowLookupG[A flowAddr[A]](dp *Dataplane, ft *flowTableG[A], k sessKeyG[A], keyOK bool,
-	proto uint8, pf *pktFields) flowTrackG[A] {
+	proto uint8, pf *pktFields, dir aclDirection) flowTrackG[A] {
 	tr := flowTrackG[A]{idx: idxNil, dpiSlot: dpiNoSlot, nowSec: ft.nowSec(dp.flowClockUnix())}
 	if !keyOK {
 		pf.flowState = flowMatchNew // untrackable: never "established"
@@ -248,6 +248,15 @@ func flowLookupG[A flowAddr[A]](dp *Dataplane, ft *flowTableG[A], k sessKeyG[A],
 	f := ft.at(idx)
 	tr.idx, tr.rev, tr.sh = idx, rev, sh
 	pf.flowState = flowMatchEstablished
+	// A tracked input may have just allocated this record. Until an
+	// egress verdict admits the opening direction, apply the same state
+	// terms as for a miss, including on retries. Replies still match.
+	if dir != aclIngress && !rev && f.state.Load()&flowStOutFwd == 0 {
+		pf.flowState = flowMatchNew
+		if pf.hasTCP && pf.tcpFlags&tcpFlagSYN == 0 {
+			pf.flowState = flowMatchInvalid
+		}
+	}
 	// The flow's standing Intent-Based Forwarding decision, read HERE because
 	// this is where the record is legitimately readable: the lookup holds the
 	// shard lock and the index entry it just found proves the record is still
@@ -364,6 +373,8 @@ func flowCommitG[A flowAddr[A]](dp *Dataplane, ft *flowTableG[A], tr *flowTrackG
 				ft.touch(f, idx, tr.nowSec, flowOctets(dp, m), false)
 				if !egress {
 					f.state.Or(flowStInFwd)
+				} else {
+					f.state.Or(flowStOutFwd)
 				}
 				if pf.hasTCP {
 					ft.noteTCPFlags(idx, pf.tcpFlags, false)
@@ -429,6 +440,9 @@ func flowCommitG[A flowAddr[A]](dp *Dataplane, ft *flowTableG[A], tr *flowTrackG
 		inMark = flowStInRev
 	}
 	if egress {
+		if !rev && st&flowStOutFwd == 0 {
+			f.state.Or(flowStOutFwd)
+		}
 		if st&inMark != 0 {
 			// Counted, TCP-tracked and fed on the way in. Only the idle clock
 			// is this evaluation's to move: where the ingress evaluation has
