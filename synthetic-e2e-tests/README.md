@@ -83,7 +83,7 @@ A file lock serializes daemon-owning tests so concurrent runs don't collide.
 | 24 | ecmp-weighted-recursive | weighted ECMP 3:1, static neighbor, default route |
 | 25 | loopback-vrf | loopback peer-pair VRF stitch, traceroute shows the extra hop |
 | 26 | config-lifecycle | candidate/commit/diff/rollback, invalid candidate rejected |
-| 27 | commit-confirmed | unconfirmed commit auto-rolls-back; confirm makes it permanent |
+| 27 | commit-confirmed | unconfirmed commit auto-rolls-back; confirm makes it permanent; an unconfirmed repair of a boot-tolerated configuration goes back to what the boot gave |
 | 28 | live-reconfig | config changes under a continuous ping — forwarding never drops out |
 | 29 | memif-forwarding | memif master + trafficgen slave, shared-memory RX, phase constraints |
 | 30 | robustness-rib | hostile-packet battery (no panic) + dynamic RIB agent (distance, recursive, TTL lease) |

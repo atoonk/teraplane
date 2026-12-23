@@ -433,6 +433,16 @@ func (n *wgNode) applyPeerDelta(old, new *config.WireguardConfig) error {
 		if err != nil || len(pub) != 32 {
 			return fmt.Errorf("peer %s: public key is not base64 of 32 bytes", pname)
 		}
+		if prev != nil && prev.Endpoint.IsValid() && !p.Endpoint.IsValid() {
+			// The endpoint is gone from the configuration. No commit asks
+			// for that (config.Validate refuses a peer without one); it is
+			// the rollback of a confirmed commit putting back a peer that a
+			// boot started without one (config.ValidateBoot). The device
+			// cannot be told to forget an endpoint, so the peer is removed
+			// and added as a new one: what the boot made of it.
+			fmt.Fprintf(&b, "public_key=%s\nremove=true\n", hex.EncodeToString(pub))
+			prev = nil
+		}
 		fmt.Fprintf(&b, "public_key=%s\n", hex.EncodeToString(pub))
 		fmt.Fprintf(&b, "replace_allowed_ips=true\n")
 		for _, ap := range p.AllowedIPs {

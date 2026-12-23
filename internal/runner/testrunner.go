@@ -41,7 +41,8 @@ func newTestRunner(dp *dataplane.Dataplane, io ioPort) (r *Runner, stop func()) 
 	go w.run(dataplane.MaxFrame)
 	r = &Runner{Workers: []*Worker{w}, greTuns: map[string]greTunState{}, bviAddrs: map[uint16][]netip.Prefix{},
 		poolBufSize: config.PoolBufSizeDefault, vxlanApplied: map[string]*appliedVXLAN{},
-		vxlanStatic: map[string]*config.VXLANConfig{}, vxlanAppliedMACs: map[string]map[[6]byte]netip.Addr{}}
+		vxlanStatic: map[string]*config.VXLANConfig{}, vxlanAppliedMACs: map[string]map[[6]byte]netip.Addr{},
+		mplsLabelApplied: map[uint32]string{}}
 	return r, func() { r.dhcpStop(); r.bfdStop(); r.vrrpStopMonitor(); w.requestStop(); <-w.done }
 }
 
