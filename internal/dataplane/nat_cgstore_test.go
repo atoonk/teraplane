@@ -836,9 +836,12 @@ func TestCGIdle(t *testing.T) {
 	}
 }
 
-// A targeted clear walks every slot. Its clock can be older than the
-// last packet on a session owned by a different subscriber.
-func TestCGStoreClearPreservesConcurrentTouch(t *testing.T) {
+// A targeted clear walks every slot, so it also visits the sessions of other
+// subscribers, and one of those can have been touched after the clear's clock
+// was sampled. Its lastSeen is then ahead of the clear's now: without the
+// guard the unsigned idle time wraps to some four billion seconds, the session
+// reads as expired, and a clear aimed at one subscriber takes another's.
+func TestCGStoreClearTouchedAfterNow(t *testing.T) {
 	st := newTestStore(t, 1024)
 	const other = 0x0a000006
 	target, _ := st.create(mkReq(protoUDP, lanHost, 1111, wanHost, 53, 0))
@@ -846,11 +849,11 @@ func TestCGStoreClearPreservesConcurrentTouch(t *testing.T) {
 	if target == nil || kept == nil {
 		t.Fatal("create failed")
 	}
-	kept.touch(10, 64)
-	if n := st.Clear(lanHost, 9); n != 1 {
-		t.Fatalf("cleared %d sessions, want 1", n)
+	kept.touch(10, 64)                     // a worker's touch at t=10 ...
+	if n := st.Clear(lanHost, 9); n != 1 { // ... and a clear whose clock was sampled at t=9
+		t.Fatalf("the clear of one subscriber removed %d sessions, want 1", n)
 	}
-	if n := st.Clear(other, 10); n != 1 {
-		t.Fatalf("second subscriber has %d sessions, want 1", n)
+	if n := st.Active(); n != 1 {
+		t.Fatalf("%d sessions active after the clear, want 1: the other subscriber's", n)
 	}
 }
