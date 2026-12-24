@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -469,7 +468,7 @@ func (e *Engine) lcpLeasesReadLocked(m *lcpManager, eff *config.Config, addrs *l
 	}
 	m.cntMu.Unlock()
 	slices.SortFunc(pairs, func(a, b *lcpPair) int {
-		return cmp.Or(cmp.Compare(a.lif.Device, b.lif.Device), cmp.Compare(a.lif.VLAN, b.lif.VLAN))
+		return a.lif.Compare(b.lif)
 	})
 	twin := make(map[config.LogicalIf]bool, len(pairs))
 	for _, p := range pairs {

@@ -1,0 +1,197 @@
+{
+ "system": {
+  "hostname": "edge"
+ },
+ "interfaces": {
+  "bond0": {
+   "driver": "",
+   "bond": {
+    "members": [
+     "up0",
+     "up1"
+    ],
+    "minLinks": 2,
+    "lacp": "passive"
+   },
+   "addresses": [
+    "198.51.100.1/24"
+   ],
+   "vlans": {
+    "30": {
+     "addresses": [
+      "10.30.0.1/24"
+     ]
+    }
+   }
+  },
+  "irb": {
+   "driver": "",
+   "vlans": {
+    "0": {
+     "addresses": [
+      "10.50.0.1/24"
+     ]
+    }
+   }
+  },
+  "lan0": {
+   "driver": "afpacket",
+   "addresses": [
+    "10.0.0.1/24",
+    "2001:db8::1/64"
+   ]
+  },
+  "up0": {
+   "driver": "afpacket"
+  },
+  "up1": {
+   "driver": "afpacket"
+  },
+  "wan0": {
+   "driver": "afpacket",
+   "mtu": 1600,
+   "tcpMss": 1452,
+   "addresses": [
+    "203.0.113.1/30"
+   ],
+   "vlans": {
+    "10": {
+     "addresses": [
+      "10.10.0.1/24"
+     ],
+     "mtu": 1500,
+     "tcpMss": -1
+    },
+    "11": {
+     "addresses": [
+      "10.11.0.1/24"
+     ],
+     "mtu": 1600,
+     "vrrp": {
+      "11": {
+       "addresses": [
+        "10.11.0.254"
+       ],
+       "advertiseInterval": 300,
+       "version": 2
+      }
+     }
+    }
+   }
+  }
+ },
+ "routing": {
+  "tables": {
+   "main": {
+    "routes": {
+     "0.0.0.0/0": {
+      "nextHop": "203.0.113.2"
+     }
+    }
+   }
+  }
+ },
+ "nat": {},
+ "loadBalancer": {},
+ "forwarding": {}
+}[
+ {
+  "kind": "vlan",
+  "verb": "add",
+  "path": "vlan bond0.31",
+  "new": "10.30.0.1/24",
+  "interface": {
+   "device": "bond0",
+   "vid": 31
+  }
+ },
+ {
+  "kind": "address",
+  "verb": "add",
+  "path": "address wan0 vlan 10 10.10.0.9/24",
+  "new": "10.10.0.9/24",
+  "interface": {
+   "device": "wan0",
+   "vid": 10,
+   "prefix": "10.10.0.9/24"
+  }
+ },
+ {
+  "kind": "system",
+  "verb": "modify",
+  "path": "system hostname",
+  "old": "edge",
+  "new": "core"
+ },
+ {
+  "kind": "address",
+  "verb": "delete",
+  "path": "address wan0 vlan 10 10.10.0.1/24",
+  "old": "10.10.0.1/24",
+  "interface": {
+   "device": "wan0",
+   "vid": 10,
+   "prefix": "10.10.0.1/24"
+  }
+ },
+ {
+  "kind": "vlan",
+  "verb": "delete",
+  "path": "vlan bond0.30",
+  "old": "10.30.0.1/24",
+  "interface": {
+   "device": "bond0",
+   "vid": 30
+  }
+ }
+][
+ {
+  "kind": "vlan",
+  "verb": "add",
+  "path": "vlan bond0.30",
+  "new": "10.30.0.1/24",
+  "interface": {
+   "device": "bond0",
+   "vid": 30
+  }
+ },
+ {
+  "kind": "address",
+  "verb": "add",
+  "path": "address wan0 vlan 10 10.10.0.1/24",
+  "new": "10.10.0.1/24",
+  "interface": {
+   "device": "wan0",
+   "vid": 10,
+   "prefix": "10.10.0.1/24"
+  }
+ },
+ {
+  "kind": "system",
+  "verb": "modify",
+  "path": "system hostname",
+  "old": "core",
+  "new": "edge"
+ },
+ {
+  "kind": "address",
+  "verb": "delete",
+  "path": "address wan0 vlan 10 10.10.0.9/24",
+  "old": "10.10.0.9/24",
+  "interface": {
+   "device": "wan0",
+   "vid": 10,
+   "prefix": "10.10.0.9/24"
+  }
+ },
+ {
+  "kind": "vlan",
+  "verb": "delete",
+  "path": "vlan bond0.31",
+  "old": "10.30.0.1/24",
+  "interface": {
+   "device": "bond0",
+   "vid": 31
+  }
+ }
+]{"pool":2048,"print":"system {\n    hostname edge;\n}\ninterfaces {\n    bond0 {\n        bond { member up0; member up1; lacp passive; min-links 2; }\n        address 198.51.100.1/24;\n        vlan 30 {\n            address 10.30.0.1/24;\n        }\n    }\n    irb {\n        unit 0 {\n            address 10.50.0.1/24;\n        }\n    }\n    lan0 {\n        driver afpacket;\n        address 10.0.0.1/24;\n        address 2001:db8::1/64;\n    }\n    up0 {\n        driver afpacket;\n    }\n    up1 {\n        driver afpacket;\n    }\n    wan0 {\n        driver afpacket;\n        mtu 1600;\n        tcp-mss 1452;\n        address 203.0.113.1/30;\n        vlan 10 {\n            address 10.10.0.1/24;\n            mtu 1500;\n            tcp-mss mtu;\n        }\n        vlan 11 {\n            address 10.11.0.1/24;\n            mtu 1600;\n            vrrp 11 {\n                address 10.11.0.254;\n                advertise-interval 3;\n                version 2;\n            }\n        }\n    }\n}\nrouting {\n    table main {\n        route 0.0.0.0/0 { next-hop 203.0.113.2; }\n    }\n}\n","validate":""}

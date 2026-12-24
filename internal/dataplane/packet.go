@@ -257,15 +257,21 @@ func (dp *Dataplane) classifyEthSlow(m *PacketBuffer, data []byte) uint8 {
 			return EthNextDrop
 		}
 		port := m.InputIf
-		if int(port) >= len(dp.ifs.vlans) || dp.ifs.vlans[port] == nil {
-			m.Error = ErrNoInterface
-			return EthNextDrop
-		}
 		vid := binary.BigEndian.Uint16(data[14:16]) & 0xfff
-		e := dp.ifs.vlans[port][vid]
+		var e uint16
+		if int(port) < len(dp.ifs.vlans) && dp.ifs.vlans[port] != nil {
+			e = dp.ifs.vlans[port][vid]
+		}
 		if e == 0 {
-			m.Error = ErrNoInterface
-			return EthNextDrop
+			// No unit of this tag. Only a service-vlan with protocol 802.1q can
+			// still take the frame (its second tag names the unit), and a port
+			// with none drops it, as it always did.
+			arc, inner, st := dp.classifyServiceQ(m, data, vid)
+			if st != stackedInner {
+				return arc
+			}
+			et, l3 = inner, EthHeaderLen+2*VlanTagLen
+			goto classified
 		}
 		m.InputIf = e - 1
 		if dp.ifL2Bd[m.InputIf] != 0 { // subinterface in L2 mode: bridge
@@ -274,31 +280,44 @@ func (dp *Dataplane) classifyEthSlow(m *PacketBuffer, data []byte) uint8 {
 		}
 		et = binary.BigEndian.Uint16(data[16:18])
 		l3 = EthHeaderLen + VlanTagLen
-	} else if l2 := dp.ifs.l2Untagged; int(m.InputIf) < len(l2) && l2[m.InputIf] != 0 {
-		// port's untagged interface is in L2 mode: bridge every EtherType
-		m.InputIf = l2[m.InputIf] - 1
-		m.L3Off = EthHeaderLen
-		return EthNextL2
-	} else if et == EtherTypeIPv4 {
-		// untagged IPv4, but no interface (the fast path already said no)
-		m.Error = ErrNoInterface
-		return EthNextDrop
-	} else if et == etherTypeARP || et == EtherTypeIPv6 || et == EtherTypeMPLS || et == etherTypeMPLSMcast {
-		// untagged ARP/IPv6/MPLS still need interface classification
-		u := dp.ifs.untaggedIf
-		if int(m.InputIf) >= len(u) || u[m.InputIf] == 0 {
+	} else {
+		if et == etherTypeQinQ {
+			// an 802.1ad tag with units of the port under its service tag
+			switch st, arc, inner := dp.classifyServiceAD(m, data); st {
+			case stackedAnswered:
+				return arc
+			case stackedInner:
+				et, l3 = inner, EthHeaderLen+2*VlanTagLen
+				goto classified
+			}
+		}
+		if l2 := dp.ifs.l2Untagged; int(m.InputIf) < len(l2) && l2[m.InputIf] != 0 {
+			// port's untagged interface is in L2 mode: bridge every EtherType
+			m.InputIf = l2[m.InputIf] - 1
+			m.L3Off = EthHeaderLen
+			return EthNextL2
+		} else if et == EtherTypeIPv4 {
+			// untagged IPv4, but no interface (the fast path already said no)
 			m.Error = ErrNoInterface
 			return EthNextDrop
+		} else if et == etherTypeARP || et == EtherTypeIPv6 || et == EtherTypeMPLS || et == etherTypeMPLSMcast {
+			// untagged ARP/IPv6/MPLS still need interface classification
+			u := dp.ifs.untaggedIf
+			if int(m.InputIf) >= len(u) || u[m.InputIf] == 0 {
+				m.Error = ErrNoInterface
+				return EthNextDrop
+			}
+			m.InputIf = u[m.InputIf] - 1
+		} else if u := dp.ifs.untaggedIf; et <= maxLLCLength && int(m.InputIf) < len(u) && u[m.InputIf] != 0 {
+			// untagged 802.3 frame (a length, not an EtherType): classified so
+			// the switch below can hand an OSI frame to the interface's twin
+			m.InputIf = u[m.InputIf] - 1
+		} else {
+			m.Error = ErrNotIPv4
+			return EthNextDrop
 		}
-		m.InputIf = u[m.InputIf] - 1
-	} else if u := dp.ifs.untaggedIf; et <= maxLLCLength && int(m.InputIf) < len(u) && u[m.InputIf] != 0 {
-		// untagged 802.3 frame (a length, not an EtherType): classified so
-		// the switch below can hand an OSI frame to the interface's twin
-		m.InputIf = u[m.InputIf] - 1
-	} else {
-		m.Error = ErrNotIPv4
-		return EthNextDrop
 	}
+classified:
 	m.L3Off = l3
 	switch et {
 	case EtherTypeIPv4:
@@ -324,6 +343,69 @@ func (dp *Dataplane) classifyEthSlow(m *PacketBuffer, data []byte) uint8 {
 		m.Error = ErrNotIPv4
 		return EthNextDrop
 	}
+}
+
+// What the demultiplexing of a unit behind two tags decided.
+const (
+	stackedNotOurs  uint8 = iota // the frame is not one of the port's units: treat it as before
+	stackedAnswered              // arc is the whole answer (a drop, with its error set)
+	stackedInner                 // m.InputIf is the unit; go on with the inner EtherType, the L3 header at 22
+)
+
+// classifyServiceAD demultiplexes a frame whose outer tag is 802.1ad on a port
+// that has units under some service tag with protocol 802.1ad. A service tag
+// with no unit is not ours (a frame bridged, say, stays bridged); under one
+// that has, only a customer tag that is an 802.1Q one names a unit.
+func (dp *Dataplane) classifyServiceAD(m *PacketBuffer, data []byte) (st, arc uint8, inner uint16) {
+	port := m.InputIf
+	if int(port) >= len(dp.ifs.svcAD) || dp.ifs.svcAD[port] == nil {
+		return stackedNotOurs, 0, 0
+	}
+	if len(data) < EthHeaderLen+2 { // the service tag's TCI is not there
+		m.Error = ErrBadLength
+		return stackedAnswered, EthNextDrop, 0
+	}
+	t := dp.ifs.svcAD[port].at(binary.BigEndian.Uint16(data[14:16]))
+	if t == nil {
+		return stackedNotOurs, 0, 0
+	}
+	arc, inner, st = dp.classifyPair(m, data, t)
+	return st, arc, inner
+}
+
+// classifyServiceQ is the same for a frame whose single 802.1Q tag, vid, found
+// no unit of the port: the tag may be the service tag of a service-vlan with
+// protocol 802.1q. It answers the frame in every case, being reached only from
+// where it was dropped.
+func (dp *Dataplane) classifyServiceQ(m *PacketBuffer, data []byte, vid uint16) (arc uint8, inner uint16, st uint8) {
+	port := m.InputIf
+	if int(port) < len(dp.ifs.svcQ) && dp.ifs.svcQ[port] != nil {
+		if t := dp.ifs.svcQ[port].at(vid); t != nil {
+			return dp.classifyPair(m, data, t)
+		}
+	}
+	m.Error = ErrNoInterface
+	return EthNextDrop, 0, stackedAnswered
+}
+
+// classifyPair reads the customer tag of a frame under a service tag that has
+// units, t being their table: stackedInner for a unit of the port (an 802.1Q
+// customer tag that names one), else a drop with its reason.
+func (dp *Dataplane) classifyPair(m *PacketBuffer, data []byte, t *vlanTable) (arc uint8, inner uint16, st uint8) {
+	if len(data) >= EthHeaderLen+2*VlanTagLen && binary.BigEndian.Uint16(data[16:18]) == EtherTypeVlan {
+		if e := t[binary.BigEndian.Uint16(data[18:20])&0xfff]; e != 0 && dp.ifL2Bd[e-1] == 0 {
+			m.InputIf = e - 1
+			return 0, binary.BigEndian.Uint16(data[20:22]), stackedInner
+		}
+	}
+	if len(data) < EthHeaderLen+2*VlanTagLen {
+		m.Error = ErrBadLength
+		return EthNextDrop, 0, stackedAnswered
+	}
+	// no unit for this customer tag, or a unit behind two tags that is in a
+	// bridge domain (never bridged), or a customer tag that is not 802.1Q
+	m.Error = ErrNoInterface
+	return EthNextDrop, 0, stackedAnswered
 }
 
 // maxLLCLength is the largest value of the two bytes after the source MAC
@@ -614,7 +696,11 @@ func (dp *Dataplane) rewriteIPv4(id BufferID, m *PacketBuffer, buf []byte) bool 
 	}
 	rw := adj.rw()
 	l2len := len(rw)
-	newOff := l3 - l2len // >= 0: Headroom (64) covers the ≤18B Eth/VLAN rewrite
+	newOff := l3 - l2len
+	if newOff < 0 { // a 22-byte header (two tags) can outgrow what a tunnel encap left
+		m.Error = ErrEncapNoRoom
+		return false
+	}
 	copy(buf[newOff:l3], rw)
 	dp.shiftGSOForL2(id, m, int(m.L3Off), l2len)
 	m.Length = m.Length - m.L3Off + uint16(l2len)

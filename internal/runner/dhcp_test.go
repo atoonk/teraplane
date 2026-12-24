@@ -2,6 +2,7 @@ package runner
 
 import (
 	"encoding/binary"
+	"github.com/atoonk/teraplane/internal/wire"
 	"net"
 	"net/netip"
 	"reflect"
@@ -134,9 +135,10 @@ func (d *dhcpRig) toServer() []dataplane.RawFrame {
 
 // dhcpSent is a frame the router sent, taken apart.
 type dhcpSent struct {
-	port, vlan uint16
-	src        [6]byte
-	m          *dhcpv4.DHCPv4
+	port uint16
+	vlan wire.VLAN
+	src  [6]byte
+	m    *dhcpv4.DHCPv4
 }
 
 func dhcpDecode(t *testing.T, f dataplane.RawFrame) dhcpSent {
@@ -146,7 +148,7 @@ func dhcpDecode(t *testing.T, f dataplane.RawFrame) dhcpSent {
 	copy(s.src[:], d[6:12])
 	l3 := d[14:]
 	if binary.BigEndian.Uint16(d[12:]) == 0x8100 {
-		s.vlan = binary.BigEndian.Uint16(d[14:]) & 0x0fff
+		s.vlan = wire.VLAN(binary.BigEndian.Uint16(d[14:]) & 0x0fff)
 		l3 = d[18:]
 	}
 	if l3[9] != 17 || binary.BigEndian.Uint16(l3[20:]) != 68 || binary.BigEndian.Uint16(l3[22:]) != 67 {

@@ -62,7 +62,7 @@ const (
 	// mplsMaxL3Off enforces mplsMaxLabels on the self-arc. L3Off starts at the
 	// L2 header length and advances 4 per pop, so capping it caps the walk
 	// regardless of frame size: 14 + 4n <= 66 gives 13 pops untagged, 12 with
-	// a VLAN tag. Without this a single MTU-sized frame of stacked
+	// a VLAN tag, 11 behind two. Without this a single MTU-sized frame of stacked
 	// explicit-nulls costs ~370 node dispatches instead of 12 — remote CPU
 	// amplification needing no valid LFIB entry, since labels 0 and 2 are
 	// installed structurally on every MPLS router. Spelled out rather than
@@ -1225,7 +1225,10 @@ func (dp *Dataplane) mplsEmitL2(m *PacketBuffer, buf []byte, adj *Adjacency) boo
 	l3 := int(m.DataOff) + int(m.L3Off)
 	rw := adj.rw()
 	l2len := len(rw)
-	newOff := l3 - l2len // headroom guaranteed by the encapReserve guard upstream
+	newOff := l3 - l2len
+	if newOff < 0 { // encapReserve covers a 18-byte header, not two tags: mpls-output drops it
+		return false
+	}
 	copy(buf[newOff:l3], rw)
 	m.Length = m.Length - m.L3Off + uint16(l2len)
 	m.DataOff = uint16(newOff)
@@ -1279,7 +1282,16 @@ func mplsOutputFn(dp *Dataplane, n *Node, in *Frame) {
 		l3 := int(m.DataOff) + int(m.L3Off)
 		rw := adj.rw()
 		l2len := len(rw)
-		newOff := l3 - l2len // headroom guaranteed by the encapReserve guard upstream
+		newOff := l3 - l2len
+		if newOff < 0 { // encapReserve covers a 18-byte header, not two tags
+			m.Error = ErrEncapNoRoom
+			if dropF == nil {
+				dropF = dp.GetFrame()
+			}
+			dropF.Buffers[dropF.N] = id
+			dropF.N++
+			continue
+		}
 		copy(buf[newOff:l3], rw)
 		m.Length = m.Length - m.L3Off + uint16(l2len)
 		m.DataOff = uint16(newOff)

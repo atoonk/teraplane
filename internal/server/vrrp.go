@@ -1,7 +1,6 @@
 package server
 
 import (
-	"fmt"
 	"net"
 	"net/http"
 	"slices"
@@ -22,12 +21,7 @@ func (s *Server) stateVRRP(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, out)
 }
 
-func lifName(lif config.LogicalIf) string {
-	if lif.VLAN != 0 || lif.Device == config.IRBDevice { // irb.0 is a unit
-		return fmt.Sprintf("%s.%d", lif.Device, lif.VLAN)
-	}
-	return lif.Device
-}
+func lifName(lif config.LogicalIf) string { return lif.Name() }
 
 func vrrpFamily(v6 bool) string {
 	if v6 {

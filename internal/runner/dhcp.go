@@ -38,8 +38,8 @@ package runner
 // bundle, a link that is down) waits for the link, dhcpReleaseFor at most.
 
 import (
-	"cmp"
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"log/slog"
 	"maps"
 	"net/netip"
@@ -90,7 +90,7 @@ func (s dhcpSink) DHCPPacket(ifID uint16, l3 []byte) {
 // dhcp.Options belongs here too (TestDHCPOptsCoversOptions): one left out
 // would let a change of it pass as the same client.
 type dhcpOpts struct {
-	vlan        uint16
+	vlan        wire.VLAN
 	clientID    string
 	hostname    string
 	vendorClass string
@@ -248,7 +248,7 @@ type dhcpState struct {
 
 func dhcpName(lif config.LogicalIf) string {
 	if lif.VLAN != 0 {
-		return fmt.Sprintf("%s.%d", lif.Device, lif.VLAN)
+		return lif.Device + "." + lif.VLAN.String()
 	}
 	return lif.Device
 }
@@ -264,7 +264,7 @@ func dhcpConfigured(cfg *config.Config) map[config.LogicalIf]*config.DHCPConfig 
 			out[config.LogicalIf{Device: name}] = ifc.DHCP
 		}
 		for vid, sub := range ifc.VLANs {
-			if !sub.Inactive && sub.DHCP != nil {
+			if !ifc.UnitInactive(vid) && sub.DHCP != nil {
 				out[config.LogicalIf{Device: name, VLAN: vid}] = sub.DHCP
 			}
 		}
@@ -289,7 +289,7 @@ func dhcpAddrs(cfg *config.Config) []dhcpAddrOf {
 		}
 		add(config.LogicalIf{Device: name}, ifc.Table, ifc.Addrs)
 		for vid, sub := range ifc.VLANs {
-			if !sub.Inactive {
+			if !ifc.UnitInactive(vid) {
 				add(config.LogicalIf{Device: name, VLAN: vid}, sub.Table, sub.Addrs)
 			}
 		}
@@ -329,7 +329,7 @@ func dhcpOptions(cfg *config.Config, lif config.LogicalIf, d *config.DHCPConfig)
 	if host == "" {
 		host = cfg.System.Hostname
 	}
-	o := dhcp.Options{VLAN: lif.VLAN, ClientID: config.ParseClientID(d.ClientID), Hostname: host, VendorClass: d.VendorClass}
+	o := dhcp.Options{VLAN: cfg.Interfaces[lif.Device].Tags(lif.VLAN), ClientID: config.ParseClientID(d.ClientID), Hostname: host, VendorClass: d.VendorClass}
 	return o, dhcpOpts{vlan: o.VLAN, clientID: string(o.ClientID), hostname: o.Hostname, vendorClass: o.VendorClass}
 }
 
@@ -340,7 +340,7 @@ type dhcpLink = config.Link
 // (whose frames carry the tag), and the link under it.
 type dhcpMember struct {
 	dev  string
-	vlan uint16
+	vlan wire.VLAN
 	link dhcpLink
 }
 
@@ -394,8 +394,8 @@ func dhcpMembers(cfg *config.Config, name string) []dhcpMember {
 		if ifc.Bridge == name {
 			out = append(out, dhcpMember{dev: dev, link: link})
 		}
-		for _, vid := range slices.Sorted(maps.Keys(ifc.VLANs)) {
-			if sub := ifc.VLANs[vid]; !sub.Inactive && sub.Bridge == name {
+		for _, vid := range config.SortedVIDs(ifc.VLANs) {
+			if sub := ifc.VLANs[vid]; !ifc.UnitInactive(vid) && sub.Bridge == name {
 				out = append(out, dhcpMember{dev: dev, vlan: vid, link: link})
 			}
 		}
@@ -428,7 +428,7 @@ func (r *Runner) dhcpWanted(cfg *config.Config) []*dhcpIf {
 			seen: dhcp.Init, id: dhcpID{at.mac, opts}, table: dhcpTable(cfg, lif), c: dhcp.New(o)})
 	}
 	slices.SortFunc(out, func(a, b *dhcpIf) int {
-		return cmp.Or(cmp.Compare(a.lif.Device, b.lif.Device), cmp.Compare(a.lif.VLAN, b.lif.VLAN))
+		return a.lif.Compare(b.lif)
 	})
 	return out
 }

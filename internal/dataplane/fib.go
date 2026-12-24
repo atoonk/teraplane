@@ -29,7 +29,10 @@ package dataplane
 // dominates a profile, DIR-24-8 (one load to /24, but tens of MB per instance)
 // is the drop-in alternative behind the same methods.
 
-import "slices"
+import (
+	"github.com/atoonk/teraplane/internal/wire"
+	"slices"
+)
 
 // FibID is the external, operator-facing table id (VRF number).
 type FibID uint32
@@ -571,18 +574,18 @@ const (
 //
 // REWRITE representation (Foundation B1): the pre-formed egress header prepended
 // to each forwarded packet. The common case — Ethernet, optionally one 802.1Q
-// tag — fits INLINE in L2 (≤18 bytes) and is what the fast path reads with no
-// indirection. Longer encapsulation (GRE/VXLAN/MPLS, added in B2) SPILLS to a
+// tag or an 802.1ad + 802.1Q pair — fits INLINE in L2 (≤22 bytes) and is what
+// the fast path reads with no indirection. Longer encapsulation (GRE/VXLAN/MPLS, added in B2) SPILLS to a
 // control-plane-allocated slice; the dataplane never allocates. Read via rw();
 // L2Len is always the total rewrite length (== len(spill) when spilled). The
 // spill pointer sits in the first cache line with L2/L2Len/Port so the fast
 // path's rw() nil-check costs no extra line.
 type Adjacency struct {
-	L2       [EthHeaderLen + VlanTagLen]byte // inline rewrite (Eth + optional VLAN)
-	L2Len    uint8                           // total rewrite length; 0 = incomplete
-	Kind     uint8                           // AdjNexthop / AdjGlean / AdjLocal
-	V6       bool                            // IPv6 adjacency (EtherType 0x86DD; NextHop6 valid)
-	Midchain bool                            // MIDCHAIN (B2): rewrite is an encap header; after prepend,
+	L2       [EthHeaderLen + 2*VlanTagLen]byte // inline rewrite (Eth + up to two VLAN tags)
+	L2Len    uint8                             // total rewrite length; 0 = incomplete
+	Kind     uint8                             // AdjNexthop / AdjGlean / AdjLocal
+	V6       bool                              // IPv6 adjacency (EtherType 0x86DD; NextHop6 valid)
+	Midchain bool                              // MIDCHAIN (B2): rewrite is an encap header; after prepend,
 	//                                           re-lookup the outer dst (underlay) instead of tx. Sits in
 	//                                           the struct's existing pad byte, so no growth.
 	OuterV6 bool // MIDCHAIN with an IPv6 outer/underlay (GRE over IPv6): after encap,
@@ -618,7 +621,6 @@ type Adjacency struct {
 	connected bool
 	Port      uint16 // physical egress port (I/O backends group TX on this)
 	IfID      uint16 // logical egress interface
-	NextHopIP uint32 // next-hop IPv4 (AdjNexthop, !V6)
 	spill     []byte // non-nil = the rewrite lives here (B2 encap); nil = inline
 	NextHop6  IP6    // next-hop IPv6 (AdjNexthop, V6)
 
@@ -632,6 +634,12 @@ type Adjacency struct {
 	// tunnels, the parking fields only on the resolution slow path.
 	seqCtr *uint32
 	seqOff uint8
+	// NextHopIP is the next-hop IPv4 (AdjNexthop, !V6). It sits here, in the
+	// padding after seqOff, so that the inline rewrite can hold two tags
+	// without the struct growing or spill leaving the first cache line
+	// (TestAdjacencyLayout, TestAdjacencyDidNotGrow). Only the resolution
+	// slow path reads it.
+	NextHopIP uint32
 
 	// pending parks packets that arrived while this adjacency was incomplete —
 	// the kernel's neighbour-queue behavior (unres_qlen): without it every
@@ -668,20 +676,14 @@ func (a *Adjacency) SetRewrite(b []byte) {
 	a.spill = append(a.spill[:0], b...) // control-plane alloc; reuses any existing cap
 }
 
-// NewAdjacency pre-forms a complete egress L2 header: dst/src MACs, an
-// optional 802.1Q tag (vlan != 0), and the IPv4 EtherType.
-func NewAdjacency(dst, src [6]byte, vlan uint16, port uint16) Adjacency {
+// NewAdjacency pre-forms a complete egress L2 header: dst/src MACs, the tags of
+// vlan (none, one 802.1Q tag, or an 802.1ad + 802.1Q pair), and the IPv4
+// EtherType.
+func NewAdjacency(dst, src [6]byte, vlan wire.VLAN, port uint16) Adjacency {
 	a := Adjacency{Port: port}
 	copy(a.L2[0:6], dst[:])
 	copy(a.L2[6:12], src[:])
-	n := 12
-	if vlan != 0 {
-		a.L2[n] = 0x81
-		a.L2[n+1] = 0x00
-		a.L2[n+2] = byte(vlan >> 8)
-		a.L2[n+3] = byte(vlan)
-		n += 4
-	}
+	n := len(vlan.AppendTags(a.L2[:12])) // AppendTags writes in place: a.L2 has the room
 	a.L2[n] = byte(EtherTypeIPv4 >> 8)
 	a.L2[n+1] = byte(EtherTypeIPv4 & 0xff)
 	a.L2Len = uint8(n + 2)

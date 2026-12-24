@@ -22,6 +22,15 @@ import (
 // not it has subinterfaces today, so adding one later needs no restart.
 const portL2Overhead = 14 + 4
 
+// portL2OverheadFor is portL2Overhead, plus the second tag's 4 bytes on a port
+// that carries a unit behind two tags (or is a member of a bond that does).
+func portL2OverheadFor(cfg *config.Config, dev string) int {
+	if cfg.PortHasStacked(dev) {
+		return portL2Overhead + 4
+	}
+	return portL2Overhead
+}
+
 // portMaxMTU is the largest MTU configured on anything that transmits
 // through the physical port dev: the interface itself, its VLAN
 // subinterfaces, and any bond it is a member of together with that bond's
@@ -55,9 +64,53 @@ func portMaxMTU(cfg *config.Config, dev string) int {
 	return m
 }
 
+// stackedExtra is what a frame behind two tags carries beyond the L3 MTU that
+// a netdev must accept: the kernel gives a socket a second tag's room only for
+// 802.1Q (0x8100), not for 802.1ad (0x88a8), so an outgoing pair needs the
+// netdev MTU raised by the 8 bytes of both tags (measured on 6.12: EMSGSIZE at
+// 1504, sent at 1508 for a 1500 packet).
+const stackedExtra = 8
+
+// portNetdevMTU is what the kernel netdev under dev must be raised to: the
+// port's largest MTU (portMaxMTU), or, when a double-tagged unit transmits
+// through it, that unit's MTU plus the room of its two tags if that is more.
+// A bond's members take it from the bond's units.
+func portNetdevMTU(cfg *config.Config, dev string) int {
+	m := portMaxMTU(cfg, dev)
+	take := func(ifc *config.Interface) {
+		for v := range ifc.VLANs {
+			if !v.IsStacked() {
+				continue
+			}
+			mtu := ifc.UnitMTU(v)
+			if mtu == 0 {
+				mtu = 1500
+			}
+			if mtu+stackedExtra > m {
+				m = mtu + stackedExtra
+			}
+		}
+	}
+	if ifc := cfg.Interfaces[dev]; ifc != nil {
+		take(ifc)
+	}
+	for _, ifc := range cfg.Interfaces {
+		if ifc.Bond == nil {
+			continue
+		}
+		for _, mem := range ifc.Bond.Members {
+			if mem == dev {
+				take(ifc)
+				break
+			}
+		}
+	}
+	return m
+}
+
 // portFrameFor is the frame a port must carry for its configured MTU.
 func portFrameFor(cfg *config.Config, dev string) int {
-	return portMaxMTU(cfg, dev) + portL2Overhead
+	return portMaxMTU(cfg, dev) + portL2OverheadFor(cfg, dev)
 }
 
 // checkPortFrame refuses a port whose backend frame is smaller than its
@@ -71,10 +124,10 @@ func (r *Runner) checkPortFrame(cfg *config.Config, dev, backend string, maxFram
 	}
 	if need := portFrameFor(cfg, dev); maxFrame < need {
 		return fmt.Errorf("%s %s: the port's frames carry %d bytes and its mtu %d needs %d "+
-			"(with an 802.1Q tag); this backend cannot carry that mtu",
+			"(with its VLAN tags); this backend cannot carry that mtu",
 			backend, dev, maxFrame, portMaxMTU(cfg, dev), need)
 	}
-	r.setPortMTUCap(dev, maxFrame-portL2Overhead)
+	r.setPortMTUCap(dev, maxFrame-portL2OverheadFor(cfg, dev))
 	return nil
 }
 

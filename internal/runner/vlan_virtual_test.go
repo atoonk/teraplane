@@ -2,6 +2,7 @@ package runner
 
 import (
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"net/netip"
 	"sort"
 	"testing"
@@ -20,7 +21,7 @@ import (
 // virtState is every worker's view of the two physical ports' VLAN
 // classification, every route with the interface it leaves through, and the
 // runner's name map. The workers must agree.
-func virtState(t *testing.T, r *Runner, vids ...uint16) []string {
+func virtState(t *testing.T, r *Runner, vids ...wire.VLAN) []string {
 	t.Helper()
 	r.mapMu.RLock()
 	names := map[uint16]string{}
@@ -28,7 +29,7 @@ func virtState(t *testing.T, r *Runner, vids ...uint16) []string {
 	for lif, id := range r.IfIDs {
 		n := lif.Device
 		if lif.VLAN != 0 {
-			n = fmt.Sprintf("%s.%d", lif.Device, lif.VLAN)
+			n = lif.Name()
 		}
 		names[id] = n
 		out = append(out, "name "+n)
@@ -46,7 +47,7 @@ func virtState(t *testing.T, r *Runner, vids ...uint16) []string {
 		for port := uint16(0); port < 2; port++ {
 			for _, vid := range vids {
 				if id, ok := dp.VLANInterface(port, vid); ok {
-					w = append(w, fmt.Sprintf("port %d vlan %d is %s bundle %v", port, vid, name(id), dp.BondMembers(id)))
+					w = append(w, fmt.Sprintf("port %d vlan %s is %s bundle %v", port, vid, name(id), dp.BondMembers(id)))
 				}
 			}
 		}

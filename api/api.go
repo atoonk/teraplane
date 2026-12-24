@@ -212,6 +212,16 @@ type Interface struct {
 	TxPackets uint64   `json:"txPackets"`
 	TxBytes   uint64   `json:"txBytes"`
 
+	// StackedVLANs are the double-tagged units of the port, "outer.inner"
+	// ("100.20"); each has a row of its own, named "<port>.100.20". Absent on a
+	// port with none.
+	StackedVLANs []string `json:"stackedVlans,omitempty"`
+
+	// ServiceProtocol is, on the row of a double-tagged unit, the protocol of
+	// its outer tag: "802.1ad" (0x88a8) or "802.1q" (0x8100). Absent on every
+	// other row.
+	ServiceProtocol string `json:"serviceProtocol,omitempty"`
+
 	// memif operational state (driver memif only). MemifConnected is the
 	// operational up/down: a configured memif with no peer is admin-up but
 	// operationally down.

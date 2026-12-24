@@ -7,6 +7,7 @@
 package dhcp
 
 import (
+	"github.com/atoonk/teraplane/internal/wire"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -33,7 +34,7 @@ const (
 // Options is one client.
 type Options struct {
 	MAC  [6]byte
-	VLAN uint16
+	VLAN wire.VLAN
 	// ClientID is the raw option 61 value; empty leaves the option out.
 	ClientID    []byte
 	Hostname    string // option 12

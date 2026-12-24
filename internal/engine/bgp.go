@@ -288,7 +288,7 @@ func sortedUnits(full *config.Config) []unitAddrs {
 	for _, dev := range slices.Sorted(maps.Keys(full.Interfaces)) {
 		ifc := full.Interfaces[dev]
 		out = append(out, unitAddrs{tableKey(ifc.Table), ifc.Addrs})
-		for _, vid := range slices.Sorted(maps.Keys(ifc.VLANs)) {
+		for _, vid := range config.SortedVIDs(ifc.VLANs) {
 			out = append(out, unitAddrs{tableKey(ifc.VLANs[vid].Table), ifc.VLANs[vid].Addrs})
 		}
 	}
@@ -841,8 +841,8 @@ func vrrpAway(full *config.Config, table string, held []netip.Prefix) func(confi
 			continue
 		}
 		groups(ifc.Table, ifc.VRRP)
-		for _, sub := range ifc.VLANs {
-			if !sub.Inactive {
+		for vid, sub := range ifc.VLANs {
+			if !ifc.UnitInactive(vid) {
 				groups(sub.Table, sub.VRRP)
 			}
 		}

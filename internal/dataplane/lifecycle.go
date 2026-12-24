@@ -573,9 +573,7 @@ func (dp *Dataplane) RemoveInterface(ifID uint16) {
 		bs.subs = kept
 	}
 	for _, p := range ports {
-		if int(p) < len(dp.ifs.vlans) && dp.ifs.vlans[p] != nil && dp.ifs.vlans[p][e.vlan&0xfff] == ifID+1 {
-			dp.ifs.vlans[p][e.vlan&0xfff] = 0
-		}
+		dp.ifs.clearVLAN(p, e.vlan, ifID)
 	}
 	if int(ifID) < len(dp.ifMpls) {
 		dp.ifMpls[ifID] = false // a retired interface stops accepting labels

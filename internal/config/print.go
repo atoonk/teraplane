@@ -6,6 +6,8 @@ package config
 
 import (
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -1143,44 +1145,96 @@ func printInterface(b *strings.Builder, name string, ifc *Interface) {
 	if name == IRBDevice {
 		subKW = "unit" // irb interface units, not 802.1Q subinterfaces
 	}
-	for _, vid := range sortedVIDs(ifc.VLANs) {
-		sub := ifc.VLANs[vid]
-		printComment(b, "        ", sub.Comment)
-		fmt.Fprintf(b, "        %s%s %d {\n", inactivePrefix(sub.Inactive), subKW, vid)
-		for _, a := range sub.Addrs {
-			fmt.Fprintf(b, "            address %s;\n", a)
+	var pairs []wire.VLAN
+	for _, v := range SortedVIDs(ifc.VLANs) {
+		if v.IsStacked() {
+			pairs = append(pairs, v)
+			continue
 		}
-		if sub.MTU != 0 {
-			fmt.Fprintf(b, "            mtu %d;\n", sub.MTU)
+		printUnit(b, "        ", subKW, v, ifc.VLANs[v])
+	}
+	// The service-vlans, each with its pairs. A pair whose container is not
+	// configured (a config built through the API) prints under a default one,
+	// which is how it reads back.
+	svcs := map[uint16]bool{}
+	for sid := range ifc.ServiceVLANs {
+		svcs[sid] = true
+	}
+	for _, v := range pairs {
+		svcs[v.Outer()] = true
+	}
+	for _, sid := range sortedUint16(svcs) {
+		sv := ifc.ServiceVLANs[sid]
+		if sv == nil {
+			sv = &ServiceVLAN{}
 		}
-		if sub.TCPMSS != 0 {
-			fmt.Fprintf(b, "            tcp-mss %s;\n", tcpMSSWord(sub.TCPMSS))
+		printComment(b, "        ", sv.Comment)
+		fmt.Fprintf(b, "        %sservice-vlan %d {\n", inactivePrefix(sv.Inactive), sid)
+		if sv.Protocol != "" {
+			fmt.Fprintf(b, "            protocol %s;\n", sv.Protocol)
 		}
-		if sub.Table != "" && sub.Table != "main" {
-			fmt.Fprintf(b, "            table %s;\n", sub.Table)
-		}
-		if sub.Bridge != "" {
-			fmt.Fprintf(b, "            bridge-domain %s;\n", sub.Bridge)
-		}
-		if sub.NAT != "" {
-			fmt.Fprintf(b, "            nat %s;\n", sub.NAT)
-		}
-		printACLAttach(b, "            ", sub.IngressACL, sub.EgressACL)
-		if sub.ForwardingPolicy != "" {
-			fmt.Fprintf(b, "            forwarding-policy %s;\n", sub.ForwardingPolicy)
-		}
-		if sub.LinuxCP != nil {
-			if sub.LinuxCP.HostIf != "" {
-				fmt.Fprintf(b, "            linux-cp { host-if %s; }\n", sub.LinuxCP.HostIf)
-			} else {
-				b.WriteString("            linux-cp on;\n")
+		for _, v := range pairs {
+			if v.Outer() == sid {
+				printUnit(b, "            ", "vlan", v, ifc.VLANs[v])
 			}
 		}
-		printVRRP(b, "            ", sub.VRRP)
-		printDHCP(b, "            ", sub.DHCP)
 		b.WriteString("        }\n")
 	}
 	b.WriteString("    }\n")
+}
+
+func sortedUint16(m map[uint16]bool) []uint16 {
+	ks := make([]uint16, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Slice(ks, func(i, j int) bool { return ks[i] < ks[j] })
+	return ks
+}
+
+// printUnit writes one `vlan N { ... }` (or irb `unit N { ... }`) block at
+// indent ind. A pair prints its inner tag alone, the outer one being the
+// service-vlan it sits in.
+func printUnit(b *strings.Builder, ind, kw string, v wire.VLAN, sub *Subinterface) {
+	in2 := ind + "    "
+	id := v.Outer()
+	if v.IsStacked() {
+		id = v.Inner()
+	}
+	printComment(b, ind, sub.Comment)
+	fmt.Fprintf(b, "%s%s%s %d {\n", ind, inactivePrefix(sub.Inactive), kw, id)
+	for _, a := range sub.Addrs {
+		fmt.Fprintf(b, in2+"address %s;\n", a)
+	}
+	if sub.MTU != 0 {
+		fmt.Fprintf(b, in2+"mtu %d;\n", sub.MTU)
+	}
+	if sub.TCPMSS != 0 {
+		fmt.Fprintf(b, in2+"tcp-mss %s;\n", tcpMSSWord(sub.TCPMSS))
+	}
+	if sub.Table != "" && sub.Table != "main" {
+		fmt.Fprintf(b, in2+"table %s;\n", sub.Table)
+	}
+	if sub.Bridge != "" {
+		fmt.Fprintf(b, in2+"bridge-domain %s;\n", sub.Bridge)
+	}
+	if sub.NAT != "" {
+		fmt.Fprintf(b, in2+"nat %s;\n", sub.NAT)
+	}
+	printACLAttach(b, in2, sub.IngressACL, sub.EgressACL)
+	if sub.ForwardingPolicy != "" {
+		fmt.Fprintf(b, in2+"forwarding-policy %s;\n", sub.ForwardingPolicy)
+	}
+	if sub.LinuxCP != nil {
+		if sub.LinuxCP.HostIf != "" {
+			fmt.Fprintf(b, in2+"linux-cp { host-if %s; }\n", sub.LinuxCP.HostIf)
+		} else {
+			b.WriteString(in2 + "linux-cp on;\n")
+		}
+	}
+	printVRRP(b, in2, sub.VRRP)
+	printDHCP(b, in2, sub.DHCP)
+	b.WriteString(ind + "}\n")
 }
 
 // portList renders a port list's members space-separated.

@@ -13,6 +13,7 @@ package config
 
 import (
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"math"
 	"net"
 	"net/netip"
@@ -385,14 +386,14 @@ func (b *binder) checkInactive(root []*stmt) error {
 	var walk func(s *stmt, allowed bool) error
 	walk = func(s *stmt, allowed bool) error {
 		if s.inactive && !allowed {
-			return b.errf(s, "inactive: is not supported on %q (interface, vlan, route, label, and member blocks only)", s.words[0])
+			return b.errf(s, "inactive: is not supported on %q (interface, vlan, service-vlan, route, label, and member blocks only)", s.words[0])
 		}
 		for _, c := range s.children {
 			ok := false
 			switch {
 			case len(s.words) == 1 && s.words[0] == "interfaces":
 				ok = true // interface blocks
-			case c.words[0] == "vlan" || c.words[0] == "route" || c.words[0] == "label":
+			case c.words[0] == "vlan" || c.words[0] == "service-vlan" || c.words[0] == "route" || c.words[0] == "label":
 				ok = true
 			case c.words[0] == "member" && s.words[0] == "group":
 				// A forwarding group's member. Scoped to that parent on
@@ -489,7 +490,7 @@ func (b *binder) interfaces(cfg *Config, sec *stmt) error {
 		if _, dup := cfg.Interfaces[name]; dup {
 			return b.errf(s, "duplicate interface %q", name)
 		}
-		ifc := &Interface{VLANs: map[uint16]*Subinterface{},
+		ifc := &Interface{VLANs: map[wire.VLAN]*Subinterface{},
 			Inactive: s.inactive, Comment: s.comment}
 		for _, c := range s.children {
 			switch c.words[0] {
@@ -1032,111 +1033,181 @@ func (b *binder) interfaces(cfg *Config, sec *stmt) error {
 				}
 				ifc.LinkFollowDisable = true
 			case "vlan", "unit":
-				// `unit N` is the irb-interface spelling of a subinterface (a
-				// BVI unit); `vlan N` is an 802.1Q subinterface on a port.
-				kw := c.words[0]
-				if !c.block || len(c.words) != 2 {
-					return b.errf(c, "expected: %s <id> { ... }", kw)
+				if err := b.unit(c, ifc, 0); err != nil {
+					return err
 				}
-				vid, err := strconv.Atoi(c.words[1])
-				if err != nil || vid < 0 || vid > 0xffff {
-					return b.errf(c, "bad %s id %q", kw, c.words[1])
+			case "service-vlan":
+				if err := b.serviceVLAN(c, ifc, name); err != nil {
+					return err
 				}
-				if kw == "vlan" && (vid < 1 || vid > 4094) {
-					return b.errf(c, "bad VLAN id %q", c.words[1])
-				}
-				if _, dup := ifc.VLANs[uint16(vid)]; dup {
-					return b.errf(c, "duplicate %s %d", kw, vid)
-				}
-				sub := &Subinterface{Inactive: c.inactive, Comment: c.comment}
-				for _, cc := range c.children {
-					switch cc.words[0] {
-					case "address":
-						v, err := b.leafValue(cc)
-						if err != nil {
-							return err
-						}
-						pfx, err := netip.ParsePrefix(v)
-						if err != nil {
-							return b.errf(cc, "bad address %q", v)
-						}
-						sub.Addrs = append(sub.Addrs, pfx)
-					case "mtu":
-						v, err := b.leafValue(cc)
-						if err != nil {
-							return err
-						}
-						n, err := strconv.Atoi(v)
-						if err != nil || n < 0 {
-							return b.errf(cc, "bad mtu %q", v)
-						}
-						sub.MTU = n
-					case "tcp-mss":
-						v, err := b.leafValue(cc)
-						if err != nil {
-							return err
-						}
-						if sub.TCPMSS != 0 {
-							return b.errf(cc, "tcp-mss: given twice on this unit")
-						}
-						if sub.TCPMSS, err = parseTCPMSS(v); err != nil {
-							return b.errf(cc, "%v", err)
-						}
-					case "linux-cp":
-						lc, err := b.linuxCP(cc)
-						if err != nil {
-							return err
-						}
-						sub.LinuxCP = lc
-					case "table":
-						v, err := b.leafValue(cc)
-						if err != nil {
-							return err
-						}
-						sub.Table = v
-					case "bridge-domain":
-						v, err := b.leafValue(cc)
-						if err != nil {
-							return err
-						}
-						sub.Bridge = v
-					case "nat":
-						v, err := b.leafValue(cc)
-						if err != nil {
-							return err
-						}
-						if v != "inside" && v != "outside" {
-							return b.errf(cc, "nat must be inside or outside, got %q", v)
-						}
-						sub.NAT = v
-					case "ingress-acl":
-						sub.IngressACL = append(sub.IngressACL, cc.words[1:]...)
-					case "egress-acl":
-						sub.EgressACL = append(sub.EgressACL, cc.words[1:]...)
-					case "forwarding-policy":
-						v, err := b.leafValue(cc)
-						if err != nil {
-							return err
-						}
-						sub.ForwardingPolicy = v
-					case "vrrp":
-						if err := b.vrrp(cc, &sub.VRRP); err != nil {
-							return err
-						}
-					case "dhcp":
-						if err := b.dhcp(cc, &sub.DHCP); err != nil {
-							return err
-						}
-					default:
-						return b.errf(cc, "unknown vlan statement %q", cc.words[0])
-					}
-				}
-				ifc.VLANs[uint16(vid)] = sub
 			default:
 				return b.errf(c, "unknown interface statement %q", c.words[0])
 			}
 		}
 		cfg.Interfaces[name] = ifc
+	}
+	return nil
+}
+
+// unit binds one `vlan N { ... }` block (an 802.1Q subinterface of a port) or
+// one `unit N { ... }` block (the irb spelling: a BVI unit). Inside a
+// `service-vlan S` the block is the unit for frames tagged S then N: svc is S,
+// 0 outside one.
+func (b *binder) unit(c *stmt, ifc *Interface, svc uint16) error {
+	kw := c.words[0]
+	if !c.block || len(c.words) != 2 {
+		return b.errf(c, "expected: %s <id> { ... }", kw)
+	}
+	vid, err := strconv.Atoi(c.words[1])
+	if err != nil || vid < 0 || vid > 0xffff {
+		return b.errf(c, "bad %s id %q", kw, c.words[1])
+	}
+	if kw == "vlan" && (vid < 1 || vid > 4094) {
+		return b.errf(c, "bad VLAN id %q", c.words[1])
+	}
+	key := wire.VLAN(vid)
+	if svc != 0 {
+		key = wire.Stacked(svc, uint16(vid))
+	}
+	if _, dup := ifc.VLANs[key]; dup {
+		return b.errf(c, "duplicate %s %s", kw, key)
+	}
+	sub := &Subinterface{Inactive: c.inactive, Comment: c.comment}
+	for _, cc := range c.children {
+		switch cc.words[0] {
+		case "address":
+			v, err := b.leafValue(cc)
+			if err != nil {
+				return err
+			}
+			pfx, err := netip.ParsePrefix(v)
+			if err != nil {
+				return b.errf(cc, "bad address %q", v)
+			}
+			sub.Addrs = append(sub.Addrs, pfx)
+		case "mtu":
+			v, err := b.leafValue(cc)
+			if err != nil {
+				return err
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return b.errf(cc, "bad mtu %q", v)
+			}
+			sub.MTU = n
+		case "tcp-mss":
+			v, err := b.leafValue(cc)
+			if err != nil {
+				return err
+			}
+			if sub.TCPMSS != 0 {
+				return b.errf(cc, "tcp-mss: given twice on this unit")
+			}
+			if sub.TCPMSS, err = parseTCPMSS(v); err != nil {
+				return b.errf(cc, "%v", err)
+			}
+		case "linux-cp":
+			lc, err := b.linuxCP(cc)
+			if err != nil {
+				return err
+			}
+			sub.LinuxCP = lc
+		case "table":
+			v, err := b.leafValue(cc)
+			if err != nil {
+				return err
+			}
+			sub.Table = v
+		case "bridge-domain":
+			v, err := b.leafValue(cc)
+			if err != nil {
+				return err
+			}
+			sub.Bridge = v
+		case "nat":
+			v, err := b.leafValue(cc)
+			if err != nil {
+				return err
+			}
+			if v != "inside" && v != "outside" {
+				return b.errf(cc, "nat must be inside or outside, got %q", v)
+			}
+			sub.NAT = v
+		case "ingress-acl":
+			sub.IngressACL = append(sub.IngressACL, cc.words[1:]...)
+		case "egress-acl":
+			sub.EgressACL = append(sub.EgressACL, cc.words[1:]...)
+		case "forwarding-policy":
+			v, err := b.leafValue(cc)
+			if err != nil {
+				return err
+			}
+			sub.ForwardingPolicy = v
+		case "vrrp":
+			if err := b.vrrp(cc, &sub.VRRP); err != nil {
+				return err
+			}
+		case "dhcp":
+			if err := b.dhcp(cc, &sub.DHCP); err != nil {
+				return err
+			}
+		default:
+			return b.errf(cc, "unknown vlan statement %q", cc.words[0])
+		}
+	}
+	ifc.VLANs[key] = sub
+	return nil
+}
+
+// serviceVLAN binds one `service-vlan S { [protocol 802.1ad|802.1q;] vlan C {
+// ... } }` block: the outer tag of the units behind two tags. The container has
+// no attributes of its own beyond the protocol.
+func (b *binder) serviceVLAN(c *stmt, ifc *Interface, dev string) error {
+	if dev == IRBDevice {
+		return b.errf(c, "service-vlan is not allowed on irb")
+	}
+	if !c.block || len(c.words) != 2 {
+		return b.errf(c, "expected: service-vlan <id> { ... }")
+	}
+	sid, err := strconv.Atoi(c.words[1])
+	if err != nil || sid < 1 || sid > 4094 {
+		return b.errf(c, "bad service-vlan id %q", c.words[1])
+	}
+	svc := uint16(sid)
+	if ifc.ServiceVLANs[svc] != nil {
+		return b.errf(c, "duplicate service-vlan %d", svc)
+	}
+	sv := &ServiceVLAN{Inactive: c.inactive, Comment: c.comment}
+	if ifc.ServiceVLANs == nil {
+		ifc.ServiceVLANs = map[uint16]*ServiceVLAN{}
+	}
+	ifc.ServiceVLANs[svc] = sv
+	seen := false
+	for _, cc := range c.children {
+		switch cc.words[0] {
+		case "protocol":
+			v, err := b.leafValue(cc)
+			if err != nil {
+				return err
+			}
+			if seen {
+				return b.errf(cc, "protocol: given twice on service-vlan %d", svc)
+			}
+			seen = true
+			switch v {
+			case "802.1ad":
+			case ProtocolDot1Q:
+				sv.Protocol = v
+			default:
+				return b.errf(cc, "protocol: expected 802.1ad or 802.1q, got %q", v)
+			}
+		case "vlan":
+			if err := b.unit(cc, ifc, svc); err != nil {
+				return err
+			}
+		default:
+			return b.errf(cc, "unknown service-vlan statement %q", cc.words[0])
+		}
 	}
 	return nil
 }

@@ -21,12 +21,7 @@ import (
 
 // lifString names a logical interface as the CLI does: "eth0", "eth0.100",
 // and "irb.0" for unit 0 of the irb, which is not the irb itself.
-func lifString(lif config.LogicalIf) string {
-	if lif.VLAN == 0 && lif.Device != config.IRBDevice {
-		return lif.Device
-	}
-	return fmt.Sprintf("%s.%d", lif.Device, lif.VLAN)
-}
+func lifString(lif config.LogicalIf) string { return lif.Name() }
 
 // connectedChanges is what a sync did to the connected networks, as lines in
 // the form of a route op: a network that stopped being installed ("del"), one
@@ -143,10 +138,7 @@ func eligibilityChanges(was, now rib.Links) []config.LogicalIf {
 }
 
 func compareLif(a, b config.LogicalIf) int {
-	if c := cmp.Compare(a.Device, b.Device); c != 0 {
-		return c
-	}
-	return cmp.Compare(a.VLAN, b.VLAN)
+	return a.Compare(b)
 }
 
 // operLogEvery is the most often one interface's eligibility is logged. A

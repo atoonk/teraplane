@@ -40,6 +40,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/atoonk/teraplane/internal/dataplane"
+	"github.com/atoonk/teraplane/internal/wire"
 )
 
 var (
@@ -223,7 +224,7 @@ func main() {
 	if *mode == "vlan" {
 		in = dp.AddInterface(0, 100)
 		for t := 1; t < *tags; t++ {
-			dp.SetInterfaceAddr(dp.AddInterface(0, uint16(100+t)), 0x0c000001|uint32(t)<<16)
+			dp.SetInterfaceAddr(dp.AddInterface(0, wire.VLAN(100+t)), 0x0c000001|uint32(t)<<16)
 		}
 		for o := range out {
 			out[o] = dp.AddInterface(uint16(1+o), 200)

@@ -334,3 +334,24 @@ func TestRingTruncatedFrameSkipped(t *testing.T) {
 		t.Errorf("got %d buffers, want 1 (truncated one skipped, good one kept)", f.N)
 	}
 }
+
+// TestRingGSOMaxSuperFrameBehindAPair: a 65535-byte datagram behind two tags
+// is 14 + 4 (the inner tag, still in the frame) + 65535 on arrival and 4 more
+// once the stripped outer tag is put back. That is legal and must be carried.
+func TestRingGSOMaxSuperFrameBehindAPair(t *testing.T) {
+	h := newRingHandle(true)
+	dp := dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 1})
+
+	frame := make([]byte, 14+4+65535)
+	copy(frame, tsoFrame(0))
+	armBlock(t, h, 0, 64, ringFrame{
+		data: frame,
+		vnet: virtioHdr(VirtioNeedsCsum, 1, 54, 1400, 34, 16),
+		tpid: 0x88a8, tci: 5,
+	})
+
+	f := readOnce(t, h, dp)
+	if f.N == 0 || h.RxOversize != 0 {
+		t.Errorf("got %d buffers, RxOversize %d: a legal frame behind two tags was dropped", f.N, h.RxOversize)
+	}
+}

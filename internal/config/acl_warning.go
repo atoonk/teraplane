@@ -181,16 +181,16 @@ func filterUnits(c *Config) []filterUnit {
 			continue
 		}
 		out = append(out, filterUnit{name, tableOrMain(ifc.Table), ifc.Addrs, ifc.IngressACL, ifc.EgressACL, ifc.ForwardingPolicy})
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range SortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
-			if sub == nil || sub.Inactive {
+			if sub == nil || ifc.UnitInactive(vid) {
 				continue
 			}
 			kind := "vlan"
 			if name == IRBDevice {
 				kind = "unit"
 			}
-			out = append(out, filterUnit{fmt.Sprintf("%s %s %d", name, kind, vid), tableOrMain(sub.Table), sub.Addrs,
+			out = append(out, filterUnit{fmt.Sprintf("%s %s %s", name, kind, vid), tableOrMain(sub.Table), sub.Addrs,
 				sub.IngressACL, sub.EgressACL, sub.ForwardingPolicy})
 		}
 	}

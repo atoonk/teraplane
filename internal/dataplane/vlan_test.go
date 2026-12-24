@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"encoding/binary"
+	"github.com/atoonk/teraplane/internal/wire"
 	"testing"
 )
 
@@ -106,7 +107,7 @@ func TestVlanEgressRewrite(t *testing.T) {
 
 	cases := []struct {
 		name            string
-		inVlan, outVlan uint16
+		inVlan, outVlan wire.VLAN
 		wantL2Len       int
 	}{
 		{"untagged-to-tagged", 0, 300, 18},
@@ -122,7 +123,7 @@ func TestVlanEgressRewrite(t *testing.T) {
 			// route 0 -> adjacency 1, rebuilt with the egress VLAN
 			dp.Adj[1] = NewAdjacency(dstMAC, srcMAC, tc.outVlan, 1)
 
-			in := mkVlanPacket(tc.inVlan, RouteDst(0, 7))
+			in := mkVlanPacket(tc.inVlan.Outer(), RouteDst(0, 7))
 			out, meta := inject(t, dp, 0, in)
 			if out == nil {
 				t.Fatalf("not forwarded: drops %+v", dp.Drops)

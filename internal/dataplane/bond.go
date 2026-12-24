@@ -1,5 +1,7 @@
 package dataplane
 
+import "github.com/atoonk/teraplane/internal/wire"
+
 // Link bundling — the bond aggregated interface (docs/DESIGN-BOND.md).
 //
 // A bond is a port-less logical interface (its own MAC + addresses + FIB
@@ -55,7 +57,7 @@ func (bs *bondState) downErr() uint8 {
 // bondSub is one 802.1Q subinterface of a bond: its logical interface id and VID.
 type bondSub struct {
 	ifID uint16
-	vid  uint16
+	vid  wire.VLAN
 }
 
 // rebuild fills the bucket table round-robin over the ACTIVE members (equal-
@@ -122,7 +124,7 @@ func (dp *Dataplane) AddBond(mac [6]byte, members []uint16) uint16 {
 // members (it shares the bond's bondState). Configure it afterwards like any
 // routed subinterface (address / table / mtu). Returns 0 if bondIfID is not a
 // bond, else the subinterface's logical id.
-func (dp *Dataplane) AddBondSubif(bondIfID, vid uint16) uint16 {
+func (dp *Dataplane) AddBondSubif(bondIfID uint16, vid wire.VLAN) uint16 {
 	it := &dp.ifs
 	if int(bondIfID) >= len(it.entries) || it.entries[bondIfID].bond == nil {
 		return 0
@@ -143,11 +145,7 @@ func (dp *Dataplane) AddBondSubif(bondIfID, vid uint16) uint16 {
 	}
 	dp.ensurePerIf(ifID)
 	for _, port := range bs.members { // tagged ingress on any member is this subinterface
-		it.ensurePort(port)
-		if it.vlans[port] == nil {
-			it.vlans[port] = &vlanTable{}
-		}
-		it.vlans[port][vid&0xfff] = ifID + 1
+		it.setVLAN(port, vid, ifID)
 	}
 	bs.subs = append(bs.subs, bondSub{ifID: ifID, vid: vid})
 	return ifID
@@ -213,10 +211,7 @@ func (dp *Dataplane) SetBondMembers(ifID uint16, members []uint16) bool {
 			}
 			dp.ClearInterfaceLinkLocal6(p) // the bond answers for the bundle now
 			for _, sub := range bs.subs {  // and each subinterface's tagged ingress
-				if it.vlans[p] == nil {
-					it.vlans[p] = &vlanTable{}
-				}
-				it.vlans[p][sub.vid&0xfff] = sub.ifID + 1
+				it.setVLAN(p, sub.vid, sub.ifID)
 			}
 		}
 	}
@@ -243,9 +238,7 @@ func (dp *Dataplane) SetBondMembers(ifID uint16, members []uint16) bool {
 				dp.setLACPTx(p, false)
 			}
 			for _, sub := range bs.subs { // drop this member's subinterface classification
-				if it.vlans[p] != nil && it.vlans[p][sub.vid&0xfff] == sub.ifID+1 {
-					it.vlans[p][sub.vid&0xfff] = 0
-				}
+				it.clearVLAN(p, sub.vid, sub.ifID)
 			}
 		}
 	}

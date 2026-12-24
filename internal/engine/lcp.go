@@ -323,15 +323,10 @@ func (e *Engine) StartLinuxCP(log *slog.Logger) error {
 func (e *Engine) startLCPVlansLocked(m *lcpManager, parent *lcpPair, cfg *config.Config,
 	name string, ifc *config.Interface, run *runner.Runner, log *slog.Logger) {
 
-	vids := make([]int, 0, len(ifc.VLANs))
-	for v := range ifc.VLANs {
-		vids = append(vids, int(v))
-	}
-	sort.Ints(vids) // deterministic device creation order
-	for _, v := range vids {
-		vid := uint16(v)
+	for _, vid := range config.SortedVIDs(ifc.VLANs) { // deterministic device creation order
 		sub := ifc.VLANs[vid]
-		if sub == nil || sub.LinuxCP == nil || sub.Inactive {
+		// A double-tagged unit has no twin yet: validation refuses linux-cp on it.
+		if sub == nil || sub.LinuxCP == nil || ifc.UnitInactive(vid) || vid.IsStacked() {
 			continue
 		}
 		host := config.LinuxCPVlanHostIf(name, ifc, vid, sub)
@@ -344,7 +339,7 @@ func (e *Engine) startLCPVlansLocked(m *lcpManager, parent *lcpPair, cfg *config
 			}
 			continue
 		}
-		link, err := ensureVlanLink(host, parent.tap.Ifindex(), vid)
+		link, err := ensureVlanLink(host, parent.tap.Ifindex(), vid.Outer())
 		if err != nil {
 			if log != nil {
 				log.Warn("lcp: create vlan device", "iface", name, "vlan", vid,
@@ -406,7 +401,7 @@ func (e *Engine) startLCPVlansLocked(m *lcpManager, parent *lcpPair, cfg *config
 			table = "main"
 		}
 		vp := &lcpPair{
-			name: fmt.Sprintf("%s.%d", name, vid), lif: lif, ifID: ifID,
+			name: fmt.Sprintf("%s.%s", name, vid), lif: lif, ifID: ifID,
 			port: parent.port, host: host, table: table,
 			vif: link.Attrs().Index, tap: parent.tap, ownsTAP: false, vlanLink: link,
 			mac: mac, hasMAC: hasMAC,
@@ -550,10 +545,11 @@ func lcpWanted(cfg *config.Config) map[string]string {
 		// one has to be seen as a move, or its Linux device is never created
 		// (or worse, never deleted) and its imported routes never withdrawn.
 		for vid, sub := range ifc.VLANs {
-			if sub == nil || sub.LinuxCP == nil || sub.Inactive {
+			// a double-tagged unit has no twin: validation refuses linux-cp on it
+			if sub == nil || sub.LinuxCP == nil || ifc.UnitInactive(vid) || vid.IsStacked() {
 				continue
 			}
-			out[fmt.Sprintf("%s.%d", name, vid)] = config.LinuxCPVlanHostIf(name, ifc, vid, sub)
+			out[fmt.Sprintf("%s.%s", name, vid)] = config.LinuxCPVlanHostIf(name, ifc, vid, sub)
 		}
 	}
 	// EVPN twins are deliberately NOT part of this comparison. They are

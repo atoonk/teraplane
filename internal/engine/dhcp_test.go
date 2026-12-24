@@ -92,10 +92,17 @@ func dhBoot(t *testing.T, text string) *acRig {
 // DISCOVER, an ACK for a REQUEST, as an Ethernet frame. Nil for anything
 // else.
 func dhAnswer(frame []byte, lease netip.Prefix) []byte {
-	if len(frame) < 14+28 || binary.BigEndian.Uint16(frame[12:]) != 0x0800 {
+	// The reply carries the tags the request did (none, one, or two), so it
+	// is received on the unit that sent it.
+	off := 14
+	for tags := 0; tags < 2 && len(frame) >= off+4 && (binary.BigEndian.Uint16(frame[off-2:]) == 0x8100 || binary.BigEndian.Uint16(frame[off-2:]) == 0x88a8); tags++ {
+		off += 4
+	}
+	if len(frame) < off+28 || binary.BigEndian.Uint16(frame[off-2:]) != 0x0800 {
 		return nil
 	}
-	req, err := dhcpv4.FromBytes(frame[14+28:])
+	tagBytes := append([]byte(nil), frame[12:off-2]...)
+	req, err := dhcpv4.FromBytes(frame[off+28:])
 	if err != nil {
 		return nil
 	}
@@ -116,13 +123,14 @@ func dhAnswer(frame []byte, lease netip.Prefix) []byte {
 		panic(err)
 	}
 	msg := rep.ToBytes()
-	p := make([]byte, 14+28+len(msg))
+	p := make([]byte, off+28+len(msg))
 	for i := range 6 {
 		p[i] = 0xff
 	}
 	copy(p[6:12], []byte{0x02, 0, 0, 0, 0, 0xfe})
-	binary.BigEndian.PutUint16(p[12:], 0x0800)
-	ip := p[14:]
+	copy(p[12:], tagBytes)
+	binary.BigEndian.PutUint16(p[off-2:], 0x0800)
+	ip := p[off:]
 	ip[0], ip[8], ip[9] = 0x45, 64, 17
 	binary.BigEndian.PutUint16(ip[2:], uint16(28+len(msg)))
 	copy(ip[12:], srv.To4())

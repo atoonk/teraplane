@@ -62,8 +62,8 @@ func lcpAFPacketDevs(cfg *config.Config) []kernelCopyDev {
 		}
 		var vlans []int
 		for vid, sub := range ifc.VLANs {
-			if sub != nil && sub.LinuxCP != nil && !sub.Inactive {
-				vlans = append(vlans, int(vid))
+			if sub != nil && sub.LinuxCP != nil && !ifc.UnitInactive(vid) && !vid.IsStacked() {
+				vlans = append(vlans, int(vid.Outer()))
 			}
 		}
 		slices.Sort(vlans)

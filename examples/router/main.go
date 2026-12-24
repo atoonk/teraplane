@@ -15,6 +15,7 @@ import (
 	"encoding/binary"
 	"flag"
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"net"
 	"os"
 	"os/signal"
@@ -326,7 +327,7 @@ func main() {
 		dp.SetPortMAC(uint16(i), mac)
 		ifIDs[i] = uint16(i)
 		if pc.vlan != 0 {
-			ifIDs[i] = dp.AddInterface(uint16(i), pc.vlan)
+			ifIDs[i] = dp.AddInterface(uint16(i), wire.VLAN(pc.vlan))
 		}
 		for _, a := range pc.addrs {
 			// address + connected route: on-link hosts resolve via glean
@@ -409,7 +410,7 @@ func main() {
 		port := l2Phys[i]
 		ifID := port // untagged main interface, id == port
 		if le.vlan != 0 {
-			ifID = dp.AddInterface(port, le.vlan)
+			ifID = dp.AddInterface(port, wire.VLAN(le.vlan))
 		}
 		dp.SetInterfaceL2Bridge(ifID, dataplane.BdID(le.bd))
 		fmt.Printf("l2: %s vlan %d -> bridge domain %d (if %d)\n",

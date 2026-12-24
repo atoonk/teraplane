@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"net/netip"
 	"reflect"
 	"regexp"
@@ -909,10 +910,25 @@ type Interface struct {
 	// followed the link: a safety valve. The link is still read and shown,
 	// and LACP and transmit still follow it. Applied live: it is not a port
 	// attribute.
-	LinkFollowDisable bool                     `json:"linkFollowDisable,omitempty"`
-	VLANs             map[uint16]*Subinterface `json:"vlans,omitempty"`
-	Inactive          bool                     `json:"inactive,omitempty"` // deactivated: kept in config, invisible to the dataplane
-	Comment           string                   `json:"comment,omitempty"`  // preserved '#' comment lines
+	LinkFollowDisable bool                        `json:"linkFollowDisable,omitempty"`
+	VLANs             map[wire.VLAN]*Subinterface `json:"vlans,omitempty"`
+	// ServiceVLANs are the outer tags of the units behind two tags. The units
+	// themselves are in VLANs, keyed by the pair, so every loop over an
+	// interface's units sees them; this holds what belongs to the outer tag
+	// alone: its protocol, and whether it is deactivated.
+	ServiceVLANs map[uint16]*ServiceVLAN `json:"serviceVlans,omitempty"`
+	Inactive     bool                    `json:"inactive,omitempty"` // deactivated: kept in config, invisible to the dataplane
+	Comment      string                  `json:"comment,omitempty"`  // preserved '#' comment lines
+}
+
+// ServiceVLAN is the outer tag of the units behind two tags: `service-vlan S {
+// vlan C { ... } }`. It carries no address of its own.
+type ServiceVLAN struct {
+	// Protocol is the outer tag's TPID: "" for 802.1ad (0x88a8), "802.1q" for
+	// 0x8100. The inner tag is always 802.1Q.
+	Protocol string `json:"protocol,omitempty"`
+	Inactive bool   `json:"inactive,omitempty"`
+	Comment  string `json:"comment,omitempty"`
 }
 
 // BearsSecrets reports whether this configuration carries key material inline,
@@ -970,7 +986,7 @@ func (i *Interface) PortAttrs() Interface {
 			continue
 		}
 		if a.VLANs == nil {
-			a.VLANs = map[uint16]*Subinterface{}
+			a.VLANs = map[wire.VLAN]*Subinterface{}
 		}
 		l := *sub.LinuxCP
 		a.VLANs[vid] = &Subinterface{LinuxCP: &l}
@@ -1794,6 +1810,102 @@ func New() *Config {
 	}
 }
 
+// HasStacked reports whether the interface dev has a unit behind two tags; with
+// dev "" whether any interface does.
+func (c *Config) HasStacked(dev string) bool {
+	if c == nil {
+		return false
+	}
+	for name, ifc := range c.Interfaces {
+		if dev != "" && name != dev || ifc == nil {
+			continue
+		}
+		for v := range ifc.VLANs {
+			if v.IsStacked() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// PortHasStacked reports whether a unit behind two tags rides on the port dev:
+// on the port itself, or on a bond it is a member of.
+func (c *Config) PortHasStacked(dev string) bool {
+	if c.HasStacked(dev) {
+		return true
+	}
+	if c == nil {
+		return false
+	}
+	for name, ifc := range c.Interfaces {
+		if ifc != nil && ifc.Bond != nil && slices.Contains(ifc.Bond.Members, dev) && c.HasStacked(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// afxdpPortsOf is the afxdp ports a unit of dev rides on: dev itself, or the
+// afxdp members of the bond it is.
+func (c *Config) afxdpPortsOf(dev string) []string {
+	ifc := c.Interfaces[dev]
+	switch {
+	case ifc == nil:
+		return nil
+	case ifc.Bond != nil:
+		var out []string
+		for _, m := range ifc.Bond.Members {
+			if mi := c.Interfaces[m]; mi != nil && mi.Driver == "afxdp" {
+				out = append(out, m)
+			}
+		}
+		return out
+	case ifc.Driver == "afxdp":
+		return []string{dev}
+	}
+	return nil
+}
+
+// UnitMTU is the L3 MTU a unit of the interface asks for: its own, else the
+// port's. 0 is "the default".
+func (ifc *Interface) UnitMTU(v wire.VLAN) int {
+	if s := ifc.VLANs[v]; s != nil && s.MTU != 0 {
+		return s.MTU
+	}
+	return ifc.MTU
+}
+
+// UnitInactive reports whether a unit is deactivated, by its own flag or, for a
+// pair, by its service-vlan's: Effective drops a pair with its service-vlan,
+// and code that reads the full tree has to see the same.
+func (ifc *Interface) UnitInactive(v wire.VLAN) bool {
+	if s := ifc.VLANs[v]; s != nil && s.Inactive {
+		return true
+	}
+	if v.IsStacked() {
+		if sv := ifc.ServiceVLANs[v.Outer()]; sv != nil && sv.Inactive {
+			return true
+		}
+	}
+	return false
+}
+
+// Tags is v as the dataplane is given it: a pair whose service-vlan has
+// protocol 802.1q carries the mark of its 0x8100 outer tag. Everything else,
+// names and configuration included, goes by the plain value.
+func (ifc *Interface) Tags(v wire.VLAN) wire.VLAN {
+	if ifc != nil && v.IsStacked() {
+		if sv := ifc.ServiceVLANs[v.Outer()]; sv != nil && sv.Protocol == ProtocolDot1Q {
+			return v.WithOuter8021Q()
+		}
+	}
+	return v
+}
+
+// ProtocolDot1Q is the service-vlan protocol whose outer tag is 802.1Q.
+const ProtocolDot1Q = "802.1q"
+
 // Clone deep-copies the config (candidate edits must never alias active).
 func (c *Config) Clone() *Config {
 	out := New()
@@ -1888,7 +2000,15 @@ func (c *Config) Clone() *Config {
 		ni.EgressACL = append([]string(nil), ifc.EgressACL...)
 		ni.VRRP = cloneVRRP(ifc.VRRP)
 		ni.DHCP = cloneDHCP(ifc.DHCP)
-		ni.VLANs = map[uint16]*Subinterface{}
+		ni.VLANs = map[wire.VLAN]*Subinterface{}
+		ni.ServiceVLANs = nil
+		for sid, sv := range ifc.ServiceVLANs {
+			if ni.ServiceVLANs == nil {
+				ni.ServiceVLANs = map[uint16]*ServiceVLAN{}
+			}
+			nv := *sv
+			ni.ServiceVLANs[sid] = &nv
+		}
 		for vid, sub := range ifc.VLANs {
 			ns := *sub
 			ns.Addrs = append([]netip.Prefix(nil), sub.Addrs...)
@@ -2130,9 +2250,15 @@ func (c *Config) Effective() *Config {
 			delete(out.Interfaces, name)
 			continue
 		}
-		for vid, sub := range ifc.VLANs {
-			if sub.Inactive {
+		for vid := range ifc.VLANs {
+			// a pair goes with its service-vlan
+			if ifc.UnitInactive(vid) {
 				delete(ifc.VLANs, vid)
+			}
+		}
+		for sid, sv := range ifc.ServiceVLANs {
+			if sv.Inactive {
+				delete(ifc.ServiceVLANs, sid)
 			}
 		}
 	}
@@ -2171,12 +2297,13 @@ func sortedKeys[V any](m map[string]V) []string {
 	return ks
 }
 
-func sortedVIDs(m map[uint16]*Subinterface) []uint16 {
-	ks := make([]uint16, 0, len(m))
+// SortedVIDs lists the units of an interface in order: outer tag, then inner.
+func SortedVIDs(m map[wire.VLAN]*Subinterface) []wire.VLAN {
+	ks := make([]wire.VLAN, 0, len(m))
 	for k := range m {
 		ks = append(ks, k)
 	}
-	sort.Slice(ks, func(i, j int) bool { return ks[i] < ks[j] })
+	sort.Slice(ks, func(i, j int) bool { return ks[i].Compare(ks[j]) < 0 })
 	return ks
 }
 

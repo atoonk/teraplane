@@ -654,7 +654,12 @@ func (r *Runner) ReleaseBondAnnounce() []string {
 // list, min-links, and whether and how it runs LACP. A brand-new bond is a
 // new port: its commit restarts the runner, which creates it at Start, so it
 // is not handled here.
-func (r *Runner) SetBond(cfg *config.Config) {
+//
+// A port that joins a bond carrying double-tagged units has its netdev raised
+// for them first, here and not when the commit is checked (checking writes
+// nothing to the kernel); the netdev's refusal fails the commit, which the
+// engine then takes back, and the bond is left as it was.
+func (r *Runner) SetBond(cfg *config.Config) error {
 	defer r.operRing() // after the unlock below: with no lock held
 	defer r.bondRing()
 	r.bondMu.Lock()
@@ -676,6 +681,23 @@ func (r *Runner) SetBond(cfg *config.Config) {
 		if old.sameSettings(next) {
 			continue
 		}
+		moved := !sameStrSlice(old.members, next.members)
+		if moved {
+			// A port that joins carries the bond's double-tagged units from now
+			// on, and its netdev was raised for none of them (or not at all).
+			if err := r.raiseBondPairs(cfg, name); err != nil {
+				return fmt.Errorf("a port joining bond %s cannot carry its double-tagged units: %w", name, err)
+			}
+			// A port that leaves keeps no claim on what was raised for the bond:
+			// its own pairs, if it gets any, read the netdev again.
+			for _, m := range old.members {
+				if !slices.Contains(next.members, m) {
+					r.mapMu.Lock()
+					delete(r.netdevRaised, m)
+					r.mapMu.Unlock()
+				}
+			}
+		}
 		r.mapMu.Lock()
 		r.bonds[name] = next
 		r.mapMu.Unlock()
@@ -685,11 +707,12 @@ func (r *Runner) SetBond(cfg *config.Config) {
 		// that just joined loses its own (the bond answers for the bundle
 		// now), one that left becomes a routed link again and gets it back.
 		var members []uint16
-		if !sameStrSlice(old.members, next.members) {
+		if moved {
 			_, members, _ = r.bondPorts(name)
 		}
 		r.syncBond(name, now, true, true, members)
 	}
+	return nil
 }
 
 // BondActiveMembers returns the set of member ports a bond sends on, as

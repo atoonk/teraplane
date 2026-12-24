@@ -2,6 +2,7 @@ package runner
 
 import (
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"net/netip"
 	"sort"
 	"testing"
@@ -99,11 +100,11 @@ func irbSame(t *testing.T, what string, got, want []string) {
 
 // What the engine does for an address added to, or removed from, a bound irb
 // unit: one KindAddress change, with the unit's remaining addresses.
-func irbAdd(r *Runner, unit uint16, a string) {
+func irbAdd(r *Runner, unit wire.VLAN, a string) {
 	r.AddAddress(config.IRBDevice, unit, netip.MustParsePrefix(a))
 }
 
-func irbDel(r *Runner, cfg *config.Config, unit uint16, a string) {
+func irbDel(r *Runner, cfg *config.Config, unit wire.VLAN, a string) {
 	r.RemoveAddress(config.IRBDevice, unit, netip.MustParsePrefix(a), cfg.Interfaces[config.IRBDevice].VLANs[unit].Addrs)
 }
 

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"net"
 	"net/netip"
 	"regexp"
@@ -28,6 +29,20 @@ import (
 // config layer must not depend on build tags, or the same file would validate
 // on one machine and not on another. A binary without it refuses the driver at
 // Start, where the error can say which build produces one (mlx5_absent.go).
+// MaxStackedUnits is how many double-tagged units one configuration may hold:
+// as many as the VLANs of one port, and the interface ids that name them are
+// 16 bits that are never reused.
+const MaxStackedUnits = 4096
+
+// readsSecondTag reports whether the driver's frames reach the dataplane with
+// both tags in place: afpacket does (the kernel's stripped tag is put back
+// with its own ethertype), and afxdp does once the NIC's tag offloads are off,
+// which it does itself when it opens a port that carries a pair. The empty
+// driver is afpacket.
+func readsSecondTag(driver string) bool {
+	return driver == "" || driver == "afpacket" || driver == "afpacketmmap" || driver == "afxdp"
+}
+
 var validDrivers = map[string]bool{"afpacket": true, "afpacketmmap": true, "afxdp": true, "memif": true, "vhostuser": true, "mlx5": true, "dpdk": true}
 
 // mlx5MaxQueues mirrors internal/runner's constant of the same name, which is
@@ -163,8 +178,17 @@ func vlanParentMTU(name string, ifc *Interface) int {
 	return 1500
 }
 
+func sortedServiceVLANs(m map[uint16]*ServiceVLAN) []uint16 {
+	ks := make([]uint16, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Slice(ks, func(i, j int) bool { return ks[i] < ks[j] })
+	return ks
+}
+
 // IRBUnit parses an "irb.<n>" l3-interface reference into its unit number.
-func IRBUnit(ref string) (uint16, bool) {
+func IRBUnit(ref string) (wire.VLAN, bool) {
 	if !strings.HasPrefix(ref, IRBDevice+".") {
 		return 0, false
 	}
@@ -172,7 +196,7 @@ func IRBUnit(ref string) (uint16, bool) {
 	if err != nil || n < 0 || n > 0xffff {
 		return 0, false
 	}
-	return uint16(n), true
+	return wire.VLAN(n), true
 }
 
 // ValidationError carries all problems found, not just the first — an
@@ -268,7 +292,50 @@ func validate(c *Config) (probs, bootTolerable []string) {
 	// they live here so that both reach them: a bond leaves the loop below
 	// before the physical-port checks, and used to leave before these too, so
 	// `bond0 { vlan 5 { table nope; } }` loaded.
+	stacked := 0 // double-tagged units, over the whole config
+	// readsTwoTags holds a service-vlan, or a pair that has none, to the drivers
+	// that read the second tag.
+	readsTwoTags := func(where, name string, ifc *Interface) {
+		if name == IRBDevice {
+			addf("%s: an irb unit has no tags, so it has no second one", where)
+		} else if ifc.Bond != nil {
+			for _, m := range ifc.Bond.Members {
+				if mi := c.Interfaces[m]; mi != nil && !readsSecondTag(mi.Driver) {
+					addf("%s: a service-vlan needs driver afpacket or afxdp (or a bond of such members), but member %s is %s", where, m, mi.Driver)
+				}
+			}
+		} else if !readsSecondTag(ifc.Driver) {
+			addf("%s: a service-vlan needs driver afpacket or afxdp (or a bond of such members), not %s", where, ifc.Driver)
+		}
+	}
+	// checkStacked holds what only a unit behind two tags is refused: it is
+	// routed on a port that reads the second tag, and no other path does yet.
+	// The driver is the container's to be held to (checkAddrsAndVLANs), unless
+	// a pair has no container, as one built outside the parser can.
+	checkStacked := func(name string, ifc *Interface, vid wire.VLAN, sub *Subinterface) {
+		where := unitWhere(name, vid)
+		if ifc.ServiceVLANs[vid.Outer()] == nil {
+			readsTwoTags(where, name, ifc)
+		}
+		if sub.Bridge != "" {
+			addf("%s: bridge-domain is not supported on a double-tagged unit yet", where)
+		}
+		if sub.LinuxCP != nil {
+			addf("%s: linux-cp is not supported on a double-tagged unit yet", where)
+		}
+		// an interface named wan0.100 makes wan0.100.20 read as its vlan 20 too,
+		// whether or not it has one
+		if c.Interfaces[fmt.Sprintf("%s.%d", name, vid.Outer())] != nil {
+			addf("%s: the name %s.%s would also name vlan %d of interface %s.%d", where, name, vid, vid.Inner(), name, vid.Outer())
+		}
+		if c.Interfaces[name+"."+vid.String()] != nil {
+			addf("%s: the name %s.%s is also an interface", where, name, vid)
+		}
+	}
 	checkAddrsAndVLANs := func(name string, ifc *Interface) {
+		for _, sid := range sortedServiceVLANs(ifc.ServiceVLANs) {
+			readsTwoTags(fmt.Sprintf("interface %s service-vlan %d", name, sid), name, ifc)
+		}
 		// One address once per port -- except a link-local, which is per
 		// link: fe80::1/64 as the gateway on every VLAN of a trunk is the
 		// convention, the same way every unit already shares the derived one.
@@ -287,34 +354,46 @@ func validate(c *Config) (probs, bootTolerable []string) {
 			}
 		}
 		dupAddrs("interface "+name, ifc.Addrs)
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		// A service-vlan whose outer tag is 802.1Q takes the frames of the vlan of
+		// the same number: one of them would never see a frame. 802.1ad has no
+		// such overlap (0x88a8 against 0x8100).
+		for _, sid := range sortedServiceVLANs(ifc.ServiceVLANs) {
+			if sv := ifc.ServiceVLANs[sid]; sv.Protocol == ProtocolDot1Q && !sv.Inactive && !ifc.Inactive {
+				if v := ifc.VLANs[wire.VLAN(sid)]; v != nil && !v.Inactive {
+					addf("interface %s: vlan %d and service-vlan %d (protocol 802.1q) both take frames tagged 802.1Q %d", name, sid, sid, sid)
+				}
+			}
+		}
+		for _, vid := range SortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
+			if vid.IsStacked() {
+				stacked++
+				checkStacked(name, ifc, vid, sub)
+			}
+			pm := vlanParentMTU(name, ifc)
 			if m := sub.MTU; m != 0 && (m < 68 || m > MaxMTU) {
-				addf("interface %s vlan %d: mtu %d out of range (68-%d)", name, vid, m, MaxMTU)
-			} else if pm := vlanParentMTU(name, ifc); m != 0 && pm != 0 && m > pm {
-				addf("interface %s vlan %d: mtu %d exceeds the parent's mtu %d", name, vid, m, pm)
+				addf("%s: mtu %d out of range (68-%d)", unitWhere(name, vid), m, MaxMTU)
+			} else if m != 0 && pm != 0 && m > pm {
+				addf("%s: mtu %d exceeds the parent's mtu %d", unitWhere(name, vid), m, pm)
 			}
 			// effective MTU: a subinterface inherits the parent's when unset
-			if eff := sub.MTU; eff != 0 || ifc.MTU != 0 {
-				if eff == 0 {
-					eff = ifc.MTU
-				}
+			if eff := ifc.UnitMTU(vid); eff != 0 {
 				if eff < MinMTU6 && hasV6Addr(sub.Addrs) {
-					addf("interface %s vlan %d: effective mtu %d below the IPv6 minimum %d but the subinterface has IPv6 addresses", name, vid, eff, MinMTU6)
+					addf("%s: effective mtu %d below the IPv6 minimum %d but the subinterface has IPv6 addresses", unitWhere(name, vid), eff, MinMTU6)
 				}
 			}
 			if t := sub.Table; t != "" && c.Routing.Tables[t] == nil {
-				addf("interface %s vlan %d: table %q does not exist", name, vid, t)
+				addf("%s: table %q does not exist", unitWhere(name, vid), t)
 			}
 			if bd := sub.Bridge; bd != "" {
 				if c.Bridges[bd] == nil {
-					addf("interface %s vlan %d: bridge-domain %q does not exist", name, vid, bd)
+					addf("%s: bridge-domain %q does not exist", unitWhere(name, vid), bd)
 				}
 				if len(sub.Addrs) > 0 {
-					addf("interface %s vlan %d: bridge-domain and addresses are mutually exclusive", name, vid)
+					addf("%s: bridge-domain and addresses are mutually exclusive", unitWhere(name, vid))
 				}
 			}
-			dupAddrs(fmt.Sprintf("interface %s vlan %d", name, vid), sub.Addrs)
+			dupAddrs(unitWhere(name, vid), sub.Addrs)
 		}
 	}
 	for _, name := range sortedKeys(c.Interfaces) {
@@ -343,7 +422,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 			case peer.Loopback.Peer != name:
 				addf("interface %s: loopback peer %q must peer back with %s", name, ifc.Loopback.Peer, name)
 			}
-			if ifc.Driver != "" || ifc.Bridge != "" || len(ifc.VLANs) > 0 {
+			if ifc.Driver != "" || ifc.Bridge != "" || len(ifc.VLANs) > 0 || len(ifc.ServiceVLANs) > 0 {
 				addf("interface %s: a loopback interface takes no driver, bridge, or subinterfaces", name)
 			}
 			continue
@@ -361,7 +440,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 				if len(ifc.Addrs) > 0 {
 					addf("interface %s: a bridged bond takes no address (it is an L2 member)", name)
 				}
-				if len(ifc.VLANs) > 0 {
+				if len(ifc.VLANs) > 0 || len(ifc.ServiceVLANs) > 0 {
 					addf("interface %s: a bridged bond takes no subinterfaces", name)
 				}
 			}
@@ -369,7 +448,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 			// bond subinterface is not yet (its egress would not member-select).
 			for vid, sub := range ifc.VLANs {
 				if sub.Bridge != "" {
-					addf("interface %s: bond subinterface .%d cannot join a bridge domain yet (routed subinterfaces only)", name, vid)
+					addf("interface %s: bond subinterface .%s cannot join a bridge domain yet (routed subinterfaces only)", name, vid)
 				}
 			}
 			if len(ifc.Bond.Members) == 0 {
@@ -434,7 +513,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 					addf("interface %s: bond member %q must not be deactivated (remove it from the bond instead)", name, m)
 				default:
 					if len(mi.Addrs) > 0 || mi.Mac != "" || mi.MTU != 0 || mi.TCPMSS != 0 || mi.Bridge != "" || mi.NAT != "" ||
-						len(mi.IngressACL) > 0 || len(mi.EgressACL) > 0 || mi.Table != "" || len(mi.VLANs) > 0 {
+						len(mi.IngressACL) > 0 || len(mi.EgressACL) > 0 || mi.Table != "" || len(mi.VLANs) > 0 || len(mi.ServiceVLANs) > 0 {
 						addf("interface %s: bond member %q must not carry its own address, mac, mtu, tcp-mss, table, bridge, nat, acl, or subinterfaces (the bond owns all L3 config)", name, m)
 					}
 					if mi.LinkFollowDisable {
@@ -461,7 +540,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 					addf("interface %s: tunnel source %s is not a configured interface address", name, tn.Source)
 				}
 			}
-			if ifc.Driver != "" || ifc.Bridge != "" || len(ifc.VLANs) > 0 {
+			if ifc.Driver != "" || ifc.Bridge != "" || len(ifc.VLANs) > 0 || len(ifc.ServiceVLANs) > 0 {
 				addf("interface %s: a tunnel interface takes no driver, bridge, or subinterfaces", name)
 			}
 			// A GRE tunnel is unnumbered: nothing answers on an address given
@@ -492,7 +571,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 			if len(ifc.Addrs) > 0 {
 				addf("interface %s: a tailscale interface takes no address (the tailnet assigns it; see show tailscale)", name)
 			}
-			if ifc.Bridge != "" || len(ifc.VLANs) > 0 || ifc.Mac != "" || ifc.Queues > 1 {
+			if ifc.Bridge != "" || len(ifc.VLANs) > 0 || len(ifc.ServiceVLANs) > 0 || ifc.Mac != "" || ifc.Queues > 1 {
 				addf("interface %s: a tailscale interface takes no bridge, subinterfaces, mac, or queues", name)
 			}
 			if ts.Ephemeral && ts.StateDir != "" {
@@ -573,7 +652,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 			if wg.ListenAddress6.IsValid() && !hasLocalAddr(c, wg.ListenAddress6) {
 				addf("interface %s: wireguard listen-address6 %s is not a configured interface address", name, wg.ListenAddress6)
 			}
-			if ifc.Bridge != "" || len(ifc.VLANs) > 0 || ifc.Mac != "" || ifc.Queues > 1 {
+			if ifc.Bridge != "" || len(ifc.VLANs) > 0 || len(ifc.ServiceVLANs) > 0 || ifc.Mac != "" || ifc.Queues > 1 {
 				addf("interface %s: a wireguard interface takes no bridge, subinterfaces, mac, or queues", name)
 			}
 			seenPub := map[string]string{}       // public key -> peer that owns it
@@ -789,6 +868,9 @@ func validate(c *Config) (probs, bootTolerable []string) {
 		}
 		checkAddrsAndVLANs(name, ifc)
 	}
+	if stacked > MaxStackedUnits {
+		addf("%d double-tagged units configured, at most %d", stacked, MaxStackedUnits)
+	}
 	if d := c.System.DPDK; d != nil && d.Hugepages == "off" && len(dpdkPCI) > 0 {
 		// A NIC DMAs into the frame region, which then has to be physically
 		// contiguous and pinned: hugepages. packetio refuses the pair at
@@ -831,7 +913,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 	// bridge domains: a domain's l3-interface names its BVI/IRB gateway — an
 	// `irb` interface unit (docs/DESIGN-IRB.md). Each irb unit backs at most
 	// one domain.
-	irbUse := map[uint16]string{} // unit -> bridge domain that references it
+	irbUse := map[wire.VLAN]string{} // unit -> bridge domain that references it
 	for _, name := range sortedKeys(c.Bridges) {
 		bd := c.Bridges[name]
 		if bd == nil || bd.L3Interface == "" {
@@ -950,9 +1032,9 @@ func validate(c *Config) (probs, bootTolerable []string) {
 		if len(irb.Addrs) > 0 || irb.Bridge != "" {
 			addf("interface irb: configure addresses on units (irb { unit <n> { ... } })")
 		}
-		for _, unit := range sortedVIDs(irb.VLANs) {
+		for _, unit := range SortedVIDs(irb.VLANs) {
 			if irb.VLANs[unit].Bridge != "" {
-				addf("interface irb unit %d: an irb unit is L3, not a bridge member", unit)
+				addf("interface irb unit %s: an irb unit is L3, not a bridge member", unit)
 			}
 		}
 	}
@@ -1261,7 +1343,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 			default:
 				addf("interface %s: nat must be inside or outside", name)
 			}
-			for _, vid := range sortedVIDs(ifc.VLANs) {
+			for _, vid := range SortedVIDs(ifc.VLANs) {
 				switch ifc.VLANs[vid].NAT {
 				case "inside":
 					inside++
@@ -1269,7 +1351,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 					outside++
 				case "":
 				default:
-					addf("interface %s vlan %d: nat must be inside or outside", name, vid)
+					addf("%s: nat must be inside or outside", unitWhere(name, vid))
 				}
 			}
 		}
@@ -1399,9 +1481,9 @@ func validate(c *Config) (probs, bootTolerable []string) {
 		if ifc.NAT != "" && ifc.Bridge != "" {
 			addf("interface %s: nat requires a routed (L3) interface, not a bridge member", name)
 		}
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range SortedVIDs(ifc.VLANs) {
 			if sub := ifc.VLANs[vid]; sub.NAT != "" && sub.Bridge != "" {
-				addf("interface %s vlan %d: nat requires a routed (L3) interface, not a bridge member", name, vid)
+				addf("%s: nat requires a routed (L3) interface, not a bridge member", unitWhere(name, vid))
 			}
 		}
 	}
@@ -1440,14 +1522,14 @@ func LinuxCPHostIf(name string, ifc *Interface) string {
 // the configured host-if, or "<parent-tap>.<vid>" by default -- an ordinary
 // 802.1Q device stacked on the parent interface's TAP, which is what makes the
 // kernel do the tag demux and insertion for us.
-func LinuxCPVlanHostIf(name string, ifc *Interface, vid uint16, sub *Subinterface) string {
+func LinuxCPVlanHostIf(name string, ifc *Interface, vid wire.VLAN, sub *Subinterface) string {
 	if sub == nil || sub.LinuxCP == nil {
 		return ""
 	}
 	if sub.LinuxCP.HostIf != "" {
 		return sub.LinuxCP.HostIf
 	}
-	return fmt.Sprintf("%s.%d", LinuxCPHostIf(name, ifc), vid)
+	return fmt.Sprintf("%s.%s", LinuxCPHostIf(name, ifc), vid)
 }
 
 // mplsMaxImposeLabels caps the labels one path may impose. This is the ONLY
@@ -1473,22 +1555,10 @@ func validateLabelStack(stack []uint32, addf func(string, ...any), where string)
 	}
 }
 
-// MPLSLogicalIf resolves a name from the mpls block to a logical interface:
-// "eno1" is the port, "eno1.100" its VLAN 100. A port whose own name holds a
-// dot (a kernel VLAN device such as "vlan.2154" used as an afpacket port) is
-// a port, not a subinterface of "vlan": an exact interface name wins, and
-// otherwise the unit is what follows the LAST dot, so "vlan.2154.7" is VLAN 7
-// of that port. hasVLAN reports whether the name selected a subinterface.
+// MPLSLogicalIf resolves a name from the mpls block to a logical interface
+// (ResolveIfRef): "eno1" is the port, "eno1.100" its VLAN 100.
 func MPLSLogicalIf(c *Config, name string) (lif LogicalIf, hasVLAN bool) {
-	if c != nil && c.Interfaces[name] != nil {
-		return LogicalIf{Device: name}, false
-	}
-	if i := strings.LastIndexByte(name, '.'); i > 0 {
-		if n, err := strconv.ParseUint(name[i+1:], 10, 16); err == nil {
-			return LogicalIf{Device: name[:i], VLAN: uint16(n)}, true
-		}
-	}
-	return LogicalIf{Device: name}, false
+	return ResolveIfRef(c, name)
 }
 
 // validateMPLS checks the mpls block: interface references, label ranges,
@@ -1634,12 +1704,12 @@ func validateLinuxCP(c *Config, addf func(string, ...any)) {
 	// namespace with it -- hence the same `seen` map.
 	for _, name := range sortedKeys(c.Interfaces) {
 		ifc := c.Interfaces[name]
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range SortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
 			if sub == nil || sub.LinuxCP == nil {
 				continue
 			}
-			where := fmt.Sprintf("interface %s vlan %d", name, vid)
+			where := unitWhere(name, vid)
 			// The device is stacked on the parent's TAP, so there has to be
 			// one. Without this the operator gets a VLAN mirror that silently
 			// never appears.
@@ -2356,9 +2426,9 @@ func validateACL(c *Config, addf func(string, ...any)) {
 	for _, name := range sortedKeys(c.Interfaces) {
 		ifc := c.Interfaces[name]
 		checkAttach("interface "+name, ifc.IngressACL, ifc.EgressACL, ifc.Bridge != "", ifc.Tunnel != nil || ifc.Loopback != nil)
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range SortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
-			checkAttach(fmt.Sprintf("interface %s vlan %d", name, vid), sub.IngressACL, sub.EgressACL, sub.Bridge != "", false)
+			checkAttach(unitWhere(name, vid), sub.IngressACL, sub.EgressACL, sub.Bridge != "", false)
 		}
 	}
 }
@@ -2482,7 +2552,26 @@ func ACLProtoNum(s string) (uint16, bool) {
 // (docs/DESIGN-IRB.md) — so it needs no special representation.
 type LogicalIf struct {
 	Device string
-	VLAN   uint16 // 0 = untagged main interface
+	VLAN   wire.VLAN // 0 = untagged main interface
+}
+
+// Compare orders logical interfaces by device, then unit (outer tag first, as
+// wire.VLAN.Compare does); the raw uint32 would put every pair after the plain
+// units and sort the pairs by their inner tag.
+func (l LogicalIf) Compare(o LogicalIf) int {
+	if c := strings.Compare(l.Device, o.Device); c != 0 {
+		return c
+	}
+	return l.VLAN.Compare(o.VLAN)
+}
+
+// Name is the interface as every output spells it: "eth0", "eth0.100",
+// "eth0.100.20", and "irb.0" for unit 0 of the irb, which is not the irb itself.
+func (l LogicalIf) Name() string {
+	if l.VLAN == 0 && l.Device != IRBDevice {
+		return l.Device
+	}
+	return l.Device + "." + l.VLAN.String()
 }
 
 // ResolveNextHop finds the logical interface whose connected subnet (bound
@@ -2536,7 +2625,7 @@ func resolveOnLink(c *Config, ip netip.Addr, table string) (LogicalIf, error) {
 				}
 			}
 		}
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range SortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
 			if table != "" && tblOf(sub.Table) != tblOf(table) {
 				continue
@@ -2561,9 +2650,9 @@ func resolveOnLink(c *Config, ip netip.Addr, table string) (LogicalIf, error) {
 				return LogicalIf{Device: name}, nil
 			}
 		}
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range SortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
-			if sub.Inactive || table != "" && tblOf(sub.Table) != tblOf(table) {
+			if ifc.UnitInactive(vid) || table != "" && tblOf(sub.Table) != tblOf(table) {
 				continue
 			}
 			if vrrpBrings(sub.VRRP, ip) {
@@ -3022,10 +3111,10 @@ func warnDuplicateConnected(c *Config, addf func(string, ...any)) {
 		if ifc.Bridge == "" { // a bridged port cannot carry addresses; Validate says so
 			note(name, ifc.Table, ifc.Addrs)
 		}
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range SortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
 			if sub != nil && sub.Bridge == "" {
-				note(fmt.Sprintf("%s vlan %d", name, vid), sub.Table, sub.Addrs)
+				note(fmt.Sprintf("%s vlan %s", name, vid), sub.Table, sub.Addrs)
 			}
 		}
 	}
@@ -3354,7 +3443,7 @@ func validateTCPMSS(c *Config, addf func(string, ...any)) {
 		}
 		check("interface "+name, ifc.TCPMSS, ifc.Bridge)
 		for vid, sub := range ifc.VLANs {
-			check(fmt.Sprintf("interface %s vlan %d", name, vid), sub.TCPMSS, sub.Bridge)
+			check(unitWhere(name, vid), sub.TCPMSS, sub.Bridge)
 		}
 	}
 }
@@ -3363,3 +3452,12 @@ func validateTCPMSS(c *Config, addf func(string, ...any)) {
 // rule of its own in the dataplane, matched one by one, first match wins,
 // for every packet from an inside interface.
 const MaxMasqueradeFrom = 64
+
+// unitWhere names a unit in a refusal: a single-tag one as it always was, a
+// pair as it is named everywhere else (wan0.100.20).
+func unitWhere(name string, vid wire.VLAN) string {
+	if vid.IsStacked() {
+		return "interface " + LogicalIf{Device: name, VLAN: vid}.Name()
+	}
+	return fmt.Sprintf("interface %s vlan %s", name, vid)
+}

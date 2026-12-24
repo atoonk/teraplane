@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"reflect"
 	"sort"
 	"strings"
@@ -298,7 +299,7 @@ func TestPortAttrsWhyNamesTheAttribute(t *testing.T) {
 		{"cores", func(i *Interface) { i.Cores = []int{2, 3} }, "port cores changed"},
 		{"mac", func(i *Interface) { i.Mac = "02:00:00:00:00:01" }, "port mac changed"},
 		{"vlan linux-cp", func(i *Interface) {
-			i.VLANs = map[uint16]*Subinterface{10: {LinuxCP: &LinuxCPConfig{}}}
+			i.VLANs = map[wire.VLAN]*Subinterface{10: {LinuxCP: &LinuxCPConfig{}}}
 		}, "port vlan linux-cp changed"},
 	}
 	for _, tc := range cases {
@@ -343,7 +344,7 @@ func TestPortAttrsWhyNamesEveryAttribute(t *testing.T) {
 			fv.Set(reflect.MakeSlice(fv.Type(), 1, 1))
 		case reflect.Map:
 			if typ.Field(f).Name == "VLANs" {
-				b.VLANs = map[uint16]*Subinterface{10: {LinuxCP: &LinuxCPConfig{}}}
+				b.VLANs = map[wire.VLAN]*Subinterface{10: {LinuxCP: &LinuxCPConfig{}}}
 			} else {
 				fv.Set(reflect.MakeMap(fv.Type()))
 			}

@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -261,7 +262,7 @@ type IRBChange struct {
 // interface) plus the value relevant to the Kind.
 type IfChange struct {
 	Device string        `json:"device"`
-	VID    uint16        `json:"vid,omitempty"`
+	VID    wire.VLAN     `json:"vid,omitempty"`
 	Prefix *netip.Prefix `json:"prefix,omitempty"` // KindAddress
 	Table  string        `json:"table,omitempty"`  // KindBinding (new value)
 	Bridge string        `json:"bridge,omitempty"` // KindBridge  (new; "" = L3)
@@ -269,11 +270,11 @@ type IfChange struct {
 	TCPMSS int           `json:"tcpMss,omitempty"` // KindTCPMSS (new value; 0 = off, TCPMSSFromMTU)
 }
 
-func lifName(dev string, vid uint16) string {
+func lifName(dev string, vid wire.VLAN) string {
 	if vid == 0 {
 		return dev
 	}
-	return fmt.Sprintf("%s vlan %d", dev, vid)
+	return fmt.Sprintf("%s vlan %s", dev, vid)
 }
 
 // portAttrsWhy names the port attributes that differ between two PortAttrs
@@ -306,6 +307,40 @@ func portAttrsWhy(o, w Interface) string {
 		return "port attributes changed"
 	}
 	return "port " + strings.Join(names, ", ") + " changed"
+}
+
+const firstPairWhy = "first service-vlan pair on an afxdp port"
+
+// newPairOnAFXDP reports whether a pair added to dev is the first of an afxdp
+// port it rides on.
+func newPairOnAFXDP(old, new *Config, dev string) bool {
+	for _, p := range new.afxdpPortsOf(dev) {
+		if !old.PortHasStacked(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// serviceProtocolChanged reports whether a pair that both sides have sits under
+// a service-vlan whose protocol changed. The pair keeps its key and its name,
+// so nothing in the plan would say that NAT, filters and neighbours are to be
+// put on a new interface; a pair that only one side has is an ordinary add or
+// remove.
+func serviceProtocolChanged(o, w *Interface) bool {
+	for v := range o.VLANs {
+		if _, both := w.VLANs[v]; both && v.IsStacked() && protocolOf(o, v.Outer()) != protocolOf(w, v.Outer()) {
+			return true
+		}
+	}
+	return false
+}
+
+func protocolOf(i *Interface, sid uint16) string {
+	if sv := i.ServiceVLANs[sid]; sv != nil {
+		return sv.Protocol
+	}
+	return ""
 }
 
 // greOnly reports whether i is a GRE tunnel interface and nothing else: no
@@ -344,6 +379,13 @@ func Diff(old, new *Config) []Change {
 				If: &IfChange{Device: n}, PortRestart: true, RestartWhy: portAttrsWhy(o.PortAttrs(), w.PortAttrs())})
 			// a port replace reprograms everything on it; fine-grained
 			// changes for this interface would be redundant
+		case serviceProtocolChanged(o, w):
+			// A pair keeps its name when its service-vlan changes protocol, so
+			// the diff of the units would see nothing: the ports are reopened,
+			// which puts the neighbours, NAT and ACLs on the new interface.
+			add(Change{Kind: KindPort, Verb: Replace, Path: "port " + n,
+				Old: attrSummary(o), New: attrSummary(w),
+				If: &IfChange{Device: n}, PortRestart: true, RestartWhy: "service-vlan protocol changed"})
 		default:
 			if o.Wireguard != nil && w.Wireguard != nil &&
 				!reflect.DeepEqual(o.Wireguard.hardAttrs(), w.Wireguard.hardAttrs()) {
@@ -370,7 +412,7 @@ func Diff(old, new *Config) []Change {
 			for _, vid := range unionVIDs(o.VLANs, w.VLANs) {
 				os, hasO := o.VLANs[vid]
 				ws, hasW := w.VLANs[vid]
-				path := fmt.Sprintf("vlan %s.%d", n, vid)
+				path := fmt.Sprintf("vlan %s.%s", n, vid)
 				switch {
 				case !hasO:
 					// Adding the FIRST subinterface to an AF_XDP port reopens
@@ -383,7 +425,14 @@ func Diff(old, new *Config) []Change {
 					// one subinterface the offloads are already off.
 					c := Change{Kind: KindVLAN, Verb: Add, Path: path,
 						New: subSummary(ws), If: &IfChange{Device: n, VID: vid}}
-					if len(o.VLANs) == 0 && w.Driver == "afxdp" {
+					switch {
+					case vid.IsStacked() && newPairOnAFXDP(old, new, n):
+						// An S-tag the card parses or filters on its own is
+						// a frame it has already changed; those offloads are
+						// decided at bind time, and a port that has no pair
+						// yet was bound without that.
+						c.PortRestart, c.RestartWhy = true, firstPairWhy
+					case len(o.VLANs) == 0 && w.Driver == "afxdp":
 						c.PortRestart, c.RestartWhy = true, "first VLAN on an afxdp port"
 					}
 					add(c)
@@ -496,8 +545,15 @@ func Diff(old, new *Config) []Change {
 	// (re-classify, rebuild the hash buckets, start or stop LACP), keeping
 	// surviving flows put.
 	if bondSummary(old) != bondSummary(new) {
-		add(Change{Kind: KindBond, Verb: Modify, Path: "bond",
-			Old: bondSummary(old), New: bondSummary(new)})
+		c := Change{Kind: KindBond, Verb: Modify, Path: "bond",
+			Old: bondSummary(old), New: bondSummary(new)}
+		// An afxdp port that joins a bond with pairs has its first one.
+		for _, p := range unionKeys(old.Interfaces, new.Interfaces) {
+			if pi := new.Interfaces[p]; pi != nil && pi.Driver == "afxdp" && new.PortHasStacked(p) && !old.PortHasStacked(p) {
+				c.PortRestart, c.RestartWhy = true, firstPairWhy
+			}
+		}
+		add(c)
 	}
 
 	// VRRP (KindVRRP): one coarse declarative change when any virtual router
@@ -933,7 +989,7 @@ func natRoles(c *Config) map[string]string {
 		}
 		for vid, sub := range ifc.VLANs {
 			if sub.NAT != "" {
-				out[fmt.Sprintf("%s.%d", name, vid)] = sub.NAT
+				out[fmt.Sprintf("%s.%s", name, vid)] = sub.NAT
 			}
 		}
 	}
@@ -952,7 +1008,7 @@ func aclAttachments(c *Config) map[string][2][]string {
 	for name, ifc := range c.Interfaces {
 		add(name, ifc.IngressACL, ifc.EgressACL)
 		for vid, sub := range ifc.VLANs {
-			add(fmt.Sprintf("%s.%d", name, vid), sub.IngressACL, sub.EgressACL)
+			add(fmt.Sprintf("%s.%s", name, vid), sub.IngressACL, sub.EgressACL)
 		}
 	}
 	return out
@@ -968,7 +1024,7 @@ func forwardingAttachments(c *Config) map[string]string {
 		}
 		for vid, sub := range ifc.VLANs {
 			if sub.ForwardingPolicy != "" {
-				out[fmt.Sprintf("%s.%d", name, vid)] = sub.ForwardingPolicy
+				out[fmt.Sprintf("%s.%s", name, vid)] = sub.ForwardingPolicy
 			}
 		}
 	}
@@ -1385,7 +1441,7 @@ func logicalOfSub(s *Subinterface, parentMTU int) logical {
 
 // diffLogical emits address/binding/bridge changes for one logical
 // interface present on both sides.
-func diffLogical(dev string, vid uint16, o, w logical, add, del func(Change)) {
+func diffLogical(dev string, vid wire.VLAN, o, w logical, add, del func(Change)) {
 	name := lifName(dev, vid)
 	if tableOrMain(o.Table) != tableOrMain(w.Table) {
 		add(Change{Kind: KindBinding, Verb: Modify, Path: "binding " + name,
@@ -1477,8 +1533,8 @@ func ifSummary(i *Interface) string {
 	if i.MTU != 0 {
 		parts = append(parts, fmt.Sprintf("mtu=%d", i.MTU))
 	}
-	for _, vid := range sortedVIDs(i.VLANs) {
-		parts = append(parts, fmt.Sprintf("vlan%d", vid))
+	for _, vid := range SortedVIDs(i.VLANs) {
+		parts = append(parts, fmt.Sprintf("vlan%s", vid))
 	}
 	return strings.Join(parts, " ")
 }
@@ -1709,15 +1765,15 @@ func unionKeys[V any](a, b map[string]V) []string {
 	return sortedKeys(m)
 }
 
-func unionVIDs(a, b map[uint16]*Subinterface) []uint16 {
-	m := map[uint16]*Subinterface{}
+func unionVIDs(a, b map[wire.VLAN]*Subinterface) []wire.VLAN {
+	m := map[wire.VLAN]*Subinterface{}
 	for k := range a {
 		m[k] = nil
 	}
 	for k := range b {
 		m[k] = nil
 	}
-	return sortedVIDs(m)
+	return SortedVIDs(m)
 }
 
 func unionAddrKeys(a, b map[netip.Addr]MAC) map[netip.Addr]bool {

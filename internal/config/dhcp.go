@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"strconv"
 	"strings"
 )
@@ -194,8 +195,8 @@ func dhcpSummary(c *Config) string {
 	for _, name := range sortedKeys(c.Interfaces) {
 		ifc := c.Interfaces[name]
 		one(name, ifc.DHCP)
-		for _, vid := range sortedVIDs(ifc.VLANs) {
-			one(fmt.Sprintf("%s.%d", name, vid), ifc.VLANs[vid].DHCP)
+		for _, vid := range SortedVIDs(ifc.VLANs) {
+			one(fmt.Sprintf("%s.%s", name, vid), ifc.VLANs[vid].DHCP)
 		}
 	}
 	return b.String()
@@ -214,8 +215,8 @@ func dhcpShown(c *Config) string {
 	for _, name := range sortedKeys(c.Interfaces) {
 		ifc := c.Interfaces[name]
 		one(name, ifc.DHCP)
-		for _, vid := range sortedVIDs(ifc.VLANs) {
-			one(fmt.Sprintf("%s.%d", name, vid), ifc.VLANs[vid].DHCP)
+		for _, vid := range SortedVIDs(ifc.VLANs) {
+			one(fmt.Sprintf("%s.%s", name, vid), ifc.VLANs[vid].DHCP)
 		}
 	}
 	if len(parts) == 0 {
@@ -235,7 +236,7 @@ func validateDHCP(c *Config, addf func(string, ...any)) {
 			}
 		}
 	}
-	check := func(where, name string, vid uint16, ifc *Interface, d *DHCPConfig, sub *Subinterface) {
+	check := func(where, name string, vid wire.VLAN, ifc *Interface, d *DHCPConfig, sub *Subinterface) {
 		if d == nil {
 			return
 		}
@@ -254,7 +255,7 @@ func validateDHCP(c *Config, addf func(string, ...any)) {
 			// gateway is not supported (as for vrrp).
 			switch bdName, bd := IRBBridge(c, vid); {
 			case bd == nil:
-				addf("%s: dhcp needs a bridge domain whose l3-interface is %s.%d", where, name, vid)
+				addf("%s: dhcp needs a bridge domain whose l3-interface is %s.%s", where, name, vid)
 				return
 			case bd.VXLAN != nil:
 				addf("%s: dhcp is not supported on the gateway of a VXLAN bridge domain (%s)", where, bdName)
@@ -290,9 +291,9 @@ func validateDHCP(c *Config, addf func(string, ...any)) {
 	for _, name := range sortedKeys(c.Interfaces) {
 		ifc := c.Interfaces[name]
 		check(name, name, 0, ifc, ifc.DHCP, nil)
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range SortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
-			check(fmt.Sprintf("%s vlan %d", name, vid), name, vid, ifc, sub.DHCP, sub)
+			check(fmt.Sprintf("%s vlan %s", name, vid), name, vid, ifc, sub.DHCP, sub)
 		}
 	}
 }

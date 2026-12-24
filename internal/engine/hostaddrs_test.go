@@ -20,6 +20,7 @@ import (
 	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/rib"
 	"github.com/atoonk/teraplane/internal/runner"
+	"github.com/atoonk/teraplane/internal/wire"
 )
 
 // testHostStackLocked starts e's host stack as EnableHostStack does, and puts
@@ -746,7 +747,7 @@ func TestHostAddressesAreTheRIBs(t *testing.T) {
 	}
 	eff := &config.Config{Interfaces: map[string]*config.Interface{
 		"a": {Addrs: pfx("10.0.0.1/24", "fe80::1/64", "2001:db8::1/64"),
-			VLANs: map[uint16]*config.Subinterface{7: {Addrs: pfx("10.0.7.1/24")}, 8: {Addrs: pfx("10.0.8.1/24"), Bridge: "lan"}}},
+			VLANs: map[wire.VLAN]*config.Subinterface{7: {Addrs: pfx("10.0.7.1/24")}, 8: {Addrs: pfx("10.0.8.1/24"), Bridge: "lan"}}},
 		"b": {Addrs: pfx("10.0.1.1/24"), Bridge: "lan"},
 		"c": {Addrs: pfx("169.254.0.1/30", "10.0.0.1/32")},
 	}}

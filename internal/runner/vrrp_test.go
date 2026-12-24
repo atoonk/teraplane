@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -162,9 +163,9 @@ func isBondMember(cfg *config.Config, name string) bool {
 	return false
 }
 
-func sortedVIDsOf(ifc *config.Interface) []uint16 {
-	var out []uint16
-	for v := uint16(1); v < 4095; v++ {
+func sortedVIDsOf(ifc *config.Interface) []wire.VLAN {
+	var out []wire.VLAN
+	for v := wire.VLAN(1); v < 4095; v++ {
 		if _, ok := ifc.VLANs[v]; ok {
 			out = append(out, v)
 		}
@@ -186,7 +187,7 @@ func newVRRPRig(t *testing.T, src string) *vrrpRig {
 }
 
 // lifOf finds the logical interface a frame on (port, vlan) belongs to.
-func (v *vrrpRig) lifOf(port, vlan uint16) (config.LogicalIf, uint16, bool) {
+func (v *vrrpRig) lifOf(port uint16, vlan wire.VLAN) (config.LogicalIf, uint16, bool) {
 	for lif, id := range v.r.IfIDs {
 		if p, ok := v.r.TxPort(lif.Device); ok && p == port && lif.VLAN == vlan {
 			return lif, id, true
@@ -250,7 +251,7 @@ func vrrpDecode(t *testing.T, f dataplane.RawFrame) (s vrrpSent, l3 []byte) {
 func (v *vrrpRig) tx(frames []dataplane.RawFrame) {
 	for _, f := range frames {
 		s, _ := vrrpDecode(v.t, f)
-		lif, ifID, ok := v.lifOf(s.port, s.vlan)
+		lif, ifID, ok := v.lifOf(s.port, wire.VLAN(s.vlan))
 		if !ok {
 			v.t.Errorf("the router sent %v on no interface of its own", s)
 			continue

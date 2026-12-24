@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"net/netip"
 	"sort"
 	"strconv"
@@ -144,18 +145,45 @@ func (g *VRRPGroup) clone() *VRRPGroup {
 	return &ng
 }
 
-// SplitIfRef splits an interface reference into its device and its VLAN or
-// irb unit: "eth0" is (eth0, 0, false), "eth0.100" is (eth0, 100, true).
-func SplitIfRef(ref string) (dev string, vid uint16, sub bool) {
+// ResolveIfRef resolves an interface reference to a logical interface: "eth0"
+// is the port, "eth0.100" its VLAN 100 (or irb unit), "eth0.100.20" the unit
+// behind the tags 100 then 20. sub reports whether the name selected a unit.
+// A port whose own name holds a dot (a kernel VLAN device such as "vlan.2154"
+// used as an afpacket port) is a port, not a unit of "vlan": an exact interface
+// name wins, then the part after the LAST dot as a unit of a port that exists
+// ("vlan.2154.7" is unit 7 of vlan.2154), then the last two parts as a pair
+// ("vlan.2154.7.8"). A reference to no port at all splits at the last dot, as
+// it always did, and the caller reports the missing port.
+func ResolveIfRef(c *Config, ref string) (lif LogicalIf, sub bool) {
+	if c != nil && c.Interfaces[ref] != nil {
+		return LogicalIf{Device: ref}, false
+	}
+	dev, n, ok := splitUnit(ref)
+	if !ok {
+		return LogicalIf{Device: ref}, false
+	}
+	if c != nil && c.Interfaces[dev] != nil {
+		return LogicalIf{Device: dev, VLAN: wire.VLAN(n)}, true
+	}
+	if dev2, s, ok := splitUnit(dev); ok && c != nil && c.Interfaces[dev2] != nil &&
+		s >= 1 && s <= 4094 && n >= 1 && n <= 4094 &&
+		ref[len(dev2)+1:] == fmt.Sprintf("%d.%d", s, n) { // the canonical form, as ParseVLAN reads it
+		return LogicalIf{Device: dev2, VLAN: wire.Stacked(uint16(s), uint16(n))}, true
+	}
+	return LogicalIf{Device: dev, VLAN: wire.VLAN(n)}, true
+}
+
+// splitUnit cuts ref at its last dot when what follows is a unit number.
+func splitUnit(ref string) (dev string, n int, ok bool) {
 	i := strings.LastIndexByte(ref, '.')
 	if i <= 0 {
 		return ref, 0, false
 	}
-	n, err := strconv.Atoi(ref[i+1:])
-	if err != nil || n < 0 || n > 0xffff {
+	u, err := strconv.ParseUint(ref[i+1:], 10, 16) // digits only: not "+5"
+	if err != nil {
 		return ref, 0, false
 	}
-	return ref[:i], uint16(n), true
+	return ref[:i], int(u), true
 }
 
 // VRRPAt finds a virtual router by the interface it is on and its id, and
@@ -168,16 +196,16 @@ func VRRPAt(c *Config, ref string, vrid uint8) (g *VRRPGroup, lif LogicalIf, ifA
 		}
 		return ifc.VRRP[vrid], LogicalIf{Device: ref}, ifc.Addrs
 	}
-	dev, vid, isSub := SplitIfRef(ref)
-	ifc := c.Interfaces[dev]
+	lif, isSub := ResolveIfRef(c, ref)
+	ifc := c.Interfaces[lif.Device]
 	if !isSub || ifc == nil || ifc.Inactive {
 		return nil, LogicalIf{}, nil
 	}
-	sub := ifc.VLANs[vid]
-	if sub == nil || sub.Inactive {
+	sub := ifc.VLANs[lif.VLAN]
+	if sub == nil || ifc.UnitInactive(lif.VLAN) {
 		return nil, LogicalIf{}, nil
 	}
-	return sub.VRRP[vrid], LogicalIf{Device: dev, VLAN: vid}, sub.Addrs
+	return sub.VRRP[vrid], lif, sub.Addrs
 }
 
 // Leader resolves the virtual router a following one takes its state from,
@@ -726,8 +754,8 @@ func vrrpSummary(c *Config) string {
 	for _, name := range sortedKeys(c.Interfaces) {
 		ifc := c.Interfaces[name]
 		one(name, ifc.VRRP, ifc.Addrs)
-		for _, vid := range sortedVIDs(ifc.VLANs) {
-			one(fmt.Sprintf("%s.%d", name, vid), ifc.VLANs[vid].VRRP, ifc.VLANs[vid].Addrs)
+		for _, vid := range SortedVIDs(ifc.VLANs) {
+			one(fmt.Sprintf("%s.%s", name, vid), ifc.VLANs[vid].VRRP, ifc.VLANs[vid].Addrs)
 		}
 	}
 	return b.String()
@@ -750,8 +778,8 @@ func vrrpShown(c *Config) string {
 	for _, name := range sortedKeys(c.Interfaces) {
 		ifc := c.Interfaces[name]
 		one(name, ifc.VRRP)
-		for _, vid := range sortedVIDs(ifc.VLANs) {
-			one(fmt.Sprintf("%s.%d", name, vid), ifc.VLANs[vid].VRRP)
+		for _, vid := range SortedVIDs(ifc.VLANs) {
+			one(fmt.Sprintf("%s.%s", name, vid), ifc.VLANs[vid].VRRP)
 		}
 	}
 	if len(parts) == 0 {
@@ -860,7 +888,7 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 		pfx   netip.Prefix
 	}
 	var brought []broughtNet
-	check := func(where, name string, unit bool, vid uint16, ifc *Interface, addrs []netip.Prefix, table, bridge string, groups map[uint8]*VRRPGroup) {
+	check := func(where, name string, unit bool, vid wire.VLAN, ifc *Interface, addrs []netip.Prefix, table, bridge string, groups map[uint8]*VRRPGroup) {
 		if len(groups) == 0 {
 			return
 		}
@@ -878,7 +906,7 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 			bdName, bd := IRBBridge(c, vid)
 			switch {
 			case bd == nil:
-				addf("%s: vrrp needs a bridge domain whose l3-interface is %s.%d", where, name, vid)
+				addf("%s: vrrp needs a bridge domain whose l3-interface is %s.%s", where, name, vid)
 				return
 			case bd.VXLAN != nil:
 				addf("%s: vrrp is not supported on the gateway of a VXLAN bridge domain (%s)", where, bdName)
@@ -1115,13 +1143,13 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 	for _, name := range sortedKeys(c.Interfaces) {
 		ifc := c.Interfaces[name]
 		check("interface "+name, name, false, 0, ifc, ifc.Addrs, tableOrMain(ifc.Table), ifc.Bridge, ifc.VRRP)
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range SortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
 			kw := "vlan"
 			if name == IRBDevice {
 				kw = "unit"
 			}
-			check(fmt.Sprintf("interface %s %s %d", name, kw, vid), name, true, vid, ifc, sub.Addrs, tableOrMain(sub.Table), sub.Bridge, sub.VRRP)
+			check(fmt.Sprintf("interface %s %s %s", name, kw, vid), name, true, vid, ifc, sub.Addrs, tableOrMain(sub.Table), sub.Bridge, sub.VRRP)
 		}
 	}
 	// A subnet a following router brings is on its interface only while the
@@ -1140,7 +1168,7 @@ func validateVRRP(c *Config, addf func(string, ...any)) {
 			for _, p := range ifc.Addrs {
 				nets = append(nets, ifNet{LogicalIf{Device: name}, tableOrMain(ifc.Table), p.Masked()})
 			}
-			for _, vid := range sortedVIDs(ifc.VLANs) {
+			for _, vid := range SortedVIDs(ifc.VLANs) {
 				for _, p := range ifc.VLANs[vid].Addrs {
 					nets = append(nets, ifNet{LogicalIf{Device: name, VLAN: vid}, tableOrMain(ifc.VLANs[vid].Table), p.Masked()})
 				}
@@ -1227,7 +1255,7 @@ func vrrpOnLink(addrs []netip.Prefix, a netip.Addr) bool {
 
 // IRBBridge finds the bridge domain an irb unit is the gateway of: the one
 // place that answers which domain is behind irb.N.
-func IRBBridge(c *Config, unit uint16) (string, *BridgeDomain) {
+func IRBBridge(c *Config, unit wire.VLAN) (string, *BridgeDomain) {
 	for _, n := range sortedKeys(c.Bridges) {
 		bd := c.Bridges[n]
 		if bd == nil {
@@ -1254,7 +1282,7 @@ func (l Link) Readable() bool { return l != Link{} }
 // of its own: it is up while a port of its bridge domain is, and this lists
 // those ports, one entry for each that has an interface or a VLAN in the
 // domain, by name.
-func IRBLinks(c *Config, unit uint16) []Link {
+func IRBLinks(c *Config, unit wire.VLAN) []Link {
 	bridge, _ := IRBBridge(c, unit)
 	if bridge == "" {
 		return nil
@@ -1266,8 +1294,8 @@ func IRBLinks(c *Config, unit uint16) []Link {
 			continue
 		}
 		in := ifc.Bridge == bridge
-		for _, sub := range ifc.VLANs {
-			in = in || (!sub.Inactive && sub.Bridge == bridge)
+		for vid, sub := range ifc.VLANs {
+			in = in || (!ifc.UnitInactive(vid) && sub.Bridge == bridge)
 		}
 		if in {
 			out = append(out, LinkAt(c, name))

@@ -217,7 +217,7 @@ func (dp *Dataplane) l2Rewrite(id BufferID, m *PacketBuffer, buf []byte, out *if
 	have := int(m.L3Off)
 	if have == want {
 		if out.vlan != 0 { // same shape, possibly different VID
-			binary.BigEndian.PutUint16(buf[int(m.DataOff)+14:int(m.DataOff)+16], out.vlan)
+			binary.BigEndian.PutUint16(buf[int(m.DataOff)+14:int(m.DataOff)+16], out.vlan.Outer())
 		}
 		return true
 	}
@@ -233,7 +233,7 @@ func (dp *Dataplane) l2Rewrite(id BufferID, m *PacketBuffer, buf []byte, out *if
 	w := newOff + 12
 	if out.vlan != 0 {
 		buf[w], buf[w+1] = 0x81, 0x00
-		binary.BigEndian.PutUint16(buf[w+2:w+4], out.vlan)
+		binary.BigEndian.PutUint16(buf[w+2:w+4], out.vlan.Outer())
 		w += 4
 	}
 	buf[w], buf[w+1] = et0, et1

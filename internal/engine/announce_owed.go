@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"log/slog"
 	"net/netip"
 	"slices"
@@ -196,15 +197,15 @@ func linksOf(c *config.Config, lif config.LogicalIf) []linkRef {
 				if ifc.Bridge == bd {
 					how = append(how, "untagged")
 				}
-				var vids []uint16
+				var vids []wire.VLAN
 				for id, sub := range ifc.VLANs {
 					if sub.Bridge == bd {
 						vids = append(vids, id)
 					}
 				}
-				slices.Sort(vids)
+				slices.SortFunc(vids, wire.VLAN.Compare)
 				for _, id := range vids {
-					how = append(how, fmt.Sprintf("vlan %d", id))
+					how = append(how, fmt.Sprintf("vlan %s", id))
 				}
 				if len(how) > 0 {
 					attach[name] = strings.Join(how, ", ")
@@ -290,10 +291,7 @@ func (o *owedAnnouncement) over(steps int) bool {
 }
 
 func owedName(lif config.LogicalIf) string {
-	if lif.VLAN != 0 || lif.Device == config.IRBDevice {
-		return fmt.Sprintf("%s.%d", lif.Device, lif.VLAN)
-	}
-	return lif.Device
+	return lif.Name()
 }
 
 func owedAddrs(addrs []netip.Prefix) string {

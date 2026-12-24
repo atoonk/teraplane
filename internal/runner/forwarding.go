@@ -863,7 +863,7 @@ func (r *Runner) ForwardingStats() FwdSnapshot {
 		}
 		for vid, sub := range ifc.VLANs {
 			if sub.ForwardingPolicy != "" {
-				out.Attachments[fmt.Sprintf("%s.%d", name, vid)] = sub.ForwardingPolicy
+				out.Attachments[fmt.Sprintf("%s.%s", name, vid)] = sub.ForwardingPolicy
 			}
 		}
 	}

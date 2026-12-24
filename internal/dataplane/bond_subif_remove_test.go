@@ -1,6 +1,9 @@
 package dataplane
 
-import "testing"
+import (
+	"github.com/atoonk/teraplane/internal/wire"
+	"testing"
+)
 
 // A bond's 802.1Q subinterface is classified on every member, so retiring it
 // has to stop the demux on every member, and the bundle has to forget it: a
@@ -11,7 +14,7 @@ func TestRemoveBondSubinterface(t *testing.T) {
 	bond := dp.AddBond([6]byte{2, 0, 0, 0, 0, 9}, []uint16{0, 1})
 	s100 := dp.AddBondSubif(bond, 100)
 	s200 := dp.AddBondSubif(bond, 200)
-	is := func(port, vid uint16) int {
+	is := func(port uint16, vid wire.VLAN) int {
 		if id, ok := dp.VLANInterface(port, vid); ok {
 			return int(id)
 		}

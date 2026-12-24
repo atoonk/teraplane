@@ -1,7 +1,6 @@
 package rib
 
 import (
-	"cmp"
 	"maps"
 	"net/netip"
 	"slices"
@@ -55,10 +54,7 @@ type ConnectedSlot struct {
 }
 
 func compareOwner(a, b config.LogicalIf) int {
-	if c := cmp.Compare(a.Device, b.Device); c != 0 {
-		return c
-	}
-	return cmp.Compare(a.VLAN, b.VLAN)
+	return a.Compare(b)
 }
 
 // scopedChanged records, for the next settle, the prefixes of the candidates

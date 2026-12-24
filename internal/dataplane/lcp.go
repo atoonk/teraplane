@@ -156,14 +156,12 @@ func (dp *Dataplane) txRawFlush(f *Frame) {
 	f.N = 0
 }
 
-// rawFlowHash is the flow hash of a complete Ethernet frame (one 802.1Q tag
-// allowed): the same hash tx gives a routed packet, so a connection the host
-// originates stays on one member. Anything that is not IP hashes to 0.
+// rawFlowHash is the flow hash of a complete Ethernet frame (up to two tags,
+// 802.1ad then 802.1Q, allowed): the same hash tx gives a routed packet, so a
+// connection the host originates stays on one member. Anything that is not IP
+// hashes to 0.
 func rawFlowHash(frame []byte) uint32 {
-	l3 := EthHeaderLen
-	if len(frame) >= 18 && frame[12] == 0x81 && frame[13] == 0x00 {
-		l3 = 18
-	}
+	l3 := rawL3Off(frame)
 	if len(frame) < l3 {
 		return 0
 	}
@@ -174,6 +172,19 @@ func rawFlowHash(frame []byte) uint32 {
 		return flowHash6(frame, l3)
 	}
 	return 0
+}
+
+// rawL3Off is where the payload of a raw Ethernet frame starts: 14, plus 4 for
+// each of up to two VLAN tags (802.1Q or 802.1ad) it carries.
+func rawL3Off(frame []byte) int {
+	l3 := EthHeaderLen
+	for tags := 0; tags < 2 && len(frame) >= l3+VlanTagLen; tags++ {
+		if et := uint16(frame[l3-2])<<8 | uint16(frame[l3-1]); et != EtherTypeVlan && et != etherTypeQinQ {
+			break
+		}
+		l3 += VlanTagLen
+	}
+	return l3
 }
 
 // txRawAlloc copies one control-plane frame into a pool buffer addressed to
@@ -214,11 +225,8 @@ func (dp *Dataplane) txRawAlloc(port uint16, frame []byte) (BufferID, bool) {
 		return 0, false
 	}
 	n := copy(buf[off:], frame)
-	// L3 sits past the Ethernet header (18 with an 802.1Q tag, else 14).
-	l3off := 14
-	if n >= 14 && buf[off+12] == 0x81 && buf[off+13] == 0x00 {
-		l3off = 18
-	}
+	// L3 sits past the Ethernet header and its tags (14, 18 or 22).
+	l3off := rawL3Off(buf[off : off+n])
 	m := dp.Pool.Meta(id)
 	m.Reset(uint16(off), uint16(n), port)
 	m.L3Off = uint16(l3off)

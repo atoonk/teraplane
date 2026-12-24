@@ -138,6 +138,9 @@ type Config struct {
 	// the frame, and AF_XDP -- unlike afpacket -- has no way to get it back.
 	// See vlanoffload_linux.go.
 	HasVLANs bool
+	// HasStackedVLANs says it carries units behind two tags as well: the S-tag
+	// offloads matter then, and are turned off with the C-tag ones.
+	HasStackedVLANs bool
 	// FrameSize is the UMEM chunk size; 0 leaves go-afxdp's choice (2048, or
 	// 4096 on an ENA, whose zero-copy path needs page-sized chunks). A
 	// single-buffer socket delivers one packet per chunk with 256 bytes of
@@ -339,7 +342,7 @@ func Open(ifName string, cfg Config) (*Port, error) {
 	}
 	// Also before any socket: a NIC that strips 802.1Q tags hands this port
 	// frames the graph cannot attribute to a subinterface, silently.
-	vtune, err := reconcileVlanOffloads(ifName, cfg.HasVLANs)
+	vtune, err := reconcileVlanOffloads(ifName, cfg.HasVLANs, cfg.HasStackedVLANs)
 	if err != nil {
 		qtune.restore()
 		return nil, err
@@ -465,7 +468,7 @@ func OpenMulti(ifName string, queues int, cfg Config) ([]*Port, func() error, er
 	if err != nil {
 		return nil, nil, err
 	}
-	vtune, err := reconcileVlanOffloads(ifName, cfg.HasVLANs)
+	vtune, err := reconcileVlanOffloads(ifName, cfg.HasVLANs, cfg.HasStackedVLANs)
 	if err != nil {
 		qtune.restore()
 		return nil, nil, err

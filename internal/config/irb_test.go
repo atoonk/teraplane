@@ -1,6 +1,7 @@
 package config
 
 import (
+	"github.com/atoonk/teraplane/internal/wire"
 	"net/netip"
 	"testing"
 )
@@ -130,7 +131,7 @@ func TestIRBBadBinding(t *testing.T) {
 	for _, ref := range []string{"irb.1000", "eno2", "irb.x"} {
 		cfg := New()
 		cfg.Interfaces["eno2"] = &Interface{Driver: "afxdp",
-			VLANs: map[uint16]*Subinterface{10: {Bridge: "lan"}}}
+			VLANs: map[wire.VLAN]*Subinterface{10: {Bridge: "lan"}}}
 		cfg.Bridges["lan"] = &BridgeDomain{L3Interface: ref}
 		err := Validate(cfg)
 		if err == nil {
@@ -173,7 +174,7 @@ bridge-domains { lan { l3-interface irb.1000; } }
 func TestIRBSetPath(t *testing.T) {
 	cfg := New()
 	cfg.Interfaces["eno2"] = &Interface{Driver: "afxdp",
-		VLANs: map[uint16]*Subinterface{10: {Bridge: "lan"}}}
+		VLANs: map[wire.VLAN]*Subinterface{10: {Bridge: "lan"}}}
 	for _, line := range []string{
 		"set interfaces irb unit 1000 address 10.0.0.1/24",
 		"set bridge-domains lan l3-interface irb.1000",
@@ -197,8 +198,8 @@ func TestIRBSetPath(t *testing.T) {
 func TestIRBDiff(t *testing.T) {
 	old := New()
 	old.Interfaces["eno2"] = &Interface{Driver: "afxdp",
-		VLANs: map[uint16]*Subinterface{10: {Bridge: "lan"}}}
-	old.Interfaces["irb"] = &Interface{VLANs: map[uint16]*Subinterface{
+		VLANs: map[wire.VLAN]*Subinterface{10: {Bridge: "lan"}}}
+	old.Interfaces["irb"] = &Interface{VLANs: map[wire.VLAN]*Subinterface{
 		1000: {Addrs: []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}}}}
 	old.Bridges["lan"] = &BridgeDomain{}
 	new := old.Clone()

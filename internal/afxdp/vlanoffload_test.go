@@ -1,6 +1,7 @@
 package afxdp
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -25,6 +26,7 @@ func TestDecideVlanOffloads(t *testing.T) {
 		name        string
 		have        map[string]featureState
 		hasVLANs    bool
+		hasStacked  bool
 		wantTurnOff []string
 		wantStuck   []string
 	}{
@@ -73,10 +75,49 @@ func TestDecideVlanOffloads(t *testing.T) {
 			wantTurnOff: []string{"rx-vlan-hw-parse"},
 			wantStuck:   []string{"rx-vlan-filter"},
 		},
+		{
+			name:        "a single-tag port leaves the S-tag offloads alone",
+			have:        map[string]featureState{"rx-vlan-hw-parse": on, "rx-vlan-filter": on, "rx-vlan-stag-hw-parse": on, "rx-vlan-stag-filter": on},
+			hasVLANs:    true,
+			wantTurnOff: []string{"rx-vlan-hw-parse", "rx-vlan-filter"},
+		},
+		{
+			name:        "a port with pairs: all four, the C-tag pair first",
+			have:        map[string]featureState{"rx-vlan-hw-parse": on, "rx-vlan-filter": on, "rx-vlan-stag-hw-parse": on, "rx-vlan-stag-filter": on},
+			hasVLANs:    true,
+			hasStacked:  true,
+			wantTurnOff: []string{"rx-vlan-hw-parse", "rx-vlan-filter", "rx-vlan-stag-hw-parse", "rx-vlan-stag-filter"},
+		},
+		{
+			name:        "ice: the S-tag ones are bound to the C-tag ones, all of them on",
+			have:        map[string]featureState{"rx-vlan-hw-parse": on, "rx-vlan-filter": on, "rx-vlan-stag-hw-parse": on, "rx-vlan-stag-filter": on, "tx-vlan-hw-insert": on},
+			hasVLANs:    true,
+			hasStacked:  true,
+			wantTurnOff: []string{"rx-vlan-hw-parse", "rx-vlan-filter", "rx-vlan-stag-hw-parse", "rx-vlan-stag-filter"},
+		},
+		{
+			name:        "mlx5e: the S-tag filter is fixed on: said, not refused, and the rest goes",
+			have:        map[string]featureState{"rx-vlan-hw-parse": on, "rx-vlan-filter": on, "rx-vlan-stag-hw-parse": on, "rx-vlan-stag-filter": fixedOn},
+			hasVLANs:    true,
+			hasStacked:  true,
+			wantTurnOff: []string{"rx-vlan-hw-parse", "rx-vlan-filter", "rx-vlan-stag-hw-parse"},
+			wantStuck:   []string{"rx-vlan-stag-filter"},
+		},
+		{
+			name:       "a veth reports neither S-tag feature: nothing to do for them",
+			have:       map[string]featureState{"rx-vlan-hw-parse": off, "rx-vlan-filter": off, "tx-checksumming": on},
+			hasVLANs:   true,
+			hasStacked: true,
+		},
+		{
+			name:       "no unit at all: pairs alone are not a reason either",
+			have:       map[string]featureState{"rx-vlan-stag-hw-parse": on},
+			hasStacked: false,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			turnOff, stuck := decideVlanOffloads(tc.have, tc.hasVLANs)
+			turnOff, stuck := decideVlanOffloads(tc.have, tc.hasVLANs, tc.hasStacked)
 			if strings.Join(turnOff, ",") != strings.Join(tc.wantTurnOff, ",") {
 				t.Errorf("turnOff = %v, want %v", turnOff, tc.wantTurnOff)
 			}
@@ -91,7 +132,7 @@ func TestDecideVlanOffloads(t *testing.T) {
 // explanation. The log line and the error both interpolate it, so a name added
 // without one prints an empty clause during an incident.
 func TestVlanOffloadNamesAllExplained(t *testing.T) {
-	for _, name := range vlanOffloadNames {
+	for _, name := range append(append([]string(nil), vlanOffloadNames...), stagOffloadNames...) {
 		why, ok := vlanOffloadWhy[name]
 		if !ok || strings.TrimSpace(why) == "" {
 			t.Errorf("%s has no entry in vlanOffloadWhy", name)
@@ -101,7 +142,7 @@ func TestVlanOffloadNamesAllExplained(t *testing.T) {
 
 // Every feature must map to the shorthand `ethtool -K` accepts.
 func TestVlanOffloadFlagsAreEthtoolNames(t *testing.T) {
-	for _, name := range vlanOffloadNames {
+	for _, name := range append(append([]string(nil), vlanOffloadNames...), stagOffloadNames...) {
 		if _, ok := vlanOffloadFlag[name]; !ok {
 			t.Errorf("%s has no ethtool -K shorthand", name)
 		}
@@ -174,14 +215,14 @@ func TestVlanOffloadRefcountSurvivesASecondPort(t *testing.T) {
 		t.Skip("this kernel's veth does not enable rx-vlan-hw-parse; nothing to reconcile")
 	}
 
-	first, err := reconcileVlanOffloads(ifn, true)
+	first, err := reconcileVlanOffloads(ifn, true, false)
 	if err != nil {
 		t.Fatalf("first port: %v", err)
 	}
 	if first == nil || active() {
 		t.Fatal("the first port did not disable the offload")
 	}
-	second, err := reconcileVlanOffloads(ifn, true)
+	second, err := reconcileVlanOffloads(ifn, true, false)
 	if err != nil {
 		t.Fatalf("second port: %v", err)
 	}
@@ -201,7 +242,7 @@ func TestVlanOffloadRefcountSurvivesASecondPort(t *testing.T) {
 	}
 
 	// A stale double-close must not decrement a reference a later port took.
-	third, err := reconcileVlanOffloads(ifn, true)
+	third, err := reconcileVlanOffloads(ifn, true, false)
 	if err != nil || third == nil {
 		t.Fatalf("third port: %v", err)
 	}
@@ -210,4 +251,141 @@ func TestVlanOffloadRefcountSurvivesASecondPort(t *testing.T) {
 		t.Fatal("a stale restore re-enabled the offload under a live port")
 	}
 	third.restore()
+}
+
+// A port with a pair turns the S-tag offload off as well as the C-tag one, in
+// one call, and gives both back at close. A veth has rx-vlan-stag-hw-parse and
+// can change it; a port with single tags only never touches it.
+func TestVlanOffloadStagOnAVeth(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root: needs a netdev whose features can be changed")
+	}
+	defer robustness.LockE2E()()
+	const ifn = "vorc1"
+	exec.Command("ip", "link", "del", ifn).Run()
+	if err := exec.Command("ip", "link", "add", ifn, "type", "veth", "peer", "name", ifn+"p").Run(); err != nil {
+		t.Skipf("cannot create veth: %v", err)
+	}
+	defer exec.Command("ip", "link", "del", ifn).Run()
+	active := func(f string) bool {
+		have, _, err := getFeatures(ifn)
+		if err != nil {
+			t.Fatalf("getFeatures: %v", err)
+		}
+		return have[f].active
+	}
+	if !active("rx-vlan-stag-hw-parse") || !active("rx-vlan-hw-parse") {
+		t.Skip("this kernel's veth does not enable the VLAN parse offloads; nothing to reconcile")
+	}
+
+	single, err := reconcileVlanOffloads(ifn, true, false)
+	if err != nil || single == nil {
+		t.Fatalf("single tags: %v %v", single, err)
+	}
+	if !active("rx-vlan-stag-hw-parse") {
+		t.Fatal("a port with single tags turned the S-tag offload off")
+	}
+	single.restore()
+
+	pair, err := reconcileVlanOffloads(ifn, true, true)
+	if err != nil || pair == nil {
+		t.Fatalf("pairs: %v %v", pair, err)
+	}
+	if active("rx-vlan-stag-hw-parse") || active("rx-vlan-hw-parse") {
+		t.Fatal("a port with pairs left a parse offload on")
+	}
+	pair.restore()
+	if !active("rx-vlan-stag-hw-parse") || !active("rx-vlan-hw-parse") {
+		t.Fatal("the close did not give the offloads back")
+	}
+}
+
+// fakeNIC is a driver whose features the test controls: ignore makes it accept
+// a request for the named feature and leave it on, fail makes it refuse.
+type fakeNIC struct {
+	on           map[string]bool
+	ignore, fail string
+	noRestore    bool // refuses to turn anything back on
+}
+
+func (f *fakeNIC) install(t *testing.T) {
+	names := []string{"rx-vlan-hw-parse", "rx-vlan-filter", "rx-vlan-stag-hw-parse", "rx-vlan-stag-filter"}
+	oldGet, oldSet := getFeaturesFn, setFeaturesFn
+	t.Cleanup(func() { getFeaturesFn, setFeaturesFn = oldGet, oldSet })
+	getFeaturesFn = func(string) (map[string]featureState, []string, error) {
+		m := map[string]featureState{}
+		for _, n := range names {
+			m[n] = featureState{active: f.on[n], changeable: true}
+		}
+		return m, names, nil
+	}
+	setFeaturesFn = func(_ string, ns []string, _ []string, on bool) error {
+		if on && f.noRestore {
+			return fmt.Errorf("refused (test)")
+		}
+		for _, n := range ns {
+			if !on && n == f.fail {
+				f.on["rx-vlan-hw-parse"] = false // half applied before the refusal
+				return fmt.Errorf("refused %s", n)
+			}
+			if !on && n == f.ignore {
+				continue
+			}
+			f.on[n] = on
+		}
+		return nil
+	}
+}
+
+// A request the driver refuses or silently ignores must not leave the other
+// offloads off: the port does not open, so nothing else would give them back.
+func TestVlanOffloadFailureGivesBackWhatWasTurnedOff(t *testing.T) {
+	for _, c := range []struct{ name, ignore, fail string }{
+		{"ignored", "rx-vlan-stag-filter", ""},
+		{"refused after a partial change", "", "rx-vlan-stag-filter"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeNIC{on: map[string]bool{"rx-vlan-hw-parse": true, "rx-vlan-filter": true,
+				"rx-vlan-stag-hw-parse": true, "rx-vlan-stag-filter": true}, ignore: c.ignore, fail: c.fail}
+			f.install(t)
+			h, err := reconcileVlanOffloads("fake0", true, true)
+			if err == nil || h != nil {
+				t.Fatalf("got %v, %v: want an error and no handle", h, err)
+			}
+			for n, on := range f.on {
+				if !on {
+					t.Errorf("%s is left off after the port failed to open", n)
+				}
+			}
+			if _, held := vlanRefs["fake0"]; held {
+				t.Error("a reference is held for a port that did not open")
+			}
+		})
+	}
+}
+
+// The journal of what was turned off is kept while it is not certain it was
+// given back, so that a restart of the daemon gives it back; it goes only when
+// the give-back worked.
+func TestVlanOffloadFailureKeepsTheJournalUntilGivenBack(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		noRestore bool
+		kept      bool
+	}{{"given back", false, false}, {"give-back refused", true, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			journalDir = t.TempDir()
+			defer func() { journalDir = "/run/teraplane/host-settings" }()
+			f := &fakeNIC{on: map[string]bool{"rx-vlan-hw-parse": true, "rx-vlan-filter": true,
+				"rx-vlan-stag-hw-parse": true, "rx-vlan-stag-filter": true}, ignore: "rx-vlan-stag-filter", noRestore: c.noRestore}
+			f.install(t)
+			// lo is an interface that exists, which the journal needs to write
+			if _, err := reconcileVlanOffloads("lo", true, true); err == nil {
+				t.Fatal("the ignored request was accepted")
+			}
+			if _, err := os.Stat(journalPath("lo", jVLAN)); (err == nil) != c.kept {
+				t.Errorf("journal kept = %v, want %v", err == nil, c.kept)
+			}
+		})
+	}
 }
