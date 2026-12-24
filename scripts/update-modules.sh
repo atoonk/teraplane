@@ -12,8 +12,8 @@
 #      reconstruct an OLDER fork. That has already happened once, and the record
 #      it produced was missing the fork's replay and nonce security fixes. So
 #      this script always re-exports after re-pinning; the two cannot drift.
-#   3. Our gobgp fork, also consumed through `replace`. It is one commit on an
-#      upstream tag and keeps no patch series here, so there is nothing to
+#   3. Our gobgp fork, also consumed through `replace`. It is a few commits on
+#      an upstream tag and keeps no patch series here, so there is nothing to
 #      re-export; its pin is moved by hand (third_party/SYNC-FORKS.md).
 #
 # The two patched forks are read from local clones next to this checkout,
