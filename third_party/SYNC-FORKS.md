@@ -9,7 +9,7 @@ changes.
 | `tailscale.com` | github.com/atoonk/teraplane-tailscale, `teraplane` | `a9f4b6651` | `cd34d441b` (v1.103.0-pre) | `tailscale-patches/` (11 patches) and the fork's `FORK.md` |
 | `github.com/tailscale/wireguard-go` (the Tailscale driver's WireGuard) | github.com/atoonk/teraplane-wireguard-go, `main` | `1c2908d` | tailscale/wireguard-go `2e01ba5b00f0` | `wireguard-go-patches/` (5 patches) |
 | `golang.zx2c4.com/wireguard` (static WireGuard) | github.com/atoonk/wireguard-go, `packetio` | `8a29059` | zx2c4 wireguard-go `ecfc5a8d5446` | `docs/CHANGES-TO-WIREGUARD-GO.md` in github.com/atoonk/packetio-wireguard |
-| `github.com/osrg/gobgp/v3` | github.com/atoonk/teraplane-gobgp, `teraplane` | `255ea61ae` | GoBGP v3.37.0 (`9bc8e113`) | the fork's one commit on top of the upstream tag |
+| `github.com/osrg/gobgp/v3` | github.com/atoonk/teraplane-gobgp, `teraplane` | `6223d6ef4` | GoBGP v3.37.0 (`9bc8e113`) | the fork's commits on top of the upstream tag |
 
 `go.mod` holds the exact pins. `github.com/atoonk/packetio` and
 `github.com/atoonk/go-afxdp` are not forks; they are ordinary requirements at
@@ -36,11 +36,14 @@ keeps no patch record of its own for it.
 
 **teraplane-gobgp.** Teraplane embeds GoBGP, one speaker per routing table,
 and runs BGP sessions over its own userspace TCP stack. The fork is upstream
-v3.37.0 plus one commit, whose message lists every change. In short:
+v3.37.0 plus the commits on its `teraplane` branch; each message says what it
+changes. In short:
 
 - Transport hooks (`server.HostListen`, `server.HostDial`,
   `SetListenAddresses`), so the listener and the dialer use the caller's
-  stack in place of kernel sockets.
+  stack in place of kernel sockets. A connection from `HostListen` has no
+  remote address once it is closed, so an accepted connection that is already
+  closed is dropped before a neighbor is looked up for it.
 - `server.SoftResetOutWithdrawsFiltered`, default off, set by
   `internal/bgp.UseHostStack`. Upstream, a soft reset out re-runs the export
   policy and stops sending what no longer passes, without withdrawing it.
