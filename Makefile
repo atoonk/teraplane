@@ -123,8 +123,10 @@ vet-tags:
 test-dpdk:
 	sudo CGO_ENABLED=1 $(GO) test -tags dpdk ./internal/pktio/... ./internal/runner/...
 
+# The dataplane suite alone takes about ten minutes under the race detector,
+# more on a busy machine: past go test's default limit.
 race:
-	$(GO) test -race ./...
+	$(GO) test -race -timeout 30m ./...
 
 # tailscale-e2e: the local tailscale integration suite (in-process control
 # server, no internet, no auth key). Needs root for network namespaces.
@@ -139,7 +141,7 @@ vet:
 # runs are the separate `fuzz` and `soak` targets.
 robustness:
 	@echo "== tier 1: core packages under -race (dataplane parsers, memif, runner mailbox) =="
-	$(GO) test -race ./internal/dataplane/ ./internal/memif/ ./internal/runner/ ./internal/robustness/
+	$(GO) test -race -timeout 30m ./internal/dataplane/ ./internal/memif/ ./internal/runner/ ./internal/robustness/
 	@echo "== tier 2: malformed-packet + IPv6 ext-header fuzz seed corpus (deterministic) =="
 	$(GO) test -run 'FuzzDataplaneVector|FuzzDataplaneScalar|FuzzIPv6L4|TestMalformedCorpus|Fragment|ExtHeader|IPv6L4' ./internal/dataplane/
 	@echo "== tier 3: hostile memif peer + reconnect/handshake leaks =="

@@ -111,6 +111,24 @@ const (
 	// any control packet. Dropped here, before it is copied for the daemon:
 	// a flood of such packets would push the peers' own out of its queue.
 	ErrBFDRejected
+	// ErrPolFull: a packet the endpoint policy permits, the first of a
+	// connection, that the policy session table has no room to record. The
+	// reply could not be recognised without the session, so the packet is not
+	// forwarded. It is counted apart from netpol-deny: no policy refused it.
+	// An ICMP error the policy permits needs no session and is never dropped
+	// for this reason.
+	ErrPolFull
+	// ErrLBDNATFull: the first packet of a connection to a DNAT VIP that the
+	// load balancer's session table has no room to record. Without the
+	// session the backend's reply could not be given the VIP's address
+	// back, so the packet is not translated at all.
+	ErrLBDNATFull
+	// ErrLBDNATConflict: the first packet of a connection to a DNAT VIP
+	// whose reply would be indistinguishable from the reply of a mapping
+	// through another VIP or VIP port that the store still holds: the same
+	// client address and port, to the same backend address and port. The
+	// mapping that is there stays.
+	ErrLBDNATConflict
 	NumErrors
 )
 
@@ -164,6 +182,9 @@ var ErrorNames = [NumErrors]string{
 	ErrL2ToSelf:            "l2-to-self",
 	ErrNotOurMAC:           "not-our-mac",
 	ErrBFDRejected:         "bfd-rejected",
+	ErrPolFull:             "endpoint-policy-full",
+	ErrLBDNATFull:          "lb-dnat-full",
+	ErrLBDNATConflict:      "lb-dnat-conflict",
 }
 
 // isSuperFrame reports whether this packet is a GSO super-frame carried as a

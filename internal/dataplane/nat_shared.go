@@ -14,21 +14,34 @@ import "sync/atomic"
 // index (nat_slab.go) and the policer conntrack both size to this.
 const natStoreShards = 256
 
-// dirCounter holds one direction's per-packet counters, padded toward its own
-// cache line so the forward writer (one core) and the reverse writer (another
-// core) don't false-share. Accessed atomically because the observability reader
-// runs concurrently on the control-plane goroutine. Used by pol_conntrack.go.
-type dirCounter struct {
+// dirCount holds one direction's per-packet counters. Accessed atomically
+// because the observability reader runs concurrently on the control-plane
+// goroutine. Used by pol_conntrack.go alone, which places the two directions of a
+// session on different cache lines: the forward writer (one core) and the
+// reverse writer (another core) must not false-share.
+type dirCount struct {
 	pkts     uint64
 	bytes    uint64
 	lastSeen int64
-	_        [40]byte // pad the 24 used bytes toward a 64-byte line (best-effort)
 }
 
-func (d *dirCounter) touch(now int64, length uint64) {
+// touch counts a packet and restarts the direction's idle clock. The clock
+// never goes back: workers stamp a whole vector with one reading of the
+// session clock and reach a session in any order, also across the two locks
+// of a packet that moves its flow on a list, so a packet can carry an
+// earlier time than one already recorded. That time must not make the
+// session look idle for longer than it has been: a full table removes by
+// it. A packet of the time already recorded, which is most of a vector's,
+// writes nothing here.
+func (d *dirCount) touch(now int64, length uint64) {
 	atomic.AddUint64(&d.pkts, 1)
 	atomic.AddUint64(&d.bytes, length)
-	atomic.StoreInt64(&d.lastSeen, now)
+	for {
+		last := atomic.LoadInt64(&d.lastSeen)
+		if now <= last || atomic.CompareAndSwapInt64(&d.lastSeen, last, now) {
+			return
+		}
+	}
 }
 
 // hash is the session-key hash used by the CGNAT index and the policer

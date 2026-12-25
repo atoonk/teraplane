@@ -565,6 +565,9 @@ type System struct {
 	Flows    *FlowsConfig   `json:"flows,omitempty"`
 	DPI      *DPIConfig     `json:"dpi,omitempty"`
 	GeoIP    *GeoIPConfig   `json:"geoip,omitempty"`
+	// SessionLimits bounds the two shared session tables. A value, not a
+	// pointer: every router has both limits, written or not.
+	SessionLimits SessionLimitsConfig `json:"sessionLimits,omitzero"`
 	// DPDK holds the process-wide settings of DPDK's Environment Abstraction
 	// Layer, which `driver dpdk` interfaces share. The EAL is initialised
 	// once per process, by the first port that opens, and cannot be
@@ -595,6 +598,72 @@ type DPDKSystemConfig struct {
 	// root-equivalent operation (internal/server/authz.go).
 	EALArgs []string `json:"ealArgs,omitempty"`
 }
+
+// SessionLimitsConfig is `system { session-limits { } }`: how many sessions
+// each of the two shared session tables may hold, for all workers together.
+//
+//	lb-dnat          the load balancer's table of connections through DNAT
+//	                 VIPs (and Kubernetes Services): about 74 bytes each in
+//	                 a table of a million, between 70 and 80 in a large
+//	                 table as it fills, up to about 100 in a small one
+//	endpoint-policy  the endpoint policy's table of permitted connections,
+//	                 about 320 bytes each
+//
+// 0 is "not written" and means SessionLimitDefault. A change is live: no
+// port restarts and no session ends. Raising a limit takes effect at once.
+// Lowering one below what the table holds keeps every session and admits no
+// new one until enough have expired. ICMP errors that the endpoint policy
+// permits are forwarded without a session, whatever the table holds: a
+// fragmentation-needed reaches its connection through a full table.
+//
+// A full table makes room for a new connection from, in this order: a
+// connection that ended at least a second ago, a session nothing has come
+// back on that is a second old, a TCP handshake that was answered five
+// seconds ago and not completed, and an answered UDP or ICMP flow silent for
+// thirty seconds. An established or half-closed TCP connection never makes
+// way, an answered UDP or ICMP flow that is not idle does not either, and an
+// answered session of any other protocol (SCTP, for one) leaves only when it
+// expires; a flow that gets no reply (one-way UDP) stays unanswered and can
+// make way after a second. (In endpoint-policy the later fragments of TCP
+// segments between two addresses have a record of their own: unanswered
+// when it is made, with the datagram flows once fragments from one side
+// have kept coming, established once they have gone both ways.) So what a table has to hold is about: the
+// established and half-closed TCP connections at one time, plus a second of
+// new sessions that are not answered, plus five seconds of handshakes that
+// are answered and not completed, plus a second of connections that close,
+// plus at least one and a half times the answered UDP and ICMP flows
+// expected in thirty seconds, plus headroom for bursts, and more of it in a
+// small table: a full table looks for a session to remove in a bounded
+// search, and can refuse a new one while an idle flow it did not come to
+// exists. A router that is meant never to remove a session before its idle
+// limit is sized by those limits instead: connections per second times the
+// time a closed or unanswered one is kept (two minutes for lb-dnat; ten
+// minutes for endpoint-policy, two after a close).
+type SessionLimitsConfig struct {
+	LBDNAT         int `json:"lbDnat,omitempty"`
+	EndpointPolicy int `json:"endpointPolicy,omitempty"`
+}
+
+const (
+	// SessionLimitDefault is the limit of a table that has none written.
+	SessionLimitDefault = 1 << 20
+	// SessionLimitMax is the largest limit that can be written: 67,108,864
+	// sessions, about 5 GB of DNAT sessions or 20 GB of policy sessions.
+	SessionLimitMax = 1 << 26
+)
+
+func sessionLimitOr(n int) int {
+	if n == 0 {
+		return SessionLimitDefault
+	}
+	return n
+}
+
+// LBDNATLimit is the DNAT session table's limit in effect.
+func (s SessionLimitsConfig) LBDNATLimit() int { return sessionLimitOr(s.LBDNAT) }
+
+// EndpointPolicyLimit is the policy session table's limit in effect.
+func (s SessionLimitsConfig) EndpointPolicyLimit() int { return sessionLimitOr(s.EndpointPolicy) }
 
 // DPIConfig turns on application classification (docs/DESIGN-DPI.md). It
 // requires a binary built with a classifier (`make build NDPI=static|shared`);

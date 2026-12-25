@@ -75,15 +75,14 @@ func (r *Runner) buildLBConfig() dataplane.LBConfig {
 	r.mapMu.RLock()
 	cfg, api, svcs := r.lbCfg, r.lbAPI, r.lbSvcs
 	r.mapMu.RUnlock()
+	if r.lbAfterSnapshot != nil {
+		r.lbAfterSnapshot()
+	}
 	nCfgVIPs := 0
 	if cfg != nil {
 		nCfgVIPs = len(cfg.LoadBalancer.VIPs)
 	}
 	if nCfgVIPs == 0 && len(svcs) == 0 {
-		// The last VIP can go by a live commit now, and the shared DNAT
-		// store goes with it: kept here, a dnat VIP configured later would
-		// have started on the sessions of one that was removed.
-		r.lbStore()
 		return dataplane.LBConfig{}
 	}
 	var lc dataplane.LBConfig
@@ -175,7 +174,6 @@ func (r *Runner) buildLBConfig() dataplane.LBConfig {
 		sortLBBackends(vc.Backends)
 		lc.VIPs = append(lc.VIPs, vc)
 	}
-	lc.DNATStore = r.lbStore()
 	return lc
 }
 
@@ -249,42 +247,60 @@ func sortLBBackends6(bes []dataplane.LBBackendConfig6) {
 	sort.Slice(bes, func(i, j int) bool { return bytes.Compare(bes[i].Addr[:], bes[j].Addr[:]) < 0 })
 }
 
-// lbStore ensures the shared DNAT reverse-session store exists exactly when some
-// VIP uses dnat mode (persisted across rebuilds so sessions survive a backend
-// change; dropped when no VIP uses dnat). Returns the store, or nil.
+// attachLBStore gives a resolved program the shared DNAT reverse-session
+// store when the program has a DNAT VIP, making the store if there is none.
 //
-// A Kubernetes Service is a dnat VIP like any other. Counting only the config
-// VIPs left a node whose VIPs all come from Kubernetes with no shared store:
-// each worker then built a private, empty one on every push, so any Service
-// or EndpointSlice change dropped the return translation of every ClusterIP
-// connection on the node, and with more than one worker a reply landing on
-// another worker never found its session at all.
-func (r *Runner) lbStore() *dataplane.LBDNATStore {
+// The question is asked of the program that is about to be pushed, and of
+// nothing else. The runner's desired state can give another answer than the
+// program was built from: a Service that a backend refresh has resolved
+// into the program can be gone from the desired state a moment later. A
+// program that goes out with DNAT VIPs and no store makes each worker use a
+// private one: not shared between workers, not bound by the configured
+// limit, and never expired.
+//
+// A Kubernetes Service is a DNAT VIP like any other: on a node whose VIPs
+// all come from Kubernetes the store exists for those.
+func (r *Runner) attachLBStore(lc *dataplane.LBConfig) {
+	if !lc.HasDNAT() {
+		return
+	}
+	r.mapMu.Lock()
+	if r.lbDNATStore == nil {
+		r.lbDNATStore = r.newDNATStore()
+	}
+	lc.DNATStore = r.lbDNATStore
+	r.mapMu.Unlock()
+}
+
+// retireLBStore lets go of the shared store once the program every worker
+// runs no longer uses it: lc is that program, and the fan-out that installed
+// it has completed, so no worker can add to the store's counters any more.
+// A store that a later DNAT VIP needs is made anew, empty: a VIP configured
+// later does not start on the sessions of one that was removed.
+func (r *Runner) retireLBStore(lc *dataplane.LBConfig) {
+	if lc.DNATStore != nil {
+		return
+	}
+	// Most pushes without DNAT have no store to retire, and need not wait
+	// for the expiry timer. Whether there is one cannot change under this
+	// look: the store is made and let go of only by a push, and pushes do
+	// not run at the same time.
+	r.mapMu.Lock()
+	none := r.lbDNATStore == nil
+	r.mapMu.Unlock()
+	if none {
+		return
+	}
+	// An expiry tick that took the store before this point finishes first:
+	// what it removes is in the snapshot. A tick after it finds no store.
+	r.sessExpMu.Lock()
+	defer r.sessExpMu.Unlock()
 	r.mapMu.Lock()
 	defer r.mapMu.Unlock()
-	hasDNAT := false
-	for _, s := range r.lbSvcs {
-		if s.Addr.Is4() {
-			hasDNAT = true
-			break
-		}
-	}
-	if !hasDNAT && r.lbCfg != nil {
-		for _, v := range r.lbCfg.LoadBalancer.VIPs {
-			if v.Mode == "dnat" {
-				hasDNAT = true
-				break
-			}
-		}
-	}
-	if !hasDNAT {
+	if r.lbDNATStore != nil {
+		r.retireDNATStore(r.lbDNATStore)
 		r.lbDNATStore = nil
-		return nil
 	}
-	if r.lbDNATStore == nil {
-		r.lbDNATStore = dataplane.NewLBDNATStore()
-	}
-	return r.lbDNATStore
 }
 
 // lbBackendIf finds the interface (main or VLAN subinterface) on whose connected
@@ -390,6 +406,7 @@ func (r *Runner) pushLB(with Command) {
 	r.lbPushMu.Lock()
 	defer r.lbPushMu.Unlock()
 	lc := r.buildLBConfig()
+	r.attachLBStore(&lc)
 	lc6 := r.buildLBConfig6()
 	if with == nil && r.lbPushed != nil && lbConfigEqual(*r.lbPushed, lc) &&
 		r.lbPushed6 != nil && lbConfig6Equal(*r.lbPushed6, lc6) {
@@ -399,6 +416,9 @@ func (r *Runner) pushLB(with Command) {
 	// swap pointers. Built inside dp.SetLB they cost every worker a forwarding
 	// stall of 0.4 ms per VIP on any change to any VIP.
 	r.lbTables.Fill(&lc, &lc6)
+	if r.lbBeforeFanout != nil {
+		r.lbBeforeFanout()
+	}
 	r.Exec(func(dp *dataplane.Dataplane) {
 		dp.SetLB(lc)
 		dp.SetLB6(lc6)
@@ -408,6 +428,9 @@ func (r *Runner) pushLB(with Command) {
 	})
 	r.lbTables.Sweep()
 	r.lbPushed, r.lbPushed6 = &lc, &lc6
+	// Only now, with every worker on the new program, is a store the
+	// program does not use out of use.
+	r.retireLBStore(&lc)
 }
 
 // lbConfigEqual reports whether two resolved v4 LB programs are identical.

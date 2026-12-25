@@ -17,7 +17,6 @@ package dataplane
 import (
 	"encoding/binary"
 	"sync"
-	"time"
 )
 
 // maglevM is the Maglev lookup-table size. A prime so that for every skip in
@@ -79,6 +78,17 @@ type lbTable struct {
 }
 
 // --- configuration (compiled by SetLB, called via the worker mailbox) --------
+
+// HasDNAT reports whether the program has a DNAT VIP, and so needs a
+// reverse-session store.
+func (c *LBConfig) HasDNAT() bool {
+	for i := range c.VIPs {
+		if c.VIPs[i].Mode == LBModeDNAT {
+			return true
+		}
+	}
+	return false
+}
 
 // LBConfig is the resolved LB program the runner hands to a worker: names and
 // addresses already resolved into the dataplane's identifier space.
@@ -198,7 +208,12 @@ func (dp *Dataplane) SetLB(c LBConfig) {
 	if len(t.dnatBackends) > 0 { // some VIP uses dnat: attach the shared reverse-session store
 		t.dnat = c.DNATStore
 		if t.dnat == nil {
-			t.dnat = NewLBDNATStore() // standalone/tests
+			// A dataplane on its own, in a test or a tool: a store private
+			// to this worker. A runner never gets here: it gives every
+			// program with a DNAT VIP the one shared store (attachLBStore),
+			// and a private one would be unknown to the configured limit,
+			// to the other workers and to the expiry timer.
+			t.dnat = NewLBDNATStore()
 		}
 	}
 	dp.lb4 = t
@@ -411,9 +426,8 @@ func Lb4Fn(dp *Dataplane, n *Node, in *Frame) {
 	p := dp.Pool
 	t := dp.lb4
 	var now int64
-	if t != nil && t.dnat != nil { // DNAT needs a clock for session aging
-		now = time.Now().UnixNano()
-		t.dnat.maybeSweep(now)
+	if t != nil && t.dnat != nil { // DNAT needs the session clock for session aging: one reading per frame
+		now = dp.sessionNow()
 	}
 	for i := 0; i < in.N; i++ {
 		nexts[i] = NextForward
@@ -451,7 +465,7 @@ func Lb4Fn(dp *Dataplane, n *Node, in *Frame) {
 		}
 		fh := flowHash4(data, l3)
 		fk := lbFlowKey{srcA: src, dstA: dst, srcP: sport, dstP: dport, proto: proto}
-		be := -1
+		be, pin := -1, false
 		if dp.lbFlow != nil { // pinned by an earlier packet of this flow?
 			if backAddr, ok := dp.lbFlow.lookup(fk, fh); ok {
 				if idx, live := v.byAddr[backAddr]; live { // check-on-use
@@ -464,12 +478,8 @@ func Lb4Fn(dp *Dataplane, n *Node, in *Frame) {
 				continue // no live backends -> punt
 			}
 			be = int(v.table[fh%maglevM])
-			if dp.lbFlow != nil {
-				dp.lbFlow.insert(fk, fh, v.backends[be].addr)
-			}
+			pin = dp.lbFlow != nil
 		}
-		v.backends[be].pkts++
-		v.backends[be].bytes += uint64(len(data) - l3)
 		if v.mode == LBModeDNAT {
 			// rewrite dst VIP:port -> backend:targetPort, record the reverse
 			// mapping (incl. the VIP port to restore), route normally.
@@ -479,9 +489,17 @@ func Lb4Fn(dp *Dataplane, n *Node, in *Frame) {
 				vipPort = dport              // restore this on the return path
 			}
 			rk := natSessKey{proto: proto, srcA: v.backends[be].addr, dstA: src, srcP: bePort, dstP: sport}
-			if !t.dnat.forward(rk, v.addr, vipPort, tcpFlagsAt(data, l3+ihl, proto), now) {
-				// Never forward a translation without the reverse mapping.
-				m.Error = ErrFiltered
+			// The reverse mapping is reserved first, and everything else
+			// follows from it: a packet whose mapping is refused is not
+			// translated, pins no flow to the backend and is not counted
+			// against it.
+			switch t.dnat.forward(rk, v.addr, vipPort, tcpFlagsAt(data, l3+ihl, proto), now) {
+			case lbDNATFull:
+				m.Error = ErrLBDNATFull
+				nexts[i] = NextDrop
+				continue
+			case lbDNATConflict:
+				m.Error = ErrLBDNATConflict
 				nexts[i] = NextDrop
 				continue
 			}
@@ -493,6 +511,14 @@ func Lb4Fn(dp *Dataplane, n *Node, in *Frame) {
 			m.NextHop = v.backends[be].adj
 			nexts[i] = lbNextRewrite // DSR: straight to ip4-rewrite, dst IP stays the VIP
 		}
+		// The backend's counters say what the balancer sent its way. For a
+		// DNAT VIP that is every packet with a reverse mapping, whether or
+		// not a later node (an endpoint policy, a filter) lets it through.
+		if pin {
+			dp.lbFlow.insert(fk, fh, v.backends[be].addr)
+		}
+		v.backends[be].pkts++
+		v.backends[be].bytes += uint64(len(data) - l3)
 	}
 	dp.EnqueueByNext(n, in, &nexts)
 }
@@ -513,7 +539,7 @@ func Lb4RevFn(dp *Dataplane, n *Node, in *Frame) {
 	t := dp.lb4
 	var now int64
 	if t != nil && t.dnat != nil {
-		now = time.Now().UnixNano()
+		now = dp.sessionNow()
 	}
 	for i := 0; i < in.N; i++ {
 		nexts[i] = NextForward

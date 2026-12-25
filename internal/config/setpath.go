@@ -88,9 +88,13 @@ func applyPath(cfg *Config, p []string, o op) error {
 		if len(p) >= 3 && p[1] == "flows" && p[2] == "export" {
 			return pathFlowExport(cfg, p[3:], o)
 		}
+		if len(p) >= 2 && p[1] == "session-limits" {
+			return pathSessionLimits(cfg, p[2:], o)
+		}
 		if len(p) < 2 || p[1] != "hostname" {
 			return fmt.Errorf("usage: ... system hostname <name> | system dpdk <hugepages|memory|log-level|eal-args> ... | " +
-				"system web <listen|port|allow> ... | system flows export <collector|active-timeout|interfaces> ...")
+				"system web <listen|port|allow> ... | system flows export <collector|active-timeout|interfaces> ... | " +
+				"system session-limits <lb-dnat|endpoint-policy> <n>")
 		}
 		if o == opDelete {
 			cfg.System.Hostname = ""
@@ -120,6 +124,54 @@ func applyPath(cfg *Config, p []string, o op) error {
 	default:
 		return fmt.Errorf("unknown section %q", p[0])
 	}
+}
+
+// pathSessionLimits handles set/delete of `system session-limits`:
+//
+//	set system session-limits lb-dnat <n>
+//	set system session-limits endpoint-policy <n>
+//	delete system session-limits [lb-dnat|endpoint-policy]
+//
+// A deleted limit is the default again.
+func pathSessionLimits(cfg *Config, p []string, o op) error {
+	if o != opSet && o != opDelete {
+		return fmt.Errorf("system session-limits: activate/deactivate applies to interface, vlan, and route paths")
+	}
+	sl := &cfg.System.SessionLimits
+	var which *int
+	if len(p) > 0 {
+		switch p[0] {
+		case "lb-dnat":
+			which = &sl.LBDNAT
+		case "endpoint-policy":
+			which = &sl.EndpointPolicy
+		default:
+			return fmt.Errorf("unknown system session-limits statement %q (lb-dnat | endpoint-policy)", p[0])
+		}
+	}
+	if o == opDelete {
+		switch {
+		case len(p) == 0:
+			*sl = SessionLimitsConfig{}
+		case len(p) == 1:
+			*which = 0
+		default:
+			return fmt.Errorf("usage: delete system session-limits [lb-dnat|endpoint-policy]")
+		}
+		return nil
+	}
+	if len(p) != 2 {
+		return fmt.Errorf("usage: set system session-limits <lb-dnat|endpoint-policy> <n>")
+	}
+	n, err := parseScaled(p[1])
+	if err != nil {
+		return fmt.Errorf("system session-limits %s: %v", p[0], err)
+	}
+	if n < 1 || n > SessionLimitMax {
+		return fmt.Errorf("system session-limits %s must be 1..%d, got %s", p[0], SessionLimitMax, p[1])
+	}
+	*which = int(n)
+	return nil
 }
 
 // pathSystemDPDK handles set/delete of `system dpdk`:

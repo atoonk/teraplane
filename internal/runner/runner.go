@@ -283,6 +283,21 @@ type Runner struct {
 	// first program push and pointed to by every worker (the NAT-store shape).
 	polCT       *dataplane.PolConntrack
 	lbDNATStore *dataplane.LBDNATStore
+	// sessLimits are the configured limits of those two tables, kept here so
+	// that a table made later starts with its limit; lbDNATRetired holds the
+	// counters of DNAT stores that have come and gone (sessions.go). Both
+	// under mapMu.
+	sessLimits    config.SessionLimitsConfig
+	lbDNATRetired SessionTable
+	// sessExpMu is held by an expiry tick while it walks the tables, and by
+	// the retirement of the DNAT store while it takes the store's last
+	// counters, so that the two never overlap. Taken before mapMu.
+	sessExpMu sync.Mutex
+	// Test hooks, nil outside tests: buildLBConfig calls lbAfterSnapshot
+	// once it has read the desired state, pushLB calls lbBeforeFanout before
+	// it hands the program to the workers.
+	lbAfterSnapshot func()
+	lbBeforeFanout  func()
 
 	// Intent-Based Forwarding (forwarding.go): the last-applied config and the
 	// runtime member state the engine pushes (admin + health), plus the member
@@ -591,6 +606,12 @@ type Runner struct {
 	flows     atomic.Pointer[dataplane.FlowHandle]
 	flowShape flowShape
 	flowSweep *flowSweeper
+	// sessExpiry is the timer that expires the sessions of the DNAT store
+	// and the policy conntrack (sessions.go). Guarded by mu.
+	sessExpiry *sessionExpiry
+	// sessNow is a test hook: the session clock (dataplane.SessionNowNS)
+	// as the expiry timer reads it. nil = that clock.
+	sessNow func() int64
 	// aclTrackFlows is the TrackFlows the workers' ACL program was last
 	// pushed with: SetFlows compares it to decide whether `flows { enable; }`
 	// was just switched, which the ACL program carries.
@@ -1703,6 +1724,7 @@ func start(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, 
 	// failure paths return without a Stop — so a sweeper started earlier would
 	// outlive the runner that owns it, ticking into dead workers forever.
 	r.startFlowSweep()
+	r.startSessionExpiry()
 	if r.flowExport != nil {
 		r.flowExport.start()
 	}
@@ -2342,8 +2364,10 @@ func (r *Runner) program(dp *dataplane.Dataplane, cfg *config.Config) error {
 	// restart, so boot programs the config seeds only.
 	r.mapMu.Lock()
 	r.lbCfg = cfg
+	r.sessLimits = cfg.System.SessionLimits // before the first table is made
 	r.mapMu.Unlock()
 	lc, lc6 := r.buildLBConfig(), r.buildLBConfig6()
+	r.attachLBStore(&lc)       // the one store, for every worker's copy of the program
 	r.lbTables.Fill(&lc, &lc6) // one table per backend list, shared by the workers
 	dp.SetLB(lc)
 	dp.SetLB6(lc6)
@@ -4357,6 +4381,7 @@ func (r *Runner) Stop() {
 		// The sweeper fans out into workers (sweepDPI), so it joins here with
 		// the other background tasks — before any worker is stopped.
 		r.stopFlowSweep()
+		r.stopSessionExpiry()
 		r.stopPCP()
 		r.flowExport.close()
 		r.flowExport = nil
@@ -4415,6 +4440,7 @@ func (r *Runner) close() {
 	// Backstop for the Start failure paths, which return without a Stop.
 	// stopFlowSweep is idempotent, so Stop having already joined it is fine.
 	r.stopFlowSweep()
+	r.stopSessionExpiry()
 	// nDPI detection modules are C memory the Go GC cannot reclaim: without
 	// this, every port restart leaks one per worker.
 	//

@@ -292,7 +292,7 @@ func printFiringProof(dp *dataplane.Dataplane, o featOpts, sampledSrc uint32) {
 		parts = append(parts, fmt.Sprintf("lb: VIP hits=%d", hits))
 	}
 	if o.set["policy"] {
-		parts = append(parts, fmt.Sprintf("policy: ct sessions=%d denies=%d", dp.Pol.Sessions, dp.Pol.Denies))
+		parts = append(parts, fmt.Sprintf("policy: ct sessions=%d denies=%d full=%d", dp.Pol.Sessions, dp.Pol.Denies, dp.Pol.Full))
 	}
 	fmt.Printf("  FIRING: %s\n", strings.Join(parts, " | "))
 }

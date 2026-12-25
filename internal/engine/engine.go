@@ -2134,6 +2134,12 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 		// swap to it, and the balancer nodes of a family go on the input arc
 		// with its first VIP and come off with its last.
 		run.SetLB(cfg)
+	case config.KindSessionLimits:
+		// Live, always: the runner keeps the limits and hands them to the
+		// session tables that exist. It is its own change, so it reaches a
+		// table whether or not the load balancer program or any policy
+		// changed in the same commit.
+		run.SetSessionLimits(cfg)
 	case config.KindBGP:
 		// BGP is reconciled centrally in commitLocked (reconcileBGPLocked), which
 		// runs even on the port-restart path; nothing to do per-change here.
@@ -2342,6 +2348,8 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 			}
 		case config.KindLB:
 			run.SetLB(old) // re-push the old LB program, and its nodes
+		case config.KindSessionLimits:
+			run.SetSessionLimits(old) // the old limits; sessions admitted meanwhile stay
 		case config.KindGeo:
 			if err := run.SetGeo(old); err != nil { // re-push the old geo table
 				e.revertFailed(c, err)

@@ -17,6 +17,9 @@
 #   5. host-gateway allowance: deny-all pod still accepts node-sourced
 #      traffic (the kubelet-probe guarantee), reply passes its egress deny-all
 #   6. clear: DELETE policy -> default-allow again
+#   7. the policy session table's limit: shown by show session-tables, a
+#      permitted connection refused as endpoint-policy-full (not netpol-deny)
+#      while the table is over a lowered limit, admitted when the limit is back
 #
 #   pod-a 10.44.0.10 --podA[eph]-- teraplane --podB[eph]-- pod-b 10.44.0.11
 #                       hostgw: kernel 10.254.0.1 --e354h[cfg]-- 10.254.0.2
@@ -129,6 +132,122 @@ api "$SOCK" -s -X DELETE http://teraplane/v1/ports/podB/policy >/dev/null
 expect_ping "pod-a -> pod-b ping flows again" $T-a $PODB
 serve $T-a "" 7000
 expect_ok "pod-b -> pod-a tcp flows again" tcp_ok $T-b $PODA 7000
+
+section "phase 7: the policy session table has a limit: shown, enforced, changed live"
+# tblp <field>: one number of the endpoint-policy table from `show session-tables -json`
+# Prints nothing, and fails, when the command fails or the field is missing.
+tblp() {
+	local out
+	out=$(rc "$SOCK" show session-tables -json 2>/dev/null) || return 1
+	python3 -c 'import json,sys
+t = [t for t in json.loads(sys.argv[1])["tables"] if t["name"] == "endpoint-policy"][0]
+print(int(t[sys.argv[2]]))' "$out" "$1" 2>/dev/null
+}
+# drops <reason>: that drop counter from `show counters`, 0 when the reason is
+# not listed. Prints nothing, and fails, when the command fails.
+drops() {
+	local out
+	out=$(rc "$SOCK" show counters 2>/dev/null) || return 1
+	grep -q '^rx ' <<<"$out" || return 1
+	awk -v r="$1" '$1 == "drop" && $2 == r { n = $3 } END { print n + 0 }' <<<"$out"
+}
+# end_listeners <ns>: end every listener still running in the pod and wait
+# until they are gone, so that the next one-shot listener is the one that
+# answers and can bind its port.
+end_listeners() {
+	local p
+	for p in $(ip netns pids "$1" 2>/dev/null); do kill "$p" 2>/dev/null; done
+	wait_for 5 bash -c "[ -z \"\$(ip netns pids $1 2>/dev/null)\" ]"
+}
+out=$(rc "$SOCK" show session-tables 2>&1)
+printf '%s\n' "$out" | sed 's/^/    /'
+held=$(tblp active)
+if [ "${held:-0}" -ge 2 ] && [ "$(tblp limit)" = 1048576 ]; then
+	pass "show session-tables: endpoint-policy holds $held sessions of the phases above, default limit"
+else
+	fail "endpoint-policy: active '$held', limit '$(tblp limit)', want at least 2 and 1048576"
+fi
+PIDK=$LASTPID
+# pod-b allows pod-a tcp/8080 again: the policy permits the connection below.
+code=$(api "$SOCK" -s -o /dev/null -w '%{http_code}' -X PUT http://teraplane/v1/ports/podB/policy -d "{
+  \"hasIngress\": true,
+  \"ingress\": [ {\"peer\":\"$PODA/32\",\"proto\":6,\"portLo\":8080,\"portHi\":8080}, {\"peer\":\"$PODA/32\",\"proto\":1} ]
+}")
+case "$code" in 2??) pass "pod-b's policy admits pod-a on tcp/8080 and its ICMP (HTTP $code)" ;; *) fail "the policy PUT answered HTTP '$code'" ;; esac
+rc "$SOCK" set system session-limits endpoint-policy 1 >/dev/null 2>&1
+plan=$(rc "$SOCK" show diff 2>&1)
+if grep -q 'system session-limits' <<<"$plan" && ! grep -qi 'restart' <<<"$plan"; then
+	pass "the plan changes the limit and names no port restart"
+else
+	fail "plan: $plan"
+fi
+out=$(rc "$SOCK" commit 2>&1) && pass "commit: endpoint-policy limit 1" || fail "commit failed: $out"
+now=$(tblp active)
+[ -n "$held" ] && [ -n "$now" ] && [ "$now" = "$held" ] && pass "lowering the limit ended no session ($held held)" || fail "sessions went from '$held' to '$now'"
+deny0=$(drops netpol-deny); full0=$(drops endpoint-policy-full)
+end_listeners $T-b
+serve $T-b "" 8080
+expect_fail "a connection the policy permits is refused: the table is over its limit" tcp_ok $T-a $PODB 8080
+deny1=$(drops netpol-deny); full1=$(drops endpoint-policy-full)
+if [ -z "$deny0" ] || [ -z "$deny1" ] || [ -z "$full0" ] || [ -z "$full1" ]; then
+	fail "the drop counters could not be read (netpol-deny '$deny0' '$deny1', endpoint-policy-full '$full0' '$full1')"
+else
+	[ "$full1" -gt "$full0" ] && pass "dropped as endpoint-policy-full ($full0 -> $full1)" || fail "drop endpoint-policy-full did not move ($full0 -> $full1)"
+	[ "$deny1" = "$deny0" ] && pass "and not counted as a policy deny (netpol-deny stays $deny0)" || fail "netpol-deny moved from $deny0 to $deny1 for a full table"
+fi
+ref=$(tblp refused)
+[ -n "$ref" ] && [ "$ref" -ge 1 ] && pass "show session-tables counts the refusal" || fail "refused = '$ref'"
+# An ICMP error the policy permits needs no session, so the table that has no
+# place for a new connection still lets it through: a fragmentation-needed
+# from pod-a reaches pod-b. An echo request, which needs a session for its
+# reply, does not.
+full2=$(drops endpoint-policy-full); act2=$(tblp active)
+innns $T-b python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+s.settimeout(4)
+try:
+    while True:
+        d, a = s.recvfrom(2048)
+        ihl = (d[0] & 15) * 4
+        if a[0] == sys.argv[1] and d[ihl] == 3 and d[ihl + 1] == 4:
+            print("got")
+            break
+except socket.timeout:
+    print("none")
+' "$PODA" > "$RUNDIR/icmp-err.out" 2>&1 &
+ERRPID=$!
+sleep 0.5
+innns $T-a python3 -c '
+import socket, struct, sys
+src, dst = socket.inet_aton(sys.argv[1]), socket.inet_aton(sys.argv[2])
+def csum(b):
+    t = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    while t >> 16:
+        t = (t & 0xffff) + (t >> 16)
+    return ~t & 0xffff
+# The packet the error is about: TCP from pod-b to pod-a, as pod-a quotes it.
+q = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 1500, 1, 0x4000, 63, 6, 0, dst, src)
+q = q[:10] + struct.pack("!H", csum(q)) + q[12:] + struct.pack("!HHI", 8080, 40000, 1)
+icmp = struct.pack("!BBHHH", 3, 4, 0, 0, 1400) + q
+icmp = icmp[:2] + struct.pack("!H", csum(icmp)) + icmp[4:]
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+s.sendto(icmp, (sys.argv[2], 0))
+' "$PODA" "$PODB"
+wait $ERRPID
+[ "$(cat "$RUNDIR/icmp-err.out")" = got ] && pass "a fragmentation-needed the policy permits passes the table that is over its limit" || fail "the ICMP error did not reach pod-b: '$(cat "$RUNDIR/icmp-err.out")'"
+full3=$(drops endpoint-policy-full); act3=$(tblp active)
+[ -n "$full2" ] && [ "$full3" = "$full2" ] && [ -n "$act2" ] && [ "$act3" = "$act2" ] && pass "without a session and without a refusal (active $act3, endpoint-policy-full $full3)" || fail "the ICMP error changed the table: active $act2 -> $act3, endpoint-policy-full $full2 -> $full3"
+expect_fail "an echo request, which needs a session, is refused by the same table" innns $T-a ping -c 1 -W 1 $PODB
+full4=$(drops endpoint-policy-full)
+[ -n "$full4" ] && [ "$full4" -gt "$full3" ] && pass "and counted as endpoint-policy-full ($full3 -> $full4)" || fail "endpoint-policy-full did not move for the echo request ($full3 -> $full4)"
+rc "$SOCK" delete system session-limits >/dev/null 2>&1
+out=$(rc "$SOCK" commit 2>&1) && pass "commit: the limit deleted, back to the default" || fail "commit failed: $out"
+end_listeners $T-b   # the listener of the refused attempt is still waiting
+serve $T-b "" 8080
+expect_ok "the same connection is admitted at once" tcp_ok $T-a $PODB 8080
+kill -0 "$PIDK" 2>/dev/null && pass "two limit changes, the daemon kept running" || fail "the daemon is gone"
+api "$SOCK" -s -X DELETE http://teraplane/v1/ports/podB/policy >/dev/null
 
 # observability: netpol-deny is a distinct drop reason
 if api "$SOCK" -s http://teraplane/v1/state/counters | grep -q netpol-deny; then

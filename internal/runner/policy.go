@@ -96,7 +96,9 @@ func (r *Runner) policyConntrack() *dataplane.PolConntrack {
 	r.mapMu.Lock()
 	defer r.mapMu.Unlock()
 	if r.polCT == nil {
-		r.polCT = dataplane.NewPolConntrack(0, 0)
+		ct := dataplane.NewPolConntrack(0, 0)
+		ct.SetLimit(r.sessLimits.EndpointPolicyLimit()) // before a worker can reach it
+		r.polCT = ct
 	}
 	return r.polCT
 }

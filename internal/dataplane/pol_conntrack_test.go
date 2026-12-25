@@ -1,7 +1,7 @@
 package dataplane
 
 // Unit tests for the M3 policy conntrack (pol_conntrack.go): dual-key
-// insert/lookup, scope symmetry, idle sweeping, single-sweeper coordination,
+// insert/lookup, scope symmetry, idle expiry,
 // and concurrent access (run with -race). All clocks are explicit so the
 // tests are deterministic.
 
@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"sync"
 	"testing"
+	"time"
 )
 
 func polKey(proto uint8, src, dst uint32, sp, dp uint16, scope uint32) natSessKey {
@@ -135,25 +136,6 @@ func TestPolConntrackTCPIdle(t *testing.T) {
 	}
 }
 
-// TestPolConntrackSweepInterval: MaybeSweep runs at most once per natSweepNs
-// (the CAS single-sweeper), and a second call inside the window is a no-op.
-func TestPolConntrackSweepInterval(t *testing.T) {
-	ct := NewPolConntrack(int64(1e9), int64(1e9)) // 1s idle
-	t0 := int64(10e9)
-	ct.Create(protoUDP, 1, 2, 10, 20, 0, 0, t0)
-	ct.Create(protoUDP, 3, 4, 30, 40, 0, 0, t0)
-	// first MaybeSweep past the idle deadline reaps both
-	if n := ct.MaybeSweep(t0 + int64(5e9)); n != 2 {
-		t.Fatalf("first MaybeSweep reaped %d, want 2", n)
-	}
-	// a session created now, instantly idle-eligible via a 0-length window,
-	// is NOT reaped by a MaybeSweep inside the sweep interval
-	ct.Create(protoUDP, 5, 6, 50, 60, 0, 0, t0)
-	if n := ct.MaybeSweep(t0 + int64(5e9) + int64(5e8)); n != 0 {
-		t.Errorf("MaybeSweep inside the interval swept %d, want 0", n)
-	}
-}
-
 // TestPolConntrackManyReverse: for a large random session population the
 // reverse lookup must hit for every one — this exercises shard spread (keys
 // of one session landing in different shards) broadly.
@@ -225,7 +207,7 @@ func TestPolConntrackConcurrency(t *testing.T) {
 					t.Errorf("w%d flow %d: reverse not established", w, i)
 					return
 				}
-				ct.MaybeSweep(now + int64(i))
+				ct.Expire(now+int64(i), 256, time.Time{})
 			}
 		}(w)
 	}
@@ -267,7 +249,14 @@ func BenchmarkPolConntrackEstablished(b *testing.B) {
 	now := int64(1e9)
 	const flows = 4096
 	for i := 0; i < flows; i++ {
-		ct.Create(protoTCP, uint32(i), uint32(i)+0x10000, uint16(i%60000+1000), 80, 0, 0, now)
+		f, sport := uint32(i), uint16(i%60000+1000)
+		ct.Open(protoTCP, f, f+0x10000, sport, 80, 0, 0, now, 64, tcpFlagSYN)
+		ct.Seen(polKey(protoTCP, f+0x10000, f, 80, sport, 0), now, 64, tcpFlagSYN|tcpFlagACK)
+		ct.Seen(polKey(protoTCP, f, f+0x10000, sport, 80, 0), now, 64, tcpFlagACK)
+	}
+	// Every session is an established connection before the clock starts.
+	if st := ct.Stats(); st.Active != flows || st.Unanswered != 0 || st.HalfOpen != 0 || st.Finished != 0 {
+		b.Fatalf("the table holds %+v, want %d established connections", st, flows)
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

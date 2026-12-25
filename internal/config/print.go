@@ -15,7 +15,7 @@ func Print(c *Config) string {
 	var b strings.Builder
 	sys := c.System
 	if sys.Hostname != "" || sys.Metrics != nil || sys.Flows != nil || sys.DPI != nil ||
-		sys.GeoIP != nil || sys.DPDK != nil || sys.Web != nil {
+		sys.GeoIP != nil || sys.DPDK != nil || sys.Web != nil || sys.SessionLimits != (SessionLimitsConfig{}) {
 		b.WriteString("system {\n")
 		if c.System.Hostname != "" {
 			fmt.Fprintf(&b, "    hostname %s;\n", c.System.Hostname)
@@ -72,6 +72,16 @@ func Print(c *Config) string {
 			}
 			if d.ProtocolsFile != "" {
 				fmt.Fprintf(&b, "        protocols-file %s;\n", d.ProtocolsFile)
+			}
+			b.WriteString("    }\n")
+		}
+		if sl := c.System.SessionLimits; sl != (SessionLimitsConfig{}) {
+			b.WriteString("    session-limits {\n")
+			if sl.LBDNAT != 0 {
+				fmt.Fprintf(&b, "        lb-dnat %d;\n", sl.LBDNAT)
+			}
+			if sl.EndpointPolicy != 0 {
+				fmt.Fprintf(&b, "        endpoint-policy %d;\n", sl.EndpointPolicy)
 			}
 			b.WriteString("    }\n")
 		}

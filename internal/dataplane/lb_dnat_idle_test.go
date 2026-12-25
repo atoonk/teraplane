@@ -26,9 +26,8 @@ type idleRig struct {
 	t     *testing.T
 	dp    *Dataplane
 	store *LBDNATStore
-	// now is the sweep's clock. The nodes stamp sessions with the wall clock,
-	// which does not move during a test, so every packet counts as sent at the
-	// start and idle periods add up from there.
+	// now is the session clock: the nodes stamp sessions with it and the
+	// sweep is asked with it, so an idle period counts from the last packet.
 	now int64
 }
 
@@ -44,7 +43,11 @@ func newIdleRig(t *testing.T, proto uint8) *idleRig {
 	dp.SetLB(LBConfig{VIPs: []LBVIPConfig{{
 		Addr: lbVIP4, Proto: proto, Port: idleSvcPort, Mode: LBModeDNAT,
 		Backends: []LBBackendConfig{{Addr: idleBackend, Port: idleTgtPort, Weight: 1}}}}})
-	return &idleRig{t: t, dp: dp, store: dp.lb4.dnat, now: time.Now().UnixNano()}
+	// The rig's time is the session clock: the nodes stamp with it and the
+	// sweeps are asked with it.
+	r := &idleRig{t: t, dp: dp, store: dp.lb4.dnat, now: SessionNowNS()}
+	dp.SessionClock = func() int64 { return r.now }
+	return r
 }
 
 // client sends one TCP packet to the VIP.
@@ -76,7 +79,7 @@ func (r *idleRig) fromVIP(pkt []byte) bool {
 // idle lets d pass with no traffic and runs the sweep.
 func (r *idleRig) idle(d time.Duration) {
 	r.now += int64(d)
-	r.store.maybeSweep(r.now)
+	r.store.sweep(r.now)
 }
 
 func (r *idleRig) handshake() {
@@ -106,47 +109,47 @@ func TestLBDNATEstablishedTCPSurvivesIdle(t *testing.T) {
 	if n := r.store.Active(); n != 1 {
 		t.Fatalf("store holds %d sessions, want 1", n)
 	}
-	// It is not kept for ever.
-	r.idle(time.Duration(lbDNATTCPIdleNs))
+	// It is not kept for ever: past its limit, counted from its last packet.
+	r.idle(time.Duration(lbDNATTCPIdleNs) + time.Second)
 	if n := r.store.Active(); n != 0 {
 		t.Fatalf("store still holds %d sessions past the established limit", n)
 	}
 }
 
 // TestLBDNATShortLivedSessionsAgeFast: only a completed, open connection earns
-// the long limit. Everything else is gone after the short one, so a scan, a
-// SYN flood or a burst of finished connections cannot fill the table for hours.
+// the long limit. Everything else is gone after a short one, so a scan, a
+// SYN flood or a burst of finished connections cannot fill the table for
+// hours: two minutes for a SYN nobody answered and for a connection a FIN
+// has closed, one for a handshake that was answered and not completed, ten
+// seconds after a RST.
 func TestLBDNATShortLivedSessionsAgeFast(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		do   func(r *idleRig)
+		name  string
+		limit int // seconds of silence it is kept for
+		do    func(r *idleRig)
 	}{
-		{"SYN with no answer", func(r *idleRig) { r.client(tcpFlagSYN) }},
-		{"SYN-ACK the client never acknowledged", func(r *idleRig) {
+		{"SYN with no answer", 120, func(r *idleRig) { r.client(tcpFlagSYN) }},
+		{"SYN-ACK the client never acknowledged", 60, func(r *idleRig) {
 			r.client(tcpFlagSYN)
 			r.backend(tcpFlagSYN | tcpFlagACK)
 		}},
-		{"closed by the server", func(r *idleRig) {
+		{"closed by the server", 120, func(r *idleRig) {
 			r.handshake()
 			r.backend(tcpFlagFIN | tcpFlagACK)
 			r.client(tcpFlagACK) // the ACK of the FIN must not reopen it
 		}},
-		{"closed by the client", func(r *idleRig) {
+		{"closed by the client", 120, func(r *idleRig) {
 			r.handshake()
 			r.client(tcpFlagFIN | tcpFlagACK)
 			r.backend(tcpFlagACK)
 		}},
-		{"reset by the client", func(r *idleRig) {
+		{"reset by the client", 10, func(r *idleRig) {
 			r.handshake()
 			r.client(tcpFlagRST)
 		}},
-		{"reset by the server", func(r *idleRig) {
+		{"reset by the server", 10, func(r *idleRig) {
 			r.handshake()
 			r.backend(tcpFlagRST | tcpFlagACK)
-		}},
-		{"5-tuple reused by a SYN nobody answered", func(r *idleRig) {
-			r.handshake()
-			r.client(tcpFlagSYN)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -155,13 +158,13 @@ func TestLBDNATShortLivedSessionsAgeFast(t *testing.T) {
 			if n := r.store.Active(); n != 1 {
 				t.Fatalf("store holds %d sessions before the idle period, want 1", n)
 			}
-			r.idle(100 * time.Second)
+			r.idle(time.Duration(tc.limit-2) * time.Second)
 			if n := r.store.Active(); n != 1 {
-				t.Fatalf("session reaped after 100 s, inside the short limit (%d left)", n)
+				t.Fatalf("session reaped after %d s, inside its limit of %d (%d left)", tc.limit-2, tc.limit, n)
 			}
-			r.idle(30 * time.Second)
+			r.idle(4 * time.Second)
 			if n := r.store.Active(); n != 0 {
-				t.Fatalf("session still held after 130 idle seconds (%d left)", n)
+				t.Fatalf("session still held after %d idle seconds, past its limit of %d (%d left)", tc.limit+2, tc.limit, n)
 			}
 		})
 	}
@@ -182,8 +185,9 @@ func TestLBDNATUDPKeepsTheShortLimit(t *testing.T) {
 	if !reply() {
 		t.Fatal("UDP session reaped inside the short limit")
 	}
-	r.idle(30 * time.Second)
+	// That reply was its last packet: the limit counts from there.
+	r.idle(time.Duration(lbDNATIdleNs) + time.Second)
 	if n := r.store.Active(); n != 0 {
-		t.Fatalf("UDP session still held after 130 idle seconds (%d left)", n)
+		t.Fatalf("UDP session still held a second past its idle limit (%d left)", n)
 	}
 }

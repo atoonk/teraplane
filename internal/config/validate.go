@@ -1409,6 +1409,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 	validateForwarding(c, addf, addBoot)
 	validateFlows(c, addf)
 	validateDPI(c, addf)
+	validateSessionLimits(c, addf)
 	validateGeoIP(c, addf)
 	validateLB(c, addf)
 	validateBGP(c, addf, addBoot)
@@ -2119,6 +2120,23 @@ func validateFlows(c *Config, addf func(string, ...any)) {
 	} {
 		if kv.v < 0 || kv.v > 86400 {
 			addf("system flows %s must be 0 (default) or 1..86400 seconds, got %d", kv.name, kv.v)
+		}
+	}
+}
+
+// validateSessionLimits checks the two session table limits. The parser
+// refuses the same values with the line they are on; this is for a config
+// that did not come through it.
+func validateSessionLimits(c *Config, addf func(string, ...any)) {
+	for _, kv := range []struct {
+		name string
+		v    int
+	}{
+		{"lb-dnat", c.System.SessionLimits.LBDNAT},
+		{"endpoint-policy", c.System.SessionLimits.EndpointPolicy},
+	} {
+		if kv.v < 0 || kv.v > SessionLimitMax {
+			addf("system session-limits %s must be 1..%d (leave it out for the default of %d), got %d", kv.name, SessionLimitMax, SessionLimitDefault, kv.v)
 		}
 	}
 }
