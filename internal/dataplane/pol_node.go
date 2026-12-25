@@ -296,6 +296,9 @@ func (dp *Dataplane) polCheck(st *polState, m *PacketBuffer, data []byte, now in
 	}
 	if st.ct.Open(proto, src, dst, sport, dport, scope, sessEP, now, tcpFlags) {
 		dp.Pol.Sessions++
+	} else if !st.ct.Seen(key, now, dp.Pool.LiveLenOf(m), tcpFlags) {
+		// A concurrent opener is fine. A full table cannot track this packet.
+		return true
 	}
 	return false
 }

@@ -138,19 +138,20 @@ type polShard struct {
 // PolConntrack is the shared policy session table. One instance per policy
 // program generation, pointed to by every worker.
 type PolConntrack struct {
-	shards     [natStoreShards]polShard
-	idleUDP    int64
-	idleTCP    int64  // TCP that is not (or no longer) an established connection
-	idleTCPEst int64  // established TCP
-	lastSwp    int64  // atomic; single-sweeper coordination
-	expired    uint64 // atomic; total sessions reaped (observability)
+	shards          [natStoreShards]polShard
+	maxKeysPerShard int // two keys per session, either can land in any shard
+	idleUDP         int64
+	idleTCP         int64  // TCP that is not (or no longer) an established connection
+	idleTCPEst      int64  // established TCP
+	lastSwp         int64  // atomic; single-sweeper coordination
+	expired         uint64 // atomic; total sessions reaped (observability)
 }
 
 // NewPolConntrack builds the table. Idle timeouts of 0 fall back to the NAT
 // defaults (UDP 5 min, TCP 10 min). idleTCP covers TCP that is not an
 // established connection; an established one is kept polDefIdleTCPEstNs.
 func NewPolConntrack(idleUDP, idleTCP int64) *PolConntrack {
-	s := &PolConntrack{idleUDP: idleUDP, idleTCP: idleTCP, idleTCPEst: polDefIdleTCPEstNs}
+	s := &PolConntrack{maxKeysPerShard: 2 * flowDefaultMax / natStoreShards, idleUDP: idleUDP, idleTCP: idleTCP, idleTCPEst: polDefIdleTCPEstNs}
 	if s.idleUDP == 0 {
 		s.idleUDP = natDefIdleUDPNs
 	}
@@ -197,13 +198,8 @@ func (s *PolConntrack) Seen(k natSessKey, now int64, length uint64, tcpFlags uin
 // the forward key already exists (defensive; a flow's forward packets land on
 // one worker) nothing is inserted. Returns whether a session was created.
 //
-// Benign race, documented: if the two directions' FIRST packets cross (both
-// permitted by policy on different workers before either session exists),
-// two mirrored sessions are created and their records overwrite each other
-// under the same two keys. Established stays true for both directions either
-// way; the only consequence is that a sweep of one mirror can drop the
-// other's records early, and the next packet simply re-evaluates policy and
-// re-creates the session. No packet is ever wrongly permitted or dropped.
+// Capacity is checked under both locks so a refused session never leaves
+// a one-sided entry. Concurrent opens in opposite directions share a pair.
 func (s *PolConntrack) Create(proto uint8, src, dst uint32, sport, dport uint16, scope uint32, ep uint16, now int64) bool {
 	return s.Open(proto, src, dst, sport, dport, scope, ep, now, 0)
 }
@@ -215,19 +211,37 @@ func (s *PolConntrack) Open(proto uint8, src, dst uint32, sport, dport uint16, s
 	se.fwd.lastSeen = now
 	se.observe(false, tcpFlags)
 	fk := se.fwdKey()
-	sh := s.shard(fk)
-	sh.mu.Lock()
-	if _, dup := sh.m[fk]; dup {
-		sh.mu.Unlock()
+	rk := se.revKey()
+	fi, ri := fk.hash()&(natStoreShards-1), rk.hash()&(natStoreShards-1)
+	// Acquire in index order, including for simultaneous opposite opens.
+	first, last := &s.shards[fi], &s.shards[ri]
+	if fi > ri {
+		first, last = last, first
+	}
+	first.mu.Lock()
+	defer first.mu.Unlock()
+	if first != last {
+		last.mu.Lock()
+		defer last.mu.Unlock()
+	}
+	sh, rsh := &s.shards[fi], &s.shards[ri]
+	if _, ok := sh.m[fk]; ok {
 		return false
 	}
-	sh.m[fk] = polFlow{rev: false, s: se}
-	sh.mu.Unlock()
-	rk := se.revKey()
-	rsh := s.shard(rk)
-	rsh.mu.Lock()
-	rsh.m[rk] = polFlow{rev: true, s: se}
-	rsh.mu.Unlock()
+	if _, ok := rsh.m[rk]; ok {
+		return false
+	}
+	need := 1
+	if sh == rsh && fk != rk {
+		need++
+	}
+	if len(sh.m)+need > s.maxKeysPerShard || len(rsh.m) >= s.maxKeysPerShard {
+		return false
+	}
+	sh.m[fk] = polFlow{s: se}
+	if fk != rk {
+		rsh.m[rk] = polFlow{rev: true, s: se}
+	}
 	return true
 }
 
@@ -268,7 +282,9 @@ func (s *PolConntrack) sweep(now int64) int {
 	}
 	for _, se := range dead {
 		s.del(se.fwdKey())
-		s.del(se.revKey())
+		if se.fwdKey() != se.revKey() {
+			s.del(se.revKey())
+		}
 	}
 	atomic.AddUint64(&s.expired, uint64(len(dead)))
 	return len(dead)

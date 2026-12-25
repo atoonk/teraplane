@@ -52,8 +52,9 @@ const (
 // LBDNATStore is the shared reverse-session table for DNAT VIPs. One is created
 // per LB generation and pointed to by every worker's lb program.
 type LBDNATStore struct {
-	shards  [lbDNATShards]lbDNATShard
-	lastSwp int64 // atomic; single-sweeper coordination
+	shards      [lbDNATShards]lbDNATShard
+	maxPerShard int   // bound new keys without a global counter on the packet path
+	lastSwp     int64 // atomic; single-sweeper coordination
 }
 
 type lbDNATShard struct {
@@ -78,7 +79,7 @@ func (e lbDNATEntry) idleNs(proto uint8) int64 {
 
 // NewLBDNATStore builds an empty shared store.
 func NewLBDNATStore() *LBDNATStore {
-	s := &LBDNATStore{}
+	s := &LBDNATStore{maxPerShard: flowDefaultMax / lbDNATShards}
 	for i := range s.shards {
 		s.shards[i].m = map[natSessKey]lbDNATEntry{}
 	}
@@ -90,10 +91,14 @@ func (s *LBDNATStore) shard(k natSessKey) *lbDNATShard { return &s.shards[k.hash
 // forward records a client packet that was just translated to a backend:
 // it creates the session or refreshes it, and follows the connection's state.
 // tcpFlags is the packet's TCP flags byte, 0 for UDP.
-func (s *LBDNATStore) forward(k natSessKey, vip uint32, vipPort uint16, tcpFlags uint8, now int64) {
+func (s *LBDNATStore) forward(k natSessKey, vip uint32, vipPort uint16, tcpFlags uint8, now int64) bool {
 	sh := s.shard(k)
 	sh.mu.Lock()
 	e, ok := sh.m[k]
+	if !ok && len(sh.m) >= s.maxPerShard {
+		sh.mu.Unlock()
+		return false
+	}
 	if !ok || e.vip != vip || e.vipPort != vipPort || tcpFlags&(tcpFlagSYN|tcpFlagACK) == tcpFlagSYN {
 		// A new session. A bare SYN is one too, even on a 5-tuple the table
 		// already holds: whatever connection used it before is over.
@@ -108,6 +113,7 @@ func (s *LBDNATStore) forward(k natSessKey, vip uint32, vipPort uint16, tcpFlags
 	e.lastSeen = now
 	sh.m[k] = e
 	sh.mu.Unlock()
+	return true
 }
 
 // reverse finds the session of a backend's packet, refreshes it and follows
