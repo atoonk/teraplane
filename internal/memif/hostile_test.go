@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/atoonk/teraplane/internal/shmguard"
 	"golang.org/x/sys/unix"
 
 	"github.com/atoonk/teraplane/internal/dataplane"
@@ -67,12 +68,16 @@ func doInit(t *testing.T, mc *msgConn, id uint32) {
 
 func hostileMemfd(t *testing.T, size int) int {
 	t.Helper()
-	fd, err := unix.MemfdCreate("hostile", unix.MFD_CLOEXEC)
+	fd, err := unix.MemfdCreate("hostile", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
 	if err != nil {
 		t.Fatalf("memfd: %v", err)
 	}
 	if err := unix.Ftruncate(fd, int64(size)); err != nil {
 		t.Fatalf("ftruncate: %v", err)
+	}
+	if err := shmguard.Seal(fd); err != nil {
+		unix.Close(fd)
+		t.Fatal(err)
 	}
 	return fd
 }

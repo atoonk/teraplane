@@ -3,6 +3,7 @@ package vhostuser
 import (
 	"fmt"
 
+	"github.com/atoonk/teraplane/internal/shmguard"
 	"golang.org/x/sys/unix"
 )
 
@@ -74,7 +75,7 @@ func newMemTable(payload []byte, fds []int) (*memTable, error) {
 		// mmapping past the fd's real length would fault (SIGBUS) on access,
 		// which recover() cannot catch — cross-check against the fd size.
 		var st unix.Stat_t
-		if err := unix.Fstat(fds[i], &st); err != nil {
+		if err := shmguard.Stat(fds[i], &st); err != nil {
 			t.unmap()
 			return nil, fmt.Errorf("mem region %d: fstat: %w", i, err)
 		}

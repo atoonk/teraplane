@@ -5,6 +5,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/atoonk/teraplane/internal/shmguard"
 	"golang.org/x/sys/unix"
 )
 
@@ -107,12 +108,15 @@ func (f *Frontend) alloc(cfg FrontendConfig) error {
 	per := descSz + availSz + usedSz + bufsSz
 	total := align(per*f.nv(), 4096)
 
-	memfd, err := unix.MemfdCreate("vhostuser-guest", unix.MFD_CLOEXEC)
+	memfd, err := unix.MemfdCreate("vhostuser-guest", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
 	if err != nil {
 		return fmt.Errorf("memfd: %w", err)
 	}
 	f.memfd = memfd
 	if err := unix.Ftruncate(memfd, int64(total)); err != nil {
+		return err
+	}
+	if err := shmguard.Seal(memfd); err != nil {
 		return err
 	}
 	mem, err := unix.Mmap(memfd, 0, total, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
