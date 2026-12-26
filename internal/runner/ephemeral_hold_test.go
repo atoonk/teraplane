@@ -3,6 +3,7 @@
 package runner
 
 import (
+	"fmt"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -28,25 +29,27 @@ func TestAttachPortHold(t *testing.T) {
 			t.Fatalf("ip %v: %v: %s", args, err, out)
 		}
 	}
+	// Named by process: two copies of this test on one machine must not take
+	// each other's links away.
+	tag := fmt.Sprintf("%x", os.Getpid())
+	cliNS, podNS := "holdtcli"+tag, "holdtpod"+tag
+	outer, pod := "holdA"+tag, "holdP"+tag
 	const (
-		cliNS, podNS = "holdtcli", "holdtpod"
 		cliIP, podIP = "10.220.0.2", "10.221.0.10"
 		gw           = "169.254.1.1"
 	)
 	for _, ns := range []string{cliNS, podNS} {
-		exec.Command("ip", "netns", "del", ns).Run() // stale from a crashed run
 		ip("netns", "add", ns)
 		ns := ns
 		t.Cleanup(func() { exec.Command("ip", "netns", "del", ns).Run() })
 	}
-	for _, l := range []string{"holdtA", "holdtP"} {
-		exec.Command("ip", "link", "del", l).Run()
+	for _, l := range []string{outer, pod} {
 		l := l
 		t.Cleanup(func() { exec.Command("ip", "link", "del", l).Run() })
 	}
-	ip("link", "add", "holdtA", "type", "veth", "peer", "name", "eth0", "netns", cliNS)
-	ip("link", "add", "holdtP", "type", "veth", "peer", "name", "eth0", "netns", podNS)
-	for _, l := range []string{"holdtA", "holdtP"} {
+	ip("link", "add", outer, "type", "veth", "peer", "name", "eth0", "netns", cliNS)
+	ip("link", "add", pod, "type", "veth", "peer", "name", "eth0", "netns", podNS)
+	for _, l := range []string{outer, pod} {
 		ip("link", "set", l, "arp", "off") // the kernel stays off the dataplane's ends
 		ip("link", "set", l, "up")
 	}
@@ -60,7 +63,7 @@ func TestAttachPortHold(t *testing.T) {
 
 	cfg, err := config.Parse("hold.conf", `
 system { hostname hold; }
-interfaces { holdtA { driver afpacket; address 10.220.0.1/24; } }
+interfaces { `+outer+` { driver afpacket; address 10.220.0.1/24; } }
 routing { table main { } }
 `)
 	if err != nil {
@@ -84,19 +87,19 @@ routing { table main { } }
 
 	// Control: without the hold the port forwards as soon as it is attached,
 	// so a failure below is the hold and not the wiring.
-	if _, _, err := r.AttachPort("holdtP", spec); err != nil {
+	if _, _, err := r.AttachPort(pod, spec); err != nil {
 		t.Fatalf("AttachPort: %v", err)
 	}
 	if !reaches(cliNS, podIP) || !reaches(podNS, cliIP) {
 		t.Fatal("a pod port attached without the hold does not forward: the test wiring is wrong")
 	}
-	if err := r.DetachPort("holdtP"); err != nil {
+	if err := r.DetachPort(pod); err != nil {
 		t.Fatalf("DetachPort: %v", err)
 	}
 
 	held := spec
 	held.Hold = true
-	if _, _, err := r.AttachPort("holdtP", held); err != nil {
+	if _, _, err := r.AttachPort(pod, held); err != nil {
 		t.Fatalf("AttachPort (held): %v", err)
 	}
 	if reaches(cliNS, podIP) {
@@ -105,7 +108,7 @@ routing { table main { } }
 	if reaches(podNS, cliIP) {
 		t.Fatal("a pod whose port is held sent traffic out")
 	}
-	if err := r.ClearEndpointPolicy("holdtP"); err != nil {
+	if err := r.ClearEndpointPolicy(pod); err != nil {
 		t.Fatalf("ClearEndpointPolicy: %v", err)
 	}
 	if !reaches(cliNS, podIP) {
