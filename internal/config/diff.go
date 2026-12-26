@@ -78,6 +78,12 @@ const (
 	// is the point: without it, `dpi { enable; }` added to a running router
 	// committed successfully and did nothing at all.
 	KindFlows Kind = "flows" // rank 17 — flow tracking + classification (restart)
+	// KindSessionLimits covers system session-limits: how many sessions the
+	// load balancer's DNAT table and the endpoint policy's table may hold.
+	// Always live: the runner hands the new limit to the table that is
+	// there, and keeps it for one that is made later. No port restarts and
+	// no session ends, whichever way the limit moves.
+	KindSessionLimits Kind = "session-limits"
 	// KindGeo covers system geoip. Unlike flows/dpi it is a LIVE update: the
 	// geo table is compiled off to the side and swapped in atomically, so a
 	// database change never restarts a port. Ranked after ACL because a geo
@@ -162,7 +168,7 @@ func rank(k Kind) int {
 		return 12
 	case KindTunnel:
 		return 13
-	case KindLB:
+	case KindLB, KindSessionLimits:
 		return 14
 	case KindBond:
 		return 15
@@ -616,6 +622,9 @@ func Diff(old, new *Config) []Change {
 		} else {
 			add(*c)
 		}
+	}
+	if c := diffSessionLimits(old, new); c != nil {
+		add(*c)
 	}
 	if c := diffDPDK(old, new); c != nil {
 		if c.Verb == Delete {
@@ -1096,6 +1105,24 @@ func (c *Config) LBNodes() (v4, v6 bool) {
 		}
 	}
 	return v4, v6
+}
+
+// diffSessionLimits emits one change for `system session-limits`. The two
+// sides show the limits in effect, written or not. It is always a Modify:
+// both tables have a limit before and after, and nothing is created or taken
+// away by the change. Writing out a limit that was already in effect as the
+// default is reported too, with the same numbers on both sides: the
+// configuration text changes, and a commit must not answer "No changes."
+func diffSessionLimits(old, new *Config) *Change {
+	o, n := old.System.SessionLimits, new.System.SessionLimits
+	if o == n {
+		return nil
+	}
+	summary := func(s SessionLimitsConfig) string {
+		return fmt.Sprintf("lb-dnat %d, endpoint-policy %d", s.LBDNATLimit(), s.EndpointPolicyLimit())
+	}
+	return &Change{Kind: KindSessionLimits, Verb: Modify, Path: "system session-limits",
+		Old: summary(o), New: summary(n)}
 }
 
 // diffFlows emits one change covering `system flows` and `system dpi`. Flow

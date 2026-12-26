@@ -52,7 +52,6 @@ const (
 // PAT (masquerade) tunables.
 const (
 	natMinPort      = 1024         // ephemeral pool floor for allocated ports
-	natSweepNs      = int64(1e9)   // sweep expired sessions at most this often (pol_conntrack)
 	natDefIdleUDPNs = int64(300e9) // UDP session idle timeout (5 min); pol_conntrack default
 	natDefIdleTCPNs = int64(600e9) // TCP session idle timeout (10 min); pol_conntrack default
 )

@@ -13,6 +13,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"sort"
@@ -1908,6 +1909,34 @@ func (b *binder) system(cfg *Config, sec *stmt) error {
 				}
 			}
 			cfg.System.DPI = dc
+		case "session-limits":
+			if !s.block {
+				return b.errf(s, "expected: session-limits { lb-dnat <n>; endpoint-policy <n>; }")
+			}
+			var sl SessionLimitsConfig
+			for _, c := range s.children {
+				name := c.words[0]
+				v, err := b.leafValue(c)
+				if err != nil {
+					return err
+				}
+				n, err := parseScaled(v)
+				if err != nil {
+					return b.errf(c, "%s: %v", name, err)
+				}
+				if n < 1 || n > SessionLimitMax {
+					return b.errf(c, "%s must be 1..%d, got %s", name, SessionLimitMax, v)
+				}
+				switch name {
+				case "lb-dnat":
+					sl.LBDNAT = int(n)
+				case "endpoint-policy":
+					sl.EndpointPolicy = int(n)
+				default:
+					return b.errf(c, "unknown session-limits statement %q (lb-dnat | endpoint-policy)", name)
+				}
+			}
+			cfg.System.SessionLimits = sl
 		case "geoip":
 			if !s.block {
 				return b.errf(s, "expected: geoip { country-database <path>; }")
@@ -2632,6 +2661,12 @@ func parseScaled(s string) (uint64, error) {
 	n, err := strconv.ParseUint(s, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("bad number %q", s)
+	}
+	// A product that does not fit wraps round to a small number, which a
+	// range check on the result then accepts: refused here, for every
+	// setting that takes a scaled number.
+	if n > math.MaxUint64/mult {
+		return 0, fmt.Errorf("%s with its suffix is too large a number", s)
 	}
 	return n * mult, nil
 }

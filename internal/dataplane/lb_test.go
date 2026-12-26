@@ -22,7 +22,7 @@ func TestLBDNATStoreConcurrent(t *testing.T) {
 					t.Errorf("w%d i%d: reverse after forward failed (%v %v)", w, i, vip, ok)
 					return
 				}
-				s.maybeSweep(int64(i))
+				s.sweep(int64(i))
 			}
 		}(w)
 	}

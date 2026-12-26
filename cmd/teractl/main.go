@@ -276,6 +276,13 @@ const usageText = ` [-socket PATH] [-json] <command>
                                         in-progress downloads hang until they time out)
   clear nat pcp -inside IP | -all       drop PCP leases and release their external ports
   show loadbalancer [agents]            VIPs + per-backend counters | health agents
+  show session-tables                   the load balancer's DNAT sessions and the endpoint policy's:
+                                        how full, the limit, what was evicted and what was refused
+                                        (show sessions is the same command); with -json, which every
+                                        command takes, the counts and the evictions by class.
+                                        DATAGRAMS: answered UDP and ICMP flows, and in endpoint-policy
+                                        continuing one-way TCP fragment records.
+                                        ICMP errors that policy permits are forwarded without a session
   show forwarding [<group>]             intent-based forwarding: groups, member state, policy terms
   explain forwarding <if> <src> <dst> [proto] [dport] [-sport <port>] [-application <name>]
                                         where a flow would go, and why the other members were not chosen.
@@ -353,7 +360,7 @@ func run(ctx context.Context, c *client.Client, args []string, asJSON bool) erro
 	case "show":
 		if len(args) < 2 {
 			return fmt.Errorf("show what? config|candidate|diff|commits|rib|route|routes|tables|interfaces|neighbors|workers|graph|trace|counters|" +
-				"nat|acl|loadbalancer|forwarding|bgp|bmp|bridge-domains|tunnels|bonds|vrrp|dhcp|bfd|policers|flows|applications|dpi|geoip|traffic|" +
+				"nat|acl|loadbalancer|session-tables|forwarding|bgp|bmp|bridge-domains|tunnels|bonds|vrrp|dhcp|bfd|policers|flows|applications|dpi|geoip|traffic|" +
 				"web|rates|kubernetes|wireguard|tailscale|mpls|linux-cp (teractl -h lists them with their arguments)")
 		}
 		return show(ctx, c, args[1], args[2:], asJSON)
@@ -2453,6 +2460,16 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 		return nil
 	case "flows":
 		return showFlows(ctx, c, rest, asJSON)
+	case "session-tables", "sessions":
+		st, err := c.SessionTables(ctx)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return printJSON(st)
+		}
+		renderSessionTables(os.Stdout, st)
+		return nil
 	case "applications", "apps":
 		return showApplications(ctx, c, rest, asJSON)
 	case "dpi":

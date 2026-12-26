@@ -843,6 +843,91 @@ type LBAgentInfo struct {
 	Backends   int    `json:"backends"`
 }
 
+// SessionTables is GET /v1/state/session-tables: the two shared session
+// tables, lb-dnat first, then endpoint-policy. Both are always listed: a
+// table that does not exist now (no DNAT VIP, no endpoint policy) has its
+// limit and its counters, and no sessions.
+type SessionTables struct {
+	Tables []SessionTable `json:"tables"`
+}
+
+// SessionTable is one session table. Sessions, not map keys. The gauges are
+// of the one table all workers share; the counters count since the ports
+// were last started.
+//
+// A session is in one class at a time. It is unanswered until a packet comes
+// back. A TCP session that was answered is half-open until the side that
+// opened it acknowledges the answer; from then on it is an established
+// connection, and stays one with a FIN from one side. It is finished after a
+// RST or a FIN from each side. When the table is full, a new connection
+// takes the place of the oldest finished one (ended a second ago or more),
+// then of the oldest unanswered session (a second old), then of the oldest
+// half-open one (five seconds after its first answer), then of an answered
+// datagram flow (UDP or ICMP) found silent for thirty seconds. An established
+// connection never makes way, and an answered session of any other protocol
+// (SCTP, for one) leaves only when it expires. A UDP flow that gets no reply
+// stays unanswered however much it sends. In endpoint-policy the record of
+// a TCP connection's later fragments is unanswered when it is made; with
+// the datagram flows once fragments from the same side have kept coming (a
+// second one a quarter of a second or more after the first), where it makes
+// way after thirty seconds of silence; and an established connection once
+// fragments have gone both ways. ICMP errors
+// that the endpoint policy permits (destination unreachable, which
+// fragmentation-needed is, time exceeded, parameter problem) are forwarded
+// without a session: they are in none of these counts and are never refused
+// for want of room.
+type SessionTable struct {
+	Name    string `json:"name"`    // lb-dnat | endpoint-policy
+	Present bool   `json:"present"` // the table exists now
+
+	Active     int `json:"active"`     // sessions in the table
+	Unanswered int `json:"unanswered"` // of those: nothing has come back
+	HalfOpen   int `json:"halfOpen"`   // TCP, answered, handshake not complete
+	Finished   int `json:"finished"`   // TCP, ended by a RST or a FIN from each side
+	// AnsweredDatagrams: UDP flows and ICMP exchanges with a packet in
+	// return (the datagram class). In endpoint-policy the count also has
+	// the continuing one-way TCP fragment records: later fragments seen in
+	// one direction only that have kept coming. They are kept and make way
+	// by the same rule.
+	AnsweredDatagrams int `json:"answeredDatagrams"`
+	Limit             int `json:"limit"`     // system session-limits
+	HighWater         int `json:"highWater"` // highest observed session count, sampled ten times a second, on reads, and when admission finds the table full
+
+	Created uint64 `json:"created"`
+	Expired uint64 `json:"expired"` // removed after their idle limit
+	Evicted uint64 `json:"evicted"` // removed to admit a new connection: the sum of the four below
+	// Evictions by the class the session was in.
+	EvictedFinished   uint64 `json:"evictedFinished"`
+	EvictedUnanswered uint64 `json:"evictedUnanswered"`
+	EvictedHalfOpen   uint64 `json:"evictedHalfOpen"`
+	EvictedDatagrams  uint64 `json:"evictedDatagrams"`
+	// Replaced: sessions removed because a new connection took their tuple:
+	// a SYN on a connection that had ended, or, in lb-dnat, a SYN through
+	// another VIP on a TCP mapping that was finished, unanswered or half-open.
+	Replaced uint64 `json:"replaced"`
+	// Retired, lb-dnat only: sessions that were in the table when the last
+	// DNAT VIP was removed and the table went with it. created = active +
+	// expired + evicted + replaced + retired, exactly, in a table at rest;
+	// read while a table works, the two sides can differ by a few
+	// sessions, because the counters are read one shard after the other.
+	Retired uint64 `json:"retired,omitempty"`
+	// Refused: packets of new connections dropped because the table could
+	// not take them (drop reason lb-dnat-full or endpoint-policy-full): it
+	// was full and the search found no session to make way, or it was over
+	// a limit that had been lowered. Packets, not connections: a client that retransmits its SYN
+	// into a full table is counted for each one.
+	Refused uint64 `json:"refused"`
+	// Conflicts, lb-dnat only: packets of new connections dropped because
+	// their reply would be indistinguishable from that of a mapping through
+	// another VIP address or VIP port which the store still holds (drop
+	// reason lb-dnat-conflict). What holds a mapping: an established or
+	// half-closed TCP connection; a UDP flow, answered or not, until it
+	// expires; a TCP mapping nobody answered for its first second, or
+	// half-open for its first five; and any mapping that has not expired
+	// when the new packet is not a bare SYN.
+	Conflicts uint64 `json:"conflicts,omitempty"`
+}
+
 // LBState is GET /v1/state/lb — configured VIPs with per-backend counters.
 type LBState struct {
 	Enabled bool        `json:"enabled"`

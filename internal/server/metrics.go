@@ -56,6 +56,7 @@ type metricsSnapshot struct {
 	fwd                              api.ForwardingState    // intent-based forwarding (Enabled=false if off)
 	bmp                              api.BMPState           // BMP provenance feed (Configured=false if off)
 	rib                              api.RibStats           // how the RIB recomputed after its changes
+	sess                             api.SessionTables      // the DNAT and endpoint-policy session tables
 }
 
 // metricsHandler gathers live counters and writes the Prometheus exposition.
@@ -64,7 +65,7 @@ func (s *Server) metricsHandler(w http.ResponseWriter, r *http.Request) {
 		bgp: s.gatherBGP(), nat: s.gatherNAT(), natLog: s.gatherNATLogging(), pcp: s.gatherPCP(), wg: s.gatherWireguard(),
 		flows: s.gatherFlows(), dpi: s.gatherDPI(), apps: s.gatherApps(), geo: s.gatherGeoIP(),
 		mpls: s.gatherMPLS(), fwd: s.gatherForwarding(), bmp: s.gatherBMP(),
-		rib: ribStatsAPI(s.engine.RIB().Stats())}
+		rib: ribStatsAPI(s.engine.RIB().Stats()), sess: s.gatherSessionTables()}
 	for _, ws := range s.engine.Runner().Stats() {
 		snap.rxPkts += ws.RxPackets
 		snap.rxBytes += ws.RxBytes
@@ -133,6 +134,7 @@ func renderMetrics(m metricsSnapshot) string {
 	renderBGP(&b, m.bgp)
 	renderBMP(&b, m.bmp)
 	renderNAT(&b, m.nat)
+	renderSessionTables(&b, m.sess)
 	renderWireguard(&b, m.wg)
 	renderNATLogging(&b, m.natLog)
 	renderPCP(&b, m.pcp)

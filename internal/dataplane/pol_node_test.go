@@ -241,6 +241,15 @@ func TestPolicyFragmentPosture(t *testing.T) {
 	if out, _ := inject(t, dp, 0, frag); out != nil {
 		t.Fatal("non-first fragment forwarded through a port-scoped rule")
 	}
+	// Nor after the connection the rule permits has a session: that session
+	// is the connection's, with its ports, and does not vouch for the record
+	// that every fragment between the two addresses would share.
+	if out, _ := inject(t, dp, 0, mkTCP(podA, podB, 40000, 8080)); out == nil {
+		t.Fatalf("the connection the rule permits was dropped: %v", dp.Drops)
+	}
+	if out, _ := inject(t, dp, 0, frag); out != nil || dp.pol.ct.Active() != 1 {
+		t.Fatalf("a later fragment passed on a port-scoped permit, or made a record: %d sessions", dp.pol.ct.Active())
+	}
 
 	// with an any-port rule the fragment passes
 	dp.SetEndpointPolicy(1, podB, true, []PolRuleSpec{
@@ -248,6 +257,28 @@ func TestPolicyFragmentPosture(t *testing.T) {
 	}, false, nil)
 	if out, _ := inject(t, dp, 0, frag); out == nil {
 		t.Fatalf("fragment dropped through any-port rule: %v", dp.Drops)
+	}
+}
+
+// TestPolicyOnlyTCPFragmentsMakeAFragmentRecord: the later fragment of a UDP
+// datagram gets a UDP session without ports, as it always did, and is no
+// record of TCP fragments.
+func TestPolicyOnlyTCPFragmentsMakeAFragmentRecord(t *testing.T) {
+	dp := polRig(t)
+	dp.SetEndpointPolicy(1, podB, true, []PolRuleSpec{{Net: podA, Mask: 0xffffffff}}, false, nil)
+	frag := mkUDPPol(podA, podB, 40000, 5300)
+	ip := frag[EthHeaderLen : EthHeaderLen+IPv4HeaderLen]
+	binary.BigEndian.PutUint16(ip[6:8], 0x0064) // fragment offset 100, MF clear
+	ip[10], ip[11] = 0, 0
+	binary.BigEndian.PutUint16(ip[10:12], ChecksumIPv4(ip))
+	if out, _ := inject(t, dp, 0, frag); out == nil {
+		t.Fatalf("a later UDP fragment dropped through a rule without ports: %v", dp.Drops)
+	}
+	scope := uint32(dp.v4FibForIf(0).ID)
+	ct := dp.pol.ct
+	se := ct.session(natSessKey{proto: protoUDP, srcA: podA, dstA: podB, scope: scope})
+	if se == nil || se.laterFragment || ct.session(natSessKey{proto: protoTCP, srcA: podA, dstA: podB, scope: scope}) != nil || ct.Active() != 1 {
+		t.Fatalf("a later UDP fragment: session %+v, %d sessions; want a UDP session and no TCP fragment record", se, ct.Active())
 	}
 }
 
@@ -307,27 +338,78 @@ func BenchmarkPolCheckUnpolicied(b *testing.B) {
 	now := int64(1e9)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if dp.polCheck(dp.pol, m, data, now) {
+		if dp.polCheck(dp.pol, m, data, now) != ErrNone {
 			b.Fatal("dropped")
 		}
 	}
 }
 
-// BenchmarkPolCheckEstablished: the policied steady state — every packet of
-// a live allowed flow (conntrack hit).
+// polBenchTCP is a TCP packet with these flags in a buffer of dp, as it
+// arrives on interface in.
+func polBenchTCP(dp *Dataplane, in uint16, src, dst uint32, sport, dport uint16, flags uint8) (*PacketBuffer, []byte) {
+	pkt := mkTCPFlags(src, dst, sport, dport, flags)
+	id, _ := dp.Pool.Alloc()
+	copy(dp.Pool.Data(id)[Headroom:], pkt)
+	m := dp.Pool.Meta(id)
+	m.Reset(Headroom, uint16(len(pkt)), in)
+	m.L3Off = EthHeaderLen
+	return m, dp.Pool.Bytes(id, m)
+}
+
+// BenchmarkPolCheckEstablished: the per-packet cost of an established
+// connection into a policied pod: the handshake has gone through the node
+// (SYN, SYN-ACK, ACK), and what is timed is one more ACK of the client.
 func BenchmarkPolCheckEstablished(b *testing.B) {
+	dp := polRig(&testing.T{})
+	dp.SetEndpointPolicy(1, podB, true, []PolRuleSpec{
+		{Net: podA, Mask: 0xffffffff, Proto: uint16(protoTCP), PortLo: 8080, PortHi: 8080},
+	}, false, nil)
+	now := int64(1e9)
+	// Pod A is behind interface 0, pod B behind interface 1.
+	for _, p := range []struct {
+		in           uint16
+		src, dst     uint32
+		sport, dport uint16
+		flags        uint8
+	}{
+		{0, podA, podB, 40000, 8080, tcpFlagSYN},
+		{1, podB, podA, 8080, 40000, tcpFlagSYN | tcpFlagACK},
+		{0, podA, podB, 40000, 8080, tcpFlagACK},
+	} {
+		m, data := polBenchTCP(dp, p.in, p.src, p.dst, p.sport, p.dport, p.flags)
+		if dp.polCheck(dp.pol, m, data, now) != ErrNone {
+			b.Fatal("a packet of the handshake was dropped")
+		}
+	}
+	m, data := polBenchTCP(dp, 0, podA, podB, 40000, 8080, tcpFlagACK)
+	key := natSessKey{proto: protoTCP, srcA: podA, dstA: podB, srcP: 40000, dstP: 8080, scope: uint32(dp.v4FibForIf(0).ID)}
+	if se := dp.pol.ct.session(key); se == nil || se.list != sessListProtected || se.facts&sessEst == 0 {
+		b.Fatalf("after the handshake the session is %+v, want an established connection", se)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if dp.polCheck(dp.pol, m, data, now) != ErrNone {
+			b.Fatal("dropped")
+		}
+	}
+}
+
+// BenchmarkPolCheckUnansweredHit: the same packet again and again on a
+// session nothing has come back on: a hit that is not an established
+// connection (a client that keeps sending into silence).
+func BenchmarkPolCheckUnansweredHit(b *testing.B) {
 	dp := polRig(&testing.T{})
 	dp.SetEndpointPolicy(1, podB, true, []PolRuleSpec{
 		{Net: podA, Mask: 0xffffffff, Proto: uint16(protoTCP), PortLo: 8080, PortHi: 8080},
 	}, false, nil)
 	m, data := polBenchPkt(dp)
 	now := int64(1e9)
-	if dp.polCheck(dp.pol, m, data, now) { // first packet: program eval + session create
+	if dp.polCheck(dp.pol, m, data, now) != ErrNone { // first packet: program eval + session create
 		b.Fatal("dropped")
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if dp.polCheck(dp.pol, m, data, now) {
+		if dp.polCheck(dp.pol, m, data, now) != ErrNone {
 			b.Fatal("dropped")
 		}
 	}
@@ -354,7 +436,7 @@ func BenchmarkPolCheck16Rules(b *testing.B) {
 		// + session create — the worst case)
 		binary.BigEndian.PutUint16(pkt[EthHeaderLen+IPv4HeaderLen:], uint16(10000+i%50000))
 		copy(data[:len(pkt)], pkt)
-		if dp.polCheck(dp.pol, m, data, now) {
+		if dp.polCheck(dp.pol, m, data, now) != ErrNone {
 			b.Fatal("dropped")
 		}
 	}

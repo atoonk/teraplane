@@ -314,8 +314,11 @@ type Dataplane struct {
 	ndRefreshSec int64
 	ndRefreshN   int
 	Clock        func() time.Time // test hook; nil = time.Now
-	clockNanos   int64            // per-batch cached clock (ns), stamped at the ACL node when a policer is active
-	ping         pingSession      // router-originated ping (icmp.go)
+	// SessionClock is a test hook for the session tables' clock
+	// (sess_clock.go); nil = SessionNowNS.
+	SessionClock func() int64
+	clockNanos   int64       // per-batch cached clock (ns), stamped at the ACL node when a policer is active
+	ping         pingSession // router-originated ping (icmp.go)
 
 	// ICMP Time Exceeded generation (icmp.go). Rate-limited per worker so a
 	// routing loop or a low-TTL flood can't turn the router into an ICMP-error

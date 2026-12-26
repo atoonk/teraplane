@@ -239,6 +239,7 @@ func liveArcRunner(t *testing.T, cfg *config.Config) (*Runner, *Worker, func()) 
 	nc := r.natConfigFor(cfg)
 	r.lbCfg = cfg
 	lc, lc6 := r.buildLBConfig(), r.buildLBConfig6()
+	r.attachLBStore(&lc)
 	r.lbTables.Fill(&lc, &lc6)
 	ask(w, func(dp *dataplane.Dataplane) {
 		dp.SetNAT(nc)

@@ -192,11 +192,11 @@ func TestServiceSessionStoreGoesWithTheLastDNATVIP(t *testing.T) {
 	defer stop()
 
 	r.SetLBServices([]ServiceVIP{apiserverSvc()})
-	if r.lbStore() == nil {
+	if dnat, _ := r.sessionTables(); dnat == nil {
 		t.Fatal("no shared session store while a Kubernetes Service is programmed")
 	}
 	r.SetLBServices(nil)
-	if r.lbStore() != nil {
+	if dnat, _ := r.sessionTables(); dnat != nil {
 		t.Fatal("the session store outlived the last DNAT VIP")
 	}
 }

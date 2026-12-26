@@ -363,6 +363,14 @@ func (c *Client) LB(ctx context.Context) (api.LBState, error) {
 	return out, err
 }
 
+// SessionTables returns the two shared session tables: occupancy, limit and
+// what each has admitted, expired, evicted and refused.
+func (c *Client) SessionTables(ctx context.Context) (api.SessionTables, error) {
+	var out api.SessionTables
+	err := c.do(ctx, "GET", "/v1/state/session-tables", nil, &out, nil)
+	return out, err
+}
+
 // Forwarding returns the Intent-Based Forwarding runtime view: groups, their
 // members with administrative state and health, and policy term hits.
 func (c *Client) Forwarding(ctx context.Context) (api.ForwardingState, error) {

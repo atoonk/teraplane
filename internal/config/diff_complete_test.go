@@ -23,7 +23,7 @@ import (
 // both directions.
 
 const diffCorpus = `
-system { hostname edge; }
+system { hostname edge; session-limits { lb-dnat 500000; endpoint-policy 200000; } }
 acl {
     filter scrub {
         term dns  { protocol udp; destination-port 53; action rate-limit dns-caps; }

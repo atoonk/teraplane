@@ -124,6 +124,7 @@ type polState struct {
 type PolStats struct {
 	Denies   uint64 // packets dropped netpol-deny
 	Sessions uint64 // conntrack sessions created
+	Full     uint64 // permitted packets dropped endpoint-policy-full: no room for their session
 }
 
 // InitPolicy installs the shared conntrack on this worker (idempotent;
@@ -191,6 +192,33 @@ func (dp *Dataplane) compilePolProgram(specs []PolRuleSpec) *polProgram {
 	return pg
 }
 
+// polICMPError reports whether an ICMPv4 packet is an error the policy node
+// forwards without a session once the policy permits it: destination
+// unreachable (which fragmentation-needed is), time exceeded or parameter
+// problem, with a quoted IPv4 header that can be read. Anything else, an
+// echo or an error cut short of its quote among them, is admitted like any
+// packet.
+//
+// The quote is read within the packet's own length, the total length of its
+// IPv4 header, and not within the frame: what a frame carries after the
+// packet (padding to the smallest Ethernet frame, for one) is no part of
+// the error and must not complete a quote that was cut short.
+func polICMPError(data []byte, l3, ihl int) bool {
+	if len(data) < l3+ihl+8 {
+		return false
+	}
+	end := l3 + int(binary.BigEndian.Uint16(data[l3+2:l3+4]))
+	if end > len(data) || end < l3+ihl+8 {
+		return false // the header says more than the frame holds, or less than an ICMP header
+	}
+	switch data[l3+ihl] {
+	case icmpDestUnreachable, icmpTimeExceeded, icmpParamProblem:
+		_, _, _, _, _, _, _, ok := icmpQuote(data[:end], l3, ihl)
+		return ok
+	}
+	return false
+}
+
 // PolicyFeature returns the endpoint-policy pre-lookup feature node.
 func PolicyFeature() Feature {
 	return Feature{Name: "endpoint-policy", Fn: PolicyFn}
@@ -204,8 +232,7 @@ func PolicyFn(dp *Dataplane, n *Node, in *Frame) {
 	p := dp.Pool
 	var now int64
 	if st != nil {
-		now = dp.now().UnixNano()
-		st.ct.MaybeSweep(now)
+		now = dp.sessionNow()
 	}
 	for i := 0; i < in.N; i++ {
 		nexts[i] = NextForward
@@ -214,21 +241,28 @@ func PolicyFn(dp *Dataplane, n *Node, in *Frame) {
 		}
 		id := in.Buffers[i]
 		m := &p.meta[id]
-		if dp.polCheck(st, m, p.Bytes(id, m), now) {
-			m.Error = ErrNetPolDeny
+		if code := dp.polCheck(st, m, p.Bytes(id, m), now); code != ErrNone {
+			m.Error = code
 			nexts[i] = NextDrop
-			dp.Pol.Denies++
+			if code == ErrPolFull {
+				dp.Pol.Full++
+			} else {
+				dp.Pol.Denies++
+			}
 		}
 	}
 	dp.EnqueueByNext(n, in, &nexts)
 }
 
-// polCheck evaluates one packet; true = drop. Kept separate from the node
-// loop so unit tests drive it directly (the aclEval pattern).
-func (dp *Dataplane) polCheck(st *polState, m *PacketBuffer, data []byte, now int64) bool {
+// polCheck evaluates one packet and returns ErrNone to forward it, or the
+// reason to drop it: ErrNetPolDeny when a policy refuses it, ErrPolFull when
+// the policy permits it and the session table cannot take its connection.
+// Kept separate from the node loop so unit tests drive it directly (the
+// aclEval pattern).
+func (dp *Dataplane) polCheck(st *polState, m *PacketBuffer, data []byte, now int64) ErrorCode {
 	l3 := int(m.L3Off)
 	if len(data) < l3+20 {
-		return false // ip4-input already validated; nothing sane to match
+		return ErrNone // ip4-input already validated; nothing sane to match
 	}
 	// Which programs are in play? eg/ing are the FORWARD-direction programs
 	// evaluated below; `policied` tracks whether EITHER endpoint has any
@@ -258,12 +292,16 @@ func (dp *Dataplane) polCheck(st *polState, m *PacketBuffer, data []byte, now in
 		}
 	}
 	if !policied {
-		return false // neither endpoint policied in ANY direction: default-allow, no session
+		return ErrNone // neither endpoint policied in ANY direction: default-allow, no session
 	}
 	src := binary.BigEndian.Uint32(data[l3+12 : l3+16])
 	proto := data[l3+9]
 	ihl := int(data[l3]&0x0f) * 4
 	firstFrag := ipv4FirstFragment(data, l3)
+	// A later fragment of a TCP segment: no ports and no flags to read. Its
+	// session is the record of the fragments between the two addresses,
+	// and is made as one (OpenFragment).
+	tcpFragment := proto == protoTCP && !firstFrag
 	var sport, dport uint16
 	var tcpFlags uint8 // the session's lifetime follows the connection (pol_conntrack.go)
 	hasL4 := false
@@ -285,17 +323,43 @@ func (dp *Dataplane) polCheck(st *polState, m *PacketBuffer, data []byte, now in
 	}
 	scope := uint32(dp.v4FibForIf(m.InputIf).ID)
 	key := natSessKey{proto: proto, srcA: src, dstA: dst, srcP: sport, dstP: dport, scope: scope}
-	if st.ct.Seen(key, now, dp.Pool.LiveLenOf(m), tcpFlags) {
-		return false // reply / later packet of an allowed connection
+	if st.ct.seen(key, now, dp.Pool.LiveLenOf(m), tcpFlags) == polSeenYes {
+		return ErrNone // reply / later packet of an allowed connection
 	}
 	if eg != nil && !eg.match(dst, proto, dport, hasL4) {
-		return true
+		return ErrNetPolDeny
 	}
 	if ing != nil && !ing.match(src, proto, dport, hasL4) {
-		return true
+		return ErrNetPolDeny
 	}
-	if st.ct.Open(proto, src, dst, sport, dport, scope, sessEP, now, tcpFlags) {
+	if proto == protoICMP && firstFrag && polICMPError(data, l3, ihl) {
+		// An ICMP error that the policy permits is forwarded without a
+		// session. Nothing comes back on an error, so a session would only
+		// stand for the packet itself; and it must not need a place: the
+		// error may be the fragmentation-needed of a connection whose
+		// session is why the table is full, and refusing it there would
+		// leave that connection without its path MTU. The policy has had
+		// its say above: an error it denies is denied. The connection the
+		// error quotes is neither looked up nor refreshed.
+		return ErrNone
+	}
+	var opened PolOpenResult
+	if tcpFragment {
+		opened = st.ct.OpenFragment(src, dst, scope, sessEP, now, dp.Pool.LiveLenOf(m))
+	} else {
+		opened = st.ct.Open(proto, src, dst, sport, dport, scope, sessEP, now, dp.Pool.LiveLenOf(m), tcpFlags)
+	}
+	switch opened {
+	case PolOpenCreated:
 		dp.Pol.Sessions++
+	case PolOpenExists:
+		// Another worker opened the connection between the lookup above and
+		// here, from this end or the other. The policy has permitted this
+		// packet either way, and Open has recorded it on that session.
+	case PolOpenFull:
+		// Forwarded without a session, the connection's reply would meet the
+		// policy as a new connection from the other end.
+		return ErrPolFull
 	}
-	return false
+	return ErrNone
 }
