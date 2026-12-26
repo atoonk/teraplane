@@ -1593,7 +1593,7 @@ func start(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, 
 		srvs := make([]*vhostuser.Server, len(ifNames))
 		r.portGSO = make([]uint8, len(ifNames))
 		for i, n := range ifNames {
-			p, err := vhostuser.Open(vhostuser.Config{Socket: cfg.Interfaces[n].Vhost.Socket})
+			p, err := vhostuser.Open(vhostuser.Config{Name: n, Socket: cfg.Interfaces[n].Vhost.Socket})
 			if err != nil {
 				r.close()
 				return nil, err
@@ -1970,7 +1970,7 @@ func (r *Runner) openMulti(cfg *config.Config, ifNames []string) (ioPort, error)
 		ps := make([]*vhostuser.Port, len(ifNames))
 		for i, n := range ifNames {
 			v := cfg.Interfaces[n].Vhost
-			p, err := vhostuser.Open(vhostuser.Config{Socket: v.Socket})
+			p, err := vhostuser.Open(vhostuser.Config{Name: n, Socket: v.Socket})
 			if err != nil {
 				return nil, err
 			}
@@ -2041,7 +2041,7 @@ func (r *Runner) openMultiQueue(cfg *config.Config, name string, queues int, por
 		// Port is stamped on the connection and inherited by every queue
 		// port: it is what the receive side writes into InputIf, and the
 		// multi-interface topology gives a vhost interface any index.
-		p, err := vhostuser.Open(vhostuser.Config{Socket: ifc.Vhost.Socket, Port: port})
+		p, err := vhostuser.Open(vhostuser.Config{Name: name, Socket: ifc.Vhost.Socket, Port: port})
 		if err != nil {
 			return nil, err
 		}
@@ -2133,6 +2133,21 @@ func (r *Runner) VhostConnected(dev string) (connected, ok bool) {
 		return false, false
 	}
 	return p.Connected(), true
+}
+
+// PeerMemoryFaults reports how many times a memif or vhost-user interface gave
+// up a peer connection because the shared memory became inaccessible. Zero for
+// any other interface.
+func (r *Runner) PeerMemoryFaults(dev string) uint64 {
+	r.mapMu.RLock()
+	defer r.mapMu.RUnlock()
+	if p := r.memifPorts[dev]; p != nil {
+		return p.PeerFaults()
+	}
+	if p := r.vhostPorts[dev]; p != nil {
+		return p.PeerFaults()
+	}
+	return 0
 }
 
 // VhostGuestMTU reports the MTU a vhost-user interface's frontend named for

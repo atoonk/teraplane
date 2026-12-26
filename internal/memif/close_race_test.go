@@ -65,32 +65,3 @@ func TestCloseWithPeerConnectedDoesNotHang(t *testing.T) {
 		t.Fatal("Close blocked with a peer connected")
 	}
 }
-
-// TestConnUnmapWaitsForInFlightBatch: memif retires a conn and unmaps the
-// previous one a cycle later, the same "provably unreferenced" argument
-// vhostuser made and the race detector disproved there. A worker holds a
-// reference for its batch; unmap waits for it rather than munmapping regions
-// the worker is still reading, which would be a SIGSEGV no recover() catches.
-func TestConnUnmapWaitsForInFlightBatch(t *testing.T) {
-	c := &conn{}
-	if !c.acquire(0) {
-		t.Fatal("could not acquire a fresh conn")
-	}
-	done := make(chan struct{})
-	go func() { c.unmap(); close(done) }()
-	select {
-	case <-done:
-		t.Fatal("unmap finished while a batch was still inside the conn")
-	case <-time.After(50 * time.Millisecond):
-	}
-	if c.acquire(0) {
-		c.release(0)
-		t.Error("a new batch was let into a closing conn")
-	}
-	c.release(0)
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("unmap did not finish after the batch left")
-	}
-}

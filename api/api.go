@@ -341,6 +341,15 @@ type Interface struct {
 	// afpacket only.
 	RxRingMismatch uint64 `json:"rxRingMismatch,omitempty"`
 
+	// PeerMemoryFaults is how many times the interface gave up a peer
+	// connection because the shared memory the peer provides became
+	// inaccessible, in use or already during the handshake. The interface
+	// waits for a new one. Like the port's other counters it starts at 0
+	// again when the port restarts. What made the memory inaccessible is not
+	// known here: the peer can have made the file behind it smaller, or the
+	// host can have had no page to supply. Drivers memif and vhostuser only.
+	PeerMemoryFaults uint64 `json:"peerMemoryFaults,omitempty"`
+
 	// TxOversize is packets forwarded to this port that its backend could
 	// not send whole: longer than the AF_XDP UMEM chunk or the afpacket
 	// frame the port was opened with, or, on a vhost-user port, than the

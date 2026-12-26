@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/atoonk/teraplane/internal/shmguard"
 	"golang.org/x/sys/unix"
 )
 
@@ -139,12 +138,8 @@ func TestHostileMemTable(t *testing.T) {
 		return p, fds
 	}
 	smallFd := func(t *testing.T, size int) int {
-		fd, _ := unix.MemfdCreate("hostile", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+		fd, _ := unix.MemfdCreate("hostile", unix.MFD_CLOEXEC)
 		unix.Ftruncate(fd, int64(size))
-		if err := shmguard.Seal(fd); err != nil {
-			unix.Close(fd)
-			t.Fatal(err)
-		}
 		t.Cleanup(func() { unix.Close(fd) })
 		return fd
 	}

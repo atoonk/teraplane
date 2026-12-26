@@ -1,4 +1,6 @@
-// Package shmguard checks the backing store for shared packet memory.
+// Package shmguard is what the memif and vhost-user drivers share about
+// packet memory that another process owns: the seal for memory we create, and
+// the containment of a fault in memory a peer gave us (fault.go).
 package shmguard
 
 import (
@@ -8,24 +10,13 @@ import (
 )
 
 // Seal is for memory we created and sized ourselves. Do not add irreversible
-// seals to arbitrary descriptors received from another process.
+// seals to arbitrary descriptors received from another process, and do not
+// require one of them: hugepage memory, an ordinary file and a memfd created
+// without MFD_ALLOW_SEALING are all valid backing stores and carry none.
 func Seal(fd int) error {
 	_, err := unix.FcntlInt(uintptr(fd), unix.F_ADD_SEALS, unix.F_SEAL_SHRINK)
 	if err != nil {
 		return fmt.Errorf("seal shared memory against shrink: %w", err)
 	}
 	return nil
-}
-
-// Stat checks the seal before reading the length. The kernel cannot remove
-// the seal, so the returned length stays a lower bound for the mapping.
-func Stat(fd int, st *unix.Stat_t) error {
-	seals, err := unix.FcntlInt(uintptr(fd), unix.F_GET_SEALS, 0)
-	if err != nil {
-		return fmt.Errorf("shared memory requires a sealable memfd: %w", err)
-	}
-	if seals&unix.F_SEAL_SHRINK == 0 {
-		return fmt.Errorf("shared memory requires F_SEAL_SHRINK")
-	}
-	return unix.Fstat(fd, st)
 }

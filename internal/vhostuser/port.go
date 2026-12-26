@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 
 	"github.com/atoonk/teraplane/internal/dataplane"
+	"github.com/atoonk/teraplane/internal/shmguard"
 )
 
 // Port adapts a vhost-user Server to the router's dataplane Source/Sink contract:
@@ -30,6 +31,7 @@ type Port struct {
 	// worker-local scratch for passthrough egress (one worker drives a Port):
 	hdrBuf [netHdrLenMerge]byte // the virtio-net header we prepend
 	srcs   [][]byte             // header + chain-buffer views for the scatter TX
+	plain  []dataplane.BufferID // the ordinary frames of a batch that has super-frames too
 }
 
 var (
@@ -79,7 +81,21 @@ func (p *Port) Read(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
 	if max <= 0 {
 		return 0
 	}
-	n := 0
+	start := f.N
+	p.receive(dp, d, f, max)
+	return f.N - start
+}
+
+// receive drains the guest's transmit ring into f, up to max frames. The
+// caller holds a reference on d.
+//
+// What was delivered is what f has gained: when guest memory goes away in the
+// middle, the frames already in f stay and are forwarded. An ordinary frame is
+// copied from the ring's own scratch, so a fault finds no buffer allocated for
+// it; a super-frame's chain is copied from guest memory by AllocChainFromSegs,
+// which frees what it did not finish.
+func (p *Port) receive(dp *dataplane.Dataplane, d *device, f *dataplane.Frame, max int) {
+	defer p.srv.contain(d, shmguard.Arm())
 	// stampGSO finishes a freshly built super-frame chain: metadata + counters.
 	stampGSO := func(head dataplane.BufferID, gso gsoMeta, frameLen int) {
 		p.gso.bumpHWM(uint64(dp.Pool.ChainCapacity(frameLen)))
@@ -89,7 +105,6 @@ func (p *Port) Read(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
 		dp.Pool.SetGSO(head, gso.flags, int(gso.mss), int(gso.hdrLen), int(gso.csumStart), int(gso.csumOff))
 		f.Buffers[f.N] = head
 		f.N++
-		n++
 	}
 	d.receiveQueue(p.qp, max, &p.gso,
 		// contiguous delivery: ordinary frames, plus GSO frames the direct path
@@ -119,7 +134,6 @@ func (p *Port) Read(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
 			dp.Pool.Meta(id).Reset(dataplane.Headroom, uint16(ln), p.cfg.Port)
 			f.Buffers[f.N] = id
 			f.N++
-			n++
 			return true
 		},
 		// direct delivery: validated guest segments copied straight into a chain
@@ -133,7 +147,6 @@ func (p *Port) Read(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
 			stampGSO(head, gso, total)
 			return true
 		})
-	return n
 }
 
 // Write pushes every buffer in the frame to the guest and frees them.
@@ -144,7 +157,7 @@ func (p *Port) Write(dp *dataplane.Dataplane, f *dataplane.Frame) {
 // writeIDs pushes a run of buffers to the guest's receive ring (used by the
 // MultiPort demux). It takes ownership of ids and frees them all. GSO super-frame
 // chains (GSOType != 0, present only when passthrough is enabled) are handled one
-// at a time via multi-buffer TX; ordinary frames are batched exactly as before.
+// at a time via multi-buffer TX; ordinary frames are batched.
 func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 	d := p.srv.Device()
 	if d != nil && !d.acquire(dp.WorkerID()) {
@@ -163,21 +176,70 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 		dp.Pool.FreeChainN(ids) // ids may be super-frame heads: chain-aware free
 		return
 	}
-	// Separate super-frames from ordinary frames. plain reuses the ids backing
-	// array in place: it only ever writes indices already consumed by the range,
-	// so it never clobbers an id still to be read.
-	plain := ids[:0]
-	for _, id := range ids {
-		if dp.Pool.Meta(id).GSOType != 0 {
-			p.transmitSuperFrame(dp, d, id)
-			continue
+	if left := p.transmit(dp, d, ids); left > 0 {
+		p.txDrops.Add(uint64(left)) // guest memory went away before the guest was shown them
+	}
+}
+
+// transmit sends ids to the guest: the super-frames one at a time, then the
+// ordinary frames as one batch. It owns ids and frees every head once, with
+// its chain, however it ends; nothing under it frees a buffer. The caller
+// holds a reference on d.
+//
+// It returns how many frames nobody has counted, which is zero unless guest
+// memory went away. The named result is what makes that work: left counts down
+// as frames are counted, and when a fault ends the function in the middle, the
+// caller gets the value it has then, less the frames the guest was shown.
+//
+// A frame is shown to the guest when the used index is published. One that is
+// only copied into guest memory is not sent, and one that is published is,
+// even if the notification after it faults.
+func (p *Port) transmit(dp *dataplane.Dataplane, d *device, ids []dataplane.BufferID) (left int) {
+	first := 0 // the first super-frame
+	for first < len(ids) && dp.Pool.Meta(ids[first]).GSOType == 0 {
+		first++
+	}
+	plain := ids
+	if first == len(ids) {
+		defer dp.Pool.FreeN(ids) // ordinary single buffers: bulk free
+	} else {
+		defer dp.Pool.FreeChainN(ids)
+	}
+	left = len(ids)
+	sending, super := false, false
+	var head dataplane.BufferID // the super-frame being sent, while super
+	defer func() {
+		if sending { // interrupted: the guest may have been shown some
+			n := d.framesVisible(p.qp)
+			left -= n
+			if super && n > 0 {
+				p.countPassed(dp, head)
+			}
 		}
-		plain = append(plain, id)
+	}()
+	defer p.srv.contain(d, shmguard.Arm())
+	if first < len(ids) {
+		// The ordinary frames are gathered aside: ids stays as it is, for the
+		// one free above.
+		plain = append(p.plain[:0], ids[:first]...)
+		for _, id := range ids[first:] {
+			if dp.Pool.Meta(id).GSOType == 0 {
+				plain = append(plain, id)
+				continue
+			}
+			head, super, sending = id, true, true
+			p.transmitSuperFrame(dp, d, id)
+			sending = false
+			left--
+		}
+		super = false
+		p.plain = plain
 	}
 	if len(plain) == 0 {
-		return
+		return left
 	}
 	i := 0
+	sending = true
 	sent, oversize := d.transmitQueue(p.qp, func() ([]byte, bool) {
 		if i >= len(plain) {
 			return nil, false
@@ -186,17 +248,18 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 		i++
 		return dp.Pool.Bytes(id, dp.Pool.Meta(id)), true
 	})
+	sending = false
 	if oversize > 0 {
 		p.txOversize.Add(uint64(oversize)) // no guest buffer holds the frame (no MRG_RXBUF)
 	}
 	if sent+oversize < len(plain) {
 		p.txDrops.Add(uint64(len(plain) - sent - oversize)) // guest ring full: backpressure drop
 	}
-	dp.Pool.FreeN(plain) // ordinary single buffers: bulk free
+	return 0
 }
 
-// transmitSuperFrame emits one GSO super-frame chain to the guest, or drops it,
-// then FREES THE CHAIN either way (this method owns `head`). It passes through
+// transmitSuperFrame emits one GSO super-frame chain to the guest, or drops
+// it, and counts which. The chain stays the caller's. It passes through
 // only if the connected peer negotiated the matching receive offload; otherwise
 // (no GUEST_TSO, disconnected mid-flow) it drops — the documented phase-3a
 // fallback — and TCP recovers.
@@ -204,8 +267,6 @@ func (p *Port) transmitSuperFrame(dp *dataplane.Dataplane, d *device, head datap
 	flags, mss, hdrLen, csumStart, csumOff := dp.Pool.GSO(head)
 	g := gsoMeta{gsoType: dp.Pool.Meta(head).GSOType, flags: flags, mss: uint16(mss),
 		hdrLen: uint16(hdrLen), csumStart: uint16(csumStart), csumOff: uint16(csumOff)}
-	frameBytes := dp.Pool.Total(head)
-	defer dp.Pool.FreeChain(head)
 
 	if !d.acceptsGSO(g) {
 		p.gso.dropPeer.Add(1)
@@ -229,11 +290,16 @@ func (p *Port) transmitSuperFrame(dp *dataplane.Dataplane, d *device, head datap
 	}
 
 	if d.transmitMergedSrcs(p.qp, p.srcs) {
-		p.gso.passObj.Add(1)
-		p.gso.passBytes.Add(uint64(frameBytes))
+		p.countPassed(dp, head)
 	} else {
 		p.txDrops.Add(1) // guest RX ring couldn't hold it (all-or-nothing)
 	}
+}
+
+// countPassed counts one super-frame the guest was given.
+func (p *Port) countPassed(dp *dataplane.Dataplane, head dataplane.BufferID) {
+	p.gso.passObj.Add(1)
+	p.gso.passBytes.Add(uint64(dp.Pool.Total(head)))
 }
 
 // Connected reports whether a guest has completed the handshake.
@@ -264,10 +330,21 @@ func (p *Port) ArmWait() bool {
 		return true // going away; the runner's safety timeout bounds the sleep
 	}
 	defer d.release(0)
+	return p.armWait(d)
+}
+
+// armWait arms the ring of a device the caller holds. On memory that is gone
+// it is safe to sleep: the port is about to have no guest.
+func (p *Port) armWait(d *device) (idle bool) {
+	idle = true // what stands when the ring faults
+	defer p.srv.contain(d, shmguard.Arm())
 	return d.armQueueKick(p.qp)
 }
 
 // WaitFDs appends the eventfd(s) a sleeping worker should poll for this port.
+// The worker polls them with no reference on the device, which can be released
+// meanwhile and the number closed or used again. That costs it one wakeup: it
+// only polls, with a timeout and its own wake descriptor in the set.
 func (p *Port) WaitFDs(dst []int32) []int32 {
 	if d := p.srv.Device(); d != nil && d.acquire(0) {
 		defer d.release(0)
@@ -300,6 +377,10 @@ func (p *Port) GSOStats() GSOStats { return p.gso.snapshot() }
 // Panics returns recovered control-goroutine panics (hostile frontend). 0 in
 // normal operation.
 func (p *Port) Panics() uint64 { return p.srv.Panics() }
+
+// PeerFaults returns how many times the interface lost its guest because guest
+// memory became inaccessible. The same for every queue port of one interface.
+func (p *Port) PeerFaults() uint64 { return p.srv.PeerFaults() }
 
 // Close stops the server (the caller must stop the worker first).
 func (p *Port) Close() error { return p.srv.Close() }

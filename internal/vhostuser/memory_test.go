@@ -66,7 +66,7 @@ func waitDisconnected(t *testing.T, s *Server) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if !s.Connected() {
+		if up, _ := s.LinkState(); !up && !s.Connected() {
 			return
 		}
 		time.Sleep(time.Millisecond)
@@ -75,7 +75,7 @@ func waitDisconnected(t *testing.T, s *Server) {
 }
 
 // Repeated connect/forward/disconnect must not leak fds, mmaps, or goroutines —
-// the retired-device reclaim keeps at most one disconnected device mapped.
+// a device is released when its frontend leaves.
 func TestReconnectChurnNoLeak(t *testing.T) {
 	s := serve(t)
 	// warm up one cycle so first-time allocations don't count.
@@ -99,7 +99,7 @@ func TestReconnectChurnNoLeak(t *testing.T) {
 		f.Close()
 		waitDisconnected(t, s)
 	}
-	if d := robustness.Take().Since(base); d.Leaked(2, 2) {
+	if d := robustness.Take().Since(base); d.Leaked(0, 0) {
 		t.Fatalf("reconnect churn leaked: %s (retired devices / eventfds / mmaps not reclaimed)", d)
 	}
 	if s.Panics() != 0 {

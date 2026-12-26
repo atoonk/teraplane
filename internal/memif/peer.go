@@ -21,6 +21,14 @@ type PeerConfig struct {
 	// master's HELLO allows. Received frames are drained from every M2S
 	// ring; a generator's bursts rotate over the S2M rings.
 	Queues int
+	// Unsealed leaves the shared memory without the seal against shrinking,
+	// as a peer that does not seal does. For tests of what the master makes
+	// of such a peer (see Truncate).
+	Unsealed bool
+
+	// backing, when set, opens the file the shared memory is made in, in
+	// place of a memfd, and leaves it unsealed. Tests only.
+	backing func() (int, error)
 }
 
 // Peer is a minimal but wire-accurate memif SLAVE, used as a test/injection
@@ -91,7 +99,7 @@ func Connect(cfg PeerConfig) (*Peer, error) {
 	queues = min(queues, int(hello.MaxS2MRing)+1, int(hello.MaxM2SRing)+1)
 
 	p := &Peer{mc: mc, ringSize: 1 << log2, bufSize: int(cfg.BufferSize), q: make([]peerRing, queues)}
-	if err := p.allocRegion(log2); err != nil {
+	if err := p.allocRegion(cfg, log2); err != nil {
 		mc.close()
 		return nil, err
 	}
@@ -147,23 +155,39 @@ func Connect(cfg PeerConfig) (*Peer, error) {
 // their buffers using the simple fixed-slot scheme (memif_init_regions_and_queues):
 // the S2M rings, then the M2S rings, then one buffer per slot of each ring in
 // the same order.
-func (p *Peer) allocRegion(log2 uint8) error {
+func (p *Peer) allocRegion(cfg PeerConfig, log2 uint8) error {
 	n := len(p.q)
 	stride := ringDataSize(p.ringSize)
 	bufOffset := 2 * n * stride
 	regionSize := bufOffset + p.bufSize*p.ringSize*2*n
 
-	fd, err := unix.MemfdCreate("teraplane-memif", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+	open := cfg.backing
+	if open == nil {
+		open = func() (int, error) {
+			return unix.MemfdCreate("teraplane-memif", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+		}
+	}
+	fd, err := open()
 	if err != nil {
 		return fmt.Errorf("memfd_create: %w", err)
+	}
+	if cfg.backing != nil { // a hugepage file has whole pages only
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			unix.Close(fd)
+			return fmt.Errorf("fstat: %w", err)
+		}
+		regionSize = (regionSize + int(st.Blksize) - 1) &^ (int(st.Blksize) - 1)
 	}
 	if err := unix.Ftruncate(fd, int64(regionSize)); err != nil {
 		unix.Close(fd)
 		return fmt.Errorf("ftruncate: %w", err)
 	}
-	if err := shmguard.Seal(fd); err != nil {
-		unix.Close(fd)
-		return err
+	if !cfg.Unsealed && cfg.backing == nil {
+		if err := shmguard.Seal(fd); err != nil {
+			unix.Close(fd)
+			return err
+		}
 	}
 	mem, err := unix.Mmap(fd, 0, regionSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
@@ -296,14 +320,17 @@ func (p *Peer) Close() error {
 	}
 	if p.regionFd > 0 {
 		unix.Close(p.regionFd)
+		p.regionFd = 0
 	}
-	for _, q := range p.q {
+	for i := range p.q {
+		q := &p.q[i]
 		if q.s2mIntFd > 0 {
 			unix.Close(q.s2mIntFd)
 		}
 		if q.m2sIntFd > 0 {
 			unix.Close(q.m2sIntFd)
 		}
+		q.s2mIntFd, q.m2sIntFd = 0, 0
 	}
 	return nil
 }
@@ -418,6 +445,12 @@ func (p *Peer) RxBurst(fn func(payload []byte)) int {
 	}
 	return n
 }
+
+// Truncate sets the size of the file behind the shared memory, leaving the
+// mappings of both sides as they are: with a smaller size, an access past it
+// faults. It takes a peer connected with Unsealed; the seal refuses it
+// otherwise. After it, only Close is safe to call on the peer.
+func (p *Peer) Truncate(size int64) error { return unix.Ftruncate(p.regionFd, size) }
 
 // Queues returns how many ring pairs the peer opened.
 func (p *Peer) Queues() int { return len(p.q) }

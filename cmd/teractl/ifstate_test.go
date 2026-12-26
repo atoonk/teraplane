@@ -75,3 +75,21 @@ func TestLinkLine(t *testing.T) {
 		}
 	}
 }
+
+// TestPeerMemoryLost: only interfaces that gave up a connection are listed,
+// under a heading of their own, and one connection is not "connections".
+func TestPeerMemoryLost(t *testing.T) {
+	if s := peerMemoryLost([]api.Interface{{Name: "eth0"}, {Name: "m0"}}); s != "" {
+		t.Errorf("nothing was lost: %q", s)
+	}
+	got := peerMemoryLost([]api.Interface{{Name: "eth0"}, {Name: "m0", PeerMemoryFaults: 1}, {Name: "vm0", PeerMemoryFaults: 12}})
+	const why = " the shared memory became inaccessible.\n" +
+		"             The cause is not known here; look at the peer and at the\n" +
+		"             host's memory.\n"
+	want := "Peer connections given up:\n" +
+		"  m0         peer-memory 1 connection:" + why +
+		"  vm0        peer-memory 12 connections:" + why
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}

@@ -72,10 +72,11 @@ func newMemTable(payload []byte, fds []int) (*memTable, error) {
 			t.unmap()
 			return nil, fmt.Errorf("mem region %d: address range overflows", i)
 		}
-		// mmapping past the fd's real length would fault (SIGBUS) on access,
-		// which recover() cannot catch — cross-check against the fd size.
+		// mmapping past the fd's real length would fault (SIGBUS) on access:
+		// cross-check against the fd size. A file that shrinks later is
+		// Server.contain's.
 		var st unix.Stat_t
-		if err := shmguard.Stat(fds[i], &st); err != nil {
+		if err := unix.Fstat(fds[i], &st); err != nil {
 			t.unmap()
 			return nil, fmt.Errorf("mem region %d: fstat: %w", i, err)
 		}
@@ -126,6 +127,21 @@ func (t *memTable) unmap() {
 		_ = unix.Munmap(r.mem)
 	}
 	t.regions = nil
+}
+
+// maps reports whether addr is in our mapping of one of the regions: the
+// address a fault carries, not a guest's. It reads the mappings' bounds and
+// none of their contents.
+func (t *memTable) maps(addr uintptr) bool {
+	if t == nil {
+		return false
+	}
+	for i := range t.regions {
+		if shmguard.Within(t.regions[i].mem, addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // translateGPA maps a guest-physical address span [gpa, gpa+ln) to a host byte

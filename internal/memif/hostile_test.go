@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/atoonk/teraplane/internal/shmguard"
 	"golang.org/x/sys/unix"
 
 	"github.com/atoonk/teraplane/internal/dataplane"
@@ -68,16 +67,12 @@ func doInit(t *testing.T, mc *msgConn, id uint32) {
 
 func hostileMemfd(t *testing.T, size int) int {
 	t.Helper()
-	fd, err := unix.MemfdCreate("hostile", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+	fd, err := unix.MemfdCreate("hostile", unix.MFD_CLOEXEC)
 	if err != nil {
 		t.Fatalf("memfd: %v", err)
 	}
 	if err := unix.Ftruncate(fd, int64(size)); err != nil {
 		t.Fatalf("ftruncate: %v", err)
-	}
-	if err := shmguard.Seal(fd); err != nil {
-		unix.Close(fd)
-		t.Fatal(err)
 	}
 	return fd
 }
@@ -101,11 +96,13 @@ func expectRejected(t *testing.T, mc *msgConn, p *Port) {
 
 func settle() { time.Sleep(20 * time.Millisecond) }
 
+// waitDisconnected waits until the peer is gone and the link is down, which
+// follows a moment later.
 func waitDisconnected(t *testing.T, port *Port) {
 	t.Helper()
 	deadline := time.Now().Add(connectDeadline)
 	for time.Now().Before(deadline) {
-		if !port.Connected() {
+		if up, _ := port.LinkState(); !up && !port.Connected() {
 			return
 		}
 		time.Sleep(time.Millisecond)
@@ -284,7 +281,7 @@ func TestReconnectChurnNoLeak(t *testing.T) {
 		pr.Close()
 		waitDisconnected(t, p)
 	}
-	if d := robustness.Take().Since(base); d.Leaked(2, 2) {
+	if d := robustness.Take().Since(base); d.Leaked(0, 0) {
 		t.Fatalf("reconnect churn leaked: %s (retired conns / eventfds / goroutines not reclaimed)", d)
 	}
 }

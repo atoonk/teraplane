@@ -6,7 +6,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestRegionSizeIsStable(t *testing.T) {
+// A sealed file cannot be shrunk, and can still be written.
+func TestSealRefusesAShrink(t *testing.T) {
 	fd, err := unix.MemfdCreate("region", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
 	if err != nil {
 		t.Fatal(err)
@@ -15,15 +16,8 @@ func TestRegionSizeIsStable(t *testing.T) {
 	if err := unix.Ftruncate(fd, 4096); err != nil {
 		t.Fatal(err)
 	}
-	var st unix.Stat_t
-	if err := Stat(fd, &st); err == nil {
-		t.Fatal("accepted unsealed region")
-	}
 	if err := Seal(fd); err != nil {
 		t.Fatal(err)
-	}
-	if err := Stat(fd, &st); err != nil || st.Size != 4096 {
-		t.Fatalf("size %d, err %v", st.Size, err)
 	}
 	if err := unix.Ftruncate(fd, 0); err != unix.EPERM {
 		t.Fatalf("expected shrink protection, got %v", err)
@@ -33,13 +27,14 @@ func TestRegionSizeIsStable(t *testing.T) {
 	}
 }
 
-func TestOrdinaryFileRejected(t *testing.T) {
-	fd, err := unix.Open(t.TempDir()+"/region", unix.O_CREAT|unix.O_RDWR, 0600)
+// A descriptor that cannot be sealed is an error for the memory we create.
+func TestSealRefused(t *testing.T) {
+	fd, err := unix.MemfdCreate("region", unix.MFD_CLOEXEC)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unix.Close(fd)
-	if err := Stat(fd, &unix.Stat_t{}); err == nil {
-		t.Fatal("accepted ordinary file")
+	if err := Seal(fd); err == nil {
+		t.Fatal("sealed a memfd created without MFD_ALLOW_SEALING")
 	}
 }

@@ -169,7 +169,7 @@ func TestLinkStateAcrossDeviceReset(t *testing.T) {
 // the device live drops the frontend; the link must fall with it.
 func TestLinkStateDownAfterRecoveredPanic(t *testing.T) {
 	var fired atomic.Bool
-	s := listenWith(t, Config{afterMessage: func(r request) {
+	s := listenWith(t, Config{afterPublish: func(r request) {
 		if r == reqGetQueueNum && fired.CompareAndSwap(false, true) {
 			panic("test: control goroutine panic with the device live")
 		}
@@ -214,7 +214,7 @@ func TestLinkStateDownWhileCloseWaits(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	s := listenWith(t, Config{afterMessage: func(r request) {
+	s := listenWith(t, Config{afterPublish: func(r request) {
 		if r == reqGetQueueNum {
 			once.Do(func() { close(entered); <-release })
 		}

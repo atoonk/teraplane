@@ -31,6 +31,11 @@ type vring struct {
 	lastPub   uint16 // usedIdx at the previous publish (EVENT_IDX kick window)
 	eventIdx  bool   // VIRTIO_RING_F_EVENT_IDX negotiated (set before active; see refreshActive)
 
+	// placed is how many frames this transmit has put in used entries, visible
+	// how many of them the guest has been shown. They differ only between
+	// putUsed and publishUsed, and matter when guest memory faults in between.
+	placed, visible int
+
 	kickfd atomic.Int32 // guest→backend notify; the ADAPTIVE-POLL sleep waits on it
 	callfd atomic.Int32 // backend→guest notify; both atomic so they can be swapped
 	//                     safely during setup while the worker reads them
@@ -153,6 +158,7 @@ func (v *vring) putUsed(head uint16, ln uint32) {
 // its own wakeups — self-harm only.
 func (v *vring) publishUsed(added bool) {
 	storeU16(v.used[2:], v.usedIdx) // release on x86-TSO; see availIdx note
+	v.visible = v.placed
 	if !added {
 		return
 	}
@@ -531,6 +537,7 @@ func (v *vring) transmit(t *memTable, hdrLen int, hdr []byte, next func() ([]byt
 		if wrote == total {
 			v.putUsed(head, uint32(total))
 			sent++
+			v.placed++
 		} else {
 			v.putUsed(head, 0) // descriptor went bad under us: return it empty, don't stall
 		}
@@ -582,7 +589,8 @@ func (v *vring) scatter(t *memTable, head uint16, hdr, frame []byte) int {
 // (num_buffers patched in place), the rest are the payload pieces (a buffer
 // chain's buffers) — into the guest-receive ring across as many RX buffers as it
 // takes, using MRG_RXBUF. This is the single-copy egress path: chain -> guest,
-// no contiguous staging buffer.
+// no contiguous staging buffer. It adds to placed and visible, which
+// device.transmitMergedSrcs and device.transmitQueue set to zero per call.
 //
 // ALL-OR-NOTHING: the peek pass validates BOTH the capacity and the translation
 // of every descriptor it will use before anything is consumed; if the guest has
@@ -627,6 +635,7 @@ func (v *vring) transmitMergedSrcs(t *memTable, srcs [][]byte) bool {
 		v.lastAvail++
 		added = true
 	}
+	v.placed++
 	v.publishUsed(added)
 	return true
 }

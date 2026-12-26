@@ -326,6 +326,7 @@ async function renderDetail() {
     ['tx drops', i.txDrops ? count(i.txDrops) : null, 'bad'],
     ['rx oversize', i.rxOversize ? count(i.rxOversize) : null, 'bad'],
     ['tx oversize', i.txOversize ? count(i.txOversize) : null, 'bad'],
+    ['peer memory faults', i.peerMemoryFaults ? count(i.peerMemoryFaults) : null, 'bad'],
     ['tx last error', i.txLastError, 'bad'],
     ['memif socket', i.memifSocket], ['vhost socket', i.vhostSocket], ['guest mtu', i.vhostGuestMTU],
     ['dpdk device', i.dpdkDevice], ['dpdk driver', i.dpdkDriver],

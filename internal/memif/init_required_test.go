@@ -66,21 +66,13 @@ func openInitMaster(t *testing.T, secret string, queues int) *Port {
 // a real Peer's shared memory, so the regions and rings it offers are valid:
 // when the master refuses a message, the order is the only thing wrong with it.
 type rawSlave struct {
-	t    *testing.T
-	mc   *msgConn
-	shm  *Peer
-	gone bool
+	t   *testing.T
+	mc  *msgConn
+	shm *Peer
 }
 
-// close releases the socket and the shared memory, once: Peer.Close closes
-// its descriptors by number each time it is called, and a second call could
-// close one this process has reused since.
-func (s *rawSlave) close() {
-	if !s.gone {
-		s.gone = true
-		s.shm.Close()
-	}
-}
+// close releases the socket and the shared memory.
+func (s *rawSlave) close() { s.shm.Close() }
 
 // reply is what came back for one message: a control message, or the error
 // that says the connection is gone.
@@ -134,7 +126,7 @@ func dialRaw(t *testing.T, sock string) *rawSlave {
 		t.Fatalf("expected hello, got %v (%v)", msgType(buf), err)
 	}
 	shm := &Peer{mc: mc, ringSize: 1 << 8, bufSize: int(DefaultBufferLen), q: make([]peerRing, 1)}
-	if err := shm.allocRegion(8); err != nil {
+	if err := shm.allocRegion(PeerConfig{Unsealed: true}, 8); err != nil {
 		shm.Close()
 		t.Fatalf("alloc region: %v", err)
 	}
