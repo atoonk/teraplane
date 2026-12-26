@@ -10,10 +10,11 @@ package runner
 // kinds of NIC could not be assembled from any of them. The members differ
 // in exactly two ways, and both are behind the queueMember interface: how
 // a queue is read without blocking, and how a worker waits for it -- an fd
-// to sleep on (AF_XDP, AF_PACKET, a vhost kick eventfd) or nothing at all
-// (mlx5, DPDK), in which case the worker spins briefly and then parks on the
-// descriptors it does have. Transmit is the same for all of them: the
-// member takes a run of buffers and owns them from there.
+// to sleep on (AF_XDP, AF_PACKET, a vhost kick eventfd) or nothing at all.
+// With nothing, the worker spins briefly and then parks on the descriptors it
+// does have (memif), or does not park (mlx5, DPDK: MustPoll). Transmit
+// is the same for all of them: the member takes a run of buffers and owns them
+// from there.
 //
 // The invariant that keeps this lock-free is the planner's, not this
 // file's: every receive queue here has exactly one worker, and a transmit
@@ -49,11 +50,17 @@ type queueMember interface {
 	WaitFDs(dst []int32) []int32
 	// ArmWait arms wake-on-work where the backend needs arming (a vhost
 	// queue's kick), and reports whether sleeping is safe: false means work
-	// arrived between the sweep and now, so the worker must not park.
+	// arrived between the sweep and now, or that nothing would wake the worker
+	// for it, so the worker must not park.
 	ArmWait() bool
 	// Pending reports whether the receive ring has work, for a member that
 	// cannot be slept on.
 	Pending() bool
+	// MustPoll reports whether a sleeping worker loses packets on this queue:
+	// a NIC fills its ring and nothing wakes the worker (mlx5, DPDK). It is
+	// narrower than !Blocking(): a memif cannot be slept on either, but its
+	// peer runs on the same host and wants the CPU an idle worker leaves.
+	MustPoll() bool
 }
 
 // afxdpMember adapts an AF_XDP socket. The socket is one queue in both
@@ -64,13 +71,14 @@ func (m afxdpMember) Blocking() bool              { return true }
 func (m afxdpMember) WaitFDs(dst []int32) []int32 { return append(dst, int32(m.FD())) }
 func (m afxdpMember) ArmWait() bool               { return true }
 func (m afxdpMember) Pending() bool               { return false }
+func (m afxdpMember) MustPoll() bool              { return false }
 
 // pktioMember adapts a packetio queue pair: AF_PACKET (fd), mlx5 or DPDK
 // (no fd -- Pending polls the completion queue).
 type pktioMember struct{ *pktio.Port }
 
 func (m pktioMember) Blocking() bool { return m.Port.Blocking() }
-func (m pktioMember) ArmWait() bool  { return true }
+func (m pktioMember) ArmWait() bool  { return !m.MustPoll() } // mlx5 and DPDK have nothing to arm
 
 // vhostMember adapts one virtio queue pair. Its Read is non-blocking by
 // construction; the kick eventfd is what a parked worker waits on, and it
@@ -82,6 +90,7 @@ func (m vhostMember) Sweep(dp *dataplane.Dataplane, f *dataplane.Frame, max int)
 }
 func (m vhostMember) Blocking() bool { return true }
 func (m vhostMember) Pending() bool  { return false }
+func (m vhostMember) MustPoll() bool { return false }
 
 // memifMember adapts a memif master: a single-queue interface (*memif.Port,
 // one ring pair) or one queue of a multi-queue one (*memif.Queue, ring pair
@@ -109,6 +118,7 @@ func (m memifMember) Sweep(dp *dataplane.Dataplane, f *dataplane.Frame, max int)
 func (m memifMember) Blocking() bool              { return false }
 func (m memifMember) WaitFDs(dst []int32) []int32 { return dst }
 func (m memifMember) ArmWait() bool               { return true }
+func (m memifMember) MustPoll() bool              { return false }
 
 // sharedMember is a transmit queue reachable from more than one worker
 // (config.QueuePlan.Shared), behind a per-queue lock. Only Write is serialized.
@@ -195,6 +205,9 @@ type workerPort struct {
 	rx []queueMember
 	// spinning is true when some rx member has no descriptor to sleep on.
 	spinning bool
+	// mustPoll is true when some rx member loses packets while the worker
+	// sleeps (queueMember.MustPoll): Wait then returns at once.
+	mustPoll bool
 
 	rr    int
 	Drops uint64 // frames whose OutputIf named no port
@@ -232,9 +245,15 @@ func newWorkerPort(ports, rx []queueMember) *workerPort {
 		if !m.Blocking() {
 			wp.spinning = true
 		}
+		if m.MustPoll() {
+			wp.mustPoll = true
+		}
 	}
 	return wp
 }
+
+// IdlePolls reports whether Wait never sleeps.
+func (wp *workerPort) IdlePolls() bool { return wp.mustPoll }
 
 // pin places the worker where its owned queues' backends want it, before
 // any other worker can touch those queues' transmit side. First owned queue
@@ -299,14 +318,20 @@ func (wp *workerPort) AddWaitFD(fd int) {
 // starts -- work that landed between the sweep and now would otherwise sit
 // for the whole timeout.
 //
-// A member with no descriptor (mlx5) cannot raise a poll. When there is one
+// A worker with a queue that must be polled does not wait: it goes round its
+// loop, which serves its mailbox and tunnels and sweeps every queue again. It
+// arms nothing either, so a vhost guest is spared its kicks.
+//
+// A member with no descriptor (memif) cannot raise a poll. When there is one
 // of those, the worker sweeps their Pending for a short budget first, then
-// parks on the descriptors it does have for what is left -- the same shape
-// pktio's single Port takes, extended over a mixed set. A packet arriving
+// parks on the descriptors it does have for what is left. A packet arriving
 // on the fd-less queue during that park waits out the remainder, at most
 // WaitTimeout; under load the sweep never comes up empty and none of this
 // runs.
 func (wp *workerPort) Wait(d time.Duration) bool {
+	if wp.mustPoll {
+		return false
+	}
 	wp.fds = wp.fds[:0]
 	wp.fdPorts = wp.fdPorts[:0]
 	for _, m := range wp.rx {

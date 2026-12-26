@@ -1787,6 +1787,15 @@ func (b *binder) system(cfg *Config, sec *stmt) error {
 				return err
 			}
 			cfg.System.Hostname = v
+		case "worker-idle":
+			v, err := b.leafValue(s)
+			if err != nil {
+				return err
+			}
+			if !validWorkerIdle(v) {
+				return b.errf(s, "worker-idle takes %s, got %q", strings.Join(workerIdleValues, " or "), v)
+			}
+			cfg.System.WorkerIdle = v
 		case "metrics":
 			if !s.block {
 				return b.errf(s, "expected: metrics { listen <addr>; port <n>; }")

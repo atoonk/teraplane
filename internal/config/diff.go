@@ -84,6 +84,9 @@ const (
 	// there, and keeps it for one that is made later. No port restarts and
 	// no session ends, whichever way the limit moves.
 	KindSessionLimits Kind = "session-limits"
+	// KindWorkerIdle covers system worker-idle: what workers with a
+	// DPDK or mlx5 receive queue do when no packets arrive. Always live.
+	KindWorkerIdle Kind = "worker-idle"
 	// KindGeo covers system geoip. Unlike flows/dpi it is a LIVE update: the
 	// geo table is compiled off to the side and swapped in atomically, so a
 	// database change never restarts a port. Ranked after ACL because a geo
@@ -168,7 +171,7 @@ func rank(k Kind) int {
 		return 12
 	case KindTunnel:
 		return 13
-	case KindLB, KindSessionLimits:
+	case KindLB, KindSessionLimits, KindWorkerIdle:
 		return 14
 	case KindBond:
 		return 15
@@ -682,6 +685,10 @@ func Diff(old, new *Config) []Change {
 		add(Change{Kind: KindSystem, Verb: Modify, Path: "system hostname",
 			Old: old.System.Hostname, New: new.System.Hostname})
 	}
+	if o, n := old.System, new.System; o.WorkerIdle != n.WorkerIdle {
+		add(Change{Kind: KindWorkerIdle, Verb: Modify, Path: "system worker-idle",
+			Old: workerIdleOf(o), New: workerIdleOf(n)})
+	}
 	for _, c := range []*Change{diffWeb(old, new), diffMetrics(old, new)} {
 		if c == nil {
 			continue
@@ -1123,6 +1130,16 @@ func diffSessionLimits(old, new *Config) *Change {
 	}
 	return &Change{Kind: KindSessionLimits, Verb: Modify, Path: "system session-limits",
 		Old: summary(o), New: summary(n)}
+}
+
+// workerIdleOf is the setting in effect, written or not. Writing out the
+// default is still a change, with the same word on both sides, for the reason
+// diffSessionLimits gives.
+func workerIdleOf(s System) string {
+	if s.WorkerIdle == "" {
+		return WorkerIdleAuto
+	}
+	return s.WorkerIdle
 }
 
 // diffFlows emits one change covering `system flows` and `system dpi`. Flow

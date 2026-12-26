@@ -15,10 +15,14 @@ func Print(c *Config) string {
 	var b strings.Builder
 	sys := c.System
 	if sys.Hostname != "" || sys.Metrics != nil || sys.Flows != nil || sys.DPI != nil ||
-		sys.GeoIP != nil || sys.DPDK != nil || sys.Web != nil || sys.SessionLimits != (SessionLimitsConfig{}) {
+		sys.GeoIP != nil || sys.DPDK != nil || sys.Web != nil || sys.SessionLimits != (SessionLimitsConfig{}) ||
+		sys.WorkerIdle != "" {
 		b.WriteString("system {\n")
 		if c.System.Hostname != "" {
 			fmt.Fprintf(&b, "    hostname %s;\n", c.System.Hostname)
+		}
+		if c.System.WorkerIdle != "" {
+			fmt.Fprintf(&b, "    worker-idle %s;\n", c.System.WorkerIdle)
 		}
 		if m := c.System.Metrics; m != nil {
 			b.WriteString("    metrics {\n")

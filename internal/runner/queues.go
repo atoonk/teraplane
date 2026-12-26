@@ -1,8 +1,13 @@
 package runner
 
 // Queue defaults: how many queues an interface runs when the config does not
-// say. All of them, capped -- a router that is not told otherwise should use
-// the hardware it has, and "queues N" is how an operator asks for less.
+// say. As many as the NIC has, capped -- a router that is not told otherwise
+// should use the hardware it has, and "queues N" is how an operator asks for
+// less.
+//
+// A dpdk or mlx5 queue costs its worker a whole CPU, traffic or not
+// (workeridle.go), so for those the default also leaves one CPU for routing
+// protocols and commits.
 //
 // This is decided here, at Start, and not in the config layer, because the
 // answer comes from the NIC: the config layer must not probe hardware, or the
@@ -15,7 +20,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/atoonk/teraplane/internal/config"
@@ -52,20 +56,22 @@ const maxDefaultQueues = mlx5MaxQueues
 // deciding (vhost-user) and stays at one.
 //
 // The default is the NIC's receive queue count, capped at the processor
-// count, at maxDefaultQueues, and at the plane's own worker ceiling. A
-// defaulted width is a hardware fact, so it may be narrowed to fit
-// (reconcileQueues); a written one is a promise and is not.
-func resolveQueues(cfg *config.Config, ifNames []string) map[string]bool {
+// count, at maxDefaultQueues, and at the plane's own worker ceiling, and for
+// mlx5 and dpdk at one less than the CPUs this process may use. A defaulted
+// width is a hardware fact, so it may be narrowed to fit (reconcileQueues); a
+// written one is a promise and is not.
+func resolveQueues(cfg *config.Config, ifNames []string, limits cpuLimits) map[string]bool {
 	defaulted := map[string]bool{}
 	for _, name := range ifNames {
 		ifc := cfg.Interfaces[name]
 		if ifc == nil || ifc.Queues > 0 || (ifc.Driver != "afxdp" && ifc.Driver != "mlx5" && ifc.Driver != "dpdk") {
 			continue
 		}
-		n := defaultQueues(name, ifc.Cores)
+		nic, err := nicRxQueues(name)
+		n := defaultQueues(ifc.Driver, nic, ifc.Cores, limits)
 		ifc.Queues = n
 		defaulted[name] = true
-		if _, err := nicRxQueues(name); err != nil && ifc.Driver == "dpdk" && len(ifc.Cores) == 0 {
+		if err != nil && len(ifc.Cores) == 0 {
 			// A dpdk port without a kernel netdev (vfio, a vdev) has no
 			// sysfs queue directory to count, and the device's own ceiling
 			// is only known once it is open. One queue is the honest
@@ -74,36 +80,53 @@ func resolveQueues(cfg *config.Config, ifNames []string) map[string]bool {
 				"interface", name, "driver", ifc.Driver, "override_with", "queues N in the interface block")
 			continue
 		}
-		slog.Info("queues: taking every queue the NIC has", "interface", name,
-			"driver", ifc.Driver, "queues", n, "override_with", "queues N in the interface block")
+		what, args := "queues: taking every queue the NIC has", []any{"interface", name, "driver", ifc.Driver,
+			"queues", n, "nic_queues", nic, "override_with", "queues N in the interface block"}
+		switch {
+		case len(ifc.Cores) > 0:
+			what = "queues: taking one for each of the interface's cores"
+		case n < min(nic, limits.cpus, maxDefaultQueues):
+			what = "queues: taking one less than the CPUs, to leave one free for routing protocols and commits"
+			if limits.available() < 2 {
+				what = "queues: taking one, with no CPU to spare for more"
+			}
+			args = append(args, "cpus", limits.available())
+		case n < nic:
+			what = "queues: taking some of the queues the NIC has, as many as the CPUs or the default maximum allow"
+		}
+		slog.Info(what, args...)
 	}
 	return defaulted
 }
 
-// defaultQueues is the width for an interface that names none. A `cores`
-// list is a worker list, so it decides when present: pinning four cores and
-// getting sixteen workers, twelve of them unpinned, is not what was asked.
-func defaultQueues(name string, cores []int) int {
+// defaultQueues is the width for an interface that names none, on a NIC with
+// nic receive queues (0: unknown) and a process with these CPU limits. A `cores` list is a worker list, so it decides
+// when present: pinning four cores and getting sixteen workers, twelve of them
+// unpinned, is not what was asked.
+//
+// Every dpdk and mlx5 interface gets the same budget, not a share of it:
+// worker k reads queue k of each of them (config.PlanQueues), so two such
+// interfaces need no more workers than one. It does not depend on
+// `worker-idle`, which is a live setting: a change of it must not make the
+// next start build other queues.
+func defaultQueues(driver string, nic int, cores []int, limits cpuLimits) int {
 	if len(cores) > 0 {
 		return clampShards(len(cores))
 	}
-	n, err := nicRxQueues(name)
-	if err != nil || n < 1 {
-		return 1
-	}
-	if cpus := runtime.NumCPU(); n > cpus {
-		n = cpus
-	}
-	if n > maxDefaultQueues {
-		n = maxDefaultQueues
+	n := min(nic, limits.cpus, maxDefaultQueues)
+	if config.DriverPolls(driver) {
+		n = min(n, int(limits.available())-1) // of 3.9 CPUs, 3 whole ones: two queues
 	}
 	return clampShards(n) // the plane's own [1,64] worker ceiling
 }
 
+// sysClassNet is where the kernel lists interfaces; tests point it elsewhere.
+var sysClassNet = "/sys/class/net"
+
 // nicRxQueues counts the interface's receive queues the way the kernel
 // presents them, without an ethtool ioctl: one directory per queue.
 func nicRxQueues(name string) (int, error) {
-	ents, err := os.ReadDir(filepath.Join("/sys/class/net", name, "queues"))
+	ents, err := os.ReadDir(filepath.Join(sysClassNet, name, "queues"))
 	if err != nil {
 		return 0, err
 	}

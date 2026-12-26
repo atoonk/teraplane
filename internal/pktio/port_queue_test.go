@@ -34,23 +34,6 @@ func TestReadBatchFillsAnEmptyQueue(t *testing.T) {
 	dp.Pool.FreeChainN(f.Buffers[:f.N])
 }
 
-// TestWaitSweepsWhenTheBackendCannotBlock: a backend with no descriptor for
-// packet arrival (mlx5, DPDK) must have its queue looked at during an idle
-// wait. Parking on the wake descriptors alone means packets sit in the queue
-// for the whole timeout -- a millisecond of latency on every idle-to-busy
-// edge, invisible at line rate because a saturated queue never goes idle.
-func TestWaitSweepsWhenTheBackendCannotBlock(t *testing.T) {
-	dev := newFakeDevice(1, packetio.Capabilities{Backend: "fake", MaxFrameSize: 128})
-	p := NewPort("fake0", dev)
-	p.AddWaitFD(mustEventFD(t))
-
-	before := dev.rx[0].polls
-	p.Wait(2 * time.Millisecond)
-	if dev.rx[0].polls == before {
-		t.Fatal("an idle wait never looked at the receive queue")
-	}
-}
-
 // A blocking backend keeps the descriptor park it always had.
 func TestWaitParksWhenTheBackendCanBlock(t *testing.T) {
 	dev := newFakeDevice(1, packetio.Capabilities{Backend: "fake", MaxFrameSize: 128, BlockingPoll: true})

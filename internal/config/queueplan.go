@@ -30,7 +30,7 @@ package config
 // transmitting on queues that belong to another worker's socket. Those
 // queues are Shared, and the runner serializes writes to them; the cost is
 // a lock on the narrower interface's egress and nowhere else. It is why an
-// unequal mix of NICs builds with every queue in use by default, rather than
+// unequal mix of NICs builds with the queues each takes by default, rather than
 // needing the operator to narrow the wide one to match the narrow one.
 
 import (
@@ -49,6 +49,9 @@ type queueModel struct {
 	// maxTx caps the transmit queues a txIndependent driver can open; zero
 	// means as many as there are workers.
 	maxTx int
+	// polls: nothing wakes a worker for a packet on one of its receive
+	// queues, so the worker polls all the time and needs a CPU of its own.
+	polls bool
 }
 
 // queueModels is the per-driver table. A driver absent here cannot take part
@@ -59,10 +62,10 @@ var queueModels = map[string]queueModel{
 	"afxdp": {multiQueue: true},
 	// packetio's mlx5 backend opens send queues and receive queues separately
 	// (up to 64 send queues, four rings per forwarder queue: 16 workers).
-	"mlx5": {multiQueue: true, txIndependent: true, maxTx: mlx5MaxQueues},
+	"mlx5": {multiQueue: true, txIndependent: true, maxTx: mlx5MaxQueues, polls: true},
 	// packetio's dpdk backend: the same shape as mlx5 (transmit queues are
 	// opened independently of receive queues), capped by pinned memory.
-	"dpdk": {multiQueue: true, txIndependent: true, maxTx: dpdkMaxQueues},
+	"dpdk": {multiQueue: true, txIndependent: true, maxTx: dpdkMaxQueues, polls: true},
 	// A guest queue pair: virtio's TX and RX vrings come together.
 	"vhostuser": {multiQueue: true},
 	// One receive socket (or a fanout group) and as many transmit sockets as
@@ -86,10 +89,14 @@ var queueModels = map[string]queueModel{
 // does. Found by lab 436: IPv6 forwarded and IPv4 did not, by hash.
 func queueModelFor(ifc *Interface) queueModel {
 	if ifc.Driver == "dpdk" && ifc.DPDK.IsVdev() {
-		return queueModel{multiQueue: true}
+		return queueModel{multiQueue: true, polls: true}
 	}
 	return queueModels[ifc.Driver]
 }
+
+// DriverPolls reports whether a worker with a receive queue of this driver polls
+// all the time.
+func DriverPolls(driver string) bool { return queueModels[driver].polls }
 
 // QueueRef names one hardware queue of one interface.
 type QueueRef struct {

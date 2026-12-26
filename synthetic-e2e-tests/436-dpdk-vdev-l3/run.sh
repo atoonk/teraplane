@@ -78,6 +78,43 @@ expect_ping  "hostA reaches the gateway (ARP over dpdk)"    $T-a 10.0.0.1
 expect_ping6 "hostA reaches the v6 gateway (ND over dpdk)"  $T-a 2001:db8:a::1
 expect_ping  "hostB -> hostA (the other direction)" $T-b 10.0.0.10
 
+section "Idle workers with a dpdk queue poll, with nothing configured"
+# CPUs the daemon used over two seconds without traffic, times 100. Two workers
+# own dpdk receive queues here. Asleep they would lose what overflows the
+# receive ring at the start of a burst.
+idle_cpu() {
+    local a b
+    a=$(awk '{print $14+$15}' "/proc/$LASTPID/stat"); sleep 2
+    b=$(awk '{print $14+$15}' "/proc/$LASTPID/stat")
+    echo $(( (b - a) * 50 / $(getconf CLK_TCK) ))
+}
+# Two workers can only use two CPUs where there are two, and one for the rest.
+polls_cpu() { # <what>
+    local cpu; cpu=$(idle_cpu)
+    if [ "$(nproc)" -lt 3 ]; then info "$(nproc) CPUs: not checking that two workers use two ($cpu%)"
+    elif [ "$cpu" -ge 150 ]; then pass "$1: the two idle workers poll ($cpu%)"
+    else fail "$1: idle CPU is $cpu%, the workers sleep"; fi
+}
+said() { grep -c "worker polls and uses a whole CPU.*setting=$1 " "$LOG"; }
+[ "$(said auto)" = 2 ] && grep -q "worker polls.*would lose packets.*receive_queues=\"\[dv0:q0 ${T}b:q0\]\"" "$LOG" \
+    && pass "the log names both polling workers, their queues and why" || { fail "$(said auto) polling workers in the log, want 2"; grep "worker-idle" "$LOG" | sed 's/^/  /'; }
+polls_cpu "nothing configured"
+expect_show "show workers says that worker 0 polls" "$SOCK" "^0 .* polls *$" -- show workers
+idle=$(rc "$SOCK" -json show workers 2>/dev/null | python3 -c "import json,sys; print([w.get('idle') for w in json.load(sys.stdin)])")
+[ "$idle" = "['polls', 'polls']" ] && pass "both workers poll in the JSON" || fail "idle in the JSON is $idle"
+opens=$(grep -c 'dpdk via packetio.*interface=' "$LOG")
+expect_ok "set worker-idle poll" rc "$SOCK" set system worker-idle poll
+expect_ok "commit it" rc "$SOCK" commit -comment poll
+[ "$(said poll)" = 2 ] && pass "the log says it was applied" || fail "$(said poll) lines for the new setting, want 2"
+polls_cpu "worker-idle poll"
+expect_ping "forwarding goes on" $T-a 10.0.1.10
+expect_ok "set worker-idle auto" rc "$SOCK" set system worker-idle auto
+expect_ok "commit it" rc "$SOCK" commit -comment auto
+polls_cpu "worker-idle auto"
+expect_ok "delete worker-idle" rc "$SOCK" delete system worker-idle
+expect_ok "commit it" rc "$SOCK" commit -comment none
+[ "$(grep -c 'dpdk via packetio.*interface=' "$LOG")" = "$opens" ] && pass "no port was reopened for it" || fail "worker-idle restarted the ports"
+
 section "A feature (ingress ACL) applies over dpdk"
 b=$(acl_hits "$SOCK" no-telnet)
 innns $T-a python3 -c "from scapy.all import *; send(IP(dst='10.0.1.10')/TCP(dport=23,flags='S'), count=3, verbose=0)" 2>/dev/null

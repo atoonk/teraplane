@@ -2479,7 +2479,11 @@ func (s *Server) stateWorkers(w http.ResponseWriter, r *http.Request) {
 		for _, n := range ws.Drops {
 			drops += n
 		}
-		out = append(out, api.Worker{ID: ws.ID, Core: ws.Core, Queues: ws.Queues,
+		idle := "sleeps"
+		if ws.Polls {
+			idle = "polls"
+		}
+		out = append(out, api.Worker{ID: ws.ID, Core: ws.Core, Queues: ws.Queues, Idle: idle,
 			RxPackets: ws.RxPackets, TxPackets: ws.TxPackets, Drops: drops})
 	}
 	respond(w, 200, out)

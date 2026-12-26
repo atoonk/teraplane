@@ -448,10 +448,13 @@ type Worker struct {
 	// topologies where that is not a per-worker property. Multi-queue
 	// placement is otherwise invisible: two configs that forward identically
 	// can put a NIC's queues on entirely different workers.
-	Queues    []string `json:"queues,omitempty"`
-	RxPackets uint64   `json:"rxPackets"`
-	TxPackets uint64   `json:"txPackets"`
-	Drops     uint64   `json:"drops"`
+	Queues []string `json:"queues,omitempty"`
+	// Idle is what the worker does when no packets arrive: "polls" (its CPU
+	// is always busy) or "sleeps".
+	Idle      string `json:"idle"`
+	RxPackets uint64 `json:"rxPackets"`
+	TxPackets uint64 `json:"txPackets"`
+	Drops     uint64 `json:"drops"`
 }
 
 // GraphNode is one entry in GET /v1/state/graph.

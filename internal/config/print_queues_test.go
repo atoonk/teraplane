@@ -2,9 +2,9 @@ package config
 
 import "testing"
 
-// An unset `queues` means every queue the NIC has, so a written `queues 1` is
+// An unset `queues` leaves the number to the NIC and the host, so a written `queues 1` is
 // a different config, not the default spelled out. The printer dropped it, so
-// the file a commit rewrites booted next time on all of the NIC's queues.
+// the file a commit rewrites booted next time on more queues than that.
 func TestQueuesOneSurvivesPrint(t *testing.T) {
 	src := `system { hostname h; }
 interfaces {

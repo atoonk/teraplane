@@ -2140,6 +2140,8 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 		// table whether or not the load balancer program or any policy
 		// changed in the same commit.
 		run.SetSessionLimits(cfg)
+	case config.KindWorkerIdle:
+		run.SetWorkerIdle(cfg) // live, always
 	case config.KindBGP:
 		// BGP is reconciled centrally in commitLocked (reconcileBGPLocked), which
 		// runs even on the port-restart path; nothing to do per-change here.
@@ -2350,6 +2352,8 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 			run.SetLB(old) // re-push the old LB program, and its nodes
 		case config.KindSessionLimits:
 			run.SetSessionLimits(old) // the old limits; sessions admitted meanwhile stay
+		case config.KindWorkerIdle:
+			run.SetWorkerIdle(old)
 		case config.KindGeo:
 			if err := run.SetGeo(old); err != nil { // re-push the old geo table
 				e.revertFailed(c, err)

@@ -57,6 +57,11 @@ type Worker struct {
 	// worth stating (one worker over every port). Set once at construction,
 	// read by Stats.
 	queues []string
+	// idle is io's say in whether the worker sleeps when it has no packets
+	// (workeridle.go); nil when io has none.
+	idle idlePoller
+	// lastTick is when forwardOnce last expired neighbors.
+	lastTick time.Time
 	// panicLogs bounds how many recovered panics this worker writes a stack
 	// for; touched only from the worker goroutine (recoverPanic).
 	panicLogs int
@@ -418,6 +423,8 @@ type Runner struct {
 	// took from the hardware, the configuration giving none (resolveQueues).
 	// Written once, before the workers start.
 	queuesDefaulted map[string]bool
+	// procsRaised says that this runner needs GOMAXPROCS raised (goprocs.go).
+	procsRaised bool
 
 	// AF_PACKET handles and AF_XDP ports by physical port, for the kernel's
 	// own RX drop counters (KernelRxDrops). Both backends report cumulative
@@ -1345,15 +1352,15 @@ func start(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, 
 		ifNames = append(ifNames, n)
 	}
 	sort.Strings(ifNames)
-	// An interface with no queue count takes every queue the NIC has (queues.go):
-	// not choosing should mean the hardware, not one. The config layer cannot
+	// An interface with no queue count takes the queues the NIC has, capped
+	// (queues.go): not choosing should mean the hardware, not one. The config layer cannot
 	// do this -- it must not probe hardware, or the same file would validate
 	// differently on two machines -- so it happens here, and it has to happen
 	// BEFORE anything reads Queues. It used to sit 100 lines further down,
 	// after the DPI classifiers had been sized from the count it was about to
 	// change: one classifier built, sixteen workers started, and fifteen of
 	// them silently classifying nothing.
-	defaulted := resolveQueues(cfg, ifNames)
+	defaulted := resolveQueues(cfg, ifNames, hostCPULimits())
 	r.queuesDefaulted = defaulted
 	if recovering {
 		if err := recoveryStartFault(); err != nil {
@@ -1740,6 +1747,7 @@ func start(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, 
 		r.flowExport.start()
 	}
 
+	r.initWorkerIdle(cfg)
 	for _, w := range r.Workers {
 		go w.run(r.frameSize)
 	}
@@ -3125,6 +3133,7 @@ func (r *Runner) ExecEach(fn func(i int, dp *dataplane.Dataplane)) {
 type WorkerStats struct {
 	ID, Core        int
 	Queues          []string // the hardware queues this worker owns ("eno2:q0"); nil when not a per-worker property
+	Polls           bool     // never sleeps when idle (workeridle.go)
 	RxPackets       uint64
 	RxBytes         uint64
 	TxPackets       uint64
@@ -3156,6 +3165,7 @@ func (r *Runner) Stats() []WorkerStats {
 	r.ExecEach(func(i int, dp *dataplane.Dataplane) {
 		s := WorkerStats{ID: r.Workers[i].ID, Core: r.Workers[i].core,
 			Queues:    append([]string(nil), r.Workers[i].queues...),
+			Polls:     r.Workers[i].idlePolls(),
 			RxPackets: dp.RxPackets, RxBytes: dp.RxBytes,
 			TxPackets: dp.TxPackets, TxBytes: dp.TxBytes,
 			TxPerIf:         append([]uint64(nil), dp.TxPerIf...),
@@ -4501,12 +4511,13 @@ func (r *Runner) close() {
 	for _, w := range r.Workers {
 		w.closeWake()
 	}
+	r.releaseProcs()
 }
 
 // --- the worker loop ------------------------------------------------------
 
 func newWorker(id int, dp *dataplane.Dataplane, io ioPort, core int) *Worker {
-	w := &Worker{ID: id, dp: dp, io: io, core: core,
+	w := &Worker{ID: id, dp: dp, io: io, core: core, idle: idlePollerOf(io),
 		mbox: make(chan Command, 256),
 		stop: make(chan struct{}), done: make(chan struct{})}
 	w.wakefd.Store(-1)
@@ -4614,7 +4625,13 @@ func (w *Worker) run(frameSize int) {
 			// would ever drain it again. Draining here cannot strand a
 			// command: a kick is always preceded by pend=true, and every
 			// drain is immediately followed by the top-of-loop pend check.
-			if w.dp.RxPackets == before {
+			//
+			// A worker that polls when idle never parks, so nothing has to be
+			// cleared for it, and a read here would be a system call on every
+			// one of its millions of empty turns a second. pend alone tells it
+			// about commands. Kicks gather in the counter meanwhile; once the
+			// port it polls for is removed, the first idle turn drains them.
+			if w.dp.RxPackets == before && !w.idlePolls() {
 				drainEventFD(int(pollWake))
 			}
 			continue
@@ -4720,8 +4737,14 @@ func (w *Worker) forwardOnce(frameSize int, iter *int, lastSweep time.Time) time
 	w.dp.RunVector(w.io, frameSize, 16*frameSize)
 	if *iter++; *iter&0x3ff == 0 {
 		now := time.Now()
-		w.dp.NeighborTick(now)
-		w.dp.NeighborTick6(now)
+		// A worker that polls when idle comes here thousands of times a
+		// second with nothing to forward. Walking a large neighbor table that
+		// often would keep it from its queues for most of the time.
+		if !w.idlePolls() || now.Sub(w.lastTick) >= idlePollTick {
+			w.lastTick = now
+			w.dp.NeighborTick(now)
+			w.dp.NeighborTick6(now)
+		}
 		if now.Sub(lastSweep) >= time.Minute {
 			w.dp.BridgeTick()
 			return now

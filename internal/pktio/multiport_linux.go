@@ -17,11 +17,10 @@ import (
 // whole milliseconds, and anything latency-critical arrives on a wake FD.
 const DefaultPollTimeout = time.Millisecond
 
-// spinBudget is how long Wait sweeps before yielding, for a backend whose
-// queues have no descriptor to sleep on (mlx5, DPDK: Capabilities.BlockingPoll
-// is false). Short, because the alternative to sleeping is burning the core:
-// long enough to catch a packet already on its way, not long enough to spin a
-// worker at idle.
+// spinBudget is how long Wait sweeps before yielding, for a set with a port
+// that has no descriptor to sleep on. Short, because the alternative to
+// sleeping is burning the core: long enough to catch a packet already on its
+// way, not long enough to spin a worker at idle.
 const spinBudget = 50 * time.Microsecond
 
 // MultiPort bundles Ports into one dataplane Source/Sink: a non-blocking
@@ -47,8 +46,11 @@ type MultiPort struct {
 	// receive descriptors; the wake descriptors after them have none.
 	pfdPorts []*Port
 	// blocking is false when any port's backend cannot sleep on a descriptor,
-	// which turns Wait into sweep-and-yield for the whole set.
+	// which turns Wait into sweep-and-yield for the whole set, or into no wait
+	// at all when such a port receives (idlePoll).
 	blocking bool
+	// idlePoll is whether a port in RX must be polled (refreshWait).
+	idlePoll bool
 
 	// Hold batches the reads of low-latency ports under load; see
 	// rxhold_linux.go. Set before the worker starts. The zero value holds
@@ -68,24 +70,22 @@ var (
 // NewMultiPort assembles ports; each Port's logical id is its index, and the
 // worker sweeps every one of them.
 func NewMultiPort(ports ...*Port) *MultiPort {
-	mp := &MultiPort{Ports: ports, RX: ports, blocking: true}
+	mp := &MultiPort{Ports: ports, RX: ports}
 	for i, p := range ports {
 		p.Port = uint16(i)
-		if p.fd < 0 || !p.caps.BlockingPoll {
-			mp.blocking = false
-			// Say which port, and why. A backend that CLAIMS it can block but
-			// cannot name a descriptor has silently cost us the real park:
-			// every idle wait then spins instead, which shows up as CPU per
-			// packet and nowhere else. That happened once already -- the
-			// adapter was built against a packetio without the Fd accessor,
-			// and nothing said so.
-			if p.caps.BlockingPoll {
-				slog.Warn("pktio: backend can block but exposes no poll fd; "+
-					"idle waits will spin instead of parking",
-					"interface", p.ifName, "backend", p.caps.Backend)
-			}
+		// Say which port, and why. A backend that CLAIMS it can block but
+		// cannot name a descriptor has silently cost us the real park:
+		// every idle wait then spins instead, which shows up as CPU per
+		// packet and nowhere else. That happened once already -- the
+		// adapter was built against a packetio without the Fd accessor,
+		// and nothing said so.
+		if p.fd < 0 && p.caps.BlockingPoll {
+			slog.Warn("pktio: backend can block but exposes no poll fd; "+
+				"idle waits will spin instead of parking",
+				"interface", p.ifName, "backend", p.caps.Backend)
 		}
 	}
+	mp.refreshWait()
 	return mp
 }
 
@@ -101,10 +101,8 @@ func (mp *MultiPort) AddPort(p *Port, slot uint16) {
 	p.Port = slot
 	mp.Ports[slot] = p
 	mp.RX = mp.Ports // appending may have moved the backing array
-	if p.fd < 0 || !p.caps.BlockingPoll {
-		mp.blocking = false
-	}
-	mp.pfds = nil // Wait rebuilds lazily
+	mp.pfds = nil    // Wait rebuilds lazily
+	mp.refreshWait()
 }
 
 // RemovePort tombstones a slot and drops its descriptor from the poll set.
@@ -116,6 +114,25 @@ func (mp *MultiPort) RemovePort(slot uint16) {
 		mp.Ports[slot] = nil
 		mp.RX = mp.Ports
 		mp.pfds = nil
+		mp.refreshWait()
+	}
+}
+
+// IdlePolls reports whether Wait never sleeps.
+func (mp *MultiPort) IdlePolls() bool { return mp.idlePoll }
+
+// refreshWait works out from the ports that are there how Wait waits.
+func (mp *MultiPort) refreshWait() {
+	mp.idlePoll, mp.blocking = false, true
+	for _, p := range mp.Ports {
+		if p != nil && !p.Blocking() {
+			mp.blocking = false
+		}
+	}
+	for _, p := range mp.RX {
+		if p != nil && p.MustPoll() {
+			mp.idlePoll = true
+		}
 	}
 }
 
@@ -130,10 +147,8 @@ func (mp *MultiPort) FreeSlot() uint16 {
 }
 
 // Blocking reports whether the idle wait parks on the ports' descriptors. It
-// is false when any backend has none to sleep on (mlx5, DPDK), which turns
-// every idle wait into a bounded spin -- a core burning at idle is worth
-// saying out loud at startup rather than leaving to be discovered in a
-// CPU graph.
+// is false when any backend has none to sleep on (mlx5, DPDK). A set that
+// receives from such a port does not wait at all (IdlePolls).
 func (mp *MultiPort) Blocking() bool { return mp.blocking }
 
 // Read implements dataplane.Source across all ports.
@@ -212,13 +227,18 @@ func (mp *MultiPort) AddWaitFD(fd int) {
 }
 
 // Wait parks until any port or wake FD is readable, or the timeout passes.
-// Reports whether it was woken (vs timed out).
+// Reports whether it was woken (vs timed out). It does not wait for a set
+// with a port that must be polled, as with Port.Wait.
 func (mp *MultiPort) Wait(d time.Duration) bool {
+	if mp.idlePoll {
+		return false
+	}
 	if !mp.blocking {
-		// No descriptor to sleep on. Sweeping is the caller's job, so this
-		// only has to not burn the core: a bounded spin catches a packet
-		// already arriving, then the wake FDs still get a real park so a
-		// posted command is not left waiting out the timeout.
+		// A port here has no descriptor and need not be polled: it only
+		// transmits. Sweeping is the caller's job, so this only has to not
+		// burn the core: a bounded spin catches a packet already arriving,
+		// then the wake FDs still get a real park so a posted command is not
+		// left waiting out the timeout.
 		return mp.spinThenPark(d)
 	}
 	if mp.pfds == nil {
