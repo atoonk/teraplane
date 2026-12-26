@@ -580,9 +580,21 @@ type Runner struct {
 	// and dataplane UDP listeners, per external address). The store is told
 	// what to add before the workers get the rules and what to drop after.
 	natReserved map[uint32][]uint16
-	// lastNATConfig is the config the current NAT program came from, kept so
-	// observability can name a rule from a session's external address.
+	// lastNATConfig is the config the current NAT program came from, with the
+	// `to interface` of its masquerades resolved to addresses (natResolved),
+	// kept so observability can name a rule from a session's external address.
+	// natSource is the same configuration as it was given, `to interface`
+	// still unresolved: what RefreshNAT resolves again when a lease changes.
 	lastNATConfig *config.Config
+	natSource     *config.Config
+	// natExts is what each masquerade rule translates behind now, for `show
+	// nat`; read by the API goroutines, written with the program.
+	natExts atomic.Pointer[map[string]natExt]
+	// natFollowLog rate-limits the log line of a rule that follows its
+	// interface (a lease that flaps), see logNATFollow.
+	natFollowLog map[string]natFollowNote
+	// natFollowing is set while RefreshNAT pushes: it logs the moves itself.
+	natFollowing bool
 	// natLog is the attribution-log pipeline (natlog.go). nil unless a
 	// `nat { logging { } }` block is configured.
 	natLog *natLogger

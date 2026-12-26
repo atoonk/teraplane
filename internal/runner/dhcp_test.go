@@ -28,7 +28,8 @@ type dhcpRig struct {
 	sent  []dataplane.RawFrame
 	wire  *txRecord // what the workers transmitted: routed packets
 	hooks int
-	nak   bool // the server refuses every REQUEST
+	nak   bool         // the server refuses every REQUEST
+	lease netip.Prefix // what the server gives; zero is dhcpLeased
 }
 
 // txRecord keeps a copy of every frame the workers transmit (their TxHook).
@@ -101,12 +102,23 @@ func dhcpSrc(eth0 string) string {
 		"routing { table main { } table blue { } }\n"
 }
 
-func newDHCPRig(t *testing.T, src string) *dhcpRig {
+// offered is the address the fake server gives.
+func (d *dhcpRig) offered() netip.Prefix {
+	if d.lease.IsValid() {
+		return d.lease
+	}
+	return dhcpLeased
+}
+
+func newDHCPRig(t *testing.T, src string) *dhcpRig { return newDHCPRigF(t, src, nil) }
+
+// newDHCPRigF is newDHCPRig with features in the workers' IPv4 graph.
+func newDHCPRigF(t *testing.T, src string, feats []dataplane.Feature) *dhcpRig {
 	t.Helper()
 	d := &dhcpRig{t: t, now: time.Unix(9000, 0)}
 	d.cfg = vrrpParse(t, src)
 	d.wire = &txRecord{}
-	d.r = vrrpRunner(t, d.cfg)
+	d.r = vrrpRunnerF(t, d.cfg, feats)
 	d.r.Exec(func(dp *dataplane.Dataplane) { dp.TxHook = d.wire.hook })
 	d.r.clock = func() time.Time { return d.now }
 	d.r.slowTx = func(f []dataplane.RawFrame) { d.sent = append(d.sent, f...) }
@@ -228,7 +240,7 @@ func (d *dhcpRig) step() []dhcpSent {
 		if !found {
 			d.t.Fatalf("the router sent on port %d vlan %d, no interface of its own", s.port, s.vlan)
 		}
-		d.r.dhcpRx.DHCPPacket(ifID, dhcpReply(s.m, typ, dhcpLeased))
+		d.r.dhcpRx.DHCPPacket(ifID, dhcpReply(s.m, typ, d.offered()))
 	}
 	var pkts []dhcpPkt
 	for len(d.r.dhcpRx) > 0 {

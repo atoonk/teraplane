@@ -345,7 +345,11 @@ func Print(c *Config) string {
 			for _, f := range r.From {
 				fmt.Fprintf(&b, " from %s;", f)
 			}
-			fmt.Fprintf(&b, " to %s;", r.To)
+			if r.ToInterface != "" {
+				fmt.Fprintf(&b, " to interface %s;", r.ToInterface)
+			} else {
+				fmt.Fprintf(&b, " to %s;", r.To)
+			}
 			if r.InTable != "" {
 				fmt.Fprintf(&b, " in-table %s;", r.InTable)
 			}

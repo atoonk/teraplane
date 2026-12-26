@@ -2094,7 +2094,7 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 			cfg.NAT.PortForward[name] = r
 		case "masquerade":
 			if !s.block || len(s.words) != 2 {
-				return b.errf(s, "expected: masquerade <name> { from <prefix>; [from <prefix>; ...] to <ip>; }")
+				return b.errf(s, "expected: masquerade <name> { from <prefix>; [from <prefix>; ...] to <ip> | to interface <if>; }")
 			}
 			name := s.words[1]
 			if cfg.NAT.Masquerade == nil {
@@ -2142,11 +2142,20 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 					fromAt[pfx.Masked()] = c
 					r.From = append(r.From, pfx.Masked())
 				case "to":
+					// `to interface <if>`: the address the interface has. The
+					// last `to` given is the one used, in either form.
+					if len(c.words) == 3 && c.words[1] == "interface" && !c.block {
+						r.To, r.ToInterface = netip.Addr{}, c.words[2]
+						continue
+					}
+					if len(c.words) >= 2 && c.words[1] == "interface" {
+						return b.errf(c, "to interface takes one interface name")
+					}
 					ip, err := b.natAddr(c)
 					if err != nil {
 						return err
 					}
-					r.To = ip
+					r.To, r.ToInterface = ip, ""
 				case "in-table":
 					if c.block || len(c.words) != 2 {
 						return b.errf(c, "in-table takes one table name")
@@ -2156,8 +2165,8 @@ func (b *binder) nat(cfg *Config, sec *stmt) error {
 					return b.errf(c, "unknown masquerade statement %q", c.words[0])
 				}
 			}
-			if len(r.From) == 0 || !r.To.IsValid() {
-				return b.errf(s, "masquerade %s: from prefix and to address are required", name)
+			if len(r.From) == 0 || (!r.To.IsValid() && r.ToInterface == "") {
+				return b.errf(s, "masquerade %s: from prefix and to address (or to interface) are required", name)
 			}
 
 			cfg.NAT.Masquerade[name] = r

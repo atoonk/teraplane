@@ -43,6 +43,14 @@ func (dp *Dataplane) natPATcg(data []byte, l3, ihl int, proto uint8, src uint32,
 	se, idx, _, sh, ok := st.find(fk)
 	refuse := false // a hairpinned packet the filtering setting does not admit
 	if !ok {
+		// A rule with no external address (a `to interface` whose interface
+		// has none now) opens nothing: the port space would read ExtAddr 0 as
+		// "any address it has". Only here, on a miss: a flow in progress pays
+		// nothing for it.
+		if mr.noExt {
+			dp.Nat.NoExternal++
+			return natDrop
+		}
 		// Hairpin (RFC 4787 REQ-9): an inside host addressing another inside
 		// host's PUBLIC mapping. Rewrite the destination to the real inside
 		// host before routing; the source is still translated below, so the
@@ -158,6 +166,10 @@ func (dp *Dataplane) natFragmentOut(data []byte, l3, ihl int, proto uint8,
 	src, scope uint32, m *PacketBuffer, t *natTable, mr *natMasq) int {
 
 	st := t.cg
+	if mr.noExt {
+		dp.Nat.NoExternal++
+		return natDrop
+	}
 	ext := mr.ExtAddr // a single-address masquerade rule names its external directly
 	if ext == 0 {
 		// A pool rule: the subscriber's first fragment recorded which pool

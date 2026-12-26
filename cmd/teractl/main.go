@@ -2438,6 +2438,9 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 			fmt.Printf("PAT: %d active sessions, %d created, %d expired, %d out-of-ports\n",
 				ns.SessActive, ns.SessCreated, ns.SessExpired, ns.OutOfPorts)
 		}
+		if ns.NoExternal > 0 {
+			fmt.Printf("     %d dropped: a masquerade has no address on its interface (`to interface`)\n", ns.NoExternal)
+		}
 		if ns.Mappings > 0 || ns.Hairpin > 0 {
 			fmt.Printf("     %d mappings, %d hairpinned, %d inbound accepted on a mapping\n",
 				ns.Mappings, ns.Hairpin, ns.EIFAccepted)
@@ -2479,9 +2482,9 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 				d.Subscribers, d.Addresses, d.BlocksPerAddr, d.PortsPerSub)
 			fmt.Println("               `show nat reverse <ip:port>` names the subscriber; no logs needed")
 		}
-		fmt.Fprintln(tw, "RULE\tKIND\tHITS\tBYTES")
+		fmt.Fprintln(tw, "RULE\tKIND\tHITS\tBYTES\tEXTERNAL")
 		for _, r := range ns.Rules {
-			fmt.Fprintf(tw, "%s\t%s\t%d\t%d\n", r.Name, r.Kind, r.Hits, r.Bytes)
+			fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\n", r.Name, r.Kind, r.Hits, r.Bytes, natExternalText(r))
 		}
 		return nil
 	case "flows":
@@ -4626,4 +4629,16 @@ func printRibStats(st api.RibStats) {
 	if st.VerifyOK+st.VerifyMismatch > 0 {
 		fmt.Printf("verify               %d checked, %d MISMATCH\n", st.VerifyOK+st.VerifyMismatch, st.VerifyMismatch)
 	}
+}
+
+// natExternalText is the EXTERNAL column of `show nat`: the address a
+// masquerade translates behind, and the interface it takes it from.
+func natExternalText(r api.NATRuleInfo) string {
+	switch {
+	case r.Interface != "" && r.External == "":
+		return "none (" + r.Interface + ")"
+	case r.Interface != "":
+		return r.External + " (" + r.Interface + ")"
+	}
+	return r.External
 }

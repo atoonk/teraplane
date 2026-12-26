@@ -1982,8 +1982,8 @@ func natCompared(n NAT) NAT {
 }
 
 // masqFromChanges says which prefixes a masquerade rule present on both sides
-// gained and lost: the rule count alone does not show that `set ... from`
-// added one.
+// gained and lost, and where its `to` went: the rule count alone does not show
+// that `set ... from` added one.
 func masqFromChanges(old, new NAT) string {
 	var out []string
 	for _, name := range sortedKeys(new.Masquerade) {
@@ -2006,8 +2006,20 @@ func masqFromChanges(old, new NAT) string {
 		if len(d) > 0 {
 			out = append(out, "masquerade "+name+" from "+strings.Join(d, " "))
 		}
+		if was, is := masqToText(o), masqToText(new.Masquerade[name]); was != is {
+			out = append(out, "masquerade "+name+" to "+was+" -> "+is)
+		}
 	}
 	return strings.Join(out, "; ")
+}
+
+// masqToText is a rule's `to` as the plan says it: the address, or
+// `interface <if>`.
+func masqToText(r *Masquerade) string {
+	if r.ToInterface != "" {
+		return "interface " + r.ToInterface
+	}
+	return r.To.String()
 }
 
 func prefixSet(ps []netip.Prefix) map[netip.Prefix]bool {

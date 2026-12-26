@@ -472,7 +472,7 @@ func New(boot *config.Config, run *runner.Runner, confPath, stateDir string) *En
 	// running, and one that takes over rings for a reader that syncs the RIB.
 	e.mu.Lock()
 	e.vrrpAttachLocked(run)
-	e.dhcpAttachLocked(run)
+	e.dhcpAttachLocked(run, a.Effective)
 	e.bfdAttachLocked(run, a.Effective)
 	e.operAttachLocked(run) // before the routes: they are selected with the links as they are
 	run.ApplyRoutes(e.syncRoutesFromConfig(a.Effective))
@@ -1179,6 +1179,9 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	// The commit stands: NAT sessions the new rules no longer cover end now,
 	// not in the NAT step, which a later step's failure would have undone.
 	e.Runner().EndUncoveredNAT(prev.Effective)
+	// And a rule whose `to interface` has another address than the program has
+	// (the commit moved the interface's address; a lease changed meanwhile).
+	e.natFollowLocked()
 	// Now that the new config is the active one, recompute forwarding runtime
 	// state against it: the members a commit just added have no measured health
 	// yet, and an operator drain set before the commit must still apply.
@@ -1747,7 +1750,7 @@ func (e *Engine) restartRunner(old *config.Config) error {
 		if err2 == nil {
 			e.run.Store(back)
 			e.vrrpAttachLocked(back) // before the routes: the mirrors follow this runner now
-			e.dhcpAttachLocked(back)
+			e.dhcpAttachLocked(back, ran)
 			e.bfdAttachLocked(back, ran)
 			e.operAttachLocked(back)
 			e.replayEphemeralPorts(back)
@@ -1780,7 +1783,7 @@ func (e *Engine) restartRunner(old *config.Config) error {
 	}
 	e.run.Store(next)
 	e.vrrpAttachLocked(next) // before the routes: the mirrors follow this runner now
-	e.dhcpAttachLocked(next)
+	e.dhcpAttachLocked(next, want)
 	e.bfdAttachLocked(next, want)
 	e.operAttachLocked(next)
 	e.replayEphemeralPorts(next) // hot-plugged ports first: routes may point at them

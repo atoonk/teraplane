@@ -1134,7 +1134,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 				}
 			}
 			for _, mn := range sortedKeys(c.NAT.Masquerade) {
-				if c.NAT.Masquerade[mn].To == a {
+				if masqStaticTo(c, c.NAT.Masquerade[mn]) == a {
 					addf("nat pool %s contains %s, which masquerade %s translates behind: "+
 						"the pool hands out ports on that address too, so one rule or the "+
 						"other stops working. Give masquerade %s an external outside %s",
@@ -1347,9 +1347,29 @@ func validate(c *Config) (probs, bootTolerable []string) {
 				addf("masquerade %s: from is required (delete nat masquerade %s removes the rule)", name, name)
 				continue
 			}
-			if !r.To.IsValid() {
+			if r.ToInterface != "" && r.To.IsValid() {
+				addf("masquerade %s: to and to interface are exclusive", name)
+				continue
+			}
+			if !r.To.IsValid() && r.ToInterface == "" {
 				addf("masquerade %s: to is required", name)
 				continue
+			}
+			// ext names the external for the duplicate checks below: its
+			// address, or for a leased interface the interface itself, whose
+			// address is not known until it is leased.
+			ext, static := r.To, r.To
+			if r.ToInterface != "" {
+				_, addrs, d, ok := IfRef(c, r.ToInterface)
+				switch {
+				case !ok:
+					addf("masquerade %s: to interface %s does not exist (or is deactivated)", name, r.ToInterface)
+					continue
+				case d == nil && !hasIPv4(addrs):
+					addf("masquerade %s: to interface %s has no IPv4 address and no dhcp", name, r.ToInterface)
+					continue
+				}
+				static = masqStaticTo(c, r)
 			}
 			if len(r.From) > MaxMasqueradeFrom {
 				// addBoot: a file written before the cap boots with every
@@ -1357,7 +1377,7 @@ func validate(c *Config) (probs, bootTolerable []string) {
 				// refused until the rule is brought under the cap.
 				addBoot("masquerade %s: %d from, at most %d: aggregate the ranges", name, len(r.From), MaxMasqueradeFrom)
 			}
-			v4 := r.To.Is4()
+			v4 := !ext.IsValid() || ext.Is4()
 			seen := make(map[netip.Prefix]bool, len(r.From))
 			for _, p := range r.From {
 				v4 = v4 && p.Addr().Is4()
@@ -1375,17 +1395,21 @@ func validate(c *Config) (probs, bootTolerable []string) {
 			if r.InTable != "" && c.Routing.Tables[r.InTable] == nil {
 				addf("masquerade %s: in-table %q does not exist", name, r.InTable)
 			}
-			if prev, dup := extAddr[r.To]; dup {
-				addf("masquerade %s: external %s is a 1:1 static-nat external (%s)", name, r.To, prev)
+			if prev, dup := extAddr[static]; dup && static.IsValid() {
+				addf("masquerade %s: external %s is a 1:1 static-nat external (%s)", name, static, prev)
 			}
 			// Two masquerade rules may share one external address only if they are
 			// scoped to different tables (per-VPC rules, one shared public IP): the
 			// PAT port pool is per external address, so distinct in-table rules draw
 			// unique ports from the same pool and never collide. Same external in the
 			// same scope is a real conflict.
-			mk := r.To.String() + "\x00" + r.InTable
+			extName := static.String()
+			if r.ToInterface != "" && !static.IsValid() {
+				extName = "interface " + r.ToInterface
+			}
+			mk := extName + "\x00" + r.InTable
 			if prev, dup := masqExt[mk]; dup {
-				addf("masquerade %s: external %s already masqueraded by %s in the same table", name, r.To, prev)
+				addf("masquerade %s: external %s already masqueraded by %s in the same table", name, extName, prev)
 			}
 			masqExt[mk] = name
 		}
@@ -3354,6 +3378,33 @@ func validateTCPMSS(c *Config, addf func(string, ...any)) {
 		}
 	}
 }
+
+// masqStaticTo is the external a masquerade has without asking the DHCP
+// client: its `to`, or for `to interface` on an interface without dhcp, the
+// first IPv4 address it is configured with. Zero when it is leased, or the
+// interface is not there.
+func masqStaticTo(c *Config, r *Masquerade) netip.Addr {
+	if r.ToInterface == "" {
+		return r.To
+	}
+	_, addrs, d, ok := IfRef(c, r.ToInterface)
+	if !ok || d != nil {
+		return netip.Addr{}
+	}
+	return FirstIPv4(addrs)
+}
+
+// FirstIPv4 is the first IPv4 address of addrs, zero if there is none.
+func FirstIPv4(addrs []netip.Prefix) netip.Addr {
+	for _, p := range addrs {
+		if p.Addr().Is4() {
+			return p.Addr()
+		}
+	}
+	return netip.Addr{}
+}
+
+func hasIPv4(addrs []netip.Prefix) bool { return FirstIPv4(addrs).IsValid() }
 
 // MaxMasqueradeFrom is the most `from` one masquerade rule takes. Each is a
 // rule of its own in the dataplane, matched one by one, first match wins,
