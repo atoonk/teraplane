@@ -419,10 +419,10 @@ type Runner struct {
 	// change while the runner lives, so an mtu above what it carries is
 	// refused at commit (PoolMTUCeiling).
 	poolBufSize int
-	// queuesDefaulted names the ports whose queue count this runner's start
-	// took from the hardware, the configuration giving none (resolveQueues).
-	// Written once, before the workers start.
-	queuesDefaulted map[string]bool
+	// queuesDefaulted has the ports whose queue count this runner's start
+	// took from the hardware, the configuration giving none (resolveQueues),
+	// and that count. Written once, before the workers start.
+	queuesDefaulted map[string]int
 	// procsRaised says that this runner needs GOMAXPROCS raised (goprocs.go).
 	procsRaised bool
 

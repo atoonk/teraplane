@@ -146,8 +146,10 @@ func TestResolveQueues(t *testing.T) {
 			slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
 			ifc := &config.Interface{Driver: tc.driver, Queues: tc.queues, Cores: tc.cores}
 			defaulted := resolveQueues(&config.Config{Interfaces: map[string]*config.Interface{"eth0": ifc}}, []string{"eth0"}, tc.limits)
-			if ifc.Queues != tc.want || defaulted["eth0"] != (tc.queues == 0) {
-				t.Errorf("%d queues, defaulted %v; want %d", ifc.Queues, defaulted["eth0"], tc.want)
+			r := &Runner{queuesDefaulted: defaulted}
+			if ifc.Queues != tc.want || r.QueuesDefaulted("eth0") != (tc.queues == 0) || r.QueueCount("eth0", tc.queues) != tc.want {
+				t.Errorf("%d queues, defaulted %v, shown as %d; want %d", ifc.Queues, r.QueuesDefaulted("eth0"),
+					r.QueueCount("eth0", tc.queues), tc.want)
 			}
 			if (tc.log == "") != (log.Len() == 0) {
 				t.Errorf("logged %q, want %q", log.String(), tc.log)

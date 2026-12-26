@@ -2053,7 +2053,7 @@ func (s *Server) gatherInterfaces() []api.Interface {
 		if ifc.Bond != nil {
 			mac = run.BondMACStr(name) // a bond owns its MAC (no physical port)
 		}
-		e := api.Interface{Name: name, Driver: ifc.Driver, Queues: max(1, ifc.Queues),
+		e := api.Interface{Name: name, Driver: ifc.Driver, Queues: run.QueueCount(name, ifc.Queues),
 			MAC: mac, Table: tableOr(ifc.Table), Inactive: ifc.Inactive, MTU: mtu,
 			Bridge: ifc.Bridge}
 		// A dpdk port's device, as the PMD reports it, read once for the row.

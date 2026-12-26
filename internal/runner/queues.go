@@ -51,7 +51,7 @@ const mlx5MaxQueues = 16
 const maxDefaultQueues = mlx5MaxQueues
 
 // resolveQueues fills in the queue count for every afxdp, mlx5 and dpdk
-// interface that did not name one, and returns the names it changed. Every
+// interface that did not name one, and returns what it gave to which. Every
 // other driver has no queue concept (afpacket, memif) or has a guest
 // deciding (vhost-user) and stays at one.
 //
@@ -60,8 +60,8 @@ const maxDefaultQueues = mlx5MaxQueues
 // mlx5 and dpdk at one less than the CPUs this process may use. A defaulted
 // width is a hardware fact, so it may be narrowed to fit (reconcileQueues); a
 // written one is a promise and is not.
-func resolveQueues(cfg *config.Config, ifNames []string, limits cpuLimits) map[string]bool {
-	defaulted := map[string]bool{}
+func resolveQueues(cfg *config.Config, ifNames []string, limits cpuLimits) map[string]int {
+	defaulted := map[string]int{}
 	for _, name := range ifNames {
 		ifc := cfg.Interfaces[name]
 		if ifc == nil || ifc.Queues > 0 || (ifc.Driver != "afxdp" && ifc.Driver != "mlx5" && ifc.Driver != "dpdk") {
@@ -70,7 +70,7 @@ func resolveQueues(cfg *config.Config, ifNames []string, limits cpuLimits) map[s
 		nic, err := nicRxQueues(name)
 		n := defaultQueues(ifc.Driver, nic, ifc.Cores, limits)
 		ifc.Queues = n
-		defaulted[name] = true
+		defaulted[name] = n
 		if err != nil && len(ifc.Cores) == 0 {
 			// A dpdk port without a kernel netdev (vfio, a vdev) has no
 			// sysfs queue directory to count, and the device's own ceiling
@@ -143,4 +143,11 @@ func nicRxQueues(name string) (int, error) {
 // port name from the hardware, its configuration giving none. A count the
 // configuration gives is a promise the runner keeps or fails on; one it took
 // itself may be narrowed to fit (reconcileQueues).
-func (r *Runner) QueuesDefaulted(name string) bool { return r.queuesDefaulted[name] }
+func (r *Runner) QueuesDefaulted(name string) bool { return r.queuesDefaulted[name] > 0 }
+
+// QueueCount is how many queues the port name runs with, given the count its
+// configuration has (0 for none). The count the runner took itself is not in
+// the running configuration.
+func (r *Runner) QueueCount(name string, configured int) int {
+	return max(1, configured, r.queuesDefaulted[name])
+}
