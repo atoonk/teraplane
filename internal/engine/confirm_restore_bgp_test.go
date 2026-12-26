@@ -95,9 +95,8 @@ func restoreBGPBoot(t *testing.T, text string) (*acRig, *bgpListeners) {
 	})
 	t.Cleanup(func() { bgp.SetTestListen(nil) })
 	g := acBoot(t, text)
-	p := netip.MustParsePrefix
 	g.e.mu.Lock()
-	err := g.e.enableHostStackLocked([]netip.Prefix{p("10.0.0.1/24"), p("2001:db8:1::1/64"), p("fe80::1/64"), p("10.0.1.1/24")}, 1500, slog.Default(), false)
+	err := testHostStackLocked(g.e)
 	g.e.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)

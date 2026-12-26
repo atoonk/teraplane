@@ -57,6 +57,10 @@ func (s *Server) gatherBGP() api.BGPState {
 			Address:        n.Address,
 			PeerAS:         n.PeerAS,
 			Table:          n.Table,
+			Source:         addrOrNone(n.Source),
+			PlannedSource:  addrOrNone(n.PlannedSource),
+			NextSource:     addrOrNone(n.NextSource),
+			LastSource:     addrOrNone(n.LastSource),
 			Import:         n.Import,
 			Export:         n.Export,
 			PrefixLimit:    prefixLimit(n.PrefixLimit),
@@ -89,6 +93,14 @@ func (s *Server) gatherBGPSessions() api.BGPState {
 		out.Neighbors = append(out.Neighbors, api.BGPNeighborInfo{Address: n.Address, SessionState: n.State})
 	}
 	return out
+}
+
+// addrOrNone is a as the API has it: nothing for no address.
+func addrOrNone(a netip.Addr) string {
+	if !a.IsValid() {
+		return ""
+	}
+	return a.String()
 }
 
 // prefixLimit converts a speaker's limit state for the API.

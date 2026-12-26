@@ -67,6 +67,13 @@ func (e *Engine) dhcpSync() {
 	// where the runner keeps the lease until the commit stands and the twin
 	// keeps its address with it.
 	e.lcpLeasesLocked(e.lcp, eff)
+	// And so does the host stack, which holds the leased addresses. (No BGP
+	// session can be sourced from one yet: hostaddrs.go.) Whether or not the leases
+	// differ from the ones read last: a commit may have read them for the RIB
+	// before this ring was answered.
+	for _, p := range e.hostAddrsFollowLocked(eff) {
+		slog.Warn("after a DHCP lease changed: " + p) // about the host stack or BGP, not about DHCP
+	}
 }
 
 // dhcpSyncLocked reads the leases the runner holds and makes the RIB agree.

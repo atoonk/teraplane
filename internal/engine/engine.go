@@ -308,14 +308,32 @@ type Engine struct {
 	// reason that says the link is down or in its up hold, with that reason
 	// (runner.OperReason.Lost): what a link hold is decided from. Under mu.
 	operLost map[config.LogicalIf]runner.OperReason
-	// bgpHolds is each directly connected BGP neighbor as last decided
-	// (bgphold.go), under mu. bgpHoldWait: a commit is being applied, and
+	// bgpHolds is each BGP neighbor that can be held, as last decided
+	// (bgphold.go), under mu: those directly connected, and those whose
+	// source address cannot be used. bgpHoldWait: a commit is being applied, and
 	// decides once it stands or is undone. bgpHoldRetry is the timer after
 	// a speaker refused, and bgpHoldRetryIn its wait. bgpHoldHook, when
 	// set, is given the held neighbors by table as well, after the speakers
 	// (tests, which run it with no speaker).
-	bgpHolds       map[peerKey]*bgpHold
-	bgpSrcs        map[peerKey]netip.Addr // the source each neighbor was last decided with (bgpSourcesLocked)
+	bgpHolds map[peerKey]*bgpHold
+	bgpSrcs  map[peerKey]netip.Addr // the source each neighbor was last decided with (bgpSourcesLocked)
+	// bgpPlanned is the source a start would choose, for the neighbors that have
+	// another one, and bgpNotes what the last decision said beside the sources
+	// (bgpDecideLocked).
+	bgpPlanned map[peerKey]netip.Addr
+	bgpNotes   bgpSourceNotes
+	// bgpOwner is the table that uses an address for BGP (bgpOwnersLocked).
+	// bgpOwnerBack is set while the commit that was not confirmed is rolled
+	// back: what it was before that commit.
+	bgpOwner     map[netip.Addr]string
+	bgpOwnerBack map[netip.Addr]string
+	// bgpWorked is the source of each neighbor's last established session:
+	// what its peer is known to accept. Written by the speakers when a session
+	// is up (bgpNoteWorked) and by nothing else, for as long as the daemon runs;
+	// not under mu.
+	bgpWorked      sync.Map      // peerKey to netip.Addr
+	bgpTurn        time.Duration // how long a source is tried when there is another; 0: bgpTurnDefault (tests set it)
+	bgpTurnTimer   *time.Timer   // looks for the neighbors whose turn is over, while a neighbor has a next one (bgpTurnArmLocked)
 	bgpHoldWait    bool
 	bgpHoldRetry   *time.Timer
 	bgpHoldRetryIn time.Duration
@@ -352,6 +370,8 @@ type Engine struct {
 	// RIB (the "bgp"/"bgp-ibgp" ephemeral sources, table-scoped). Keyed by table
 	// name ("main" for the default). Empty = BGP off. Requires host up. Under mu.
 	bgpMgrs map[string]*bgp.Manager
+	// bgpNotUp is why a table that has neighbors has no speaker. Under mu.
+	bgpNotUp map[string]string
 
 	// bgpEpoch is each table's speaker GENERATION, bumped whenever that table's
 	// speaker is stopped (bgpStopSpeakerLocked). A speaker's push callback carries
@@ -366,6 +386,7 @@ type Engine struct {
 	// and written from the speaker's watch goroutine, which a commit can drive
 	// synchronously while holding e.mu. See pushEligibility.
 	eligPrimed sync.Map
+	bgpStarted bool         // StartBGP has run: a commit or an address that changes may start speakers. Under mu.
 	bgpLog     *slog.Logger // captured at StartBGP; used by commit-time reconcile. Under mu.
 	// bmpSrv is the BMP receiver (internal/bmp), at most one: a second feed for
 	// the same table would be a second opinion about it. nil unless the config
@@ -387,6 +408,16 @@ type Engine struct {
 	// (internal/server.Listeners.Reconcile) on every commit. Set by teraplane;
 	// nil in tests and embedders, which then have no TCP listeners.
 	listenerHook func(*config.Config) []string
+	// hostAddrs is the addresses the engine gave the host stack: true for one
+	// that is the router's, false for one that is not any more and has yet to
+	// be taken off (hostaddrs.go). Under mu.
+	hostAddrs map[netip.Addr]bool
+	// hostRefused is the router's addresses the host stack did not take at the
+	// last try, with its error. Under mu.
+	hostRefused map[netip.Addr]error
+	// hostAddrTest, when set, is called before the stack is given or loses an
+	// address, and its error is the stack's (tests).
+	hostAddrTest func(netip.Addr) error
 	// peerTable maps a BGP peer's address (v4 or v6) to its routing table, so the
 	// host-stack egress resolves each session in the right VRF. Read lock-free on
 	// the egress hot path; swapped whole under mu. "" = main.
@@ -421,6 +452,7 @@ type Engine struct {
 	confirm struct {
 		timer    *time.Timer
 		prev     *config.Config
+		owners   map[netip.Addr]string // bgpOwner as it was under prev
 		deadline time.Time
 		// generation of the commit that armed this timer, so a confirmation
 		// can name what it is confirming. Without it, a confirmation arriving
@@ -981,6 +1013,10 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 				slog.Info("configuration saved", "generation", a.Generation, "path", e.confPath)
 			}
 		}
+		// Likewise an address or a listener that an earlier commit could not
+		// give the BGP speakers (hostAddrsFollowLocked): a comparison when none
+		// is owed.
+		res.Warnings = e.hostAddrsFollowLocked(a.Effective)
 		return res, nil
 	}
 	// Still before anything is applied: the text this commit will write to the
@@ -1012,7 +1048,10 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	// would start it (planLocked), so a boot warning in it does not stop the
 	// rollback; what would stop it is refused here, before anything is
 	// applied and before a timer is promised.
-	back := e.rollbackTargetLocked()
+	back, backOwners := e.rollbackTargetLocked(), e.bgpOwner
+	if e.confirm.timer != nil {
+		backOwners = e.confirm.owners
+	}
 	if opts.ConfirmSeconds > 0 {
 		if err := e.rollbackBlockerLocked(back.Effective(), eff, changes); err != nil {
 			return Result{}, err
@@ -1028,7 +1067,14 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	defer func() {
 		if e.bgpHoldWait {
 			e.bgpHoldWait = false
-			e.bgpHoldSyncLocked(e.active.Load().Effective)
+			back := e.active.Load().Effective
+			// The addresses of the host stack were not touched, but the
+			// leases may be others than before: a port restart that failed
+			// starts the clients again.
+			for _, p := range e.hostAddrsFollowLocked(back) {
+				slog.Warn("after a commit that was undone: " + p)
+			}
+			e.bgpHoldSyncLocked(back)
 		}
 	}()
 	var lcpFailed []string
@@ -1083,9 +1129,10 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	// peer) is not a KindBFD.
 	e.bfdSyncLocked(eff)
 
-	// Reconcile the embedded BGP speaker (add/remove/change neighbors, or
-	// enable/disable the block). Runs unconditionally after the port/apply
-	// branch — a BGP change coinciding with a port restart must not be dropped.
+	// Reconcile the addresses of the host stack and the embedded BGP speaker
+	// (add/remove/change neighbors, or enable/disable the block). Runs
+	// unconditionally after the port/apply branch: a BGP change coinciding
+	// with a port restart must not be dropped.
 	// Non-fatal by design (logs warnings; never aborts a commit).
 	e.bgpHoldWait = false
 	bgpProblems := e.reconcileBGPLocked(old, eff)
@@ -1201,6 +1248,7 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	// nobody has to confirm.
 	e.disarmConfirmLocked()
 	if opts.ConfirmSeconds > 0 {
+		e.confirm.owners = backOwners
 		e.armConfirmLocked(back, newActive.Generation,
 			time.Duration(opts.ConfirmSeconds)*time.Second)
 	}
@@ -1573,7 +1621,7 @@ func (e *Engine) disarmConfirmLocked() {
 	if e.confirm.timer != nil {
 		e.confirm.timer.Stop()
 		e.confirm.timer = nil
-		e.confirm.prev = nil
+		e.confirm.prev, e.confirm.owners = nil, nil
 	}
 }
 
@@ -1646,9 +1694,11 @@ func (e *Engine) autoRollback(deadline time.Time) {
 	if e.confirm.timer == nil || !e.confirm.deadline.Equal(deadline) {
 		return // confirmed or superseded while the timer fired
 	}
-	prev := e.confirm.prev
+	prev, owners := e.confirm.prev, e.confirm.owners
 	e.disarmConfirmLocked()
 	e.candidate = prev.Clone()
+	e.bgpOwnerBack = owners // the table that had an address for BGP has it again
+	defer func() { e.bgpOwnerBack = nil }()
 	if _, err := e.commitLocked(CommitOpts{Comment: "auto-rollback: confirm timeout", restore: true},
 		api.EventAutoRollback); err != nil {
 		// The timer is already disarmed, so PendingConfirm now reports nothing

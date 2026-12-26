@@ -217,7 +217,7 @@ const bmpRetryEvery = 5 * time.Second
 
 // retryBMPLocked re-attempts a bind that failed. The caller holds e.mu.
 //
-// BGP has rebindBGPForAddrsLocked for exactly this reason -- a listen address
+// BGP has hostAddrsFollowLocked for exactly this reason -- a listen address
 // may not exist yet when the daemon starts -- and BMP had no equivalent, so a
 // bind that lost a race to a port, or ran before its address was up, stayed
 // dead until somebody happened to commit again.

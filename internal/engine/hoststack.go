@@ -23,7 +23,6 @@ import (
 
 	"github.com/atoonk/teraplane/api"
 	"github.com/atoonk/teraplane/internal/afpacket"
-	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/dataplane"
 	"github.com/atoonk/teraplane/internal/envknob"
 	"github.com/atoonk/teraplane/internal/hoststack"
@@ -35,20 +34,28 @@ import (
 const HostStackDebugPort = 7777
 
 // EnableHostStack builds the host stack over the router's current addresses,
-// attaches it to the dataplane, and starts the debug echo listener. Boot-time,
-// idempotent-ish (a second call is a no-op). mtu is the stack's link MTU.
+// attaches it to the dataplane, and starts the debug echo listener. Boot-time;
+// a second call only brings the stack's addresses in line. mtu is the stack's
+// link MTU.
 func (e *Engine) EnableHostStack(mtu int, log *slog.Logger) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.enableHostStackLocked(routerAddrs(e.active.Load().Effective), mtu, log, e.hostStackDemo)
+	if err := e.enableHostStackLocked(mtu, log, e.hostStackDemo); err != nil {
+		return err
+	}
+	missing, _ := e.markHostAddressesLocked(e.active.Load().Effective)
+	for _, p := range append(e.addHostAddressesLocked(missing), e.removeHostAddressesLocked()...) {
+		e.BootProblem(p)
+	}
+	return nil
 }
 
-// enableHostStackLocked is the core of EnableHostStack; the caller holds e.mu and
-// supplies the router addresses to bind (the boot path reads them from the active
-// config; the commit path passes the config being committed). demo starts the
-// spike echo/HTTP listeners -- only the explicit -host-stack flag asks for those;
-// the automatic path leaves them off so an auto-enabled stack exposes no services.
-func (e *Engine) enableHostStackLocked(addrs []netip.Prefix, mtu int, log *slog.Logger, demo bool) error {
+// enableHostStackLocked is the core of EnableHostStack; the caller holds e.mu.
+// The stack starts with no address: the caller gives it the router's
+// (hostaddrs.go), as every later change does. demo starts the spike echo/HTTP
+// listeners -- only the explicit -host-stack flag asks for those; the automatic
+// path leaves them off so an auto-enabled stack exposes no services.
+func (e *Engine) enableHostStackLocked(mtu int, log *slog.Logger, demo bool) error {
 	if e.host != nil {
 		return nil
 	}
@@ -73,7 +80,7 @@ func (e *Engine) enableHostStackLocked(addrs []netip.Prefix, mtu int, log *slog.
 	e.hostDone = done
 	e.hostStackLog = log
 	hostGSO := envknob.Get("HOST_STACK_GSO") != "" // opt-in HW-TSO super-frames (real NIC; reorders on veth)
-	s, err := hoststack.New(addrs, mtu, hostGSO, hostEnqueue(out))
+	s, err := hoststack.New(nil, mtu, hostGSO, hostEnqueue(out))
 	if err != nil {
 		gtx.Close()
 		return err
@@ -122,26 +129,8 @@ func (e *Engine) enableHostStackLocked(addrs []netip.Prefix, mtu int, log *slog.
 		}
 	}
 
-	// Addresses a tailnet already assigned are router-owned but absent from
-	// the config, so they are not in addrs. Add them now: the stack can be
-	// enabled after a node came online (a commit that adds a bgp block, say),
-	// and without this it would silently refuse everything sent to the node's
-	// own tunnel address. The learn path (tsBindLearnedAddrs) adds them the
-	// other way round and also rebinds BGP; no rebind is needed HERE because
-	// any speaker is started after this call and binds the address normally.
-	for _, n := range e.tsNodes {
-		n.mu.Lock()
-		learned := append([]netip.Prefix(nil), n.addrs...)
-		n.mu.Unlock()
-		for _, a := range learned {
-			if err := s.AddAddress(a); err != nil && log != nil {
-				log.Warn("host-stack tailnet address", "interface", n.name, "addr", a, "err", err)
-			}
-		}
-	}
-
 	if log != nil {
-		log.Info("host stack up", "addresses", len(addrs), "mtu", mtu, "demo-listeners", demo)
+		log.Info("host stack up", "mtu", mtu, "demo-listeners", demo)
 	}
 	return nil
 }
@@ -929,17 +918,4 @@ func hostEchoServe(ln net.Listener) {
 			c.Close()
 		}(c)
 	}
-}
-
-// routerAddrs collects every address the router owns (main interfaces + VLAN
-// units) so the host stack's NIC can answer for them.
-func routerAddrs(c *config.Config) []netip.Prefix {
-	var out []netip.Prefix
-	for _, ifc := range c.Interfaces {
-		out = append(out, ifc.Addrs...)
-		for _, sub := range ifc.VLANs {
-			out = append(out, sub.Addrs...)
-		}
-	}
-	return out
 }

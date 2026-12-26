@@ -3642,6 +3642,12 @@ func bgpNeighborDetail(tw *tabwriter.Writer, bs api.BGPState, n api.BGPNeighborI
 	fmt.Fprintf(tw, "peer:\t%s  (AS %d, %s)\n", n.Address, n.PeerAS, kind)
 	fmt.Fprintf(tw, "local:\tAS %d  router-id %s\n", bs.LocalAS, bs.RouterID)
 	fmt.Fprintf(tw, "table:\t%s\n", table)
+	if n.Source != "" {
+		fmt.Fprintf(tw, "source:\t%s\n", n.Source)
+	}
+	for _, line := range bgpSourceNotes(n) {
+		fmt.Fprintf(tw, "\t%s\n", line)
+	}
 	fmt.Fprintf(tw, "state:\t%s\n", bgpStateStr(n))
 	fmt.Fprintf(tw, "uptime:\t%s\n", uptimeStr(n.UptimeSecs))
 	switch {
@@ -3650,6 +3656,9 @@ func bgpNeighborDetail(tw *tabwriter.Writer, bs api.BGPState, n api.BGPNeighborI
 		fmt.Fprintf(tw, "\tit starts when %s and the shutdown below is cleared\n", bgpHeldUntil(n))
 	case n.Held != "":
 		fmt.Fprintf(tw, "\tnot shut down: it starts by itself when %s\n", bgpHeldUntil(n))
+		if n.NextSource != "" {
+			fmt.Fprintf(tw, "\tafter about a minute the router tries to connect from %s instead, whose link is up\n", n.NextSource)
+		}
 	default:
 		fmt.Fprintf(tw, "timers:\thold %ds, keepalive %ds, negotiated-hold %ds\n", n.HoldTime, n.Keepalive, n.NegotiatedHold)
 	}
@@ -3702,12 +3711,38 @@ func bgpNeighborDetail(tw *tabwriter.Writer, bs api.BGPState, n api.BGPNeighborI
 		n.Address)
 }
 
+// bgpSourceNotes is why a neighbor has the source it has, and what the router
+// does about it by itself: nothing to say when it is the only one there is.
+func bgpSourceNotes(n api.BGPNeighborInfo) (out []string) {
+	down := n.SessionState != "ESTABLISHED"
+	switch {
+	case down && n.LastSource != "" && n.LastSource == n.Source && (n.PlannedSource != "" || n.NextSource != ""):
+		out = append(out, "the last session was from this address")
+	case down && n.LastSource != "" && n.LastSource != n.Source && n.LastSource == n.NextSource:
+		out = append(out, fmt.Sprintf("the last session was from %s", n.LastSource))
+	case down && n.LastSource != "" && n.LastSource != n.Source:
+		out = append(out, fmt.Sprintf("the last session was from %s; the router goes back to it when it can be used and its link is up", n.LastSource))
+	}
+	if n.NextSource != "" && n.Held == "" {
+		out = append(out, fmt.Sprintf("the router tries this address and %s in turn, each for about a minute, until the session is up", n.NextSource))
+	}
+	if n.PlannedSource != "" {
+		keeps := ""
+		if n.NextSource == "" {
+			keeps = "kept while the router has it; "
+		}
+		out = append(out, fmt.Sprintf("%sa restart of the router would use %s; `local-address` on the neighbor pins one", keeps, n.PlannedSource))
+	}
+	return out
+}
+
 // bgpStateStr is a neighbor's session state as the tables show it. One the
-// router holds down itself because routing uses none of its links says so,
-// in the words `show interfaces` has for the link, and for how long it has
-// been held, by the router's clock: "IDLE (link down on eth1, held 12s)",
-// "IDLE (bond0 below min-links, held 12s)", "IDLE (eth1 is up, in hold-up;
-// held 3s)". One the speaker refused says why, and "retrying" only when the
+// router holds down itself says why, and for how long it has been held, by the
+// router's clock. For want of a link routing uses, in the words `show
+// interfaces` has for it: "IDLE (link down on eth1, held 12s)", "IDLE (bond0
+// below min-links, held 12s)", "IDLE (eth1 is up, in hold-up; held 3s)". For
+// want of its source: "IDLE (source address 100.64.0.1 is not available, held
+// 3s)", or the table whose BGP speaker uses it. One the speaker refused says why, and "retrying" only when the
 // router tries again by itself: not when it waits for a commit.
 func bgpStateStr(n api.BGPNeighborInfo) string {
 	switch {
@@ -3728,10 +3763,13 @@ func bgpStateStr(n api.BGPNeighborInfo) string {
 }
 
 // bgpHeldUntil is what a held neighbor waits for, with its interfaces named:
-// "eth1 is up and routed again", "eth1 or eth2 is up and routed again".
+// "eth1 is up and routed again", "eth1 or eth2 is up and routed again". One
+// held with no interface named waits for its source address: the reason says
+// whether the router does not have it, the host stack did not take it, or
+// another table uses it.
 func bgpHeldUntil(n api.BGPNeighborInfo) string {
 	if len(n.HeldInterfaces) == 0 {
-		return "its link is up and routed again"
+		return "its source address can be used"
 	}
 	return strings.Join(n.HeldInterfaces, " or ") + " is up and routed again"
 }

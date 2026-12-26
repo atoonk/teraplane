@@ -293,8 +293,11 @@ type NeighborState struct {
 	// this is the difference between that and one that simply never came up.
 	ShutdownReason string
 	// Held is why the neighbor is held out of the speaker (its link is one
-	// routing does not use: "link down on eth1"), and HeldSince since when;
-	// "" when it is not. It reads IDLE, and is no administrative shutdown.
+	// routing does not use: "link down on eth1"; or its source address cannot
+	// be used: "source address 10.0.0.1 is not available", "the BGP speaker of
+	// table blue has 10.0.0.1, ..."), and HeldSince
+	// since when; "" when it is not. It reads IDLE, and is no administrative
+	// shutdown.
 	Held      string
 	HeldSince time.Time
 	// NotStarted is why a configured neighbor that is neither held nor shut
@@ -306,6 +309,13 @@ type NeighborState struct {
 	NotStarted        string
 	NotStartedRetried bool
 	HeldIfs           []string
+	// Source is the address the session is sourced from, or will be, and
+	// PlannedSource the one a restart of the router would choose when that is
+	// another. NextSource is the one it is tried from when this one's turn is
+	// over, while the session is down and there are two to try. LastSource is
+	// the one its last established session was from. Not valid when there is
+	// none to say. The engine fills them in.
+	Source, PlannedSource, NextSource, LastSource netip.Addr
 
 	SessionState   string
 	Received       uint64 // prefixes in adj-rib-in
@@ -542,9 +552,11 @@ func (m *Manager) ClearPeer(peer netip.Addr, soft bool) (note string, err error)
 	if err := m.refusal(peer); err != nil {
 		return "", fmt.Errorf("neighbor %s was not cleared: it could not be added again until a commit installs its filters: %w", peer, err)
 	}
+	clock := m.clock(peer)
 	if err := m.deletePeer(peer); err != nil {
 		return "", err
 	}
+	m.keepClock(peer, clock)
 	if err := m.level()[peer]; err != nil {
 		return "", fmt.Errorf("neighbor %s was removed but could not be added again: %w", peer, err)
 	}

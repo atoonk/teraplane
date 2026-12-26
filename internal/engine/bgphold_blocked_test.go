@@ -92,7 +92,7 @@ func bgpBlockedRig(t *testing.T, text string) (r *bgpSpeakersRig, announce func(
 	g := acBoot(t, text)
 	p, ip := netip.MustParsePrefix, netip.MustParseAddr
 	g.e.mu.Lock()
-	err := g.e.enableHostStackLocked([]netip.Prefix{p("10.0.0.1/24"), p("10.0.0.2/24"), p("10.0.1.1/24"), p("10.0.1.2/24"), p("10.0.1.3/24")}, 1500, slog.Default(), false)
+	err := testHostStackLocked(g.e, "10.0.0.2/24", "10.0.1.2/24", "10.0.1.3/24")
 	stk := g.e.host
 	g.e.mu.Unlock()
 	if err != nil {

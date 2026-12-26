@@ -108,6 +108,16 @@ func (m *Manager) onWatchEvent(r *api.WatchEventResponse) {
 	}
 	was := m.peerUp[peer]
 	m.peerUp[peer] = established
+	if ip, err := netip.ParseAddr(peer); err == nil && established != was {
+		// Under peerMu: a delete takes it (forgetPeer) before the source of
+		// this session is forgotten, or replaced by the next one's.
+		if established {
+			src, _ := netip.ParseAddr(pe.Peer.GetTransport().GetLocalAddress())
+			m.noteUp(ip, src.Unmap())
+		} else {
+			m.noteDown(ip)
+		}
+	}
 	m.peerMu.Unlock()
 	if was && !established && pe.Type == api.WatchEventResponse_PeerEvent_STATE {
 		m.pushes.urgent()

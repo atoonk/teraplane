@@ -31,7 +31,7 @@ func partialBoot(t *testing.T, text string) *acRig {
 	t.Helper()
 	g := acBoot(t, text)
 	g.e.mu.Lock()
-	err := g.e.enableHostStackLocked([]netip.Prefix{netip.MustParsePrefix("10.0.0.1/24"), netip.MustParsePrefix("10.0.0.2/24")}, 1500, slog.Default(), false)
+	err := testHostStackLocked(g.e, "10.0.0.2/24")
 	g.e.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)

@@ -384,10 +384,10 @@ func TestBGPHoldScope(t *testing.T) {
 			t.Fatal(err)
 		}
 		ip := netip.MustParseAddr
-		if ifs := bgpAttachments(eff, "main", ip("fe80::2"), ip("fe80::1")); ifs != nil {
+		if ifs := bgpAttachments(addrOwnersOf(eff), "main", ip("fe80::2"), ip("fe80::1")); ifs != nil {
 			t.Fatalf("followed on %v", ifs)
 		}
-		if ifs := bgpAttachments(eff, "main", ip("10.0.0.2"), ip("10.0.0.1")); !slices.Equal(ifs, []config.LogicalIf{bhA}) {
+		if ifs := bgpAttachments(addrOwnersOf(eff), "main", ip("10.0.0.2"), ip("10.0.0.1")); !slices.Equal(ifs, []config.LogicalIf{bhA}) {
 			t.Fatalf("10.0.0.2: %v", ifs)
 		}
 	})

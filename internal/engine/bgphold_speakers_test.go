@@ -61,7 +61,7 @@ func bgpSpeakersStartAs(t *testing.T, text string, st map[string]runner.OperLink
 	g := acBoot(t, text)
 	p, ip := netip.MustParsePrefix, netip.MustParseAddr
 	g.e.mu.Lock()
-	err := g.e.enableHostStackLocked([]netip.Prefix{p("10.0.0.1/24"), p("10.0.0.3/24"), p("10.0.0.5/24"), p("10.0.0.2/24"), p("10.0.1.1/24"), p("10.0.1.2/24")}, 1500, slog.Default(), false)
+	err := testHostStackLocked(g.e, "10.0.0.2/24", "10.0.1.2/24")
 	stk := g.e.host
 	g.e.bgpStartOpts = opts
 	if st != nil {
@@ -489,7 +489,7 @@ func TestBGPHoldPrefixLimit(t *testing.T) {
 		r.wait(t, "A held", 2*time.Second, func() bool { return r.held("link down on a") })
 		r.announce(bgpSpeakersLearned)
 		note, err := r.e.ClearBGPPeer("10.0.0.2", false)
-		if err != nil || !strings.Contains(note, "link down on a") || !strings.Contains(note, "starts when the link is used again") {
+		if err != nil || !strings.Contains(note, "link down on a") || !strings.Contains(note, "starts by itself when that is over") {
 			t.Fatalf("clear while held: %q, %v", note, err)
 		}
 		r.never(t, "the clear started a held session", 2*time.Second, func() bool {

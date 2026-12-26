@@ -58,17 +58,14 @@ func installHostStackHooks() {
 	// prefix (measured: 200,001 UPDATEs to each IX peer for one 200k flap).
 	gobgpsrv.SuppressNeverSentWithdrawals = true
 	gobgpsrv.HostListen = func(address string, port uint32) (net.Listener, error) {
-		addr, err := netip.ParseAddr(address)
-		if err != nil {
-			return nil, fmt.Errorf("bgp listen: bad address %q: %w", address, err)
+		opened.Lock()
+		l := opened.at[listenKey{address, port}]
+		delete(opened.at, listenKey{address, port})
+		opened.Unlock()
+		if l != nil {
+			return l, nil // Start opened it for this server
 		}
-		ap := netip.AddrPortFrom(addr, uint16(port))
-		l, err := hostStack.Load().ListenTCP(ap)
-		if fn := listenTest.Load(); fn != nil && err == nil {
-			(*fn)(true, ap)
-			return recordedListener{l, ap, *fn}, nil
-		}
-		return l, err
+		return openListener(address, port)
 	}
 	gobgpsrv.HostDial = func(ctx context.Context, laddr, raddr string) (net.Conn, error) {
 		host, portStr, err := net.SplitHostPort(raddr)
@@ -99,6 +96,72 @@ func installHostStackHooks() {
 		}
 		return hostStack.Load().DialContextTCP(ctx, ap)
 	}
+}
+
+// GoBGP asks for its listeners itself, through HostListen, while it starts, and
+// a server that cannot open one of them returns an error with a goroutine and
+// the listeners it did open left behind. So Start opens them all first, and
+// starts no server unless it has them all; HostListen then hands them over.
+//
+// opened is where they wait for the server to ask. The hook is the process's
+// and does not say which server asks, so only one start at a time may have
+// some there: starts is held from the first one opened until that server has
+// started or failed.
+var (
+	starts sync.Mutex
+	opened struct {
+		sync.Mutex
+		at map[listenKey]net.Listener
+	}
+)
+
+type listenKey struct {
+	address string
+	port    uint32
+}
+
+// openListeners opens a listener on each address for the server that is started
+// next, or none and says why. done, called when that server has started or has
+// failed to, closes what it did not take.
+func openListeners(addresses []string, port uint32) (done func(), err error) {
+	starts.Lock()
+	at := map[listenKey]net.Listener{}
+	done = func() {
+		opened.Lock()
+		opened.at = nil
+		opened.Unlock()
+		for _, l := range at { // those left: the server's own are not in it any more
+			l.Close()
+		}
+		starts.Unlock()
+	}
+	for _, a := range addresses {
+		l, err := openListener(a, port)
+		if err != nil {
+			done()
+			return nil, err
+		}
+		at[listenKey{a, port}] = l
+	}
+	opened.Lock()
+	opened.at = at
+	opened.Unlock()
+	return done, nil
+}
+
+// openListener opens a listener of a speaker on the host stack.
+func openListener(address string, port uint32) (net.Listener, error) {
+	addr, err := netip.ParseAddr(address)
+	if err != nil {
+		return nil, fmt.Errorf("bgp listen: bad address %q: %w", address, err)
+	}
+	ap := netip.AddrPortFrom(addr, uint16(port))
+	l, err := hostStack.Load().ListenTCP(ap)
+	if fn := listenTest.Load(); fn != nil && err == nil {
+		(*fn)(true, ap)
+		return recordedListener{l, ap, *fn}, nil
+	}
+	return l, err
 }
 
 // listenTest, when set, is told of every listener a speaker opens and

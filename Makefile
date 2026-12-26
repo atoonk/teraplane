@@ -103,7 +103,7 @@ build-full:
 	$(MAKE) build NDPI=static $(ALLDRIVERS)
 
 test: vet-tags
-	$(GO) test ./...
+	$(GO) test -timeout 30m ./...
 
 # vet-tags: the tagged driver files (mlx5_linux.go, dpdk_linux.go) compile
 # in no untagged build and the e2e harness builds untagged, so nothing else

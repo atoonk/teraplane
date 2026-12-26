@@ -123,3 +123,41 @@ func TestNeighborHeldForItsLink(t *testing.T) {
 		t.Errorf("event %q", e)
 	}
 }
+
+// The address a session is sourced from, the one a restart would choose when
+// that is another, and the one that is tried next while the session is down; and a neighbor held for its source, not for a link.
+func TestNeighborSource(t *testing.T) {
+	n := api.BGPNeighborInfo{Address: "10.0.0.2", PeerAS: 65002, SessionState: "ESTABLISHED", Source: "10.0.0.5"}
+	if out := neighborDetail(n); !strings.Contains(out, "source:") || !strings.Contains(out, "10.0.0.5") || strings.Contains(out, "a restart") {
+		t.Errorf("a session from the address a restart would choose:\n%s", out)
+	}
+	n.PlannedSource, n.LastSource = "10.0.0.3", "10.0.0.5"
+	if out := neighborDetail(n); !strings.Contains(out, "kept while the router has it; a restart of the router would use 10.0.0.3; `local-address` on the neighbor pins one") ||
+		strings.Contains(out, "in turn") || strings.Contains(out, "last session") {
+		t.Errorf("a session that keeps its source:\n%s", out)
+	}
+	n.SessionState, n.NextSource = "ACTIVE", "10.0.0.3"
+	if out := neighborDetail(n); !strings.Contains(out, "the last session was from this address") ||
+		!strings.Contains(out, "the router tries this address and 10.0.0.3 in turn, each for about a minute, until the session is up") ||
+		!strings.Contains(out, "a restart of the router would use 10.0.0.3") || strings.Contains(out, "kept while") {
+		t.Errorf("a session that is down with two sources to try:\n%s", out)
+	}
+	other := n
+	other.Source, other.PlannedSource, other.NextSource = "10.0.0.3", "", "10.0.0.5"
+	if out := neighborDetail(other); !strings.Contains(out, "the last session was from 10.0.0.5\n") || !strings.Contains(out, "this address and 10.0.0.5 in turn") {
+		t.Errorf("the other one's turn:\n%s", out)
+	}
+	other.NextSource = ""
+	if out := neighborDetail(other); !strings.Contains(out, "the last session was from 10.0.0.5; the router goes back to it when it can be used and its link is up") {
+		t.Errorf("the other one is away:\n%s", out)
+	}
+	n.SessionState, n.Held, n.HeldInterfaces = "IDLE", "link down on a", []string{"a"}
+	if out := neighborDetail(n); !strings.Contains(out, "it starts by itself when a is up and routed again") || strings.Contains(out, "in turn") ||
+		!strings.Contains(out, "after about a minute the router tries to connect from 10.0.0.3 instead, whose link is up") {
+		t.Errorf("a neighbor held for its link, with another source:\n%s", out)
+	}
+	n.HeldInterfaces, n.NextSource, n.Held = nil, "", "source address 10.0.0.5 is not available"
+	if out := neighborDetail(n); !strings.Contains(out, "it starts by itself when its source address can be used") {
+		t.Errorf("a neighbor held for its source:\n%s", out)
+	}
+}

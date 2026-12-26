@@ -342,6 +342,25 @@ func TestPeerKeyUnmaps(t *testing.T) {
 	}
 }
 
+// The source of a session that came up is the address of its connection, as the
+// event has it: what the neighbor is added with may be another one by the time
+// the event is handled.
+func TestSessionUpIsFromTheAddressOfItsConnection(t *testing.T) {
+	peer := netip.MustParseAddr("10.0.0.2")
+	for local, want := range map[string]string{"10.0.0.5": "10.0.0.5", "::ffff:10.0.0.5": "10.0.0.5", "": "10.0.0.3", "0.0.0.0": "10.0.0.3", "<nil>": "10.0.0.3"} {
+		var got []string
+		m := &Manager{pushes: newCoalescer(time.Hour, time.Hour, timed(func() {})), peerUp: map[string]bool{}, peerGone: map[string]peerTomb{},
+			peerSource:    map[netip.Addr]netip.Addr{peer: netip.MustParseAddr("10.0.0.3")},
+			onEstablished: func(ip, src netip.Addr) { got = append(got, ip.String()+" from "+src.String()) }}
+		ev := peerEvent("10.0.0.2", api.PeerState_ESTABLISHED)
+		ev.GetPeer().Peer.Transport = &api.Transport{LocalAddress: local}
+		m.onWatchEvent(ev)
+		if len(got) != 1 || got[0] != "10.0.0.2 from "+want {
+			t.Errorf("a connection from %q: told of %q, want from %s", local, got, want)
+		}
+	}
+}
+
 // A removed peer's old events can still be queued on the watch when the
 // config goroutine forgets it. A late ESTABLISHED must not bring it back, or
 // the IDLE gobgp reports when it is added again reads as a lost session.
