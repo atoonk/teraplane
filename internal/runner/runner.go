@@ -85,9 +85,10 @@ type Worker struct {
 	// backend takes it via AddWaitFD and folds it into the poll inside its own
 	// Read. -1 only when the backend does neither, i.e. it truly spins and the
 	// pend flag alone suffices. Written under the same ordering contract
-	// as pend (set pend, THEN kick wakefd). Atomic so the worker can swap it to -1
-	// before closing at exit while a control goroutine may still call kickWake —
-	// a Load of -1 skips the write, closing the fd-reuse window.
+	// as pend (set pend, THEN kick wakefd). The worker must not close it when it
+	// exits: it can leave on the pend flag alone, while requestStop still has the
+	// write ahead of it, and the number may by then be another file's. The
+	// stopping side closes it (closeWake).
 	wakefd atomic.Int32
 
 	// worker-local poll scratch (adaptive sleep), reused each sleep.
@@ -113,7 +114,8 @@ func (w *Worker) post(cmd Command) {
 	w.kickWake()
 }
 
-// requestStop signals the worker to exit and wakes it. Callers wait on w.done.
+// requestStop signals the worker to exit and wakes it. Callers wait on w.done,
+// and then call closeWake.
 func (w *Worker) requestStop() {
 	close(w.stop)
 	w.pend.Store(true)
@@ -128,6 +130,15 @@ func (w *Worker) kickWake() {
 		var one [8]byte
 		one[0] = 1
 		_, _ = unix.Write(int(fd), one[:])
+	}
+}
+
+// closeWake closes the wake eventfd. The caller makes sure that the worker is
+// done, or never ran, and that every post and requestStop has returned: Runner
+// makes them all under r.mu, and none once Stop has asked the workers to stop.
+func (w *Worker) closeWake() {
+	if fd := w.wakefd.Swap(-1); fd >= 0 {
+		unix.Close(int(fd))
 	}
 }
 
@@ -4486,6 +4497,10 @@ func (r *Runner) close() {
 		_ = r.closeAll[i]()
 	}
 	r.closeAll = nil
+	// The workers are done, or a failed Start never ran them.
+	for _, w := range r.Workers {
+		w.closeWake()
+	}
 }
 
 // --- the worker loop ------------------------------------------------------
@@ -4553,11 +4568,6 @@ var idleSleepTimeoutMs = 1
 
 func (w *Worker) run(frameSize int) {
 	defer close(w.done)
-	defer func() {
-		if fd := w.wakefd.Swap(-1); fd >= 0 {
-			unix.Close(int(fd))
-		}
-	}()
 	runtime.LockOSThread()
 	if w.core >= 0 {
 		var set unix.CPUSet

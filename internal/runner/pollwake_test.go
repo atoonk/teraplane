@@ -126,4 +126,5 @@ func TestPollWakePromptStop(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatalf("stop took longer than 1s: it is waiting out the %dms poll", pollIOTimeoutMs)
 	}
+	w.closeWake()
 }
