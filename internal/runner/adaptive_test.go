@@ -89,7 +89,7 @@ func startWaitWorker(t *testing.T, io *waitStub) (*Worker, func()) {
 		t.Fatal("adaptive polling not enabled (wakefd not created)")
 	}
 	go w.run(64)
-	return w, func() { w.requestStop(); <-w.done }
+	return w, func() { w.requestStop(); <-w.done; w.closeWake() }
 }
 
 // TestAdaptiveWakesOnWork: the worker sleeps when idle and each produced packet
@@ -220,7 +220,7 @@ func TestAdaptiveDisabledByDefault(t *testing.T) {
 		t.Fatal("adaptive polling on without the gate")
 	}
 	go w.run(64)
-	defer func() { w.requestStop(); <-w.done }()
+	defer func() { w.requestStop(); <-w.done; w.closeWake() }()
 	time.Sleep(50 * time.Millisecond)
 	if io.slept.Load() != 0 {
 		t.Fatal("worker slept with adaptive polling disabled")
