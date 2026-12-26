@@ -1,6 +1,9 @@
 package dataplane
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math/bits"
+)
 
 const (
 	EthHeaderLen  = 14
@@ -351,16 +354,50 @@ func (dp *Dataplane) puntOSI(m *PacketBuffer, data []byte, l3 uint16) bool {
 	return dp.puntToTap(m.InputIf, data)
 }
 
-// validateIPv4 performs the ip4-input checks: header presence, version/IHL
-// (a single 0x45 compare on the fast path), total length sanity, TTL, checksum.
+// validateIPv4 performs the ip4-input checks. Nearly every header is plain, and
+// plain means valid, so there are two places for a check, in this order:
+//
+//   - ipv4Plain must be false for every packet that the check refuses. This is
+//     what makes the check work at all: here, and in ip4-input, which asks
+//     ipv4Plain itself, in a loop of its own (ip4SkipPlain).
+//   - judgeIPv4 then refuses the packet and names the reason.
+//
+// TestPlainIsValid finds a packet that is plain and that judgeIPv4 refuses.
 func validateIPv4(m *PacketBuffer, data []byte) bool {
+	if l3 := int(m.L3Off); len(data) >= l3+IPv4HeaderLen {
+		h := (*[IPv4HeaderLen]byte)(data[l3 : l3+IPv4HeaderLen : l3+IPv4HeaderLen])
+		if ipv4Plain(h, len(data)-l3) && checksumValid20(h) {
+			return true
+		}
+	}
+	return judgeIPv4(m, data)
+}
+
+// ipv4Plain is true for a header of the ordinary kind: 20 bytes, a TTL, unicast
+// addresses, and all of the packet in one buffer. room is how many bytes the
+// packet has from the header on. With a good checksum (checksumValid20) such a
+// header is valid, and nothing else looks at it.
+//
+// It has to stay small enough to inline (TestShortLoopsMakeNoCalls). A check
+// that does not fit may be coarser here: false only means that judgeIPv4 is
+// asked.
+func ipv4Plain(h *[IPv4HeaderLen]byte, room int) bool {
+	n := int(binary.BigEndian.Uint16(h[2:4]))
+	return h[0] == 0x45 && n >= IPv4HeaderLen && n <= room && h[8] != 0 &&
+		h[12]-1 < 223 && h[16]-1 < 223 && h[12] != 127 && h[16] != 127
+}
+
+// judgeIPv4 is validateIPv4 for a header that is not plain: header presence,
+// version/IHL, total length sanity, TTL, checksum, addresses. It names the
+// reason of a drop in m.Error. For a plain header it would say yes.
+func judgeIPv4(m *PacketBuffer, data []byte) bool {
 	l3 := int(m.L3Off)
 	if len(data) < l3+IPv4HeaderLen {
 		m.Error = ErrBadLength
 		return false
 	}
 	h := data[l3 : l3+IPv4HeaderLen : l3+IPv4HeaderLen]
-	if h[0] != 0x45 { // not the plain 20-byte header: options, or not IPv4 at all
+	if h[0] != 0x45 { // options, or not IPv4 at all
 		return validateIPv4Options(m, data)
 	}
 	totalLen := int(binary.BigEndian.Uint16(h[2:4]))
@@ -391,7 +428,18 @@ func validateIPv4(m *PacketBuffer, data []byte) bool {
 	return true
 }
 
-// validateIPv4Options is validateIPv4 for a header that is not the plain 20
+// checksumValid20 is ChecksumValid for a 20-byte header that is not all zero.
+// A one's complement sum may be taken over words of any size and in either
+// byte order (RFC 1071). It is all ones exactly when the plain sum is a
+// multiple of 0xffff, and a carry out of 64 bits counts 1 in that respect.
+// (Adding it cannot carry again: the last word added has only 32 bits.)
+func checksumValid20(h *[IPv4HeaderLen]byte) bool {
+	sum, c := bits.Add64(binary.LittleEndian.Uint64(h[0:8]), binary.LittleEndian.Uint64(h[8:16]), 0)
+	sum, c = bits.Add64(sum, uint64(binary.LittleEndian.Uint32(h[16:20])), c)
+	return (sum+c)%0xffff == 0
+}
+
+// validateIPv4Options is judgeIPv4 for a header that is not the plain 20
 // bytes: the same checks over the length the IHL names, and the option list.
 //
 // Options are forwarded as they came. The router does not act on them in

@@ -106,6 +106,10 @@ const (
 	NextDrop
 )
 
+// EthNextIP4 and NextForward must stay 0. A node starts with all its nexts at 0,
+// and the loops over ordinary packets (ethAlike, ip4SkipPlain, ip4LookupRun)
+// write no arc for them. TestOrdinaryArcIsZero checks this.
+
 // lbNextRewrite is the load balancer's third arc (a feature node with more than
 // the usual two arcs, declared via Feature.ExtraArcs). The `lb4` node uses it to
 // send a load-balanced packet straight to ip4-rewrite with m.NextHop already set
@@ -125,6 +129,10 @@ func ethInputFn(dp *Dataplane, n *Node, in *Frame) {
 	hasDHCP := dp.hasDHCP
 	rxp := dp.RxPerPort
 	rxpb := dp.RxBytesPerPort
+	// The frames behind an IPv4 frame are usually like it. ethAlike goes over
+	// those, and they never reach the loop body below. So whatever is added to
+	// that body, and has to see every frame, must also make alike false.
+	alike := !(dp.capturing || hasBond || hasVRRP || hasDHCP)
 	for i := 0; i < in.N; i++ {
 		id := in.Buffers[i]
 		m := &p.meta[id]
@@ -132,9 +140,8 @@ func ethInputFn(dp *Dataplane, n *Node, in *Frame) {
 		if dp.capturing { // m.InputIf is still the physical ingress port here
 			dp.captureRx(m.InputIf, d)
 		}
-		var port uint16
-		if hasBond { // capture the ingress port before classify rewrites it (bonds only)
-			port = m.InputIf
+		port := m.InputIf // the ingress port, before classify rewrites it
+		if hasBond {
 			if dp.lacpBlocked(port, d) { // an LACP member outside the bundle
 				m.Error = ErrLACPNotCollecting
 				nexts[i] = EthNextDrop
@@ -181,15 +188,74 @@ func ethInputFn(dp *Dataplane, n *Node, in *Frame) {
 			rxp[port]++
 			rxpb[port] += p.LiveLen(id, m)
 		}
+		if alike && nexts[i] == EthNextIP4 {
+			i += dp.ethAlike(in, i, port)
+		}
 	}
 	dp.EnqueueByNext(n, in, &nexts)
 }
 
+// ethAlike goes on behind packet i of a vector, an IPv4 frame that arrived by
+// port and that ethernet-input has just let through. As long as the frames
+// have the same port, tag, EtherType and destination MAC the answer is the same:
+// it writes it and counts them, and returns how many there were. If
+// ethernet-input ever decides by anything else in a frame, that has to be
+// compared here too.
+func (dp *Dataplane) ethAlike(in *Frame, i int, port uint16) (n int) {
+	p := dp.Pool
+	first := &p.meta[in.Buffers[i]]
+	ifID, l3 := first.InputIf, first.L3Off
+	d := p.Bytes(in.Buffers[i], first)
+	if len(d) < ethKeyLen || int(ifID) >= len(dp.RxPerIf) {
+		return 0
+	}
+	mac, tag := macKey(d), ethTagKey(d)
+	bytes := uint64(0)
+	meta, data, size := p.meta, p.data, p.bufSize
+	rest := in.Buffers[i+1 : in.N]
+	for _, id := range rest {
+		m := &meta[id]
+		off := int(id)*size + int(m.DataOff)
+		if m.InputIf != port || m.Length < ethKeyLen || m.GSOType != 0 {
+			break // another port, too short to compare, or a chain, whose bytes LiveLen counts
+		}
+		if d := data[off : off+ethKeyLen : off+ethKeyLen]; macKey(d) != mac || ethTagKey(d) != tag {
+			break
+		}
+		m.InputIf = ifID
+		m.L3Off = l3
+		bytes += uint64(m.Length)
+		n++
+	}
+	dp.RxPerIf[ifID] += uint64(n)
+	dp.RxBytesPerIf[ifID] += bytes
+	dp.RxBytes += bytes
+	return n
+}
+
+// ethTagKey reads, as one integer, what classifies a frame besides its port
+// and MAC: the EtherType and, in a tagged frame, the tag and the EtherType
+// behind it. In an untagged frame the four bytes behind the EtherType say
+// nothing about it and are left out.
+func ethTagKey(d []byte) uint64 {
+	et := uint64(binary.BigEndian.Uint16(d[12:14]))
+	if et != EtherTypeVlan {
+		return et
+	}
+	return et<<32 | uint64(binary.BigEndian.Uint32(d[14:18]))
+}
+
+const ethKeyLen = EthHeaderLen + VlanTagLen
+
 // ip4InputFn: header validation. Valid -> ip4-lookup; invalid -> drop.
+//
+// Nearly all packets are plain: ip4SkipPlain goes over them, and they never
+// reach the loop body. A check that every packet needs therefore belongs in
+// ipv4Plain (packet.go), not only here.
 func ip4InputFn(dp *Dataplane, n *Node, in *Frame) {
 	var nexts [MaxFrame]uint8
 	p := dp.Pool
-	for i := 0; i < in.N; i++ {
+	for i := dp.ip4SkipPlain(in, 0); i < in.N; i = dp.ip4SkipPlain(in, i+1) {
 		id := in.Buffers[i]
 		m := &p.meta[id]
 		data := p.Bytes(id, m)
@@ -208,7 +274,7 @@ func ip4InputFn(dp *Dataplane, n *Node, in *Frame) {
 				}
 			}
 		}
-		if validateIPv4(m, data) {
+		if judgeIPv4(m, data) { // not validateIPv4: ip4SkipPlain has asked its first half
 			nexts[i] = NextForward
 		} else {
 			nexts[i] = NextDrop
@@ -217,12 +283,33 @@ func ip4InputFn(dp *Dataplane, n *Node, in *Frame) {
 	dp.EnqueueByNext(n, in, &nexts)
 }
 
+// ip4SkipPlain goes over the packets from i on that are plain and have a valid
+// checksum: they go to ip4-lookup, and ip4-input has nothing to do for them. It
+// returns the index of the first packet that is not like that, or in.N.
+func (dp *Dataplane) ip4SkipPlain(in *Frame, i int) int {
+	p := dp.Pool
+	meta, data, size := p.meta, p.data, p.bufSize
+	for ; i < in.N; i++ {
+		id := in.Buffers[i]
+		m := &meta[id]
+		room := int(m.Length) - int(m.L3Off)
+		if room < IPv4HeaderLen {
+			break
+		}
+		off := int(id)*size + int(m.DataOff) + int(m.L3Off)
+		h := (*[IPv4HeaderLen]byte)(data[off : off+IPv4HeaderLen : off+IPv4HeaderLen])
+		if !ipv4Plain(h, room) || !checksumValid20(h) {
+			break
+		}
+	}
+	return i
+}
+
 // ip4LookupFn: FIB lookup. Hit -> ip4-rewrite (adjacency recorded in
-// metadata); miss -> drop. The lookup is written out in the loop body
-// (rather than calling the shared lookupIPv4 helper) so the FIB's root
-// level inlines: binding array -> trie root is two loads for every
-// route <= /16. Behavior must match lookupIPv4 exactly — the
-// scalar/vector equivalence test enforces it.
+// metadata); miss -> drop. ip4LookupRun looks packets up, and ip4LookupObj
+// finishes those that end at anything but an adjacency. Together they must
+// behave exactly like lookupIPv4 of the scalar path; the scalar/vector
+// equivalence test enforces it.
 func ip4LookupFn(dp *Dataplane, n *Node, in *Frame) {
 	// Adaptive: a large table (DRAM-resident trie) forwards measurably faster
 	// through the staged whole-frame walk — one predictable branch per frame
@@ -232,215 +319,171 @@ func ip4LookupFn(dp *Dataplane, n *Node, in *Frame) {
 		return
 	}
 	var nexts [MaxFrame]uint8
-	p := dp.Pool
-	fibs, binding := dp.v4Fibs, dp.ifV4Fib
-	for i := 0; i < in.N; i++ {
+	for i, adj := dp.ip4LookupRun(in, 0); i < in.N; i, adj = dp.ip4LookupRun(in, i+1) {
 		id := in.Buffers[i]
-		m := &p.meta[id]
-		data := p.Bytes(id, m)
-		l3 := int(m.L3Off)
-		dst := binary.BigEndian.Uint32(data[l3+16 : l3+20])
-		adj := fibs[binding[m.InputIf]].Lookup(dst)
-		// next-table leak: re-resolve the destination in the target VRF (bounded
-		// against cycles). One extra FIB lookup per hop, no recirculation.
-		for d := 0; fwdKind(adj) == fwdNextTable && d < nextTableMaxDepth; d++ {
-			adj = fibs[fwdNextTableTarget(adj)].Lookup(dst)
-		}
-		// Intent-Based Forwarding: a member chosen by the ingress policy
-		// (forwarding.go) replaces a non-local lookup result. One predictable
-		// compare when the feature is not configured.
-		if m.NextHop >= fwdMemberSelMin {
-			adj = dp.fwdOverride(m, adj, false)
-		}
-		if fwdKind(adj) == fwdDrop { // discard (blackhole) route: intentional drop
-			m.Error = ErrDiscardRoute
-			nexts[i] = NextDrop
-			continue
-		}
-		if fwdIsObj(adj) { // rare: ECMP/other object — flat single-path skips this
-			adj = dp.resolveFwd(adj, flowHash4(data, l3))
-			if fwdKind(adj) == fwdMplsLabel { // labelled route: impose the stack
-				m.NextHop = adj
-				nexts[i] = lookupNextMpls
-				continue
-			}
-		}
-		if adj != 0 {
+		m := &dp.Pool.meta[id]
+		if adj, nexts[i] = dp.ip4LookupObj(id, m, adj); nexts[i] != NextDrop {
 			m.NextHop = adj
-			nexts[i] = NextForward
-		} else {
-			m.Error = ErrNoRoute
-			nexts[i] = NextDrop
 		}
 	}
 	dp.EnqueueByNext(n, in, &nexts)
 }
 
+// ip4LookupRun looks up packets from i on, up to one whose next hop is not
+// simply an adjacency. It returns the index of that packet, or in.N, and what
+// its lookup gave. As in ip4RewriteRun, everything the loop calls is inlined.
+func (dp *Dataplane) ip4LookupRun(in *Frame, i int) (int, uint32) {
+	p := dp.Pool
+	fibs, binding := dp.v4Fibs, dp.ifV4Fib
+	ifID, fib := -1, (*V4Fib)(nil) // of the last packet: consecutive packets usually share them
+	for ; i < in.N; i++ {
+		id := in.Buffers[i]
+		m := &p.meta[id]
+		if int(m.InputIf) != ifID {
+			ifID = int(m.InputIf)
+			fib = fibs[binding[ifID]]
+		}
+		adj := fib.Lookup(binary.BigEndian.Uint32(p.ip4Header(id, m)[16:20]))
+		if adj == 0 || fwdIsObj(adj) || m.NextHop >= fwdMemberSelMin {
+			return i, adj
+		}
+		m.NextHop = adj
+	}
+	return i, 0
+}
+
+// ip4LookupObj finishes a lookup that did not end at a plain adjacency: no
+// route, a forwarding object, or a packet for which the ingress policy has
+// chosen a member. It returns the packet's next hop and arc; on NextDrop the
+// reason is in m.Error and m.NextHop stays as it was.
+func (dp *Dataplane) ip4LookupObj(id BufferID, m *PacketBuffer, adj uint32) (uint32, uint8) {
+	dst := binary.BigEndian.Uint32(dp.Pool.ip4Header(id, m)[16:20])
+	// next-table leak: re-resolve the destination in the target VRF (bounded
+	// against cycles). One extra FIB lookup per hop, no recirculation.
+	for d := 0; fwdKind(adj) == fwdNextTable && d < nextTableMaxDepth; d++ {
+		adj = dp.v4Fibs[fwdNextTableTarget(adj)].Lookup(dst)
+	}
+	// Intent-Based Forwarding: a member chosen by the ingress policy
+	// (forwarding.go) replaces a non-local lookup result.
+	if m.NextHop >= fwdMemberSelMin {
+		adj = dp.fwdOverride(m, adj, false)
+	}
+	if fwdKind(adj) == fwdDrop { // discard (blackhole) route: intentional drop
+		m.Error = ErrDiscardRoute
+		return adj, NextDrop
+	}
+	if fwdIsObj(adj) { // ECMP or another object
+		adj = dp.resolveFwd(adj, flowHash4(dp.Pool.Bytes(id, m), int(m.L3Off)))
+		if fwdKind(adj) == fwdMplsLabel { // labelled route: impose the stack
+			return adj, lookupNextMpls
+		}
+	}
+	if adj == 0 {
+		m.Error = ErrNoRoute
+		return 0, NextDrop
+	}
+	return adj, NextForward
+}
+
 // ip4RewriteFn: TTL/checksum update + MAC rewrite. Success -> tx; TTL
 // expiry -> drop.
 //
-// The common (routed, non-midchain) path is written out inline rather than
-// calling egressMTUConsumed4 + rewriteIPv4, so per packet it derives the buffer
-// ONCE, reads the TTL ONCE, uses the adjacency's precomputed egress arc (rwArc)
-// instead of a per-packet isBVI/isLoopback interface-table lookup, and reads
-// the MTU straight from the interface entry. The inlined
-// TTL/checksum/L2-rewrite MUST stay byte-for-byte equivalent to rewriteIPv4
-// (still used by the scalar path); equivalence_test.go enforces it.
+// The rewrite is written out in ip4RewriteRun rather than calling
+// egressMTUConsumed4 + rewriteIPv4, so per packet it derives the buffer ONCE,
+// reads the TTL ONCE and uses the adjacency's precomputed egress arc (rwArc)
+// instead of an isBVI/isLoopback interface-table lookup. It MUST stay
+// byte-for-byte equivalent to rewriteIPv4 (still used by the scalar path);
+// equivalence_test.go enforces it. What a packet may need besides is decided
+// in ip4RewriteSpecial.
 func ip4RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 	var nexts [MaxFrame]uint8
-	p := dp.Pool
-	adjs := dp.Adj
-	for i := 0; i < in.N; i++ {
+	for i, readyToRewrite := 0, false; ; {
+		i = dp.ip4RewriteRun(in, i, readyToRewrite, &nexts)
+		if i == in.N {
+			break
+		}
 		id := in.Buffers[i]
-		m := &p.meta[id]
+		m := &dp.Pool.meta[id]
+		var arc uint8
+		if arc, readyToRewrite = dp.ip4RewriteSpecial(id, m, &dp.Adj[m.NextHop]); !readyToRewrite {
+			nexts[i] = arc
+			i++
+		}
+	}
+	dp.EnqueueByNext(n, in, &nexts)
+}
+
+// ip4RewriteRun rewrites packets from i on, up to one that ip4RewriteSpecial
+// has to look at first. It returns the index of that packet, or in.N.
+// readyToRewrite says that it has looked at packet i, which is to be rewritten.
+//
+// Nearly all the time of the node is spent here, and what the loop works with
+// stays in registers only as long as the compiled loop contains no call. The
+// helpers it uses must therefore be small enough for the compiler to inline. The
+// same goes for ethAlike, ip4SkipPlain and ip4LookupRun, and some helpers are
+// close to the limit; TestShortLoopsMakeNoCalls looks at the machine code.
+func (dp *Dataplane) ip4RewriteRun(in *Frame, i int, readyToRewrite bool, nexts *[MaxFrame]uint8) int {
+	p := dp.Pool
+	adjs, meta, data, size := dp.Adj, p.meta, p.data, p.bufSize
+	allSpecial := dp.hasTCPMSS
+	hasBond, hasLocal := dp.hasBond, p.localLive != 0
+	// Consecutive packets usually leave by the same interface: its MTU is read
+	// and its counters are written once per run of them.
+	ifID, pkts, bytes := uint16(0), uint64(0), uint64(0)
+	mtu := dp.ifMTU(ifID)
+	for ; i < in.N; i++ {
+		id := in.Buffers[i]
+		m := &meta[id]
 		adj := &adjs[m.NextHop]
-		if adj.L2Len == 0 {
-			if adj.Kind == AdjLocal { // addressed to us: ICMP echo / punt seat
-				nexts[i] = RewriteNextLocal
-			} else if b := p.Data(id); b[int(m.DataOff)+int(m.L3Off)+8] <= 1 {
-				// TTL expiry precedes resolution (RFC 1812): an expiring packet
-				// draws Time Exceeded even when the next hop is unresolved —
-				// traceroute must see this hop whether or not ARP has settled.
-				m.Error = ErrTTLExpired
-				dp.icmpTimeExceeded4(id, m)
-				nexts[i] = RewriteNextDrop
-			} else { // incomplete: resolve via ARP
-				nexts[i] = RewriteNextArp
-			}
-			continue
-		}
-		// tcp-mss: before the tunnel arm, so a GRE egress is clamped too, and
-		// not for a TTL that ends here (the arms below drop that one, and it
-		// is quoted as it came; rewriteIPv4 clamps after its own TTL test).
-		if dp.hasTCPMSS && dp.tcpMSSAsks(dp.Pool.rxIf(id, m), adj.IfID) {
-			if b, l3 := p.Data(id), int(m.DataOff)+int(m.L3Off); b[l3+8] > 1 {
-				dp.clampTCPMSS4(id, m, b, l3, adj.tcpMSSOut(dp.Pool.rxIf(id, m)))
-			}
-		}
-		if adj.Midchain { // MIDCHAIN (B2/GRE): encapsulate, then re-lookup the outer dst
-			// Tunnel MTU: an inner packet larger than the tunnel's effective MTU
-			// (underlay - encap overhead) can't be encapsulated -> drop + ICMP Frag
-			// Needed to the INNER sender. Guarded on IfID != 0 so a bare B2 ipip
-			// adjacency (no tunnel interface) keeps its outer-only MTU behavior —
-			// except for a super-frame, which must take the gate either way: encap
-			// would otherwise rewrite the head in place and leave the chain's GSO
-			// descriptor pointing at the wrong bytes.
-			if (adj.IfID != 0 || m.GSOType != 0) && dp.egressMTUConsumed4(id, m, adj.IfID, p.Bytes(id, m)) {
-				nexts[i] = RewriteNextDrop
-				continue
-			}
-			// A tunnel's inner packet leaves here: from the next node on, only
-			// the outer packet is looked at. The encapsulation writes in front
-			// of the inner header, so that is still there afterwards.
-			l3, inIf := int(m.DataOff)+int(m.L3Off), m.InputIf
-			if adj.OuterV6 { // GRE over IPv6: encap in an outer IPv6, re-lookup in ip6
-				if dp.encapMidchainOuter6(m, p.Data(id), false) {
-					if dp.flowAsks(id) {
-						dp.flowPassed(id, p.Data(id), l3, inIf)
-					}
-					if adj.stackedAdj != 0 { // stacked: skip the underlay lookup
-						m.NextHop = adj.stackedAdj
-						nexts[i] = RewriteNextEncap6Stacked
-					} else {
-						nexts[i] = RewriteNextEncap6
-					}
-				} else {
-					// The tunnel is a routing hop for the inner packet; an expired
-					// inner TTL must return Time Exceeded like any other hop (RFC 1812),
-					// not drop silently. The encap checks TTL before touching the buffer,
-					// so the inner packet is still intact to quote.
-					if m.Error == ErrTTLExpired {
-						dp.icmpTimeExceeded4(id, m)
-					}
-					nexts[i] = RewriteNextDrop
-				}
-				continue
-			}
-			if dp.encapMidchain4(m, p.Data(id)) {
-				if dp.flowAsks(id) {
-					dp.flowPassed(id, p.Data(id), l3, inIf)
-				}
-				nexts[i] = RewriteNextEncap
-			} else {
-				if m.Error == ErrTTLExpired {
-					dp.icmpTimeExceeded4(id, m)
-				}
-				nexts[i] = RewriteNextDrop
-			}
-			continue
-		}
-		// Full backing buffer (not the trimmed view): the L2 rewrite is written
-		// backwards from the IP header into headroom, and it is the only buffer
-		// slice this packet needs — the MTU check reads its total-length field
-		// from the same slice.
-		buf := p.Data(id)
 		l3 := int(m.DataOff) + int(m.L3Off)
-		ttl := buf[l3+8]
-		if ttl <= 1 { // TTL expiry takes precedence over MTU (RFC 1812): Time Exceeded
-			m.Error = ErrTTLExpired
-			dp.icmpTimeExceeded4(id, m)
-			nexts[i] = RewriteNextDrop
-			continue
+		off := int(id)*size + l3
+		h := (*[IPv4HeaderLen]byte)(data[off : off+IPv4HeaderLen : off+IPv4HeaderLen])
+		if adj.IfID != ifID {
+			dp.countTxLog(ifID, pkts, bytes)
+			ifID, pkts, bytes = adj.IfID, 0, 0
+			mtu = dp.ifMTU(ifID)
 		}
-		// A GSO super-frame headed for a GSO-capable port passes intact: that
-		// egress segments (or offloads) it to gso_size, so each emitted segment
-		// fits the MTU even though the aggregate does not. Any other egress gets
-		// SOFTWARE segmentation here, regardless of size: a GSO frame's L4
-		// checksum is still the pseudo-header partial, so passing even a small
-		// one through unsegmented would emit a bad-checksum packet. The segments
-		// re-enter this node (NextHop preserved: no re-lookup) and take the full
-		// egress tail (TTL decrement, L2 rewrite, BVI/bond/loopback arcs, output
-		// features) per segment; the consumed head goes to drop under the
-		// non-loss gso-segmented counter. ICMP Frag Needed is deliberately NOT
-		// sent: the sender's MSS already fits, so PMTUD cannot stop its TSO from
-		// producing super-frames (see gso.go). A capable egress whose MTU is
-		// smaller than the head's segments (a jumbo-ingress GRO train into a
-		// 1500-byte port) is segmented here too: it would cut to gso_size, not
-		// to its MTU.
-		if m.GSOType != 0 && !dp.gsoPassFits(id, m, adj.IfID) {
-			if dp.gsoSegmentTo(id, m, dp.ifMTU(adj.IfID), dp.ip4RewriteNode) {
-				m.Error = ErrGSOSegmented
-			}
-			nexts[i] = RewriteNextDrop
-			continue
+		if !readyToRewrite && (allSpecial || adj.L2Len == 0 || adj.Midchain || h[8] <= 1 || m.GSOType != 0 ||
+			binary.BigEndian.Uint16(h[2:4]) > mtu) {
+			break
 		}
-		// egress MTU (read live: MTU changes at runtime). Too big -> drop + ICMP
-		// Frag Needed (DF set) or silent ErrFragNotImpl (DF clear), before the
-		// rewrite so the ICMP return path still sees the arrival L2 source.
-		if mtu := dp.ifMTU(adj.IfID); m.GSOType == 0 && int(binary.BigEndian.Uint16(buf[l3+2:l3+4])) > int(mtu) {
-			if buf[l3+6]&ipv4FlagDF != 0 {
-				m.Error = ErrMTUExceeded
-				dp.icmpFragNeeded4(id, m, mtu)
-			} else if !dp.vxlanTooBig(id, m, mtu) {
-				m.Error = ErrFragNotImpl
-			}
-			nexts[i] = RewriteNextDrop
-			continue
-		}
+		readyToRewrite = false
 		// TTL-- with the RFC 1624 incremental checksum update (the TTL word
 		// dropped by 0x0100, so the one's-complement sum rises by 0x0100).
 		// A router-originated packet keeps the TTL it was given (BFD: 255).
-		if !p.IsLocal(id) {
-			buf[l3+8] = ttl - 1
-			c := uint32(binary.BigEndian.Uint16(buf[l3+10:l3+12])) + 0x0100
+		if !hasLocal || !p.local[id] {
+			h[8]--
+			c := uint32(binary.BigEndian.Uint16(h[10:12])) + 0x0100
 			if c >= 0xffff {
 				c++ // end-around carry; uint16 truncation completes the fold
 			}
-			binary.BigEndian.PutUint16(buf[l3+10:l3+12], uint16(c))
+			binary.BigEndian.PutUint16(h[10:12], uint16(c))
 		}
-		// prepend the pre-formed egress L2 header (into headroom).
+		// prepend the pre-formed egress L2 header (into headroom). The two
+		// lengths without a tunnel are copied as constants, which takes no call.
 		rw := adj.rw()
 		l2len := len(rw)
-		newOff := l3 - l2len
-		copy(buf[newOff:l3], rw)
-		dp.shiftGSOForL2(id, m, int(m.L3Off), l2len)
-		m.Length = m.Length - m.L3Off + uint16(l2len)
-		m.DataOff = uint16(newOff)
+		if l2len > l3 {
+			panic("dataplane: no headroom for the L2 header")
+		}
+		switch l2len {
+		case EthHeaderLen:
+			*(*[EthHeaderLen]byte)(data[off-EthHeaderLen : off : off]) = [EthHeaderLen]byte(rw)
+		case EthHeaderLen + VlanTagLen:
+			hdr := [EthHeaderLen + VlanTagLen]byte(rw) // by way of a local, or the compiler calls memmove
+			*(*[EthHeaderLen + VlanTagLen]byte)(data[off-EthHeaderLen-VlanTagLen : off : off]) = hdr
+		default:
+			for k, b := range rw { // not copy, which is a call
+				data[off-l2len+k] = b
+			}
+		}
+		m.Length += uint16(l2len) - m.L3Off
+		m.DataOff = uint16(l3 - l2len)
 		m.L3Off = uint16(l2len)
 		m.OutputIf = adj.Port
 		if nexts[i] = adj.rwArc; adj.rwArc == RewriteNextBvi {
 			m.OutputIf = adj.IfID // egress into a bridge domain, not a port
-		} else if dp.hasBond {
+		} else if hasBond {
 			if bs := dp.ifs.entries[adj.IfID].bond; bs != nil {
 				if len(bs.buckets) == 0 { // all members down: the bond is down
 					m.Error = bs.downErr()
@@ -450,55 +493,171 @@ func ip4RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 				}
 			}
 		}
-		if int(adj.IfID) < len(dp.TxPerIfLog) { // per-subif egress attribution
-			dp.TxPerIfLog[adj.IfID]++
-			dp.TxBytesPerIfLog[adj.IfID] += p.LiveLen(id, m)
-		}
+		pkts++ // per-subif egress attribution
+		bytes += p.LiveLen(id, m)
 	}
-	dp.EnqueueByNext(n, in, &nexts)
+	dp.countTxLog(ifID, pkts, bytes)
+	return i
+}
+
+// countTxLog adds packets to a logical interface's transmit counters.
+func (dp *Dataplane) countTxLog(ifID uint16, pkts, bytes uint64) {
+	if pkts != 0 && int(ifID) < len(dp.TxPerIfLog) {
+		dp.TxPerIfLog[ifID] += pkts
+		dp.TxBytesPerIfLog[ifID] += bytes
+	}
+}
+
+// ip4RewriteSpecial decides about a packet that may not simply get a new TTL
+// and a new L2 header: its adjacency has none to give or is a tunnel, tcp-mss
+// is on, the TTL ends here, it is a super-frame, or it is longer than the
+// egress MTU. It returns the arc the packet takes, or rewrite = true for one
+// that is to be rewritten like any other after all.
+func (dp *Dataplane) ip4RewriteSpecial(id BufferID, m *PacketBuffer, adj *Adjacency) (arc uint8, rewrite bool) {
+	if adj.L2Len == 0 {
+		return dp.ip4RewriteIncomplete(id, m, adj), false
+	}
+	b, l3 := dp.Pool.Data(id), int(m.DataOff)+int(m.L3Off)
+	expired := b[l3+8] <= 1
+	// tcp-mss: before the tunnel arm, so a GRE egress is clamped too, and
+	// not for a TTL that ends here (the arms below drop that one, and it
+	// is quoted as it came; rewriteIPv4 clamps after its own TTL test).
+	if !expired && dp.hasTCPMSS && dp.tcpMSSAsks(dp.Pool.rxIf(id, m), adj.IfID) {
+		dp.clampTCPMSS4(id, m, b, l3, adj.tcpMSSOut(dp.Pool.rxIf(id, m)))
+	}
+	if adj.Midchain { // MIDCHAIN (B2/GRE): encapsulate, then re-lookup the outer dst
+		return dp.ip4RewriteTunnel(id, m, adj), false
+	}
+	if expired { // TTL expiry takes precedence over MTU (RFC 1812): Time Exceeded
+		m.Error = ErrTTLExpired
+		dp.icmpTimeExceeded4(id, m)
+		return RewriteNextDrop, false
+	}
+	// A GSO super-frame headed for a GSO-capable port passes intact: that
+	// egress segments (or offloads) it to gso_size, so each emitted segment
+	// fits the MTU even though the aggregate does not. Any other egress gets
+	// SOFTWARE segmentation here, regardless of size: a GSO frame's L4
+	// checksum is still the pseudo-header partial, so passing even a small
+	// one through unsegmented would emit a bad-checksum packet. The segments
+	// re-enter this node (NextHop preserved: no re-lookup) and take the full
+	// egress tail (TTL decrement, L2 rewrite, BVI/bond/loopback arcs, output
+	// features) per segment; the consumed head goes to drop under the
+	// non-loss gso-segmented counter. ICMP Frag Needed is deliberately NOT
+	// sent: the sender's MSS already fits, so PMTUD cannot stop its TSO from
+	// producing super-frames (see gso.go). A capable egress whose MTU is
+	// smaller than the head's segments (a jumbo-ingress GRO train into a
+	// 1500-byte port) is segmented here too: it would cut to gso_size, not
+	// to its MTU.
+	if m.GSOType != 0 {
+		if dp.gsoPassFits(id, m, adj.IfID) {
+			dp.shiftGSOForL2(id, m, int(m.L3Off), len(adj.rw())) // for the L2 header it is about to get
+			return 0, true
+		}
+		if dp.gsoSegmentTo(id, m, dp.ifMTU(adj.IfID), dp.ip4RewriteNode) {
+			m.Error = ErrGSOSegmented
+		}
+		return RewriteNextDrop, false
+	}
+	// egress MTU (read live: MTU changes at runtime). Too big -> drop + ICMP
+	// Frag Needed (DF set) or silent ErrFragNotImpl (DF clear), before the
+	// rewrite so the ICMP return path still sees the arrival L2 source.
+	if mtu := dp.ifMTU(adj.IfID); binary.BigEndian.Uint16(b[l3+2:l3+4]) > mtu {
+		if b[l3+6]&ipv4FlagDF != 0 {
+			m.Error = ErrMTUExceeded
+			dp.icmpFragNeeded4(id, m, mtu)
+		} else if !dp.vxlanTooBig(id, m, mtu) {
+			m.Error = ErrFragNotImpl
+		}
+		return RewriteNextDrop, false
+	}
+	return 0, true
+}
+
+// ip4RewriteIncomplete picks the arc of a packet whose adjacency has no
+// rewrite: it is for the router itself, or its next hop is not resolved.
+func (dp *Dataplane) ip4RewriteIncomplete(id BufferID, m *PacketBuffer, adj *Adjacency) uint8 {
+	if adj.Kind == AdjLocal { // addressed to us: ICMP echo / punt seat
+		return RewriteNextLocal
+	}
+	if b := dp.Pool.Data(id); b[int(m.DataOff)+int(m.L3Off)+8] <= 1 {
+		// TTL expiry precedes resolution (RFC 1812): an expiring packet
+		// draws Time Exceeded even when the next hop is unresolved:
+		// traceroute must see this hop whether or not ARP has settled.
+		m.Error = ErrTTLExpired
+		dp.icmpTimeExceeded4(id, m)
+		return RewriteNextDrop
+	}
+	return RewriteNextArp // incomplete: resolve via ARP
+}
+
+// ip4RewriteTunnel encapsulates a packet for a tunnel and returns the arc it
+// takes from there: the outer packet is routed next.
+func (dp *Dataplane) ip4RewriteTunnel(id BufferID, m *PacketBuffer, adj *Adjacency) uint8 {
+	p := dp.Pool
+	// Tunnel MTU: an inner packet larger than the tunnel's effective MTU
+	// (underlay - encap overhead) can't be encapsulated -> drop + ICMP Frag
+	// Needed to the INNER sender. Guarded on IfID != 0 so a bare B2 ipip
+	// adjacency (no tunnel interface) keeps its outer-only MTU behavior,
+	// except for a super-frame, which must take the gate either way: encap
+	// would otherwise rewrite the head in place and leave the chain's GSO
+	// descriptor pointing at the wrong bytes.
+	if (adj.IfID != 0 || m.GSOType != 0) && dp.egressMTUConsumed4(id, m, adj.IfID, p.Bytes(id, m)) {
+		return RewriteNextDrop
+	}
+	// A tunnel's inner packet leaves here: from the next node on, only
+	// the outer packet is looked at. The encapsulation writes in front
+	// of the inner header, so that is still there afterwards.
+	l3, inIf := int(m.DataOff)+int(m.L3Off), m.InputIf
+	if adj.OuterV6 { // GRE over IPv6: encap in an outer IPv6, re-lookup in ip6
+		if dp.encapMidchainOuter6(m, p.Data(id), false) {
+			if dp.flowAsks(id) {
+				dp.flowPassed(id, p.Data(id), l3, inIf)
+			}
+			if adj.stackedAdj != 0 { // stacked: skip the underlay lookup
+				m.NextHop = adj.stackedAdj
+				return RewriteNextEncap6Stacked
+			}
+			return RewriteNextEncap6
+		}
+	} else if dp.encapMidchain4(m, p.Data(id)) {
+		if dp.flowAsks(id) {
+			dp.flowPassed(id, p.Data(id), l3, inIf)
+		}
+		return RewriteNextEncap
+	}
+	// Not encapsulated. The tunnel is a routing hop for the inner packet; an
+	// expired inner TTL must return Time Exceeded like any other hop (RFC 1812),
+	// not drop silently. The encap checks TTL before touching the buffer, so the
+	// inner packet is still intact to quote.
+	if m.Error == ErrTTLExpired {
+		dp.icmpTimeExceeded4(id, m)
+	}
+	return RewriteNextDrop
 }
 
 // txFn: terminal node. Counts, then either hands the frame (and buffer
 // ownership) to the custom Sink or frees in place.
 func txFn(dp *Dataplane, n *Node, in *Frame) {
 	p := dp.Pool
-	bytes := uint64(0)
 	if len(dp.lacpTx) != 0 { // some bond runs LACP (lacp.go)
 		dp.lacpTxFilter(in)
 	}
-	for i := 0; i < in.N; i++ {
-		id := in.Buffers[i]
+	watched := dp.hasBond || dp.capturing || dp.TxHook != nil // each packet by itself
+	port, pkts, bytes := uint16(0), uint64(0), uint64(0)      // a run of packets for one port
+	for _, id := range in.Buffers[:in.N] {
 		m := &p.meta[id]
-		// bond egress: OutputIf still names the bond (set by ip4/ip6-rewrite for
-		// routed traffic, or by a reply-same-interface path). Hash the 5-tuple to
-		// one member port so TxPerIf attributes to the real member. hasBond-gated,
-		// so a topology with no bonds pays nothing.
-		if dp.hasBond && int(m.OutputIf) < len(dp.ifs.entries) {
-			if bs := dp.ifs.entries[m.OutputIf].bond; bs != nil && len(bs.buckets) != 0 {
-				data := p.Data(id)
-				l3 := int(m.DataOff) + int(m.L3Off)
-				h := uint32(0)
-				if l3 < len(data) && data[l3]>>4 == 6 {
-					h = flowHash6(data, l3)
-				} else {
-					h = flowHash4(data, l3)
-				}
-				m.OutputIf = bs.buckets[h%uint32(len(bs.buckets))]
-			}
+		if watched {
+			dp.txWatched(id, m)
+			continue
 		}
-		ln := p.LiveLen(id, m)
-		bytes += ln
-		dp.TxPerIf[m.OutputIf]++
-		dp.TxBytesPerIf[m.OutputIf] += ln
-		if dp.capturing { // m.OutputIf is the final egress port (post bond-select)
-			dp.captureTx(m.OutputIf, p.Bytes(id, m))
+		if m.OutputIf != port {
+			dp.countTxPort(port, pkts, bytes)
+			port, pkts, bytes = m.OutputIf, 0, 0
 		}
-		if dp.TxHook != nil {
-			dp.TxHook(id, m, p.Bytes(id, m))
-		}
+		pkts++
+		bytes += p.LiveLen(id, m)
 	}
-	dp.TxPackets += uint64(in.N)
-	dp.TxBytes += bytes
+	dp.countTxPort(port, pkts, bytes)
 	if dp.tracing {
 		dp.traceForget(in)
 	}
@@ -507,6 +666,45 @@ func txFn(dp *Dataplane, n *Node, in *Frame) {
 		return
 	}
 	p.FreeChainN(in.Buffers[:in.N]) // Sink-less (tests/benchmarks): chains free their tails
+}
+
+// countTxPort adds packets to a port's transmit counters and to the totals.
+func (dp *Dataplane) countTxPort(port uint16, pkts, bytes uint64) {
+	if pkts != 0 {
+		dp.TxPerIf[port] += pkts
+		dp.TxBytesPerIf[port] += bytes
+		dp.TxPackets += pkts
+		dp.TxBytes += bytes
+	}
+}
+
+// txWatched counts a packet and does what else tx may have to do for one. The
+// packet is in the counters when a capture or the hook sees it.
+func (dp *Dataplane) txWatched(id BufferID, m *PacketBuffer) {
+	p := dp.Pool
+	// bond egress: OutputIf still names the bond (set by ip4/ip6-rewrite for
+	// routed traffic, or by a reply-same-interface path). Hash the 5-tuple to
+	// one member port so TxPerIf attributes to the real member.
+	if dp.hasBond && int(m.OutputIf) < len(dp.ifs.entries) {
+		if bs := dp.ifs.entries[m.OutputIf].bond; bs != nil && len(bs.buckets) != 0 {
+			data := p.Data(id)
+			l3 := int(m.DataOff) + int(m.L3Off)
+			h := uint32(0)
+			if l3 < len(data) && data[l3]>>4 == 6 {
+				h = flowHash6(data, l3)
+			} else {
+				h = flowHash4(data, l3)
+			}
+			m.OutputIf = bs.buckets[h%uint32(len(bs.buckets))]
+		}
+	}
+	dp.countTxPort(m.OutputIf, 1, p.LiveLen(id, m))
+	if dp.capturing { // m.OutputIf is the final egress port (post bond-select)
+		dp.captureTx(m.OutputIf, p.Bytes(id, m))
+	}
+	if dp.TxHook != nil {
+		dp.TxHook(id, m, p.Bytes(id, m))
+	}
 }
 
 // dropFn: terminal node. Count per reason, free. Chain-aware: a dropped packet

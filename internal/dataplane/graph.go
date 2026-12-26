@@ -1,6 +1,7 @@
 package dataplane
 
 import (
+	"encoding/binary"
 	"time"
 )
 
@@ -595,6 +596,10 @@ func (dp *Dataplane) EnqueueByNext(n *Node, in *Frame, nexts *[MaxFrame]uint8) {
 	for i < count {
 		arc := nexts[i]
 		j := i + 1
+		// Usually all packets take the same arc: eight at a time first.
+		for same := uint64(arc) * 0x0101010101010101; j+8 <= count && binary.LittleEndian.Uint64(nexts[j:]) == same; {
+			j += 8
+		}
 		for j < count && nexts[j] == arc {
 			j++
 		}
