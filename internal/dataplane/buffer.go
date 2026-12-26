@@ -674,7 +674,9 @@ func (p *BufferPool) AllocChainFrom(src []byte) (BufferID, bool) {
 // This is the single-copy ingress path: guest memory -> chain, no intermediate
 // scratch. ALL-OR-NOTHING like AllocChainFrom: any failure (pool pressure, or a
 // segment stream that doesn't provide `total` bytes) frees the partial chain and
-// returns ok=false, so the caller drops and nothing leaks.
+// returns ok=false, so the caller drops and nothing leaks. That includes a
+// panic: the segments are memory the guest owns, and a copy from it can fault
+// (internal/shmguard) with the head known to nobody but this function.
 func (p *BufferPool) AllocChainFromSegs(segs [][]byte, skip, total int) (BufferID, bool) {
 	if total <= 0 {
 		return 0, false
@@ -685,6 +687,14 @@ func (p *BufferPool) AllocChainFromSegs(segs [][]byte, skip, total int) (BufferI
 	}
 	p.meta[head] = PacketBuffer{DataOff: Headroom}
 	p.chain[head] = chainRec{total: uint32(total)}
+	// The one place that frees a chain that was not finished. A tail is linked
+	// before anything is copied into it, so the walk reaches all of them.
+	done := false
+	defer func() {
+		if !done {
+			p.FreeChain(head)
+		}
+	}()
 	cur := head
 	curCap := p.bufSize - Headroom
 	curLen := 0
@@ -704,7 +714,6 @@ func (p *BufferPool) AllocChainFromSegs(segs [][]byte, skip, total int) (BufferI
 				p.meta[cur].Length = uint16(curLen)
 				tail, ok := p.Alloc()
 				if !ok {
-					p.FreeChain(head) // walks the links set so far
 					return 0, false
 				}
 				p.meta[tail] = PacketBuffer{}
@@ -725,9 +734,9 @@ func (p *BufferPool) AllocChainFromSegs(segs [][]byte, skip, total int) (BufferI
 	}
 	p.meta[cur].Length = uint16(curLen)
 	if remaining != 0 { // segments didn't provide the promised bytes: hostile/bug
-		p.FreeChain(head)
 		return 0, false
 	}
+	done = true
 	return head, true
 }
 

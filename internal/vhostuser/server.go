@@ -13,6 +13,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/atoonk/teraplane/internal/envknob"
+	"github.com/atoonk/teraplane/internal/peerconn"
+	"github.com/atoonk/teraplane/internal/shmguard"
 	"github.com/atoonk/teraplane/internal/sockpath"
 )
 
@@ -22,6 +24,7 @@ var vhostDebug = envknob.Get("VHOST_DEBUG") != ""
 
 // Config configures a vhost-user backend server.
 type Config struct {
+	Name   string // logical interface name, for logs
 	Socket string // UNIX socket path to listen on (the backend is the server)
 	Port   uint16 // dataplane physical-port index (used by step 2; unused here)
 	// FirstMessageTimeout bounds how long a frontend may stay silent after
@@ -29,10 +32,14 @@ type Config struct {
 	// DefaultFirstMessageTimeout.
 	FirstMessageTimeout time.Duration
 
-	// afterMessage, when set, runs on the control goroutine after each
-	// handled message. Tests only: it is how a test makes the control
-	// goroutine panic with a device live.
-	afterMessage func(request)
+	// Hooks, for tests only. When set they run on the control goroutine for
+	// each message, once it is handled: beforePublish before the server
+	// decides whether the device is live, whilePublishing when the workers can
+	// see the device and its link has not moved yet, and afterPublish when all
+	// of that is done. They are how a test puts a fault or a panic there.
+	beforePublish   func(request)
+	whilePublishing func(*device)
+	afterPublish    func(request)
 }
 
 // Server is a vhost-user backend: it listens on a UNIX socket, accepts one
@@ -51,15 +58,26 @@ type Server struct {
 
 	// link is the operational state LinkState reports, gen<<1 | up, in one
 	// word so a reader sees an up bit and the generation it belongs to
-	// together. Written only through setLink, by the control goroutine (and
-	// by Close once that goroutine has gone).
+	// together. Written only through setLink, by the control goroutine.
 	link atomic.Uint64
 
-	mu      sync.Mutex // guards retired + active; control goroutine + Close only, never hot path
-	retired []*device  // disconnected devices kept mapped one cycle for worker safety
-	active  *msgConn   // the connection serve() is currently draining (nil when idle)
+	// mu guards active and activeDev, and what a device records about its
+	// fault. Held for a few instructions and never while waiting for workers.
+	// The control goroutine, Close and the goroutine that releases a device
+	// take it, and a worker only when its device faulted.
+	mu     sync.Mutex
+	active *msgConn // the connection serve() is currently draining (nil when idle)
+	// activeDev is the device active sets up and controls. One connection can
+	// go through several: a guest reset replaces the device and keeps the
+	// socket.
+	activeDev *device
 
-	acceptDone chan struct{} // closed when acceptLoop (the serve goroutine) exits
+	faults   atomic.Uint64 // devices given up because guest memory went away
+	faultLog peerconn.LogLimit
+
+	acceptor   *peerconn.Acceptor
+	acceptDone chan struct{}    // closed when acceptLoop (the serve goroutine) exits
+	retired    peerconn.Retirer // retired devices a worker is still inside
 }
 
 // Listen opens the backend socket and starts accepting frontends. It returns
@@ -73,14 +91,15 @@ func Listen(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, lfd: lfd, acceptDone: make(chan struct{})}
+	s := &Server{cfg: cfg, lfd: lfd, acceptDone: make(chan struct{}),
+		acceptor: peerconn.NewAcceptor(lfd, "vhost-user", cfg.Name, cfg.Socket)}
 	go s.acceptLoop()
 	return s, nil
 }
 
 // Device returns the currently connected, fully-set-up device, or nil. The
-// dataplane loads this once per batch; the pointer stays valid for the batch
-// because a retired device is unmapped only a cycle later.
+// dataplane loads this once per batch and takes a reference (device.acquire)
+// before it uses it: a retired device is released as soon as there is none.
 func (s *Server) Device() *device { return s.dev.Load() }
 
 // Connected reports whether a frontend has completed the handshake.
@@ -101,8 +120,8 @@ func (s *Server) GuestMTU() int {
 // of a multiqueue guest come up one message at a time after that, and a
 // frame handed to a pair that is not yet enabled is a counted TX drop.
 // It holds a reference on the device while it looks: queuePairReady reads
-// d.mem, which a retiring device's close sets to nil, and close waits for
-// references, not for time.
+// d.mem, which close sets to nil, and a retired device is closed only when
+// there is no reference left.
 func (s *Server) QueuePairReady(qp int) bool {
 	d := s.dev.Load()
 	if d == nil || !d.acquire(0) {
@@ -177,15 +196,9 @@ func (s *Server) Socket() string { return s.cfg.Socket }
 func (s *Server) acceptLoop() {
 	defer close(s.acceptDone) // signal Close that serve has fully stopped
 	for {
-		nfd, _, err := unix.Accept(s.lfd)
-		if err != nil {
-			if s.closed.Load() {
-				return
-			}
-			if err == unix.EINTR {
-				continue
-			}
-			return
+		nfd, ok := s.acceptor.Next()
+		if !ok {
+			return // closing, or the listener is broken
 		}
 		mc := &msgConn{fd: nfd}
 		// Register as active under mu, refusing new work once closing, so Close
@@ -200,28 +213,134 @@ func (s *Server) acceptLoop() {
 		s.mu.Unlock()
 
 		s.serveGuarded(mc)
-
-		s.mu.Lock()
-		s.active = nil
-		s.mu.Unlock()
 	}
 }
 
+// closeConn closes the connection, after making sure nobody can still shut
+// its descriptor number down.
+func (s *Server) closeConn(mc *msgConn) {
+	s.mu.Lock()
+	s.active, s.activeDev = nil, nil
+	s.mu.Unlock()
+	mc.close()
+}
+
+// takeOver makes nd the device the connection controls, in place of old. It
+// refuses when old has faulted: the connection is being shut down for it, and
+// what is still queued on the socket must not bring a device up.
+func (s *Server) takeOver(old, nd *device) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if old != nil && old.faulted {
+		return false
+	}
+	s.activeDev = nd
+	return true
+}
+
+// publish makes d the live device if its queue pair 0 is ready, and moves the
+// link to match. It is one step for deviceFaulted: a device that a worker has
+// given up is not published again and brings no link up, whatever the messages
+// still queued on the socket say. Control goroutine only, after every message
+// and not only the first that finds d ready:
+//
+//   - higher queue pairs are set up after pair 0 published d, and storing the
+//     same pointer again is the release that makes them visible to their
+//     workers, whose Device() per batch is the acquire;
+//   - a published device stays published while its pair 0 is stopped or
+//     disabled, and the link must fall then.
+//
+// ready() reads d.mem, which only the control goroutine writes.
+func (s *Server) publish(d *device) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	up := s.activeDev == d && !d.faulted && d.ready()
+	if up {
+		s.dev.Store(d)
+		d.published = true // freeze global config; see device post-publish safety
+		if s.cfg.whilePublishing != nil {
+			s.cfg.whilePublishing(d)
+		}
+	}
+	s.setLink(up)
+}
+
+// deviceFaulted gives up d because guest memory went away under it. The
+// worker that found out calls it, holding its reference, and goes on with its
+// other ports: from here on no batch enters d, and the control goroutine,
+// woken by the shutdown, retires it as it does when a guest leaves. A worker
+// never unmaps, closes a descriptor or waits for another worker.
+//
+// Several workers can find out at once, and one can find out late, when d is
+// long retired. The first of them counts it. The connection is shut down only
+// while d is the device it controls: after a guest reset the same socket
+// belongs to d's successor.
+func (s *Server) deviceFaulted(d *device) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d.faulted {
+		return
+	}
+	d.faulted = true
+	d.closing.Store(true)
+	s.faults.Add(1)
+	if s.active != nil && s.activeDev == d {
+		s.active.shutdown()
+	}
+}
+
+// contain ends one operation on d's guest memory, and is deferred with it:
+//
+//	defer p.srv.contain(d, shmguard.Arm())
+//
+// A fault in d's memory gives d up and the operation returns; any other panic
+// goes on. What the operation owned is freed by its caller or by a cleanup
+// deferred before this one.
+func (s *Server) contain(d *device, old bool) {
+	shmguard.Restore(old)
+	if r := recover(); r != nil {
+		if addr, ok := shmguard.FaultAddr(r); !ok || !d.mem.maps(addr) {
+			panic(r)
+		}
+		s.deviceFaulted(d)
+	}
+}
+
+// logFault says that d was given up on a fault: once for a device, and for the
+// interface at most once a minute, so that a peer which keeps coming back
+// without its memory does not fill the log. The control goroutine and the
+// goroutine that releases d call it, so that no worker writes a log line.
+func (s *Server) logFault(d *device) {
+	s.mu.Lock()
+	say := d.faulted && !d.said
+	d.said = d.said || say
+	s.mu.Unlock()
+	if !say {
+		return
+	}
+	if suppressed, ok := s.faultLog.Allow(); ok {
+		slog.Warn("vhost-user: peer shared memory became inaccessible; the connection is dropped and the interface waits for a new one",
+			"interface", s.cfg.Name, "socket", s.cfg.Socket, "suppressed", suppressed, "total", s.faults.Load())
+	}
+}
+
+// PeerFaults returns how many devices were given up because guest memory
+// became inaccessible.
+func (s *Server) PeerFaults() uint64 { return s.faults.Load() }
+
 // serveGuarded wraps serve with a recover backstop: the frontend is untrusted, so
 // a malformed message that trips a decode panic drops the connection and is
-// counted, never crashing the process; acceptLoop then serves the next frontend.
+// counted, never crashing the process. serve has cleaned up by then, as after
+// any other end of a connection, so whoever sees the panic counted sees the
+// link down. acceptLoop then serves the next frontend.
 func (s *Server) serveGuarded(mc *msgConn) {
 	defer func() {
 		if r := recover(); r != nil {
-			// The link first: whoever sees the panic counted sees it down.
-			s.setLink(false)
 			s.panics.Add(1)
 			// Say so: the guest has just lost its network, and a counter
 			// nothing reads is no evidence of why.
 			slog.Error("vhost-user: dropped the frontend after a panic handling its message",
 				"socket", s.cfg.Socket, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
-			s.dev.Store(nil)
-			mc.close()
 		}
 	}()
 	s.serve(mc)
@@ -248,8 +367,15 @@ const DefaultFirstMessageTimeout = 30 * time.Second
 func (s *Server) serve(mc *msgConn) {
 	d := newDevice(mc)
 	d.rejects = &s.rejects
+	s.takeOver(nil, d)
+	// However this ends, a panic included, the connection and the device it
+	// controls by then are cleaned up here.
+	defer func() {
+		s.withdraw(d)
+		s.closeConn(mc)
+		s.reclaim(d)
+	}()
 	if err := mc.setReadTimeout(s.cfg.FirstMessageTimeout); err != nil {
-		mc.close()
 		return
 	}
 	spoken := false
@@ -260,21 +386,22 @@ func (s *Server) serve(mc *msgConn) {
 			// from here on.
 			spoken = true
 			if e := mc.setReadTimeout(0); e != nil {
-				break
+				closeAll(fds)
+				return
 			}
 		}
 		if err != nil {
 			if vhostDebug {
 				fmt.Fprintf(os.Stderr, "[vhost] recv error: %v\n", err)
 			}
-			break
+			return
 		}
 		if h.version() != flagVersion1 {
 			if vhostDebug {
 				fmt.Fprintf(os.Stderr, "[vhost] bad version: req=%v flags=%#x\n", h.req, h.flags)
 			}
 			closeAll(fds)
-			break // unsupported protocol version
+			return // unsupported protocol version
 		}
 		if vhostDebug {
 			idx := int64(-1)
@@ -286,75 +413,77 @@ func (s *Server) serve(mc *msgConn) {
 		}
 		err = d.handle(h, payload, fds)
 		if errors.Is(err, errRenegotiate) {
-			// The guest reset the device. Retire this one exactly as a
-			// disconnect would and carry on on the same connection: the
-			// frontend is not going to reconnect, and dropping it here left
-			// the VM with no network unless QEMU was started with reconnect.
+			// The guest reset the device. Retire this one as a disconnect
+			// would and carry on on the same connection, which belongs to the
+			// new device from here on: the frontend is not going to reconnect,
+			// and dropping it here left the VM with no network unless QEMU was
+			// started with reconnect.
 			nd := d.successor()
-			s.retire(d)
+			if !s.takeOver(d, nd) {
+				return // d has faulted: the connection is going away
+			}
+			old := d
 			d = nd
-			err = d.handle(h, payload, fds)
+			s.withdraw(old)
+			s.reclaim(old)
+			// No descriptors this time: the first call closed any that came
+			// with the message, and their numbers may be in use again.
+			err = d.handle(h, payload, nil)
 		}
 		if err != nil {
 			if vhostDebug {
 				fmt.Fprintf(os.Stderr, "[vhost] handle %v FAILED: %v\n", h.req, err)
 			}
-			break // protocol error / hostile input: drop the connection
+			return // protocol error / hostile input: drop the connection
 		}
-		if d.ready() {
-			// (Re)publish on every handled message once queue pair 0 is ready. The
-			// first store makes qp0 live; each later store is a release barrier so
-			// that higher queue pairs — set up AFTER qp0 triggers publish — become
-			// visible to their workers, whose per-batch Device() load is the acquire.
-			// Storing the same pointer is cheap and races nothing (single writer).
-			s.dev.Store(d)
-			d.published = true // freeze global config; see device post-publish safety
+		if s.cfg.beforePublish != nil {
+			s.cfg.beforePublish(h.req)
 		}
-		// After every message, not only at publish: a published device stays
-		// published while its pair 0 is stopped or disabled, and the link
-		// must fall then. ready() reads d.mem, which only this goroutine
-		// writes.
-		s.setLink(d.ready())
-		if s.cfg.afterMessage != nil {
-			s.cfg.afterMessage(h.req)
+		s.publish(d)
+		if s.cfg.afterPublish != nil {
+			s.cfg.afterPublish(h.req)
 		}
 	}
-	// Retract the device from the hot path, then retire it: keep THIS one mapped
-	// (a worker may still hold its pointer from a µs ago) and reclaim any device
-	// retired in an earlier cycle — provably unreferenced now. Bounds retired to
-	// one, closing the per-reconnect mmap/eventfd leak. (memif's pattern.)
-	s.retire(d)
-	mc.close()
 }
 
-// retire retracts d from the hot path and keeps it mapped one cycle (a worker
-// may still hold its pointer from a microsecond ago), reclaiming the device
-// retired before it, which no worker can reference any more. Bounds retired to
-// one, closing the per-reconnect mmap/eventfd leak. (memif's pattern.)
-func (s *Server) retire(d *device) {
-	s.setLink(false)
+// withdraw takes d away from the workers: none enters it from here on.
+func (s *Server) withdraw(d *device) {
 	s.dev.Store(nil)
-	s.mu.Lock()
-	old := s.retired
-	s.retired = []*device{d}
-	s.mu.Unlock()
-	for _, od := range old {
-		od.close()
-	}
+	d.closing.Store(true)
+	s.setLink(false)
 }
 
-// Close stops accepting, unmaps every device (live + retired), and removes the
-// socket. The caller must stop any worker polling Device() first.
+// reclaim releases a device that was withdrawn: at once, or when the last
+// worker inside it leaves. It does not wait for that worker, so the guest's
+// next device, or the next frontend, can come up meanwhile.
+func (s *Server) reclaim(d *device) {
+	s.logFault(d)
+	s.retired.Retire(func() bool { return d.refsHeld() != 0 },
+		func() {
+			d.close()
+			s.logFault(d) // a worker may have found the fault on its way out
+		},
+		func() {
+			slog.Warn("vhost-user: a worker is still inside a retired device; its memory stays mapped until it leaves",
+				"interface", s.cfg.Name, "socket", s.cfg.Socket, "refs", d.refsHeld())
+		})
+}
+
+// Close stops accepting, ends the connection, releases its device and removes
+// the socket. The caller stops the workers first. One that is still inside a
+// device keeps that device's memory mapped, and Close does not wait for it for
+// long: the memory is released when the worker leaves.
 func (s *Server) Close() error {
 	if !s.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	// Stop the serve goroutine BEFORE tearing down any device, so it can't touch
-	// dev/retired concurrently (the Close-vs-serve race on d.mem: ready() reading
-	// it while close() nils it). shutdown() — NOT close() — is what unblocks a
-	// thread blocked in Accept on Linux (a bare close leaves it blocked forever);
-	// shutting down the in-progress connection likewise unblocks its recv without
-	// closing the fd (serve still owns that close). Then wait for acceptLoop.
+	// shutdown(), not close(), is what unblocks a thread blocked in Accept on
+	// Linux (a bare close leaves it blocked forever); shutting down the
+	// in-progress connection likewise unblocks its recv without closing the fd
+	// (serve still owns that close). Then wait for acceptLoop: by the time it is
+	// done, serve has retired its device and the link word is down (LinkState
+	// has read down since closed was set above).
+	s.acceptor.Stop()
 	_ = unix.Shutdown(s.lfd, unix.SHUT_RDWR)
 	s.mu.Lock()
 	if s.active != nil {
@@ -363,21 +492,7 @@ func (s *Server) Close() error {
 	s.mu.Unlock()
 	<-s.acceptDone
 	unix.Close(s.lfd)
-	// No setLink here: serve retires its device (or the panic guard drops
-	// the link) before acceptDone closes, so the word is already down, and
-	// LinkState has read down since closed was set above.
-
-	// serve has exited: it has retracted (s.dev == nil) and retired its device.
-	if d := s.dev.Swap(nil); d != nil {
-		d.close() // belt-and-suspenders; normally already nil
-	}
-	s.mu.Lock()
-	retired := s.retired
-	s.retired = nil
-	s.mu.Unlock()
-	for _, d := range retired {
-		d.close()
-	}
+	s.retired.Drain(2 * time.Second)
 	sockpath.RemoveOwn(s.cfg.Socket) // only if still a socket
 	return nil
 }

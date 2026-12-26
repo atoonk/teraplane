@@ -1,14 +1,16 @@
 package memif
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/atoonk/teraplane/internal/dataplane"
+	"github.com/atoonk/teraplane/internal/peerconn"
+	"github.com/atoonk/teraplane/internal/shmguard"
 	"github.com/atoonk/teraplane/internal/sockpath"
 	"golang.org/x/sys/unix"
 )
@@ -33,6 +35,13 @@ type Config struct {
 	// handshake; 0 => DefaultHandshakeTimeout. See that constant for why it is
 	// as large as it is.
 	HandshakeTimeout time.Duration
+
+	// onAccept, when set, runs on the control goroutine between accepting a
+	// peer and registering its socket, and onPublish while a connection is
+	// published, before its link comes up. Tests only: they are how a test
+	// puts a Close or a fault at those points.
+	onAccept  func()
+	onPublish func(*conn)
 
 	// onParked, when set, runs on the control goroutine right after a
 	// connection is published, before it parks. Tests only: it is how a
@@ -66,11 +75,15 @@ type conn struct {
 	// Teardown interlock, the same one vhostuser's device carries and for
 	// the same reason: a worker loads this pointer once per batch and then
 	// works inside the mapped regions, while the control goroutine retires
-	// conns and unmaps them a cycle later. One cycle is a statement about
-	// time, not about ordering; a worker descheduled across two reconnects
-	// would have its regions munmapped underneath it.
+	// the connection. Its regions are unmapped when closing is set and no
+	// reference is left, however long a worker is descheduled in its batch.
 	refs    [maxRefSlots]refSlot
 	closing atomic.Bool
+
+	// faulted: the peer's memory went away under an operation on this
+	// connection (Port.connFaulted). said: that has been logged. Both are
+	// guarded by Port.ctlMu.
+	faulted, said bool
 }
 
 // maxRefSlots bounds the striping below. Workers are numbered from 0 by the
@@ -90,8 +103,10 @@ type refSlot struct {
 
 // acquire takes a reference for one batch, false if the conn is being torn
 // down. Sequentially consistent atomics are what make the handshake with
-// unmap correct: a worker increments then reads closing, unmap stores closing
-// then reads the counts, so at least one of the two sees the other.
+// Port.retire correct: a worker increments then reads closing, retire stores
+// closing then reads the counts, so at least one of the two sees the other.
+// Once closing is set and the counts read zero no worker is inside c or will
+// be.
 func (c *conn) acquire(worker int) bool {
 	s := &c.refs[refIndex(worker)]
 	s.n.Add(1)
@@ -111,7 +126,7 @@ func refIndex(worker int) int {
 	return worker
 }
 
-// refsHeld sums the stripes. Only the control goroutine calls it.
+// refsHeld sums the stripes.
 func (c *conn) refsHeld() int32 {
 	var n int32
 	for i := range c.refs {
@@ -120,32 +135,9 @@ func (c *conn) refsHeld() int32 {
 	return n
 }
 
-// waitIdle waits for in-flight batches to leave. A batch is microseconds, so
-// the spin almost always wins; the sleep is for a wedged worker.
-func (c *conn) waitIdle(limit time.Duration) bool {
-	for i := 0; c.refsHeld() != 0; i++ {
-		if i < 1000 {
-			runtime.Gosched()
-			continue
-		}
-		if limit <= 0 {
-			return false
-		}
-		time.Sleep(time.Millisecond)
-		limit -= time.Millisecond
-	}
-	return true
-}
-
+// unmap releases what c holds. No worker may be inside it: Port.retire sees to
+// that.
 func (c *conn) unmap() {
-	c.closing.Store(true)
-	if !c.waitIdle(2 * time.Second) {
-		// Leaking the mapping beats unmapping memory a live worker still
-		// holds: that is a SIGSEGV, and no recover() catches it.
-		slog.Warn("memif: a worker is still inside a retired connection; leaving its memory mapped",
-			"refs", c.refsHeld())
-		return
-	}
 	for _, m := range c.regions {
 		_ = unix.Munmap(m)
 	}
@@ -177,8 +169,8 @@ type Port struct {
 	// together. Written only through setLink.
 	link atomic.Uint64
 
-	mu      sync.Mutex // guards retired; control-goroutine + Close only (never hot path)
-	retired []*conn    // disconnected conns kept mapped until Close (avoids worker use-after-munmap)
+	acceptor *peerconn.Acceptor
+	retired  peerconn.Retirer // ended connections a worker is still inside
 
 	// Shutdown handshake. Close must not close lfd while the accept
 	// goroutine is blocked on it: the number is reusable the moment it is
@@ -188,8 +180,22 @@ type Port struct {
 	// a freshly opened master was served by a CLOSED port's goroutine and
 	// refused with that dead port's interface id. Close wakes the goroutine
 	// with shutdown(2) instead and waits for it to leave before closing.
-	ctlFd      atomic.Int32  // active control connection, -1 when parked in Accept
 	acceptDone chan struct{} // closed when the accept goroutine has returned
+
+	// ctlMu guards which control socket is open and which connection it
+	// controls, so that whoever shuts the socket down (Close, or a worker
+	// whose connection faulted) never does it to a number that has been
+	// closed and reused, nor to the next peer's. It also guards what a
+	// connection records about its fault. Held for a few instructions and
+	// never while waiting for workers. The control goroutine, Close and the
+	// goroutine that releases a connection take it. A worker takes it only on
+	// a fault, and finds a connection published with its link up or not at all.
+	ctlMu   sync.Mutex
+	ctlFd   int   // active control connection, -1 when parked in Accept
+	ctlConn *conn // the published connection ctlFd controls, nil before CONNECTED
+
+	faults   atomic.Uint64 // connections given up because the peer's memory went away
+	faultLog peerconn.LogLimit
 }
 
 var (
@@ -210,8 +216,8 @@ func Open(cfg Config) (*Port, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Port{cfg: cfg, lfd: fd, acceptDone: make(chan struct{})}
-	p.ctlFd.Store(-1)
+	p := &Port{cfg: cfg, lfd: fd, ctlFd: -1, acceptDone: make(chan struct{}),
+		acceptor: peerconn.NewAcceptor(fd, "memif", cfg.Name, cfg.Socket)}
 	if cfg.Queues > 1 {
 		p.queues = make([]*Queue, cfg.Queues)
 		for q := range p.queues {
@@ -247,7 +253,8 @@ func (p *Port) LinkState() (up bool, gen uint64) {
 
 // setLink publishes a link transition. A down-to-up edge starts a new
 // generation; repeating the current state changes nothing. A CAS loop rather
-// than a store because a recovered panic and Close can write it too.
+// than a store because Close can write it too, when the control goroutine has
+// not ended in time.
 func (p *Port) setLink(up bool) {
 	for {
 		old := p.link.Load()
@@ -278,12 +285,19 @@ func (p *Port) Pending() bool {
 		return false
 	}
 	defer c.release(0)
-	for ri, r := range c.rxRings {
-		if r.loadHead() != c.rxCur[ri] {
+	return p.pending(c, 0, len(c.rxRings))
+}
+
+// pending reports whether an S2M ring in [first, last) holds frames not yet
+// consumed. The caller holds a reference on c.
+func (p *Port) pending(c *conn, first, last int) bool {
+	defer p.contain(c, shmguard.Arm())
+	for ri := first; ri < last; ri++ {
+		if c.rxRings[ri].loadHead() != c.rxCur[ri] {
 			return true
 		}
 	}
-	return false
+	return false // also what a fault returns: Read finds c given up
 }
 
 // Socket returns the listener path (for operational state).
@@ -294,17 +308,19 @@ func (p *Port) acceptLoop() {
 	// syscall on lfd and the fd can safely be released.
 	defer close(p.acceptDone)
 	for {
-		nfd, _, err := unix.Accept(p.lfd)
-		if err != nil {
-			if p.closed.Load() {
-				return
-			}
-			if err == unix.EINTR {
-				continue
-			}
-			return // listener closed or broken
+		nfd, ok := p.acceptor.Next()
+		if !ok {
+			return // closing, or the listener is broken
 		}
-		p.serveGuarded(&msgConn{fd: nfd})
+		if p.cfg.onAccept != nil {
+			p.cfg.onAccept()
+		}
+		mc := &msgConn{fd: nfd}
+		if !p.openCtl(mc) {
+			mc.close() // accepted just before Close, which waits for us
+			return
+		}
+		p.serveGuarded(mc)
 		if p.closed.Load() {
 			return
 		}
@@ -314,19 +330,143 @@ func (p *Port) acceptLoop() {
 // serveGuarded wraps serve with a recover backstop: the peer is an untrusted
 // separate process, so a malformed control message that trips an unguarded
 // decode (a bug we also fix at the root) must drop the connection and be
-// counted, never crash the router. acceptLoop then continues to the next peer.
+// counted, never crash the router. serve has cleaned up by then, as after any
+// other end of a connection, so whoever sees the panic counted sees the link
+// down. acceptLoop then continues to the next peer.
 func (p *Port) serveGuarded(mc *msgConn) {
 	defer func() {
 		if r := recover(); r != nil {
-			// The link first: whoever sees the panic counted sees it down.
-			p.setLink(false)
 			p.panics.Add(1)
-			p.conn.Store(nil)
-			mc.close()
 		}
 	}()
 	p.serve(mc)
 }
+
+// openCtl makes mc the open control socket, so that Close can shut it down:
+// the accept goroutine is in it for as long as the peer stays, and Close must
+// not wait for a peer to leave of its own accord. It refuses once Close has
+// started. Close sets closed before it takes the lock to look for a socket,
+// so either it finds this one or this finds closed set.
+func (p *Port) openCtl(mc *msgConn) bool {
+	p.ctlMu.Lock()
+	defer p.ctlMu.Unlock()
+	if p.closed.Load() {
+		return false
+	}
+	p.ctlFd, p.ctlConn = mc.fd, nil
+	return true
+}
+
+// publish makes c the live connection, the one the open control socket
+// controls, and brings the link up. It is one step for connFaulted: a worker
+// that sees c and faults in it at once gives up a connection whose link is
+// up, and the link does not come up for one already given up.
+func (p *Port) publish(c *conn) {
+	p.ctlMu.Lock()
+	defer p.ctlMu.Unlock()
+	p.ctlConn = c
+	p.conn.Store(c)
+	if p.cfg.onPublish != nil {
+		p.cfg.onPublish(c)
+	}
+	p.setLink(true)
+}
+
+// closeCtl closes the control socket, after making sure nobody can still
+// shut its number down.
+func (p *Port) closeCtl(mc *msgConn) {
+	p.ctlMu.Lock()
+	p.ctlFd, p.ctlConn = -1, nil
+	p.ctlMu.Unlock()
+	mc.close()
+}
+
+// connFaulted gives up c because the peer's memory went away under it. The
+// worker that found out calls it, holding its reference, and goes on with its
+// other ports: from here on no batch enters c, and the control goroutine,
+// woken by the shutdown, retires it as it does any peer that left. A worker
+// never unmaps, closes a descriptor or waits for another worker.
+//
+// Several workers can find out at once, and one can find out late, when c is
+// long retired and another peer connected. The first of them counts it, and
+// only the socket that controls c is shut down.
+func (p *Port) connFaulted(c *conn) {
+	p.ctlMu.Lock()
+	defer p.ctlMu.Unlock()
+	if c.faulted {
+		return
+	}
+	c.faulted = true
+	c.closing.Store(true)
+	p.faults.Add(1)
+	if p.ctlConn == c {
+		_ = unix.Shutdown(p.ctlFd, unix.SHUT_RDWR)
+	}
+}
+
+// contain ends one operation on c's memory, and is deferred with it:
+//
+//	defer p.contain(c, shmguard.Arm())
+//
+// A fault in c's memory gives c up and the operation returns; any other panic
+// goes on. What the operation owned (a buffer being filled, the packets being
+// sent) is freed by a cleanup deferred before this one, which therefore runs
+// after it, in both cases.
+func (p *Port) contain(c *conn, old bool) {
+	shmguard.Restore(old)
+	if r := recover(); r != nil {
+		if addr, ok := shmguard.FaultAddr(r); !ok || !c.maps(addr) {
+			panic(r)
+		}
+		p.connFaulted(c)
+	}
+}
+
+// logFault says that c was given up on a fault: once for a connection, and for
+// the interface at most once a minute, so that a peer which keeps coming back
+// without its memory does not fill the log. The control goroutine and the
+// goroutine that releases c call it, so that no worker writes a log line.
+func (p *Port) logFault(c *conn) {
+	p.ctlMu.Lock()
+	say := c.faulted && !c.said
+	c.said = c.said || say
+	p.ctlMu.Unlock()
+	if !say {
+		return
+	}
+	if suppressed, ok := p.faultLog.Allow(); ok {
+		slog.Warn("memif: peer shared memory became inaccessible; the connection is dropped and the interface waits for a new peer",
+			"interface", p.cfg.Name, "socket", p.cfg.Socket, "suppressed", suppressed, "total", p.faults.Load())
+	}
+}
+
+// retire ends c and its control socket mc, whatever state they are in: the one
+// way a connection goes, whether the peer left, broke the protocol or lost its
+// memory, the handshake failed, or the control goroutine panicked.
+//
+// First nobody can enter c or shut the socket down any more. Then c's memory
+// and descriptors are released, at once unless a worker is inside. Nothing
+// waits for that worker here: the next peer can connect.
+func (p *Port) retire(c *conn, mc *msgConn) {
+	p.conn.Store(nil)
+	c.closing.Store(true)
+	p.setLink(false)
+	p.closeCtl(mc)
+	p.logFault(c)
+	p.retired.Retire(func() bool { return c.refsHeld() != 0 },
+		func() {
+			c.unmap()
+			p.logFault(c) // a worker may have found the fault on its way out
+		},
+		func() {
+			slog.Warn("memif: a worker is still inside a connection that ended; its memory stays mapped until it leaves",
+				"interface", p.cfg.Name, "socket", p.cfg.Socket, "refs", c.refsHeld())
+		})
+}
+
+// PeerFaults returns how many connections were given up because the peer's
+// shared memory became inaccessible.
+func (p *Port) PeerFaults() uint64 { return p.faults.Load() }
 
 // Panics returns the number of recovered control-goroutine panics (hostile or
 // buggy peer). Always 0 in normal operation.
@@ -352,31 +492,25 @@ func (p *Port) Panics() uint64 { return p.panics.Load() }
 const DefaultHandshakeTimeout = 30 * time.Second
 
 // serve runs the master handshake, publishes the connection, then parks until
-// the peer goes away.
+// the peer goes away. However it ends, a panic included, retire cleans up.
 func (p *Port) serve(mc *msgConn) {
-	// Published so Close can shut this connection down: the accept goroutine
-	// parks here for as long as the peer stays, and Close must not wait for
-	// a peer to leave of its own accord.
-	p.ctlFd.Store(int32(mc.fd))
-	defer p.ctlFd.Store(-1)
+	c := &conn{bufSize: int(p.cfg.BufferSize)}
+	defer func() { p.retire(c, mc) }()
 	// Bounded only for the handshake. The parked phase below waits for a peer
 	// that is legitimately silent -- it has nothing to say until it leaves --
 	// so a timeout there would spin instead of blocking.
 	if err := mc.setReadTimeout(p.cfg.HandshakeTimeout); err != nil {
-		mc.close()
 		return
 	}
-	c, err := p.handshake(mc)
+	err := p.handshake(mc, c)
 	if err == nil {
 		err = mc.setReadTimeout(0) // back to blocking for the parked phase
 	}
 	if err != nil {
 		_ = mc.send((&Disconnect{Reason: err.Error()}).encode(), -1)
-		mc.close()
 		return
 	}
-	p.conn.Store(c)
-	p.setLink(true)
+	p.publish(c)
 	if p.cfg.onParked != nil {
 		p.cfg.onParked()
 	}
@@ -393,22 +527,6 @@ func (p *Port) serve(mc *msgConn) {
 			break
 		}
 	}
-	p.setLink(false)
-	p.conn.Store(nil)
-	// Keep THIS just-retired conn mapped: a worker Read/Write in flight may still
-	// hold its pointer (a microsecond window). But conns retired in earlier
-	// cycles are now provably unreferenced — any worker that held one finished
-	// its batch long before this connection even began — so reclaim them here.
-	// This bounds retired conns to one, closing the per-reconnect mmap/eventfd
-	// leak while preserving worker safety.
-	p.mu.Lock()
-	old := p.retired
-	p.retired = []*conn{c}
-	p.mu.Unlock()
-	for _, oc := range old {
-		oc.unmap()
-	}
-	mc.close()
 }
 
 // A peer may disconnect at any point. Only a validated INIT authorizes
@@ -420,8 +538,10 @@ func allowedAfterHello(msg MsgType, initialized bool) bool {
 	return msg != MsgInit
 }
 
-// handshake runs the master side of the connection setup (memif socket.c).
-func (p *Port) handshake(mc *msgConn) (*conn, error) {
+// handshake runs the master side of the connection setup (memif socket.c). It
+// builds c, which stays the caller's: what a handshake that fails has already
+// mapped or opened is in c.
+func (p *Port) handshake(mc *msgConn, c *conn) error {
 	maxIdx := MaxS2MRingIndex
 	if p.cfg.Queues > 1 {
 		// A ring beyond the last queue would have no worker reading it:
@@ -432,23 +552,14 @@ func (p *Port) handshake(mc *msgConn) (*conn, error) {
 		MaxM2SRing: maxIdx, MaxS2MRing: maxIdx, MaxLog2RingSize: MaxLog2RingSize}
 	copy(hello.Name[:], "teraplane")
 	if err := mc.send(hello.encode(), -1); err != nil {
-		return nil, err
+		return err
 	}
-	c := &conn{bufSize: int(p.cfg.BufferSize), maxRings: int(maxIdx) + 1}
-	// On any error, free whatever this partial connection already mapped
-	// (regions) or opened (interrupt eventfds) — an aborted handshake must not
-	// leak. Only a successful MsgConnect clears the flag (and hands c back).
-	success := false
+	c.maxRings = int(maxIdx) + 1
 	initialized := false
-	defer func() {
-		if !success {
-			c.unmap()
-		}
-	}()
 	for {
 		buf, fd, err := mc.recv()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		// Control datagrams are exactly MsgSize bytes; a short one from a hostile
 		// peer would make the fixed-offset decoders below read out of bounds.
@@ -456,14 +567,14 @@ func (p *Port) handshake(mc *msgConn) (*conn, error) {
 			if fd >= 0 {
 				unix.Close(fd)
 			}
-			return nil, fmt.Errorf("short control message: %d bytes (want %d)", len(buf), MsgSize)
+			return fmt.Errorf("short control message: %d bytes (want %d)", len(buf), MsgSize)
 		}
 		msg := msgTypeOf(buf)
 		if !allowedAfterHello(msg, initialized) {
 			if fd >= 0 {
 				unix.Close(fd)
 			}
-			return nil, fmt.Errorf("out-of-order memif message %v: expected one INIT before setup", msg)
+			return fmt.Errorf("out-of-order memif message %v: expected one INIT before setup", msg)
 		}
 		switch msg {
 		case MsgInit:
@@ -472,29 +583,29 @@ func (p *Port) handshake(mc *msgConn) (*conn, error) {
 			}
 			in := decodeInit(buf)
 			if in.Version != Version {
-				return nil, fmt.Errorf("unsupported memif version 0x%04x", in.Version)
+				return fmt.Errorf("unsupported memif version 0x%04x", in.Version)
 			}
 			if in.ID != p.cfg.ID {
-				return nil, fmt.Errorf("interface id %d does not match configured %d", in.ID, p.cfg.ID)
+				return fmt.Errorf("interface id %d does not match configured %d", in.ID, p.cfg.ID)
 			}
 			if in.Mode != p.cfg.Mode {
-				return nil, fmt.Errorf("mode %d mismatch (want %d)", in.Mode, p.cfg.Mode)
+				return fmt.Errorf("mode %d mismatch (want %d)", in.Mode, p.cfg.Mode)
 			}
 			if p.cfg.Secret != "" && cstr(in.Secret[:]) != p.cfg.Secret {
-				return nil, fmt.Errorf("secret mismatch")
+				return fmt.Errorf("secret mismatch")
 			}
 			if err := mc.send(encodeAck(), -1); err != nil {
-				return nil, err
+				return err
 			}
 			initialized = true
 		case MsgAddRegion:
 			reg := decodeAddRegion(buf)
 			if fd < 0 {
-				return nil, fmt.Errorf("add_region without fd")
+				return fmt.Errorf("add_region without fd")
 			}
 			if int(reg.Index) != len(c.regions) {
 				unix.Close(fd)
-				return nil, fmt.Errorf("non-sequential region index %d", reg.Index)
+				return fmt.Errorf("non-sequential region index %d", reg.Index)
 			}
 			// Enforce the limit HELLO advertised. Without this the count was
 			// unbounded while only the size of each was capped, so one peer
@@ -502,75 +613,74 @@ func (p *Port) handshake(mc *msgConn) (*conn, error) {
 			// and we had told it the ceiling was 255.
 			if int(reg.Index) > int(MaxRegionIndex) {
 				unix.Close(fd)
-				return nil, fmt.Errorf("region index %d exceeds the advertised maximum %d",
+				return fmt.Errorf("region index %d exceeds the advertised maximum %d",
 					reg.Index, MaxRegionIndex)
 			}
 			// The peer supplies both the fd and the claimed size. Cap the size,
 			// and cross-check it against the fd's real length: mmapping past the
-			// backing file succeeds lazily and then faults with SIGBUS on access
-			// — unrecoverable, so it must be rejected here.
+			// backing file succeeds lazily and then faults with SIGBUS on access,
+			// so it is rejected here. A file that shrinks later is contain's.
 			if reg.Size == 0 || reg.Size > MaxRegionSize {
 				unix.Close(fd)
-				return nil, fmt.Errorf("region %d size %d out of range (1..%d)", reg.Index, reg.Size, MaxRegionSize)
+				return fmt.Errorf("region %d size %d out of range (1..%d)", reg.Index, reg.Size, MaxRegionSize)
 			}
 			var st unix.Stat_t
 			if err := unix.Fstat(fd, &st); err != nil {
 				unix.Close(fd)
-				return nil, fmt.Errorf("fstat region %d: %w", reg.Index, err)
+				return fmt.Errorf("fstat region %d: %w", reg.Index, err)
 			}
 			if st.Size < 0 || reg.Size > uint64(st.Size) {
 				unix.Close(fd)
-				return nil, fmt.Errorf("region %d claims %d bytes but the fd is %d (would SIGBUS)", reg.Index, reg.Size, st.Size)
+				return fmt.Errorf("region %d claims %d bytes but the fd is %d (would SIGBUS)", reg.Index, reg.Size, st.Size)
 			}
 			mem, err := unix.Mmap(fd, 0, int(reg.Size), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 			unix.Close(fd)
 			if err != nil {
-				return nil, fmt.Errorf("mmap region %d: %w", reg.Index, err)
+				return fmt.Errorf("mmap region %d: %w", reg.Index, err)
 			}
 			c.regions = append(c.regions, mem)
 			if err := mc.send(encodeAck(), -1); err != nil {
-				return nil, err
+				return err
 			}
 		case MsgAddRing:
 			ar := decodeAddRing(buf)
 			if fd < 0 {
-				return nil, fmt.Errorf("add_ring without fd")
+				return fmt.Errorf("add_ring without fd")
 			}
 			if ar.PrivateHdrSize != 0 {
 				unix.Close(fd)
-				return nil, fmt.Errorf("private headers not supported")
+				return fmt.Errorf("private headers not supported")
 			}
 			if err := c.addRing(ar, fd); err != nil {
 				unix.Close(fd)
-				return nil, err
+				return err
 			}
 			if err := mc.send(encodeAck(), -1); err != nil {
-				return nil, err
+				return err
 			}
 		case MsgConnect:
 			if fd >= 0 {
 				unix.Close(fd)
 			}
-			if err := c.finalize(p.cfg.Queues); err != nil {
-				return nil, err
+			if err := p.finalize(c); err != nil {
+				return err
 			}
 			var name [IfNameSize]byte
 			copy(name[:], p.cfg.Name)
 			if err := mc.send(encodeConnect(MsgConnected, name), -1); err != nil {
-				return nil, err
+				return err
 			}
-			success = true
-			return c, nil
+			return nil
 		case MsgDisconnect:
 			if fd >= 0 {
 				unix.Close(fd)
 			}
-			return nil, fmt.Errorf("peer disconnected: %s", decodeDisconnect(buf).Reason)
+			return fmt.Errorf("peer disconnected: %s", decodeDisconnect(buf).Reason)
 		default:
 			if fd >= 0 {
 				unix.Close(fd)
 			}
-			return nil, fmt.Errorf("unexpected %v during handshake", msgTypeOf(buf))
+			return fmt.Errorf("unexpected %v during handshake", msgTypeOf(buf))
 		}
 	}
 }
@@ -617,6 +727,16 @@ func (c *conn) addRing(ar AddRing, evfd int) error {
 	return nil
 }
 
+// finalize runs c.finalize, the handshake's first access to the memory the
+// peer passed.
+func (p *Port) finalize(c *conn) (err error) {
+	err = errRegionGone // what stands when finalize faults
+	defer p.contain(c, shmguard.Arm())
+	return c.finalize(p.cfg.Queues)
+}
+
+var errRegionGone = errors.New("shared memory became inaccessible")
+
 func (c *conn) finalize(queues int) error {
 	if len(c.rxRings) == 0 || len(c.txRings) == 0 {
 		return fmt.Errorf("need at least one S2M and one M2S ring")
@@ -637,9 +757,17 @@ func (c *conn) finalize(queues int) error {
 	return nil
 }
 
-// Read implements dataplane.Source: drain the S2M rings the peer produced into
-// pool buffers. Returns 0 when no peer is connected (idle). Allocation-free and
-// lock-free — one atomic load of the connection, then ring/pool/memcpy work.
+// maps reports whether addr is in one of c's regions. It reads the regions'
+// bounds and none of their contents.
+func (c *conn) maps(addr uintptr) bool {
+	for _, m := range c.regions {
+		if shmguard.Within(m, addr) {
+			return true
+		}
+	}
+	return false
+}
+
 // region returns c.regions[reg][off:off+ln] if that span lies wholly within a
 // mapped region, else nil,false. EVERY access the untrusted peer's descriptors
 // point at goes through this one choke point: a hostile region index, offset, or
@@ -657,6 +785,10 @@ func (c *conn) region(reg uint16, off, ln int) ([]byte, bool) {
 	return m[off : off+ln], true
 }
 
+// Read implements dataplane.Source: drain the S2M rings the peer produced into
+// pool buffers. Returns 0 when no peer is connected (idle). It allocates nothing
+// and takes no lock: one atomic load of the connection, then ring, pool and
+// memcpy work.
 func (p *Port) Read(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
 	c := p.conn.Load()
 	if c == nil {
@@ -668,16 +800,42 @@ func (p *Port) Read(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
 		return 0
 	}
 	defer c.release(dp.WorkerID())
-	n := 0
-	for ri := range c.rxRings {
-		n = p.readRing(dp, c, ri, f, n, max, &p.ctr)
-	}
-	return n
+	start := f.N
+	p.readRings(dp, c, 0, len(c.rxRings), f, max, &p.ctr)
+	return f.N - start
 }
 
-// readRing drains S2M ring ri into f until n reaches max, and returns n. The
-// caller holds a reference on c and is the ring's only reader.
-func (p *Port) readRing(dp *dataplane.Dataplane, c *conn, ri int, f *dataplane.Frame, n, max int, ctr *counters) int {
+// readRings drains S2M rings [first, last) into f, up to max packets. The
+// caller holds a reference on c and is those rings' only reader.
+//
+// What was delivered is what f has gained: when the peer's memory goes away
+// in the middle, the packets already copied stay in f and are forwarded, and
+// the buffer being filled is freed.
+func (p *Port) readRings(dp *dataplane.Dataplane, c *conn, first, last int, f *dataplane.Frame, max int, ctr *counters) {
+	filling := false
+	defer func() {
+		if filling {
+			dp.Pool.Free(f.Buffers[f.N])
+		}
+	}()
+	defer p.contain(c, shmguard.Arm())
+	n := 0
+	for ri := first; ri < last && n < max; ri++ {
+		n = p.readRing(dp, c, ri, f, n, max, ctr, &filling)
+	}
+}
+
+// readRing drains S2M ring ri into f until n reaches max, and returns n. It
+// reads memory the peer owns: see readRings.
+//
+// The buffer a packet is copied into is in the frame's next free slot from
+// its allocation on, and the frame's once f.N counts it. filling says that
+// slot f.N holds a buffer. It is set at the allocation and stays true after
+// f.N++, when the slot it speaks of is the next one and holds none, until the
+// next allocation or the end of the loop: it need not change for each packet,
+// because nothing in between touches the peer's memory. No access to that
+// memory may be added there.
+func (p *Port) readRing(dp *dataplane.Dataplane, c *conn, ri int, f *dataplane.Frame, n, max int, ctr *counters, filling *bool) int {
 	r := c.rxRings[ri]
 	head := r.loadHead() // acquire: published by the peer after writing the descriptors
 	cur := c.rxCur[ri]
@@ -689,6 +847,8 @@ func (p *Port) readRing(dp *dataplane.Dataplane, c *conn, ri int, f *dataplane.F
 		if !ok {
 			break
 		}
+		f.Buffers[f.N] = id
+		*filling = true
 		dst := dp.Pool.Data(id)[dataplane.Headroom:]
 		total := 0
 		short := false
@@ -722,14 +882,15 @@ func (p *Port) readRing(dp *dataplane.Dataplane, c *conn, ri int, f *dataplane.F
 			// A partial packet is worse than no packet: it would be
 			// forwarded as if whole. Drop it, and say so.
 			ctr.rxDrops.Add(1)
+			*filling = false
 			dp.Pool.Free(id)
 			continue
 		}
 		dp.Pool.Meta(id).Reset(dataplane.Headroom, uint16(total), p.cfg.Port)
-		f.Buffers[f.N] = id
 		f.N++
 		n++
 	}
+	*filling = false
 	c.rxCur[ri] = cur
 	r.storeTail(cur) // release the consumed buffers back to the peer
 	return n
@@ -784,9 +945,22 @@ func (p *Port) acquireTx(dp *dataplane.Dataplane, ids []dataplane.BufferID, ctr 
 }
 
 // writeRing copies ids into M2S ring ri, publishes them and kicks the peer if
-// it asked for interrupts, then frees ids. The caller holds a reference on c
-// and is the ring's only writer (or holds its lock).
+// it asked for interrupts. It owns ids and frees them once, however it ends.
+// The caller holds a reference on c and is the ring's only writer (or holds
+// its lock).
+//
+// A packet copied into a buffer of the peer's has not been sent until the
+// tail is published. When the peer's memory goes away before that, every
+// packet of the batch is a drop; after it, only the ones that did not fit.
 func (p *Port) writeRing(dp *dataplane.Dataplane, c *conn, ri int, ids []dataplane.BufferID, ctr *counters) {
+	lost := uint64(len(ids))
+	defer func() {
+		if lost > 0 {
+			ctr.txDrops.Add(lost)
+		}
+		dp.Pool.FreeN(ids)
+	}()
+	defer p.contain(c, shmguard.Arm())
 	r := c.txRings[ri]
 	tail := c.txTail[ri]
 	head := r.loadHead() // acquire: donated-buffer cursor, published by the peer
@@ -825,15 +999,12 @@ func (p *Port) writeRing(dp *dataplane.Dataplane, c *conn, ri int, ids []datapla
 		tail++
 		avail--
 	}
-	if drops > 0 {
-		ctr.txDrops.Add(drops)
-	}
 	c.txTail[ri] = tail
 	r.storeTail(tail) // release: publish the filled buffers to the peer
+	lost = drops
 	if signal && r.loadFlags()&ringFlagMaskInt == 0 {
 		kick(c.txInt[ri])
 	}
-	dp.Pool.FreeN(ids)
 }
 
 // kick signals a ring's interrupt eventfd (best-effort; the fd is non-blocking).
@@ -873,40 +1044,33 @@ func (p *Port) RxDrops() uint64 {
 	return n
 }
 
-// Close stops the listener and reclaims all mappings. The caller MUST have
-// stopped the worker (no concurrent Read/Write) before calling Close.
+// Close stops accepting, ends the connection and releases it. The caller
+// stops the workers first. One that is still inside a connection keeps that
+// connection's memory mapped, and Close does not wait for it for long: the
+// memory is released when the worker leaves.
 func (p *Port) Close() error {
-	p.closed.Store(true)
+	if !p.closed.CompareAndSwap(false, true) {
+		return nil
+	}
 	// Wake the accept goroutine without freeing the fd number: shutdown(2)
 	// makes a blocked Accept return EINVAL and a blocked control recv return
 	// EOF, while the descriptor stays ours until we close it below.
+	p.acceptor.Stop()
 	_ = unix.Shutdown(p.lfd, unix.SHUT_RDWR)
-	if fd := p.ctlFd.Load(); fd >= 0 {
-		_ = unix.Shutdown(int(fd), unix.SHUT_RDWR)
+	p.ctlMu.Lock()
+	if p.ctlFd >= 0 {
+		_ = unix.Shutdown(p.ctlFd, unix.SHUT_RDWR)
 	}
+	p.ctlMu.Unlock()
 	select {
 	case <-p.acceptDone:
+		unix.Close(p.lfd)
 	case <-time.After(5 * time.Second):
 		// Never seen; leaking one fd beats closing one another goroutine is
 		// still using, which is the bug this whole dance exists to avoid.
-		p.lfd = -1
+		p.setLink(false)
 	}
-	if p.lfd >= 0 {
-		unix.Close(p.lfd)
-	}
-	// Normally already down: the control goroutine took it down on its way
-	// out. Not when it failed to leave in time above.
-	p.setLink(false)
-	if c := p.conn.Load(); c != nil {
-		c.unmap()
-	}
-	p.conn.Store(nil)
-	p.mu.Lock()
-	for _, c := range p.retired {
-		c.unmap()
-	}
-	p.retired = nil
-	p.mu.Unlock()
+	p.retired.Drain(2 * time.Second)
 	sockpath.RemoveOwn(p.cfg.Socket) // only if still a socket
 	return nil
 }

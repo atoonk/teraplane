@@ -2130,6 +2130,7 @@ func (s *Server) gatherInterfaces() []api.Interface {
 				e.RxBytes += rxBytesPerIf[id]
 			}
 		}
+		e.PeerMemoryFaults = run.PeerMemoryFaults(name)
 		if ifc.Driver == "memif" && ifc.Memif != nil {
 			e.MemifSocket = ifc.Memif.Socket
 			if c, ok := run.MemifConnected(name); ok {

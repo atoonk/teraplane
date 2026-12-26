@@ -12,7 +12,7 @@ func TestRenderMetrics(t *testing.T) {
 		version: "0.1.0",
 		ifs: []api.Interface{
 			{Name: "eth0", RxPackets: 10, RxBytes: 640, TxPackets: 8, TxBytes: 512},
-			{Name: "eth1", RxPackets: 3, RxBytes: 192, TxPackets: 3, TxBytes: 192},
+			{Name: "eth1", RxPackets: 3, RxBytes: 192, TxPackets: 3, TxBytes: 192, PeerMemoryFaults: 2},
 		},
 		rxPkts: 13, rxBytes: 832, txPkts: 11, txBytes: 704,
 		panics:  0,
@@ -33,6 +33,8 @@ func TestRenderMetrics(t *testing.T) {
 	// per-interface series
 	must(`teraplane_interface_rx_packets_total{interface="eth0"} 10`)
 	must(`teraplane_interface_tx_bytes_total{interface="eth1"} 192`)
+	must(`teraplane_interface_peer_memory_faults_total{interface="eth0"} 0`)
+	must(`teraplane_interface_peer_memory_faults_total{interface="eth1"} 2`)
 	// globals
 	must("teraplane_rx_packets_total 13\n")
 	must("teraplane_workers 4\n")

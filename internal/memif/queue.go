@@ -47,7 +47,9 @@ func (q *Queue) Read(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
 		return 0
 	}
 	defer c.release(dp.WorkerID())
-	return q.p.readRing(dp, c, q.q, f, 0, max, &q.ctr)
+	start := f.N
+	q.p.readRings(dp, c, q.q, q.q+1, f, max, &q.ctr)
+	return f.N - start
 }
 
 // Write sends the frame on this queue's M2S ring.
@@ -67,6 +69,13 @@ func (q *Queue) WriteIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 	if c.txShared {
 		c.txLocks[ri].Lock()
 		defer c.txLocks[ri].Unlock()
+		// The worker that held the lock may have found the peer's memory gone
+		// and given c up while this one waited.
+		if c.closing.Load() {
+			q.ctr.txDrops.Add(uint64(len(ids)))
+			dp.Pool.FreeN(ids)
+			return
+		}
 	}
 	q.p.writeRing(dp, c, ri, ids, &q.ctr)
 }
@@ -81,7 +90,7 @@ func (q *Queue) Pending() bool {
 		return false
 	}
 	defer c.release(0)
-	return c.rxRings[q.q].loadHead() != c.rxCur[q.q]
+	return q.p.pending(c, q.q, q.q+1)
 }
 
 // Connected reports whether the interface has a peer.

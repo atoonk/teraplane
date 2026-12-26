@@ -38,7 +38,7 @@ func TestArmGuestKickReCheck(t *testing.T) {
 		t.Fatal("armGuestKick=true while an avail entry is pending — would lose the frame")
 	}
 	// after we consume it, arming is safe again.
-	d.receiveQueue(0, 8, nil, func([]byte, gsoMeta) bool { return true }, nil)
+	drainRx(d, 8)
 	if !v.armGuestKick() {
 		t.Fatal("armGuestKick=false after draining")
 	}

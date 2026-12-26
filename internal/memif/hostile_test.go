@@ -96,11 +96,13 @@ func expectRejected(t *testing.T, mc *msgConn, p *Port) {
 
 func settle() { time.Sleep(20 * time.Millisecond) }
 
+// waitDisconnected waits until the peer is gone and the link is down, which
+// follows a moment later.
 func waitDisconnected(t *testing.T, port *Port) {
 	t.Helper()
 	deadline := time.Now().Add(connectDeadline)
 	for time.Now().Before(deadline) {
-		if !port.Connected() {
+		if up, _ := port.LinkState(); !up && !port.Connected() {
 			return
 		}
 		time.Sleep(time.Millisecond)
@@ -279,7 +281,7 @@ func TestReconnectChurnNoLeak(t *testing.T) {
 		pr.Close()
 		waitDisconnected(t, p)
 	}
-	if d := robustness.Take().Since(base); d.Leaked(2, 2) {
+	if d := robustness.Take().Since(base); d.Leaked(0, 0) {
 		t.Fatalf("reconnect churn leaked: %s (retired conns / eventfds / goroutines not reclaimed)", d)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/atoonk/teraplane/internal/shmguard"
 	"golang.org/x/sys/unix"
 )
 
@@ -56,6 +57,14 @@ type FrontendConfig struct {
 	KeepCallFDs bool // keep the callfd eventfds open so tests can count device kicks
 	NoMrgRxBuf  bool // negotiate without MRG_RXBUF (10-byte header, one RX buffer per frame)
 	HostMTU     int  // when > 0, send NET_SET_MTU with this value after the features (QEMU host_mtu=)
+	// Unsealed leaves the guest memory without the seal against shrinking, as
+	// QEMU does with seal=off. For tests of what the backend makes of such a
+	// frontend (see Truncate).
+	Unsealed bool
+
+	// backing, when set, opens the file the guest memory is made in, in place
+	// of a memfd, and leaves it unsealed. Tests only.
+	backing func() (int, error)
 }
 
 // Connect dials the backend and completes the full frontend handshake, leaving
@@ -107,13 +116,31 @@ func (f *Frontend) alloc(cfg FrontendConfig) error {
 	per := descSz + availSz + usedSz + bufsSz
 	total := align(per*f.nv(), 4096)
 
-	memfd, err := unix.MemfdCreate("vhostuser-guest", unix.MFD_CLOEXEC)
+	open := cfg.backing
+	if open == nil {
+		open = func() (int, error) {
+			return unix.MemfdCreate("vhostuser-guest", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+		}
+	}
+	memfd, err := open()
 	if err != nil {
 		return fmt.Errorf("memfd: %w", err)
 	}
 	f.memfd = memfd
+	if cfg.backing != nil { // a hugepage file has whole pages only
+		var st unix.Stat_t
+		if err := unix.Fstat(memfd, &st); err != nil {
+			return err
+		}
+		total = align(total, int(st.Blksize))
+	}
 	if err := unix.Ftruncate(memfd, int64(total)); err != nil {
 		return err
+	}
+	if !cfg.Unsealed && cfg.backing == nil {
+		if err := shmguard.Seal(memfd); err != nil {
+			return err
+		}
 	}
 	mem, err := unix.Mmap(memfd, 0, total, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
@@ -191,11 +218,13 @@ func (f *Frontend) setupVring(v int) error {
 	for len(f.kickFDs) <= v {
 		f.kickFDs = append(f.kickFDs, -1)
 	}
-	f.kickFDs[v] = kick // our copy; the backend holds its own dup from SCM_RIGHTS
+	closeAll([]int{f.kickFDs[v]}) // set up before: a reset
+	f.kickFDs[v] = kick           // our copy; the backend holds its own dup from SCM_RIGHTS
 	if f.keepCall {
 		for len(f.callFDs) <= v {
 			f.callFDs = append(f.callFDs, -1)
 		}
+		closeAll([]int{f.callFDs[v]})
 		f.callFDs[v] = call // our copy; the backend holds its own dup from SCM_RIGHTS
 	} else {
 		unix.Close(call)
@@ -351,10 +380,17 @@ func (f *Frontend) RecvQ(qp int, deadline time.Time) [][]byte {
 	}
 }
 
+// Truncate sets the size of the file behind the guest memory, leaving the
+// mappings of both sides as they are: with a smaller size, an access past it
+// faults. It takes a frontend connected with Unsealed; the seal refuses it
+// otherwise. After it, only Close is safe to call on the frontend.
+func (f *Frontend) Truncate(size int64) error { return unix.Ftruncate(f.memfd, size) }
+
 // Close tears down the connection and frees guest memory.
 func (f *Frontend) Close() {
 	if f.mc != nil {
 		f.mc.close()
+		f.mc = nil
 	}
 	if f.region != nil {
 		_ = unix.Munmap(f.region)

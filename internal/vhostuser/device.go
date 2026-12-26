@@ -4,9 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"runtime"
 	"sync/atomic"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -64,18 +62,20 @@ type device struct {
 	rejects   *atomic.Uint64
 	mem       *memTable
 	vrings    [maxVrings]*vring
-	staleFds  []int                // superseded callfds, closed at teardown (see setVringFd)
+	staleFds  []int                // superseded kick and call fds, closed at teardown (see setVringFd)
 	txHdr     [netHdrLenMerge]byte // zeroed TX net header template (num_buffers=1); read-only
 
 	// Teardown interlock. A worker loads the device pointer once per batch
-	// and then works inside it; the control goroutine retires devices and
-	// unmaps them a cycle later. That cycle used to be the whole argument
-	// for safety ("any worker that held one finished its batch long before")
-	// -- a statement about time, not about ordering, and the race detector
-	// caught close() nilling mem while receiveQueue was reading it. Now a
-	// worker holds a reference for the batch and close waits for it.
+	// and then works inside it, while the control goroutine retires the
+	// device. It is released when closing is set and no reference is left,
+	// however long a worker is descheduled in its batch.
 	refs    [maxRefSlots]refSlot
 	closing atomic.Bool
+
+	// faulted: guest memory went away under an operation on this device
+	// (Server.deviceFaulted). said: that has been logged. Both are guarded by
+	// Server.mu.
+	faulted, said bool
 }
 
 // maxRefSlots bounds the per-worker striping. Workers are numbered from 0;
@@ -96,9 +96,10 @@ type refSlot struct {
 // were connected). release drops it.
 //
 // The two atomics are sequentially consistent, which is what makes the
-// handshake with close correct: a worker increments and THEN reads closing,
-// close stores closing and THEN reads the count, so at least one of the two
-// sees the other and the device is never unmapped under a live reader.
+// handshake with Server.reclaim correct: a worker increments and THEN reads
+// closing, the control goroutine stores closing and THEN reads the count, so
+// at least one of the two sees the other. Once closing is set and the counts
+// read zero no worker is inside d or will be.
 func (d *device) acquire(worker int) bool {
 	s := &d.refs[refIndex(worker)]
 	s.n.Add(1)
@@ -118,7 +119,7 @@ func refIndex(worker int) int {
 	return worker
 }
 
-// refsHeld sums the stripes. Only the control goroutine calls it.
+// refsHeld sums the stripes.
 func (d *device) refsHeld() int32 {
 	var n int32
 	for i := range d.refs {
@@ -170,7 +171,9 @@ func (d *device) receiveQueue(qp, max int, c *gsoCounters, deliver func([]byte, 
 // copying straight from the chain. Returns false (nothing written) if the guest
 // ring can't hold it — the caller drops.
 func (d *device) transmitMergedSrcs(qp int, srcs [][]byte) bool {
-	return d.vrings[rxVring(qp)].transmitMergedSrcs(d.mem, srcs)
+	v := d.vrings[rxVring(qp)]
+	v.placed, v.visible = 0, 0
+	return v.transmitMergedSrcs(d.mem, srcs)
 }
 
 // armQueueKick arms wake-on-work for queue pair qp's guest-transmit ring and
@@ -178,8 +181,8 @@ func (d *device) transmitMergedSrcs(qp int, srcs [][]byte) bool {
 func (d *device) armQueueKick(qp int) bool { return d.vrings[txVring(qp)].armGuestKick() }
 
 // queueKickFD returns the eventfd the guest kicks for queue pair qp's transmit
-// ring, or -1. The fd stays open at least until this device retires (staleFds
-// discipline), so a worker polling it within a batch never sees it reused.
+// ring, or -1. The fd stays open until this device is released (see staleFds).
+// A worker that polls it holds no reference by then; see Port.WaitFDs.
 func (d *device) queueKickFD(qp int) int { return int(d.vrings[txVring(qp)].kickfd.Load()) }
 
 // transmitQueue enqueues frames to the guest on queue pair qp, prepending the
@@ -188,25 +191,19 @@ func (d *device) queueKickFD(qp int) int { return int(d.vrings[txVring(qp)].kick
 // verify inbound L4 checksums and must not vouch for one — a fully-checksummed
 // frame with flags=0 is verified by the guest and is always safe.
 func (d *device) transmitQueue(qp int, next func() ([]byte, bool)) (sent, oversize int) {
-	return d.vrings[rxVring(qp)].transmit(d.mem, d.hdrLen, d.txHdr[:], next)
+	v := d.vrings[rxVring(qp)]
+	v.placed, v.visible = 0, 0
+	return v.transmit(d.mem, d.hdrLen, d.txHdr[:], next)
 }
 
-// close unmaps guest memory and closes all eventfds. It waits for any worker
-// still inside a batch on this device to leave first: retiring the device
-// makes new batches skip it, and the reference count covers the ones already
-// in flight. Runs on the control goroutine, so a brief wait costs the
-// datapath nothing.
+// framesVisible is how many frames of the last transmitQueue or
+// transmitMergedSrcs on queue pair qp the guest was given. It is for a call
+// that faulted and returned no count of its own.
+func (d *device) framesVisible(qp int) int { return d.vrings[rxVring(qp)].visible }
+
+// close unmaps guest memory and closes all eventfds. No worker may be inside
+// the device: Server.reclaim sees to that.
 func (d *device) close() {
-	d.closing.Store(true)
-	if !d.waitIdle(2 * time.Second) {
-		// A worker has been inside a batch for two seconds: it is wedged,
-		// not slow. Leaking this mapping is the safe end of that trade --
-		// unmapping memory a live reader still holds is a SIGSEGV, and the
-		// leak is bounded by how often a guest can reconnect.
-		slog.Warn("vhost-user: a worker is still inside a retired device; leaving its memory mapped",
-			"refs", d.refsHeld())
-		return
-	}
 	for _, v := range d.vrings {
 		v.close()
 	}
@@ -216,23 +213,6 @@ func (d *device) close() {
 	d.staleFds = nil
 	d.mem.unmap()
 	d.mem = nil
-}
-
-// waitIdle waits for every in-flight batch to leave the device. Spins briefly
-// (a batch is microseconds) before parking, so the common case costs one poll.
-func (d *device) waitIdle(limit time.Duration) bool {
-	for i := 0; d.refsHeld() != 0; i++ {
-		if i < 1000 {
-			runtime.Gosched()
-			continue
-		}
-		if limit <= 0 {
-			return false
-		}
-		time.Sleep(time.Millisecond)
-		limit -= time.Millisecond
-	}
-	return true
 }
 
 // handle dispatches one control message, mutating device state. It returns an
@@ -541,8 +521,8 @@ func (d *device) setVringFd(h header, payload []byte, fds []int, needReply, kick
 	v := d.vrings[idx]
 	// Don't close a superseded kick/call fd inline: a worker may be polling
 	// (kickfd, adaptive sleep) or notifying (callfd) on it. Stash and close at
-	// device teardown, when no worker can hold it — this also prevents an
-	// fd-number reuse from redirecting a stray read or notify write.
+	// device teardown, when no worker is inside the device. This also
+	// prevents an fd-number reuse from redirecting a stray read or notify write.
 	var old int32
 	if kick {
 		old = v.kickfd.Swap(int32(fd))

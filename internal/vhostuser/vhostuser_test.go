@@ -65,6 +65,10 @@ func waitNewDevice(t *testing.T, s *Server, old *device) *device {
 // drainRx collects up to max frames the backend received from the guest.
 func drainRx(d *device, max int) [][]byte {
 	var got [][]byte
+	if !d.acquire(0) {
+		return nil
+	}
+	defer d.release(0)
 	d.receiveQueue(0, max, nil, func(fr []byte, _ gsoMeta) bool {
 		got = append(got, append([]byte(nil), fr...))
 		return true
@@ -74,6 +78,10 @@ func drainRx(d *device, max int) [][]byte {
 
 // pushTx hands frames to the backend to deliver to the guest.
 func pushTx(d *device, frames [][]byte) int {
+	if !d.acquire(0) {
+		return 0
+	}
+	defer d.release(0)
 	i := 0
 	sent, _ := d.transmitQueue(0, func() ([]byte, bool) {
 		if i < len(frames) {

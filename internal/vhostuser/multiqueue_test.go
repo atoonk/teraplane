@@ -24,6 +24,10 @@ func waitQueuePairReady(t *testing.T, s *Server, qp int) *device {
 
 func drainQ(d *device, qp, max int) [][]byte {
 	var got [][]byte
+	if !d.acquire(qp) {
+		return nil
+	}
+	defer d.release(qp)
 	d.receiveQueue(qp, max, nil, func(fr []byte, _ gsoMeta) bool {
 		got = append(got, append([]byte(nil), fr...))
 		return true
@@ -32,6 +36,10 @@ func drainQ(d *device, qp, max int) [][]byte {
 }
 
 func pushQ(d *device, qp int, frames [][]byte) int {
+	if !d.acquire(qp) {
+		return 0
+	}
+	defer d.release(qp)
 	i := 0
 	sent, _ := d.transmitQueue(qp, func() ([]byte, bool) {
 		if i < len(frames) {
@@ -134,8 +142,12 @@ func TestMultiqueueConcurrentWorkers(t *testing.T) {
 					return
 				default:
 				}
+				if !d.acquire(qp) {
+					return
+				}
 				d.receiveQueue(qp, 8, nil, func([]byte, gsoMeta) bool { return true }, nil)
 				d.transmitQueue(qp, func() ([]byte, bool) { return nil, false })
+				d.release(qp)
 			}
 		}(qp)
 	}

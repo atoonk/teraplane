@@ -8,11 +8,12 @@ import (
 )
 
 // waitGone blocks until the backend has dropped the connection (Device() nil).
+// The link goes down a moment after the device is withdrawn.
 func waitGone(t *testing.T, s *Server) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if s.Device() == nil {
+		if up, _ := s.LinkState(); !up && s.Device() == nil {
 			return
 		}
 		time.Sleep(time.Millisecond)
@@ -144,9 +145,10 @@ func TestWorkerSafeDuringHostileMemTable(t *testing.T) {
 				return
 			default:
 			}
-			if dev := s.Device(); dev != nil {
+			if dev := s.Device(); dev != nil && dev.acquire(1) {
 				dev.receiveQueue(0, 16, nil, func([]byte, gsoMeta) bool { return true }, nil)
 				dev.transmitQueue(0, func() ([]byte, bool) { return nil, false })
+				dev.release(1)
 			}
 		}
 	}()

@@ -156,6 +156,28 @@ func operLine(i api.Interface) string {
 	return line
 }
 
+// peerMemoryLost lists the memif and vhost-user interfaces that gave up a peer
+// connection because the shared memory became inaccessible, or is empty.
+func peerMemoryLost(ifs []api.Interface) string {
+	var b strings.Builder
+	for _, i := range ifs {
+		if i.PeerMemoryFaults == 0 {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString("Peer connections given up:\n")
+		}
+		noun := "connections"
+		if i.PeerMemoryFaults == 1 {
+			noun = "connection"
+		}
+		fmt.Fprintf(&b, "  %-10s peer-memory %d %s: the shared memory became inaccessible.\n"+
+			"             The cause is not known here; look at the peer and at the\n"+
+			"             host's memory.\n", i.Name, i.PeerMemoryFaults, noun)
+	}
+	return b.String()
+}
+
 // linkLine is the detail line of a port's link for `show interfaces <name>`.
 func linkLine(i api.Interface) string {
 	line := fmt.Sprintf("%s link %s", i.Name, i.Link)
@@ -1754,6 +1776,10 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 						"             ethtool -K <lower device> gro off lro off; see the daemon log\n")
 				}
 			}
+		}
+		if s := peerMemoryLost(ifs); s != "" {
+			tw.Flush()
+			fmt.Print("\n" + s)
 		}
 		// AF_XDP socket detail, only when an interface was named. The numbers
 		// are per-socket behaviour (what the receive and transmit loops do with
