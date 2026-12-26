@@ -40,6 +40,11 @@ func (e *Engine) dhcpAttachLocked(run *runner.Runner) {
 	// The bell first, as for VRRP: a lease that arrives between the two lines
 	// is then either read here or rung for.
 	run.SetDHCPHook(e.dhcpBell)
+	if e.dhcpSave != nil {
+		// Neither takes a lock of the engine's: the runner calls them with its
+		// own held, which a commit takes while it holds e.mu.
+		run.SetDHCPKeep(e.dhcpSave.changed, e.dhcpSave.last)
+	}
 	e.dhcpLeases = run.DHCPLeases()
 }
 

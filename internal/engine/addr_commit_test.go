@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/atoonk/teraplane/internal/config"
@@ -28,6 +29,9 @@ type acRig struct {
 	down    []config.LogicalIf
 	lost    map[string]uint64
 	lostRev uint64
+
+	// releases counts the DHCPRELEASEs the router sent (dhBoot).
+	releases atomic.Int32
 }
 
 // acBoot starts an engine on text. Interfaces a and b are ifIDs 0 and 1, with

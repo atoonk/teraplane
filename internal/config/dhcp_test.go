@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -36,7 +37,7 @@ func TestDHCPParsePrintRoundTrip(t *testing.T) {
 	if err != nil || Print(c2) != out {
 		t.Fatalf("round trip: %v\n%s", err, out)
 	}
-	want := DHCPConfig{true, "01:52:54:00:12:34:56", "cpe-paris", "teraplane"}
+	want := DHCPConfig{NoDefaultRoute: true, ClientID: "01:52:54:00:12:34:56", Hostname: "cpe-paris", VendorClass: "teraplane"}
 	if got := *c2.Interfaces["wan0"].DHCP; got != want {
 		t.Fatalf("got %+v", got)
 	}
@@ -251,5 +252,74 @@ func TestDHCPOnIRBUnitRefused(t *testing.T) {
 		if err := Validate(irbDHCPCfg(t, tc.unit, tc.bd)); !strings.Contains(problems(err), tc.want) {
 			t.Errorf("%s: want %q, got %v", name, tc.want, err)
 		}
+	}
+}
+
+// reuse-lease-if-silent: off unless written, printed and parsed back, set and
+// deleted like the other leaves, a flag with no value, in the JSON only when on.
+func TestDHCPReuseLeaseIfSilent(t *testing.T) {
+	if d := dhcpCfg(t, `wan0 { driver afpacket; dhcp; }`).Interfaces["wan0"].DHCP; d.ReuseLeaseIfSilent {
+		t.Fatal("on by default")
+	}
+	c := dhcpCfg(t, `wan0 { driver afpacket; dhcp { reuse-lease-if-silent; hostname h; } vlan 5 { dhcp { reuse-lease-if-silent; } } }`)
+	ifc := c.Interfaces["wan0"]
+	if !ifc.DHCP.ReuseLeaseIfSilent || !ifc.VLANs[5].DHCP.ReuseLeaseIfSilent {
+		t.Fatalf("not read: %+v %+v", ifc.DHCP, ifc.VLANs[5].DHCP)
+	}
+	out := Print(c)
+	if !strings.Contains(out, "reuse-lease-if-silent;") {
+		t.Fatalf("not printed:\n%s", out)
+	}
+	if c2, err := Parse("t", out); err != nil || Print(c2) != out {
+		t.Fatalf("round trip: %v\n%s", err, out)
+	}
+	if _, err := Parse("t", strings.Replace(out, "reuse-lease-if-silent;", "reuse-lease-if-silent yes;", 1)); err == nil {
+		t.Fatal("a value is accepted")
+	}
+
+	off := dhcpCfg(t, `wan0 { driver afpacket; dhcp; }`)
+	ifc = off.Interfaces["wan0"]
+	if err := ApplySet(off, "set interfaces wan0 dhcp reuse-lease-if-silent"); err != nil || !ifc.DHCP.ReuseLeaseIfSilent {
+		t.Fatalf("set: %v %+v", err, ifc.DHCP)
+	}
+	if err := ApplySet(off, "set interfaces wan0 dhcp reuse-lease-if-silent yes"); err == nil {
+		t.Fatal("set with a value")
+	}
+	if err := ApplySet(off, "delete interfaces wan0 dhcp reuse-lease-if-silent"); err != nil || ifc.DHCP == nil || ifc.DHCP.ReuseLeaseIfSilent {
+		t.Fatalf("delete: %v %+v", err, ifc.DHCP)
+	}
+
+	// The bare `dhcp;` stays the bare statement once the option is deleted.
+	if got := Print(off); !strings.Contains(got, "dhcp;") || strings.Contains(got, "reuse-lease") {
+		t.Fatalf("after delete:\n%s", got)
+	}
+
+	b, _ := json.Marshal(DHCPConfig{})
+	if strings.Contains(string(b), "reuse") {
+		t.Fatalf("json of the default: %s", b)
+	}
+	b, _ = json.Marshal(DHCPConfig{ReuseLeaseIfSilent: true})
+	if !strings.Contains(string(b), `"reuseLeaseIfSilent":true`) {
+		t.Fatalf("json of the option: %s", b)
+	}
+}
+
+// Changing it is a change of the `dhcp` statement, and a show diff says so.
+// (The client it belongs to is not replaced: the runner keeps it, and the
+// option acts on it as dhcp.Client.SetReuse says.)
+func TestDHCPReuseLeaseIfSilentDiff(t *testing.T) {
+	a := dhcpCfg(t, `wan0 { driver afpacket; dhcp; }`)
+	b := dhcpCfg(t, `wan0 { driver afpacket; dhcp { reuse-lease-if-silent; } }`)
+	n := 0
+	for _, c := range Diff(a, b) {
+		if c.Kind == KindDHCP {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d dhcp changes, want 1", n)
+	}
+	if dhcpShown(a) == dhcpShown(b) || !strings.Contains(dhcpShown(b), "reuse-lease-if-silent") {
+		t.Fatalf("shown alike: %q %q", dhcpShown(a), dhcpShown(b))
 	}
 }

@@ -46,6 +46,10 @@ func newTestRunner(dp *dataplane.Dataplane, io ioPort) (r *Runner, stop func()) 
 	return r, func() { r.dhcpStop(); r.bfdStop(); r.vrrpStopMonitor(); w.requestStop(); <-w.done }
 }
 
+// StopDHCPForTest is the DHCP part of Stop alone, for tests in other packages
+// of what a stop does to the leases: the rest of the runner goes on.
+func (r *Runner) StopDHCPForTest() { r.dhcpStop() }
+
 // SetTestSlowTx makes fn take the frames the control side sends (LACPDUs,
 // DHCP requests) in place of the workers, for tests in other packages that
 // play the far end. Set it before the first frame is sent.

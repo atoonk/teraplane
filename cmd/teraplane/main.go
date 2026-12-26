@@ -185,7 +185,10 @@ func main() {
 		log.Error("configuration problem: starting anyway, but this will be refused on the next commit", "detail", w)
 	}
 
-	run, err := runner.Start(cfg.Effective(), *frameSize)
+	// The leases the last daemon kept: each DHCP client asks its server for
+	// its address (RFC 2131 3.2) instead of discovering one. nil with none.
+	run, err := runner.StartCarrying(cfg.Effective(), *frameSize,
+		runner.CarrySavedDHCP(engine.LoadDHCPLeases(*stateDir, time.Now())))
 	if err != nil {
 		log.Error("start dataplane", "err", err)
 		os.Exit(1)
