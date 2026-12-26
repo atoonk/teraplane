@@ -475,7 +475,7 @@ func TestBGPHoldPrefixLimit(t *testing.T) {
 			return !tripped(r) || !latched(r) || r.neighbor("10.0.0.2").Held != ""
 		})
 		r.announce(bgpSpeakersLearned)
-		if note, err := r.e.ClearBGPPeer("10.0.0.2", false); err != nil || note != "" {
+		if note, err := r.e.ClearBGPPeer("10.0.0.2", false); err != nil || !strings.Contains(note, "prefix-limit shutdown lifted") {
 			t.Fatalf("clear: %q, %v", note, err)
 		}
 		r.wait(t, "back after the clear", 45*time.Second, r.back)
@@ -896,6 +896,32 @@ func TestBGPClearWithItsAddRefusedIsRetried(t *testing.T) {
 		t.Fatal("a clear whose add was refused reported nothing")
 	}
 	r.wait(t, "added by the retry", 45*time.Second, r.back)
+}
+
+// A clear of a neighbor that is still connecting (A expects the router at
+// another address, so the session never comes up), whose add after the delete
+// the speaker refuses: the clear says so, and the retry adds it.
+func TestBGPClearWithItsReaddRefusedIsRetried(t *testing.T) {
+	// Not in parallel with any other test: the retry's wait is the package's.
+	defer func(min time.Duration) { bgpHoldRetryMin = min }(bgpHoldRetryMin)
+	bgpHoldRetryMin = 100 * time.Millisecond
+	rec := &bgpAddRec{}
+	r := bgpSpeakersStartAs(t, bgpSpeakersText, nil, 65002, "10.0.0.5", bgp.WithTestAddPeer(rec.hook))
+	rec.take()
+	rec.mu.Lock()
+	rec.refuse = 2
+	rec.mu.Unlock()
+	_, err := r.e.ClearBGPPeer("10.0.0.2", false)
+	if err == nil || !strings.Contains(err.Error(), "was removed but could not be added again") || !strings.Contains(err.Error(), "tried again") {
+		t.Fatalf("a clear whose add was refused: %v", err)
+	}
+	if n := r.neighbor("10.0.0.2"); n.NotStarted != "refused" || !n.NotStartedRetried {
+		t.Fatalf("after the refused add, listed as %+v", n)
+	}
+	r.wait(t, "added by the retry", 10*time.Second, func() bool { return r.neighbor("10.0.0.2").NotStarted == "" })
+	if got, want := rec.take(), []string{"10.0.0.2", "10.0.0.2", "10.0.0.2"}; !slices.Equal(got, want) {
+		t.Fatalf("the speaker was given %v, want %v", got, want)
+	}
 }
 
 // The automatic source of a session is the one it has always been: the first

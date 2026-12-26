@@ -1780,9 +1780,10 @@ func TestShutdownReasonNamesThePrefixLimit(t *testing.T) {
 		t.Fatalf("the session list does not report the tripped limit and when: %+v", s)
 	}
 
-	// And it can be cleared, which is the only way back: gobgp latches this
-	// shutdown, so the peer does not return on its own however little it sends.
-	if err := a.ClearPeer(peer, false); err != nil {
+	// And it can be cleared: gobgp latches this shutdown, so the peer does not
+	// return on its own however little it sends (a raised max-prefix brings it
+	// back too).
+	if _, err := a.ClearPeer(peer, false); err != nil {
 		t.Fatalf("clear: %v", err)
 	}
 	// The clear is posted to the peer's state machine, so it takes effect a

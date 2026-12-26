@@ -162,13 +162,14 @@ func (s *Server) stateBGPNeighborFilters(w http.ResponseWriter, r *http.Request)
 	respond(w, 200, out)
 }
 
-// POST /v1/bgp/clear {"neighbor": "10.0.0.2", "soft": false} — lift an
-// administrative shutdown on a peer, or (soft) re-run policy on what has already
-// been exchanged with it.
+// POST /v1/bgp/clear {"neighbor": "10.0.0.2", "soft": false}: reset a
+// neighbor's session, or (soft) re-run policy on what has already been exchanged
+// with it and leave the session up.
 //
-// The shutdown this lifts is almost always a tripped prefix limit: the speaker
-// latches such a peer down, so it does not return on its own however long you
-// wait, and however little it is now sending.
+// An established session is torn down and reconnects, one that is still
+// connecting starts over, and a shutdown for the prefix limit is lifted: the
+// speaker latches that one, so the neighbor does not return on its own. The
+// answer says which in "note", and does not wait for the session.
 func (s *Server) bgpClear(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Neighbor string `json:"neighbor"`
@@ -189,7 +190,7 @@ func (s *Server) bgpClear(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string]string{"status": "cleared"}
 	if note != "" {
-		out["note"] = note // held for its link: the clear did not start it
+		out["note"] = note // what was asked for, or why a held neighbor is not started
 	}
 	respond(w, 200, out)
 }

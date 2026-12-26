@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -222,7 +223,7 @@ func TestBGPHoldLimitStillExceededBehindBlockedWriter(t *testing.T) {
 	r.never(t, "the link back started a neighbor that had exceeded its limit", 2*time.Second, func() bool {
 		return !out() || r.neighbor("10.0.0.2").Held != ""
 	})
-	if note, err := r.e.ClearBGPPeer("10.0.0.2", false); err != nil || note != "" {
+	if note, err := r.e.ClearBGPPeer("10.0.0.2", false); err != nil || !strings.Contains(note, "prefix-limit shutdown lifted") {
 		t.Fatalf("clear: %q, %v", note, err)
 	}
 	if n := r.neighbor("10.0.0.2"); n.ShutdownReason != "" || n.PrefixLimit == nil || n.PrefixLimit.Tripped {

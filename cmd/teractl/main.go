@@ -318,7 +318,8 @@ const usageText = ` [-socket PATH] [-json] <command>
   show bgp neighbor <ip>                one peer's full session detail
   show bgp neighbor <ip> received|advertised   routes received from / advertised to a peer
   show bgp neighbor <ip> filters        the filter chain the speaker is actually enforcing
-  clear bgp neighbor <ip> [-soft]       reset a session (the way back from a max-prefix shutdown) | re-run policy
+  clear bgp neighbor <ip> [-soft]       reset a session, established or connecting, and lift a max-prefix shutdown;
+                                        with -soft, keep the session and only re-run policy on its routes
   show bmp                              BMP provenance feed: freshness + monitored sessions
   show web                              status page + metrics listeners: address, allow list, requests
   show rates [iface] [-window 10m|24h]  traffic rates now and averaged over the window (the status page's numbers)
@@ -953,42 +954,57 @@ func run(ctx context.Context, c *client.Client, args []string, asJSON bool) erro
 	return fmt.Errorf("unknown command %q", args[0])
 }
 
-// clear handles the destructive state commands. Today that is NAT sessions;
-// the verb exists as its own top-level word so the blast radius is obvious
-// clearBGPNeighbor brings a session back up, or re-runs policy on it.
+// clearBGPNeighbor resets a neighbor's session, or re-runs policy on it.
 //
-// The case this exists for: a peer that exceeded its prefix limit is shut down
-// AND LATCHED by the speaker, so it does not come back when it stops sending too
-// much, and waiting does nothing. Before this the only way out was a config
-// change that happened to rebuild the peer, which is a poor thing to have to
-// know at 3am.
+// It is also the way back for a neighbor that exceeded its prefix limit: the
+// speaker shuts that one down AND LATCHES it, so it does not come back when it
+// stops sending too much, and waiting does nothing.
 func clearBGPNeighbor(ctx context.Context, c *client.Client, args []string) error {
-	fs := flag.NewFlagSet("clear bgp neighbor", flag.ContinueOnError)
-	soft := fs.Bool("soft", false, "re-run policy on the routes already exchanged instead of resetting the session")
-	if len(args) < 1 || strings.HasPrefix(args[0], "-") {
-		return fmt.Errorf("clear bgp neighbor <ip> [-soft]")
-	}
-	ip := args[0]
-	if err := fs.Parse(args[1:]); err != nil {
+	ip, soft, err := clearBGPNeighborArgs(args)
+	if err != nil {
 		return err
 	}
-	note, err := c.ClearBGPNeighbor(ctx, ip, *soft)
+	note, err := c.ClearBGPNeighbor(ctx, ip, soft)
 	if err != nil {
 		return err
 	}
 	if note != "" {
-		// Held for its link: a prefix-limit shutdown is lifted, and the
-		// session is not started.
+		// What the router did about it, or that the neighbor is held for its
+		// link and not started.
 		fmt.Printf("cleared %s: %s\n", ip, note)
 		return nil
 	}
-	if *soft {
+	if soft {
 		fmt.Printf("re-ran policy on the routes exchanged with %s (no session reset)\n", ip)
 		return nil
 	}
-	fmt.Printf("cleared %s: any administrative shutdown is lifted and the session may "+
-		"re-establish\n", ip)
+	// A router that sends no note.
+	fmt.Printf("cleared %s\n", ip)
 	return nil
+}
+
+// clearBGPNeighborArgs reads one address and an optional soft, in either order
+// and with or without the dash: other routers' CLIs take the word alone. A word
+// that is neither is refused, not ignored: a mistyped soft would reset the
+// session.
+func clearBGPNeighborArgs(args []string) (ip string, soft bool, err error) {
+	const form = "clear bgp neighbor <ip> [-soft]"
+	for _, a := range args {
+		switch _, perr := netip.ParseAddr(a); {
+		case a == "soft" || a == "-soft" || a == "--soft":
+			soft = true
+		case perr != nil:
+			return "", false, fmt.Errorf("%q is not a neighbor address or -soft: %s", a, form)
+		case ip != "":
+			return "", false, fmt.Errorf("one neighbor at a time: %s", form)
+		default:
+			ip = a
+		}
+	}
+	if ip == "" {
+		return "", false, errors.New(form)
+	}
+	return ip, soft, nil
 }
 
 // clearNATPCP drops Port Control Protocol leases. Unlike clear nat sessions
@@ -1023,6 +1039,8 @@ func clearNATPCP(ctx context.Context, c *client.Client, args []string) error {
 	return nil
 }
 
+// clear handles the destructive state commands. Today that is NAT sessions;
+// the verb exists as its own top-level word so the blast radius is obvious
 // from the command line ("clear" reads as an action, "show" never does).
 func clear(ctx context.Context, c *client.Client, args []string) error {
 	if len(args) >= 1 && args[0] == "flows" {
