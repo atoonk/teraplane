@@ -63,7 +63,7 @@ func attrsOf(p *api.Path) pathCompare {
 		case *bgp.PathAttributeOrigin:
 			out.origin = v.Value
 		case *bgp.PathAttributeMultiExitDisc:
-			out.med, out.hasMED = v.Value, true
+			out.med = v.Value
 		}
 	}
 	return out

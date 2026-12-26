@@ -47,13 +47,13 @@ routing {
 EOF
 }
 
-peer() { # <ns-suffix> <router-id> <as> <our-ip>
+peer() { # <ns-suffix> <router-id> <as> <our-ip> [extra export statement]
 	cat >"$RUNDIR/bird-$1.conf" <<EOF
 router id $2;
 protocol device { }
 protocol static { ipv4; route 203.0.113.0/24 blackhole; }
 protocol bgp teraplane { local as $3; neighbor $4 as 65000;
-                    ipv4 { import all; export where source = RTS_STATIC; }; }
+                    ipv4 { import all; export filter { if source != RTS_STATIC then reject; ${5:-} accept; }; }; }
 EOF
 	innns "$T-$1" bird -f -c "$RUNDIR/bird-$1.conf" -s "$RUNDIR/bird-$1.ctl" >"$RUNDIR/bird-$1.log" 2>&1 & _PIDS+=($!)
 }
@@ -61,7 +61,9 @@ EOF
 section "WITHOUT multipath: exactly one path is installed (the 288 behaviour)"
 mkconf ""
 start_teraplane "$RUNDIR/teraplane.conf" "$SOCK" || { fail "teraplane start"; finish; exit 1; }
-peer a 10.0.0.10 65010 10.0.0.1
+# Peer A sends MED 0 and peer B no MED at all, as FRR and BIRD do by default.
+# The two mean the same, so the paths are still equally good.
+peer a 10.0.0.10 65010 10.0.0.1 "bgp_med = 0;"
 peer b 10.0.1.10 65020 10.0.1.1
 bgp() { rc "$SOCK" show bgp 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'; }
 routes() { rc "$SOCK" show routes 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'; }

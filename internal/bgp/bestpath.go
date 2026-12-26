@@ -341,8 +341,10 @@ type pathCompare struct {
 	localPref uint32
 	asPathLen int
 	origin    uint8
-	med       uint32
-	hasMED    bool
+	// med is 0 for a path without the attribute, as in best-path selection
+	// (RFC 4271, 9.1.2.2). Some speakers send MED 0 by default and others
+	// send none, and the two mean the same.
+	med uint32
 	// ibgp separates the two peer types. Combining an eBGP path with an iBGP
 	// one installs a route at eBGP distance whose next-hop is a remote
 	// loopback needing recursive resolution, which is why every implementation
@@ -352,7 +354,7 @@ type pathCompare struct {
 
 func pathTies(a, b pathCompare) bool {
 	return a.ibgp == b.ibgp && a.localPref == b.localPref && a.asPathLen == b.asPathLen &&
-		a.origin == b.origin && a.hasMED == b.hasMED && (!a.hasMED || a.med == b.med)
+		a.origin == b.origin && a.med == b.med
 }
 
 // neighborSnap is the per-neighbor state a push reads, copied once per push.
@@ -398,7 +400,7 @@ func pathFromView(v *server.PathView, multipath bool) pathIn {
 		in.nh, in.nhOK = nh.Unmap(), true
 	}
 	if multipath {
-		in.cmp = pathCompare{localPref: v.LocalPref, origin: v.Origin, med: v.MED, hasMED: v.HasMED}
+		in.cmp = pathCompare{localPref: v.LocalPref, origin: v.Origin, med: v.MED}
 		if v.ASPath != nil {
 			in.cmp.asPathLen = asPathLen(v.ASPath)
 		}
