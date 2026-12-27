@@ -306,6 +306,14 @@ func (p *BufferPool) Bytes(id BufferID, m *PacketBuffer) []byte {
 	return p.data[off : off+int(m.Length)]
 }
 
+// ip4Header is a packet's IPv4 header. For the nodes behind ip4-input, which
+// has checked that the header is inside the packet. (A view of constant size
+// takes one bounds check; Bytes and Data take several.)
+func (p *BufferPool) ip4Header(id BufferID, m *PacketBuffer) *[IPv4HeaderLen]byte {
+	off := int(id)*p.bufSize + int(m.DataOff) + int(m.L3Off)
+	return (*[IPv4HeaderLen]byte)(p.data[off : off+IPv4HeaderLen : off+IPv4HeaderLen])
+}
+
 // Alloc pops one free buffer. ok is false when the pool is exhausted.
 func (p *BufferPool) Alloc() (id BufferID, ok bool) {
 	n := len(p.free)
