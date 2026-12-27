@@ -54,7 +54,7 @@ func (s *stubIO) Close() error                                      { return nil
 func runWorker(dp *dataplane.Dataplane, io ioPort) (*Worker, func()) {
 	w := newWorker(0, dp, io, -1)
 	go w.run(64)
-	return w, func() { w.requestStop(); <-w.done }
+	return w, func() { w.requestStop(); <-w.done; w.closeWake() }
 }
 
 // ask runs fn on the worker goroutine and waits for it (mailbox round-trip).

@@ -43,7 +43,16 @@ func newTestRunner(dp *dataplane.Dataplane, io ioPort) (r *Runner, stop func()) 
 		poolBufSize: config.PoolBufSizeDefault, vxlanApplied: map[string]*appliedVXLAN{},
 		vxlanStatic: map[string]*config.VXLANConfig{}, vxlanAppliedMACs: map[string]map[[6]byte]netip.Addr{},
 		mplsLabelApplied: map[uint32]string{}}
-	return r, func() { r.dhcpStop(); r.bfdStop(); r.vrrpStopMonitor(); w.requestStop(); <-w.done }
+	return r, func() {
+		r.dhcpStop()
+		r.bfdStop()
+		r.vrrpStopMonitor()
+		r.mu.Lock() // as Stop does: no command is posted past this
+		w.requestStop()
+		r.mu.Unlock()
+		<-w.done
+		w.closeWake()
+	}
 }
 
 // SetTestSlowTx makes fn take the frames the control side sends (LACPDUs,
