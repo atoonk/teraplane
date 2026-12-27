@@ -24,6 +24,10 @@
 #                          teraplane runs (346 mirrors 10.77.0.0/24 routes into the
 #                          kernel, and fails on a box where something else
 #                          already owns that prefix).
+#                          And for one that starts FRR where teraplane runs:
+#                          every zebra in a namespace numbers its nexthops from
+#                          the same range, so a machine that runs FRR itself has
+#                          two of them overwrite each other's routes.
 # Both exist so a full sweep can end with nothing failed: a scenario known to
 # fail in every sweep teaches people to stop reading the failed list.
 set -m

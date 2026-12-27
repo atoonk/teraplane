@@ -41,6 +41,7 @@
 # `make TEST_TIMEOUT=420 418-ibf-frr-bmp`.
 export SCENARIO_TIMEOUT="${SCENARIO_TIMEOUT:-420}"
 source "$(dirname "$0")/../lib/common.sh"
+source "$(dirname "$0")/../lib/caps.sh"
 command -v bird >/dev/null 2>&1 || { echo "SKIP: bird not installed (apt install bird2)"; exit $E2E_SKIP; }
 command -v socat >/dev/null 2>&1 || { echo "SKIP: socat not installed"; exit $E2E_SKIP; }
 [ -x /usr/lib/frr/bgpd ] && [ -x /usr/lib/frr/zebra ] || { echo "SKIP: FRR not installed (apt install frr)"; exit $E2E_SKIP; }
@@ -272,14 +273,18 @@ printf '%s' "$out" | grep -q "isp-a" && printf '%s' "$out" | grep -q "takes isp-
 # --- traffic -----------------------------------------------------------------
 caps() {
 	CA="$RUNDIR/a$1.pcap"; CB="$RUNDIR/b$1.pcap"
-	ip netns exec $T-a tcpdump -ln -i eth0 -w "$CA" "dst net 100.96.0.0/11 or dst net 2001:db8:100::/44" >/dev/null 2>&1 & QA=$!
-	ip netns exec $T-b tcpdump -ln -i eth0 -w "$CB" "dst net 100.96.0.0/11 or dst net 2001:db8:100::/44" >/dev/null 2>&1 & QB=$!
-	sleep 0.6
+	local f="dst net 100.96.0.0/11 or dst net 2001:db8:100::/44"
+	wire_cap $T-a "$CA" "$f"; QA=$WCAP
+	wire_cap $T-b "$CB" "$f"; QB=$WCAP
 }
-endcaps() { # <dst-pattern>
-	sleep 0.8; kill $QA $QB 2>/dev/null; wait $QA $QB 2>/dev/null
+count() { # <dst-pattern> : the flows to it that each upstream has got
 	f() { tcpdump -nr "$1" 2>/dev/null | grep "$2" | grep -oE "(10\.0\.0\.10\.[0-9]+|2001:db8::10\.[0-9]+)" | sort -u | wc -l; }
 	NA=$(f "$CA" "$1"); NB=$(f "$CB" "$1"); TOT=$((NA+NB))
+}
+arrived() { count "$1"; [ "$TOT" -ge "$2" ]; }
+endcaps() { # <dst-pattern> <flows> : wait for that many, 5 s at most
+	wait_for 5 arrived "$1" "$2"; sleep 0.2; kill $QA $QB 2>/dev/null; wait $QA $QB 2>/dev/null
+	count "$1"
 }
 flows() { # <first-sport> <count> <dst-prefix e.g. 100.100.0.>
 	innns $T-l python3 -c "
@@ -295,11 +300,11 @@ sendp(pkts, iface='eth0', inter=0.004, verbose=0)" 2>/dev/null
 }
 
 section "(2b) on the wire: the shared prefix splits, A's own prefix does not"
-caps 1; flows 10000 120 "100.100.0."; endcaps "100.100"
+caps 1; flows 10000 120 "100.100.0."; endcaps "100.100" 120
 info "shared prefix: A=$NA B=$NB of $TOT"
 [ "$NA" -ge 1 ] && [ "$NB" -ge 1 ] && pass "the prefix both peers announce is spread over both members" \
 	|| fail "the shared prefix did not spread (A=$NA B=$NB)"
-caps 2; flows 11000 120 "100.101.0."; endcaps "100.101"
+caps 2; flows 11000 120 "100.101.0."; endcaps "100.101" 120
 info "A's own prefix: A=$NA B=$NB of $TOT"
 [ "$NB" -eq 0 ] && [ "$NA" -ge 100 ] && pass "every flow to A's own prefix left by ISP A, none by B" \
 	|| fail "a flow took a member with no path to the destination (A=$NA B=$NB)"
@@ -311,11 +316,11 @@ out=$(xpl6 2001:db8:101::5)
 printf '%s' "$out" | grep -qi "no accepted BGP path" \
 	&& pass "explain: for A's own IPv6 prefix, B has no accepted path" \
 	|| { fail "IPv6 per-peer provenance is not visible in explain"; printf '%s\n' "$out" | sed 's/^/  /'; }
-caps 3; flows6 12000 120 "2001:db8:100::"; endcaps "2001:db8:100"
+caps 3; flows6 12000 120 "2001:db8:100::"; endcaps "2001:db8:100" 120
 info "v6 shared prefix: A=$NA B=$NB of $TOT"
 [ "$NA" -ge 1 ] && [ "$NB" -ge 1 ] && pass "IPv6 traffic to the shared prefix spreads over both members" \
 	|| fail "IPv6 did not spread (A=$NA B=$NB)"
-caps 4; flows6 13000 120 "2001:db8:101::"; endcaps "2001:db8:101"
+caps 4; flows6 13000 120 "2001:db8:101::"; endcaps "2001:db8:101" 120
 info "v6, A's own prefix: A=$NA B=$NB of $TOT"
 # On its own this could be the FIB fallback rather than eligibility — the FIB's
 # best path is A too. The group's own decision counter is what tells them apart.
@@ -339,7 +344,7 @@ ok=""; for i in $(seq 1 40); do
 done
 [ -n "$ok" ] && pass "the withdrawn prefix has no eligible member and falls back" \
 	|| { fail "the withdrawal never reached the eligibility table"; xpl 100.101.0.5 | sed 's/^/  /'; }
-caps 5; flows 14000 60 "100.100.0."; endcaps "100.100"
+caps 5; flows 14000 60 "100.100.0."; endcaps "100.100" 60
 [ "$TOT" -ge 50 ] && pass "the prefix that was NOT withdrawn is undisturbed ($TOT/60)" \
 	|| fail "an unrelated destination was disturbed by the withdrawal ($TOT/60)"
 birdcfg a 198.51.100.2 64501 "$A4" "$A6"  # put it back
@@ -361,7 +366,7 @@ expect_show "ISP B still reports healthy: nothing measured about it changed" "$S
 ok=""; for i in $(seq 1 60); do bmp | grep -qE "198\.51\.100\.3[[:space:]]+down" && { ok=1; break; }; sleep 0.5; done
 [ -n "$ok" ] && pass "the feed reported peer B down (BMP Peer Down)" || { fail "no Peer Down arrived"; bmp | sed 's/^/  /'; }
 expect_eventually "ISP B becomes ineligible everywhere" 30 elig_is isp-b none
-caps 6; flows 15000 120 "100.100.0."; endcaps "100.100"
+caps 6; flows 15000 120 "100.100.0."; endcaps "100.100" 120
 info "after Peer Down: A=$NA B=$NB of $TOT"
 [ "$NB" -eq 0 ] && pass "no new flow used the member whose session is gone" \
 	|| fail "ISP B took $NB flows after its session dropped"
@@ -381,7 +386,7 @@ expect_show "the receiver says the feed is gone" "$SOCK" "no feed connected" -- 
 	|| { fail "the sessions dropped too; this no longer tests what it claims"; vt "show bgp summary" | sed 's/^/  /'; }
 expect_show "the peers are reported as last-seen, not as plainly up" "$SOCK" "last seen" -- show bmp
 expect_ok "ISP A's last known-good eligibility is still enforced" elig_is isp-a partial
-caps 7; flows 16000 120 "100.100.0."; endcaps "100.100"
+caps 7; flows 16000 120 "100.100.0."; endcaps "100.100" 120
 info "while stale: A=$NA B=$NB of $TOT"
 [ "$TOT" -ge 100 ] && pass "traffic keeps flowing on the last complete table ($TOT/120)" \
 	|| fail "a stale feed stopped traffic ($TOT/120)"
@@ -400,7 +405,7 @@ info "connects: $BEFORE -> $AFTER"
 expect_ok "provenance is still STALE, not fresh: the partial rebuild was discarded" prov_is stale
 expect_ok "the previous table is still the one in force (ISP A)" elig_is isp-a partial
 expect_ok "the previous table is still the one in force (ISP B)" elig_is isp-b partial
-caps 8; flows 17000 120 "100.100.0."; endcaps "100.100"
+caps 8; flows 17000 120 "100.100.0."; endcaps "100.100" 120
 info "after the abandoned rebuild: A=$NA B=$NB of $TOT"
 [ "$TOT" -ge 100 ] && pass "forwarding was not disturbed by the abandoned rebuild ($TOT/120)" \
 	|| fail "the abandoned rebuild cost traffic ($TOT/120)"
@@ -410,7 +415,7 @@ relay_start
 expect_eventually "the feed reconnects and provenance becomes fresh again" 60 prov_is fresh
 expect_ok "ISP A is eligible on the NEW table" elig_is isp-a partial
 expect_ok "ISP B is eligible on the NEW table" elig_is isp-b partial
-caps 9; flows 18000 120 "100.100.0."; endcaps "100.100"
+caps 9; flows 18000 120 "100.100.0."; endcaps "100.100" 120
 info "after the successful rebuild: A=$NA B=$NB of $TOT"
 [ "$NA" -ge 1 ] && [ "$NB" -ge 1 ] && pass "both members carry traffic again" \
 	|| fail "the rebuilt table did not restore both members (A=$NA B=$NB)"
@@ -437,7 +442,7 @@ expect_eventually "every bound member reports no eligibility" 20 elig_is isp-a n
 # FRR's routes are still in the FIB through linux-cp — the feed dying says
 # nothing about the routes — so `fallback fib` forwards them the ordinary way.
 expect_show "the FRR-learned prefix is still in the routing table" "$SOCK" "100\.100\.0\.0/16" -- show routes
-caps 10; flows 19000 120 "100.100.0."; endcaps "100.100"
+caps 10; flows 19000 120 "100.100.0."; endcaps "100.100" 120
 info "expired, fallback fib: A=$NA B=$NB of $TOT"
 [ "$TOT" -ge 100 ] && pass "traffic still reaches its destination through the FIB ($TOT/120)" \
 	|| fail "fallback fib did not forward expired-eligibility traffic ($TOT/120)"
@@ -450,7 +455,7 @@ expect_show "the group now falls back to drop" "$SOCK" "fallback drop" -- show f
 # The commit re-pushed the forwarding config; eligibility must still be expired
 # (a commit is not evidence about anyone's routes).
 expect_ok "the commit did not resurrect the expired provenance" prov_is expired
-caps 11; flows 20000 120 "100.100.0."; endcaps "100.100"
+caps 11; flows 20000 120 "100.100.0."; endcaps "100.100" 1
 info "expired, fallback drop: A=$NA B=$NB of $TOT"
 [ "$TOT" -eq 0 ] && pass "every matched flow was dropped, exactly as the operator asked" \
 	|| fail "traffic leaked past a fallback drop ($TOT flows)"
@@ -460,7 +465,7 @@ section "and it all comes back when the feed does"
 relay_start
 expect_eventually "provenance returns to fresh" 60 prov_is fresh
 expect_eventually "ISP A is eligible again" 30 elig_is isp-a partial
-caps 12; flows 21000 120 "100.100.0."; endcaps "100.100"
+caps 12; flows 21000 120 "100.100.0."; endcaps "100.100" 120
 info "recovered: A=$NA B=$NB of $TOT"
 [ "$TOT" -ge 100 ] && pass "traffic flows again once the feed is back ($TOT/120)" \
 	|| fail "traffic did not recover ($TOT/120)"

@@ -21,6 +21,7 @@
 #                                   e414b ── upB 192.0.2.2
 #   203.0.113.0/24 has NO route: with `fallback drop`, only live members carry it.
 source "$(dirname "$0")/../lib/common.sh"
+source "$(dirname "$0")/../lib/caps.sh"
 T=e414
 SOCK="$RUNDIR/$T.sock"
 
@@ -35,8 +36,7 @@ IMAC=$(cat /sys/class/net/${T}l/address)
 # Capture the router's ARP on upstream A from BEFORE the daemon starts, so the
 # question "did it ever ask?" is answered by the whole boot, not a window of it.
 ARPCAP="$RUNDIR/arp-boot.pcap"
-ip netns exec $T-a tcpdump -ln -i eth0 -w "$ARPCAP" "arp" >/dev/null 2>&1 & QARP=$!
-sleep 0.5
+wire_cap $T-a "$ARPCAP" arp; QARP=$WCAP
 
 cat >"$RUNDIR/teraplane.conf" <<EOF
 system {
@@ -86,25 +86,16 @@ expect_show "the neighbor table holds the learned entry for up-b" "$SOCK" \
 	"192.0.2.2.*reachable" -- show neighbors
 
 section "DATA PLANE: traffic now flows, and only because the members are live"
-both_caps() {
-	CAPA="$RUNDIR/a$1.pcap"; CAPB="$RUNDIR/b$1.pcap"
-	ip netns exec $T-a tcpdump -ln -i eth0 -w "$CAPA" "ip and dst net 203.0.113.0/24" >/dev/null 2>&1 & QA=$!
-	ip netns exec $T-b tcpdump -ln -i eth0 -w "$CAPB" "ip and dst net 203.0.113.0/24" >/dev/null 2>&1 & QB=$!
-	sleep 0.6
-}
-end_caps() { sleep 0.6; kill $QA $QB 2>/dev/null; wait $QA $QB 2>/dev/null
-	NA=$(tcpdump -nr "$CAPA" 2>/dev/null | grep -c "203.0.113" || true)
-	NB=$(tcpdump -nr "$CAPB" 2>/dev/null | grep -c "203.0.113" || true); }
 sendmany() { # <first-sport> <count>
 	innns $T-l python3 -c "
 from scapy.all import *
 pkts=[Ether(dst='$IMAC')/IP(src='10.0.0.10',dst='203.0.113.5')/TCP(sport=$1+i,dport=80,flags='S') for i in range($2)]
 sendp(pkts, iface='eth0', inter=0.004, verbose=0)" 2>/dev/null
 }
-both_caps 1; sendmany 20000 60; end_caps
+both_caps 1; sendmany 20000 60; end_caps 60
 info "60 flows: A=$NA B=$NB"
 [ $((NA+NB)) -ge 50 ] && pass "traffic is forwarded through the self-resolved members" \
-	|| fail "traffic was dropped: the group has nothing eligible (A=$NA B=$NB)"
+	|| fail "only $((NA+NB)) of 60 flows arrived (A=$NA B=$NB)"
 [ "$NA" -gt 0 ] && [ "$NB" -gt 0 ] && pass "both members carry their share" \
 	|| fail "one member took everything (A=$NA B=$NB)"
 
@@ -121,8 +112,7 @@ rc "$SOCK" commit >/dev/null 2>&1
 expect_show "the entry is static while it is configured" "$SOCK" \
 	"198.51.100.2.*static" -- show neighbors
 EXPCAP="$RUNDIR/arp-expiry.pcap"
-ip netns exec $T-a tcpdump -ln -i eth0 -w "$EXPCAP" "arp" >/dev/null 2>&1 & QE=$!
-sleep 0.5
+wire_cap $T-a "$EXPCAP" arp; QE=$WCAP
 rc "$SOCK" delete routing neighbor 198.51.100.2 >/dev/null 2>&1
 rc "$SOCK" commit >/dev/null 2>&1
 
@@ -136,17 +126,17 @@ expect_show "the entry is learned again, not static" "$SOCK" \
 	"198.51.100.2.*reachable" -- show neighbors
 
 section "and traffic still flows afterwards"
-both_caps 2; sendmany 30000 40; end_caps
+both_caps 2; sendmany 30000 40; end_caps 40
 info "40 flows: A=$NA B=$NB"
 [ $((NA+NB)) -ge 30 ] && pass "forwarding recovered after the neighbor entry was lost" \
-	|| fail "traffic is being dropped after re-resolution (A=$NA B=$NB)"
+	|| fail "only $((NA+NB)) of 40 flows arrived after re-resolution (A=$NA B=$NB)"
 
 section "the ARP the router emits is rate limited, not a flood"
 # It is driven by a 250 ms health poll; asking four times a second per member
 # would be a lot of packets for a group whose upstream is simply down.
 innns $T-b ip link set eth0 down
 FLOODCAP="$RUNDIR/arp-flood.pcap"
-ip netns exec $T-a tcpdump -ln -i eth0 -w "$FLOODCAP" "arp" >/dev/null 2>&1 & QF=$!
+wire_cap $T-a "$FLOODCAP" arp; QF=$WCAP
 sleep 6
 kill $QF 2>/dev/null; wait $QF 2>/dev/null
 NF=$(tcpdump -nr "$FLOODCAP" 2>/dev/null | grep -c "Request who-has" || true)
