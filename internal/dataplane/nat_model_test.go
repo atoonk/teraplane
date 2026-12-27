@@ -118,7 +118,7 @@ func runOps(t *testing.T, ops []op) string {
 			// point without depending on that walk.
 			soakInject(dp, 0, mkL4(src, wanHost, protoTCP, o.port, 80))
 			if live := liveIndices(st); len(live) > 0 {
-				st.expedite(live[int(o.port)%len(live)], now)
+				closeAndExpedite(st, live[int(o.port)%len(live)], now)
 			}
 		case opSweep:
 			now += uint32(o.adv)
@@ -278,7 +278,7 @@ func TestCGNATModelSequencesActuallyExerciseTheStore(t *testing.T) {
 		case opTCPFin, opTCPRst:
 			soakInject(dp, 0, mkL4(src, wanHost, protoTCP, o.port, 80))
 			if live := liveIndices(st); len(live) > 0 {
-				st.expedite(live[0], now)
+				closeAndExpedite(st, live[0], now)
 			}
 		default:
 			soakInject(dp, 0, mkL4(src, wanHost, protoUDP, o.port, 80))

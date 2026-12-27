@@ -55,9 +55,9 @@ func TestCGNATClaimedSessionNeverRefiled(t *testing.T) {
 		t.Fatal("setup: slab index 0 is not a live session")
 	}
 
-	// The race, opened deliberately. expedite's dying check has just passed;
-	// the sweeper then claims and frees the session before expedite reaches the
-	// shard lock. Without a re-check under that lock, expedite links a freed,
+	// The race, opened deliberately. The caller has given the shard's lock
+	// back and expedite has not taken it yet; in between the sweeper claims and
+	// frees the session. Without a re-check under that lock, expedite links a freed,
 	// zeroed slab entry back into the wheel.
 	now := uint32(time.Now().Unix())
 	cleared, fired := 0, 0
@@ -70,7 +70,7 @@ func TestCGNATClaimedSessionNeverRefiled(t *testing.T) {
 	}
 	defer func() { testHookExpediteWindow = nil }()
 
-	st.expedite(victim, now)
+	closeAndExpedite(st, victim, now)
 
 	if fired == 0 {
 		t.Fatal("the seam never ran; the race window was not reached")

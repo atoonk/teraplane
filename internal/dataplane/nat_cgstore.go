@@ -735,46 +735,45 @@ func (st *cgStore) reclaim(idx uint32) {
 var testHookExpediteWindow func()
 
 // expedite marks a session for early reclaim (RST, or the second FIN). The
-// session is not removed here — the datapath must not take write locks — it is
-// re-filed into the current wheel slot so the next sweep sees it with its new,
-// much shorter, closed timeout.
-func (st *cgStore) expedite(idx uint32, nowSec uint32) {
-	se := st.sessions.at(idx)
-	if se.state.Load()&cgStateDying != 0 {
-		return
-	}
-	// A test-only seam in the window this function has to survive: the dying
-	// check above has passed, and the shard lock below is not held yet. A
-	// sweeper that claims and frees the session right here is what the re-check
-	// under the lock exists to catch. Nil in production.
+// session is not removed here, that is the sweeper's work: it is re-filed into
+// the next wheel slot, under the shard's write lock, so that the sweep sees it
+// soon with its new, much shorter, closed timeout.
+//
+// fwd is the session's forward key, which the caller read while it held the
+// shard's lock. That lock is given back before this one is taken, and in between
+// a sweeper can claim the session, free it, and see its record used again: by
+// another conversation, or by the same one opened anew. So the record is not
+// read here until the index, under the lock, still names it for that key (a
+// claim takes the entry out under the same lock). It has to be the forward key:
+// another session's reverse key can be the same, and that one is filed in the
+// wheel of its own forward key's shard, which is not the one locked here. The
+// session is only moved if it is closed. If another packet used it after nowSec,
+// the time of that packet counts: the slot after nowSec can be one that the clock
+// has passed, where the session would wait for the wheel to come round.
+//
+// A freed record that was re-filed made a box that had created 36 sessions report
+// 2,670,745,952 of them.
+func (st *cgStore) expedite(idx uint32, nowSec uint32, fwd cgKey) {
+	h := fwd.hash()
+	// A test-only seam in the window this function has to survive. Nil in
+	// production.
 	if testHookExpediteWindow != nil {
 		testHookExpediteWindow()
 	}
-	// Identity, captured before the lock, so the session we re-file can be
-	// proven to be the one we looked at.
-	wantIn, wantInPort, wantExtPort := se.inAddr, se.inPort, se.extPort
-	h := se.keyOf(false).hash()
 	shard := (h >> 24) & (cgIndexShards - 1)
 	sh := &st.index.shards[shard]
 	sh.mu.Lock()
-	// RE-CHECK UNDER THE LOCK. The check above is not enough on its own: the
-	// sweeper claims a session by marking it dying and unlinking it while
-	// holding THIS lock, then frees it after dropping the lock, so between our
-	// check and here the session can be claimed, freed and zeroed. Re-filing it
-	// then links a dead slab entry back into the wheel, and every later sweep
-	// reclaims it again: the protocol counter goes negative, the subscriber
-	// count goes negative, and sessions.free pushes one index onto the free
-	// list until next-free wraps. A box that had created 36 sessions reported
-	// 2,670,745,952 of them this way.
-	//
-	// Two conditions, because the two windows fail differently. A claimed but
-	// not yet freed session still carries cgStateDying. A freed one has been
-	// zeroed, so the flag is gone and only its identity gives it away.
-	if se.state.Load()&cgStateDying != 0 ||
-		se.inAddr != wantIn || se.inPort != wantInPort || se.extPort != wantExtPort ||
-		wantIn == 0 {
+	if at, rev, ok := st.probe(sh, fwd, h); !ok || rev || at != idx {
 		sh.mu.Unlock()
 		return
+	}
+	se := st.sessions.at(idx)
+	if cgTCPOf(se.state.Load()) != cgTCPClosed {
+		sh.mu.Unlock()
+		return
+	}
+	if seen := se.lastSeen.Load(); seen > nowSec {
+		nowSec = seen
 	}
 	// Re-file into the slot the clock is about to reach, so the closed timeout
 	// is applied within one tick rather than at the original deadline, which

@@ -421,7 +421,7 @@ func TestCGStoreExpedite(t *testing.T) {
 	}
 
 	se.state.Store(cgPackState(protoTCP, cgTCPClosed, true) | cgStateRST)
-	st.expedite(idx, 200)
+	closeAndExpedite(st, idx, 200)
 	// The closed timeout is 10s, so a sweep a little later takes it — long
 	// before the 600s established timeout would have.
 	sweepAll(st, 215)
