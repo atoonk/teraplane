@@ -460,44 +460,111 @@ type PrefixLimitState struct {
 	Tripped bool `json:"tripped,omitempty"`
 }
 
-// ClearPeer brings a peer's session back up after it was administratively shut
-// down, which for this speaker means one thing: it exceeded its prefix limit.
+// What a clear says it asked for. None waits for the session: a neighbor
+// that is offline, or still sends too much, is cleared all the same.
+const (
+	noteReset      = "session reset requested; it reconnects about 30 seconds after the reset, or at once with a second clear"
+	noteStarted    = "connection attempt started"
+	noteRestarted  = "connection attempt restarted"
+	noteLimitLift  = "prefix-limit shutdown lifted, the limit still applies; reconnect enabled"
+	noteAdminStart = "administrative shutdown lifted; reconnect enabled"
+)
+
+// ClearPeer ends the session or the connection attempt a neighbor has now, and
+// lets it start afresh. note says what was asked for.
 //
-// gobgp LATCHES that shutdown (adminStatePfxCt) and refuses every inbound
-// connection afterwards, so a peer that trips its limit stays down even once it
-// stops sending too much -- it does not reconnect on its own, and no amount of
-// waiting brings it back. Without this the only way out is a config change that
-// happens to rebuild the peer, which is a poor thing to need at 3am and worse to
-// have to know.
+//   - An established session is reset: the neighbor gets an Administrative
+//     Reset, its routes are withdrawn, and gobgp reconnects after the 30 s it
+//     waits after a reset. All of that waits for what is already queued to the
+//     neighbor: one that does not read, or is still being sent a full table,
+//     is reset late, by up to about its hold time when it reads nothing.
+//   - A session that is not established has nothing gobgp's reset reaches: in
+//     OPENSENT it waits for the neighbor's OPEN for minutes, and between two
+//     connection attempts too. The neighbor is deleted and added again, and
+//     connects within seconds. It has no routes to withdraw. One that could
+//     not be added again (refusal) is left as it is, with an error.
+//   - A neighbor that is shut down is enabled. gobgp LATCHES the shutdown of a
+//     neighbor that exceeded its prefix limit (adminStatePfxCt) and refuses
+//     every connection from it, however little it sends by then, so a clear is
+//     the way back. The limit still applies to the new session.
+//   - A neighbor the speaker does not have is added.
+//   - A held neighbor (hold.go) is never started. A shutdown for its prefix
+//     limit is lifted, so its release finds no limit in its way.
 //
-// Soft=true re-runs policy on what the peer already sent instead, which is the
-// other half of `clear bgp` on every other implementation.
+// The speaker's state machine is not stopped meanwhile: a session that ends or
+// comes up just as it is cleared may be handled as what it was.
 //
-// A neighbor kept out of the speaker (hold.go) has no session to clear. One
-// its prefix limit keeps out is let back in, and added unless it is held: a
-// clear never starts a held session, and the hold's release then finds no
-// limit in its way.
-func (m *Manager) ClearPeer(peer netip.Addr, soft bool) error {
-	// A configured neighbor the speaker does not have: kept out, or one
-	// whose add was refused (after an earlier clear, say) and is owed.
-	// There is no peer to enable; it is added, unless it is held.
-	if m.neighbors[peer] != nil && !m.configuredPeers()[peer] {
-		if soft {
-			return fmt.Errorf("neighbor %s has no session to re-run policy on", peer)
-		}
-		m.mu.Lock()
-		delete(m.limitOut, peer)
-		m.mu.Unlock()
-		// Its own add only: what another neighbor is owed is not this
-		// clear's to report, and stays owed.
-		return m.level()[peer]
+// Soft=true re-runs policy on what was already exchanged instead, on the
+// session as it is. A neighbor without a session has nothing to re-run it on,
+// and that is an error.
+func (m *Manager) ClearPeer(peer netip.Addr, soft bool) (note string, err error) {
+	if m.neighbors[peer] == nil {
+		return "", fmt.Errorf("no bgp neighbor %s", peer)
+	}
+	st, err := m.speakerState(peer)
+	if err != nil {
+		return "", err
 	}
 	if soft {
-		return m.s.ResetPeer(m.ctx, &api.ResetPeerRequest{
+		if st == nil || st.SessionState != api.PeerState_ESTABLISHED {
+			return "", fmt.Errorf("neighbor %s has no session to re-run policy on", peer)
+		}
+		return "", m.s.ResetPeer(m.ctx, &api.ResetPeerRequest{
 			Address: peer.String(), Soft: true, Direction: api.ResetPeerRequest_BOTH})
 	}
-	// EnablePeer clears the admin latch, including the prefix-count one.
-	return m.s.EnablePeer(m.ctx, &api.EnablePeerRequest{Address: peer.String()})
+	if _, held := m.heldFor(peer); held {
+		// It may still be in the speaker (its delete failed). level deletes
+		// it, and saves its limit's shutdown, which is lifted after.
+		err := m.level()[peer]
+		m.liftLimit(peer)
+		return m.HeldNote(peer), err
+	}
+	lifted := m.liftLimit(peer)
+	// The admin state first: a session its limit is shutting down may still
+	// read as established.
+	switch {
+	case st == nil:
+		if note = noteStarted; lifted {
+			note = noteLimitLift
+		}
+		// Its own add only: what another neighbor is owed is not this
+		// clear's to report, and stays owed.
+		return note, m.level()[peer]
+	case st.AdminState != api.PeerState_UP:
+		if note = noteAdminStart; st.AdminState == api.PeerState_PFX_CT {
+			note = noteLimitLift
+		}
+		return note, m.s.EnablePeer(m.ctx, &api.EnablePeerRequest{Address: peer.String()})
+	case st.SessionState == api.PeerState_ESTABLISHED:
+		return noteReset, m.s.ResetPeer(m.ctx, &api.ResetPeerRequest{
+			Address: peer.String(), Communication: "cleared by the operator"})
+	}
+	if err := m.refusal(peer); err != nil {
+		return "", fmt.Errorf("neighbor %s was not cleared: it could not be added again until a commit installs its filters: %w", peer, err)
+	}
+	if err := m.deletePeer(peer); err != nil {
+		return "", err
+	}
+	if err := m.level()[peer]; err != nil {
+		return "", fmt.Errorf("neighbor %s was removed but could not be added again: %w", peer, err)
+	}
+	return noteRestarted, nil
+}
+
+// speakerState is the speaker's state of peer, or nil when it does not have it.
+func (m *Manager) speakerState(peer netip.Addr) (st *api.PeerState, err error) {
+	err = m.s.ListPeer(m.ctx, &api.ListPeerRequest{Address: peer.String()}, func(p *api.Peer) { st = p.State })
+	return st, err
+}
+
+// liftLimit lets a neighbor its prefix limit keeps out of the speaker back in
+// (limitOut), and says whether it was kept out.
+func (m *Manager) liftLimit(peer netip.Addr) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	was := m.limitOut[peer]
+	delete(m.limitOut, peer)
+	return was
 }
 
 // ResetPeer hard-resets a peer's session: it drops at once, the routes the peer

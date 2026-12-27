@@ -220,21 +220,32 @@ func (m *Manager) AddOwed(ip netip.Addr) (owed, retried bool) {
 // neighbor is added to a speaker that runs (SetHeld's level, Reconcile, and
 // through level a clear and every retry). It is not added, and that is no
 // error, while it is kept out: held, or shut down for its prefix limit when
-// it was held. Nor into a speaker that filters nothing, nor into filters
-// that do not cover it, which are errors: an unfiltered session is worse
-// than none, and it waits for the commit that installs its filters.
+// it was held. Nor when its filters are not there (refusal), which is an
+// error.
 func (m *Manager) admit(ip netip.Addr, n *config.BGPNeighbor) error {
-	switch {
-	case m.out(ip):
+	if m.out(ip) {
 		return nil
-	case m.PolicyHealth().State == PolicyUnfiltered:
-		return needsCommitError{fmt.Errorf("add %s: not added -- this speaker is UNFILTERED", ip)}
-	case m.assigned == nil || m.assigned.covered[ip] == "":
-		return needsCommitError{fmt.Errorf("add %s: not added -- the running filters do "+
-			"not cover this neighbor, and an unfiltered session is worse than none", ip)}
+	}
+	if err := m.refusal(ip); err != nil {
+		return fmt.Errorf("add %s: not added -- %w", ip, err)
 	}
 	if err := m.addPeer(ip, n); err != nil {
 		return fmt.Errorf("add %s: %w", ip, err)
+	}
+	return nil
+}
+
+// refusal is why the speaker may not be given neighbor ip now, or nil: it
+// filters nothing, or its filters do not cover the neighbor. An unfiltered
+// session is worse than none, and the add waits for the commit that installs
+// the filters.
+func (m *Manager) refusal(ip netip.Addr) error {
+	switch {
+	case m.PolicyHealth().State == PolicyUnfiltered:
+		return needsCommitError{errors.New("this speaker is UNFILTERED")}
+	case m.assigned == nil || m.assigned.covered[ip] == "":
+		return needsCommitError{errors.New("the running filters do " +
+			"not cover this neighbor, and an unfiltered session is worse than none")}
 	}
 	return nil
 }

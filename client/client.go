@@ -548,15 +548,16 @@ func (c *Client) BGPPeerRoutes(ctx context.Context, ip string, advertised bool) 
 	return out, err
 }
 
-// ClearBGPPeer lifts an administrative shutdown on a peer (soft=false), or
-// re-runs policy on what has already been exchanged with it (soft=true).
+// ClearBGPPeer resets a neighbor's session, whatever state it is in, and lifts a
+// shutdown for its prefix limit (soft=false), or re-runs policy on what has
+// already been exchanged with it (soft=true). It does not wait for the session.
 func (c *Client) ClearBGPPeer(ctx context.Context, ip string, soft bool) error {
 	_, err := c.ClearBGPNeighbor(ctx, ip, soft)
 	return err
 }
 
-// ClearBGPNeighbor is ClearBGPPeer with the router's note: set when the
-// clear did not start the session because the neighbor is held for its link.
+// ClearBGPNeighbor is ClearBGPPeer with the router's note: what a reset asked
+// for, or why it did not start the session (the neighbor is held for its link).
 func (c *Client) ClearBGPNeighbor(ctx context.Context, ip string, soft bool) (note string, err error) {
 	body := map[string]any{"neighbor": ip, "soft": soft}
 	var out struct {

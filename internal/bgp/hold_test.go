@@ -108,10 +108,10 @@ func TestHeldNeighborIsAbsentAndInSync(t *testing.T) {
 	if err := m.ResetPeer(holdKept, "BFD down"); err != nil {
 		t.Fatalf("reset of a held neighbor: %v", err)
 	}
-	if err := m.ClearPeer(holdKept, true); err == nil {
+	if _, err := m.ClearPeer(holdKept, true); err == nil {
 		t.Fatal("a soft clear of a held neighbor reported nothing")
 	}
-	if err := m.ClearPeer(holdKept, false); err != nil || !strings.Contains(m.HeldNote(holdKept), holdWhy) {
+	if _, err := m.ClearPeer(holdKept, false); err != nil || !strings.Contains(m.HeldNote(holdKept), holdWhy) {
 		t.Fatalf("clear of a held neighbor: %v, note %q", err, m.HeldNote(holdKept))
 	}
 	check("after a clear", &next)
@@ -295,7 +295,7 @@ func TestClearReportsItsOwnNeighborOnly(t *testing.T) {
 	if err := m.SetHeld(map[netip.Addr]string{holdKept: holdWhy}); err == nil {
 		t.Fatal("the other neighbor's refused add was not reported to the caller that released it")
 	}
-	if err := m.ClearPeer(holdKept, false); err != nil {
+	if _, err := m.ClearPeer(holdKept, false); err != nil {
 		t.Fatalf("a clear of the held neighbor reports the other's add: %v", err)
 	}
 	refused = netip.Addr{}

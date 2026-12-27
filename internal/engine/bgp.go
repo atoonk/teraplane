@@ -1058,9 +1058,11 @@ func (e *Engine) BGPPeerFilters(peer string) ([]bgp.InstalledPolicy, error) {
 	return m.InstalledPolicies(ip)
 }
 
-// ClearBGPPeer brings a peer's session back after an administrative shutdown --
-// which for this speaker means it tripped its prefix limit and gobgp latched it
-// down. soft re-runs policy on what the peer already sent instead of resetting.
+// ClearBGPPeer resets a neighbor's session: an established one is torn down and
+// reconnects, one that is still connecting starts over, and one that is shut
+// down (its prefix limit) is let back in. soft re-runs policy on what was
+// already exchanged instead, and leaves the session up. note says what was
+// asked for; the clear does not wait for the session.
 //
 // A neighbor held for its link (bgphold.go) is not started by it: note says
 // so, and that it starts when the link is used again.
@@ -1075,7 +1077,7 @@ func (e *Engine) ClearBGPPeer(peer string, soft bool) (note string, err error) {
 	if err != nil {
 		return "", err
 	}
-	err = m.ClearPeer(ip, soft)
+	note, err = m.ClearPeer(ip, soft)
 	if owed, retried := m.AddOwed(ip); err != nil && owed && !soft {
 		// The add of the cleared neighbor is what was refused: the hold's
 		// retry is set here and asks again, as after any refusal.
@@ -1087,7 +1089,7 @@ func (e *Engine) ClearBGPPeer(peer string, soft bool) (note string, err error) {
 	if err != nil {
 		return "", err
 	}
-	return m.HeldNote(ip), nil
+	return note, nil
 }
 
 // BGPNeighbors aggregates per-neighbor session state across every table's speaker,
