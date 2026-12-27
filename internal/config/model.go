@@ -568,6 +568,10 @@ type System struct {
 	// SessionLimits bounds the two shared session tables. A value, not a
 	// pointer: every router has both limits, written or not.
 	SessionLimits SessionLimitsConfig `json:"sessionLimits,omitzero"`
+	// WorkerIdle is what a worker with a DPDK or mlx5 receive queue does when
+	// no packets arrive: WorkerIdleAuto or WorkerIdlePoll. "" is not written
+	// and means auto. A change is live.
+	WorkerIdle string `json:"workerIdle,omitempty"`
 	// DPDK holds the process-wide settings of DPDK's Environment Abstraction
 	// Layer, which `driver dpdk` interfaces share. The EAL is initialised
 	// once per process, by the first port that opens, and cannot be
@@ -577,6 +581,23 @@ type System struct {
 	// Web is the read-only status page and its JSON (web.go). nil = off.
 	Web *WebConfig `json:"web,omitempty"`
 }
+
+const (
+	// WorkerIdleAuto leaves the choice to the router: a worker sleeps when that
+	// loses no packets, and polls otherwise. A worker with a DPDK or mlx5
+	// receive queue polls all the time, which takes a whole CPU. Its receive
+	// ring would fill while it slept: at 8 Mpps 1024 packets are there in
+	// 128 us. It may later let the card wake the worker instead.
+	WorkerIdleAuto = "auto"
+	// WorkerIdlePoll keeps workers with a DPDK or mlx5 receive queue polling,
+	// also once auto can do otherwise. Other workers do as under auto.
+	WorkerIdlePoll = "poll"
+)
+
+// workerIdleValues are what `system worker-idle` takes.
+var workerIdleValues = []string{WorkerIdleAuto, WorkerIdlePoll}
+
+func validWorkerIdle(v string) bool { return slices.Contains(workerIdleValues, v) }
 
 // DPDKSystemConfig is `system { dpdk { ... } }`: the EAL knobs that cannot
 // be derived from the interfaces. Everything per device (queues, frame

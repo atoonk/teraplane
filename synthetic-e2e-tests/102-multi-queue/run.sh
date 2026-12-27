@@ -50,4 +50,11 @@ info "workers that received traffic: ${active:-?}/$Q"
 section "the multi-queue datapath is healthy"
 if rc "$SOCK" show counters 2>/dev/null | grep -qiE "panic.*[1-9]"; then fail "panics nonzero"; else pass "panics counter is zero across $Q workers"; fi
 
+section "show interfaces has the running queue count, written or not"
+expect_show "$Q queues, as configured" "$SOCK" "^${T}a +afxdp +[0-9a-f:]+ +1500 +$Q " -- show interfaces
+expect_ok "delete the queue count" rc "$SOCK" delete interfaces ${T}a queues
+expect_ok "commit it" rc "$SOCK" commit -comment default
+want=$(( $(nproc) < Q ? $(nproc) : Q ))
+expect_show "$want queues, taken from the NIC" "$SOCK" "^${T}a +afxdp +[0-9a-f:]+ +1500 +$want " -- show interfaces
+
 finish

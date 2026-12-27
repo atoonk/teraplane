@@ -106,8 +106,8 @@ func TestPlanQueuesNotThisTopology(t *testing.T) {
 // TestPlanQueuesSharedTX: a TX-tied interface narrower than the widest one
 // is not refused; its transmit queues are shared (txq = worker
 // mod n_tx_queues), and the plan says which so the runner can lock them.
-// This is the shape every unequal NIC mix has by default (all queues on
-// both), and the shape the EVPN physical lab first asked for.
+// This is the shape every unequal NIC mix has by default (each its own
+// count), and the shape the EVPN physical lab first asked for.
 func TestPlanQueuesSharedTX(t *testing.T) {
 	c, err := Parse("t", planConf(`
     eno2 { driver afxdp; queues 4; address 10.0.0.1/30; }

@@ -77,7 +77,7 @@ interfaces {
 }
 routing { table main { } }`)
 
-	// The runner's default is every queue the NIC has, on every interface;
+	// The runner's default is as many queues as it can on every interface;
 	// the planner builds that because mlx5 opens one transmit queue per
 	// worker no matter its receive width.
 	for _, n := range []string{"eno2", "eno3"} {

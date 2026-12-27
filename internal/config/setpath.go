@@ -91,10 +91,22 @@ func applyPath(cfg *Config, p []string, o op) error {
 		if len(p) >= 2 && p[1] == "session-limits" {
 			return pathSessionLimits(cfg, p[2:], o)
 		}
+		if len(p) >= 2 && p[1] == "worker-idle" {
+			switch {
+			case o == opDelete && len(p) == 2:
+				cfg.System.WorkerIdle = ""
+			case o == opSet && len(p) == 3 && validWorkerIdle(p[2]):
+				cfg.System.WorkerIdle = p[2]
+			default:
+				return fmt.Errorf("usage: set system worker-idle <%s> | delete system worker-idle "+
+					"(for workers with a dpdk or mlx5 receive queue)", strings.Join(workerIdleValues, "|"))
+			}
+			return nil
+		}
 		if len(p) < 2 || p[1] != "hostname" {
-			return fmt.Errorf("usage: ... system hostname <name> | system dpdk <hugepages|memory|log-level|eal-args> ... | " +
-				"system web <listen|port|allow> ... | system flows export <collector|active-timeout|interfaces> ... | " +
-				"system session-limits <lb-dnat|endpoint-policy> <n>")
+			return fmt.Errorf("usage: ... system hostname <name> | system dpdk <hugepages|memory|log-level|eal-args> ... | "+
+				"system web <listen|port|allow> ... | system flows export <collector|active-timeout|interfaces> ... | "+
+				"system session-limits <lb-dnat|endpoint-policy> <n> | system worker-idle <%s>", strings.Join(workerIdleValues, "|"))
 		}
 		if o == opDelete {
 			cfg.System.Hostname = ""

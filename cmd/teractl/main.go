@@ -1912,17 +1912,17 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 			}
 		}
 		if queues {
-			fmt.Fprintln(tw, "ID\tCORE\tQUEUES\tRX\tTX\tDROPS")
+			fmt.Fprintln(tw, "ID\tCORE\tQUEUES\tRX\tTX\tDROPS\tIDLE")
 		} else {
-			fmt.Fprintln(tw, "ID\tCORE\tRX\tTX\tDROPS")
+			fmt.Fprintln(tw, "ID\tCORE\tRX\tTX\tDROPS\tIDLE")
 		}
 		for _, w := range ws {
 			if queues {
-				fmt.Fprintf(tw, "%d\t%d\t%s\t%d\t%d\t%d\n", w.ID, w.Core,
-					joinOr(w.Queues, "-"), w.RxPackets, w.TxPackets, w.Drops)
+				fmt.Fprintf(tw, "%d\t%d\t%s\t%d\t%d\t%d\t%s\n", w.ID, w.Core,
+					joinOr(w.Queues, "-"), w.RxPackets, w.TxPackets, w.Drops, w.Idle)
 				continue
 			}
-			fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%d\n", w.ID, w.Core, w.RxPackets, w.TxPackets, w.Drops)
+			fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%d\t%s\n", w.ID, w.Core, w.RxPackets, w.TxPackets, w.Drops, w.Idle)
 		}
 		return nil
 	case "graph":

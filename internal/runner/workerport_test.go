@@ -25,6 +25,7 @@ type fakeMember struct {
 	fd       int
 	blocking bool
 	armOK    bool
+	mustPoll bool
 	pending  int
 	sweeps   int
 	written  int
@@ -82,6 +83,7 @@ func (m *fakeMember) Write(dp *dataplane.Dataplane, f *dataplane.Frame) {
 
 func (m *fakeMember) Close() error   { return nil }
 func (m *fakeMember) Blocking() bool { return m.blocking }
+func (m *fakeMember) MustPoll() bool { return m.mustPoll }
 func (m *fakeMember) ArmWait() bool  { return m.armOK }
 func (m *fakeMember) Pending() bool  { return m.pending > 0 }
 func (m *fakeMember) WaitFDs(dst []int32) []int32 {
@@ -184,7 +186,7 @@ func TestWorkerPortWaitTimesOut(t *testing.T) {
 	}
 }
 
-// TestWorkerPortMixedWaitSpinsThenParks: one fd-less member (mlx5) beside a
+// TestWorkerPortMixedWaitSpinsThenParks: one fd-less member (memif) beside a
 // Blocking one. Work pending on the fd-less member is found by the spin
 // without touching the fd; with none, the worker parks on the fd and that
 // still wakes it.
@@ -226,8 +228,8 @@ func TestWorkerPortMixedWaitSpinsThenParks(t *testing.T) {
 	}
 }
 
-// TestWorkerPortFDLessOnlyWaitIsBounded: every member fd-less (a pure mlx5
-// router) -- there is nothing to park on, so Wait is the spin and returns
+// TestWorkerPortFDLessOnlyWaitIsBounded: every member fd-less (memif
+// alone) -- there is nothing to park on, so Wait is the spin and returns
 // false promptly rather than sleeping a full timeout it can never be woken
 // from.
 func TestWorkerPortFDLessOnlyWaitIsBounded(t *testing.T) {

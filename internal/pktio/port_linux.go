@@ -43,8 +43,8 @@ type Device interface {
 // it owns at once, plus the runner's wake eventfds. packetio's neutral Poll
 // covers one queue only, which is not the shape a multi-port worker needs.
 //
-// A backend without it (mlx5, DPDK -- their Poll spins because there is no fd
-// to sleep on) falls back to the sweep-and-yield wait in Wait below.
+// A receive queue of a backend without it (mlx5, DPDK) has to be polled all the
+// time: MustPoll below.
 type pollFDer interface{ Fd() int }
 
 // Port is one interface's traffic: a packetio Device driven as one queue pair.
@@ -303,6 +303,16 @@ func (p *Port) FD() int { return p.fd }
 // sleep on. False for a backend that has none (mlx5, DPDK), whose queue has
 // to be polled through Pending.
 func (p *Port) Blocking() bool { return p.caps.BlockingPoll && p.fd >= 0 }
+
+// MustPoll reports whether this port receives and nothing wakes a sleeping
+// worker when a packet arrives: the NIC drivers mlx5 and DPDK. Packets that
+// come during a sleep fill the receive ring, and what does not fit is lost, so
+// Wait does not sleep on such a port. Not the opposite of Blocking: a port
+// that only transmits is neither.
+func (p *Port) MustPoll() bool { return p.rxq != nil && !p.caps.BlockingPoll }
+
+// IdlePolls reports whether Wait never sleeps.
+func (p *Port) IdlePolls() bool { return p.MustPoll() }
 
 // WaitFDs appends the descriptor a parked worker polls for this port's
 // receive queue. It appends nothing when the backend has none (mlx5, DPDK):
@@ -590,16 +600,11 @@ func (p *Port) AddWaitFD(fd int) {
 }
 
 // Wait parks until the port or a wake FD is readable, or the timeout passes.
+// It does not wait for a port that must be polled: the worker goes round its
+// loop, which serves its mailbox and sweeps the queue again.
 func (p *Port) Wait(d time.Duration) bool {
-	if !p.caps.BlockingPoll {
-		// No descriptor packet arrival can raise. The wake FDs are still worth
-		// parking on -- a posted command must not wait out the timeout -- but
-		// parking on them ALONE means an idle worker sleeps the whole timeout
-		// while packets pile up in the queue, which is a millisecond of
-		// latency on every idle-to-busy edge. Sweep first, briefly, then park.
-		// MultiPort.Wait does the same thing for the same reason; this is the
-		// single-port shape the multi-queue openers hand to a worker.
-		return p.spinThenPark(d)
+	if p.MustPoll() {
+		return false
 	}
 	if p.fd < 0 {
 		return waitFDs(p.extraFDs, p.rxq, d)
@@ -612,22 +617,4 @@ func (p *Port) Wait(d time.Duration) bool {
 		p.self = []*Port{p}
 	}
 	return PollPorts(p.pfds, p.self, MsRound(d))
-}
-
-// spinThenPark looks for work for spinBudget, then parks on the wake
-// descriptors for whatever is left.
-func (p *Port) spinThenPark(d time.Duration) bool {
-	if p.rxq != nil {
-		deadline := time.Now().Add(min(d, spinBudget))
-		for time.Now().Before(deadline) {
-			if n, _ := p.rxq.Poll(0); n > 0 {
-				return true
-			}
-		}
-	}
-	rest := d - spinBudget
-	if rest <= 0 || len(p.extraFDs) == 0 {
-		return false
-	}
-	return waitFDs(p.extraFDs, nil, rest)
 }

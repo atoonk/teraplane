@@ -1410,6 +1410,9 @@ func validate(c *Config) (probs, bootTolerable []string) {
 	validateFlows(c, addf)
 	validateDPI(c, addf)
 	validateSessionLimits(c, addf)
+	if v := c.System.WorkerIdle; v != "" && !validWorkerIdle(v) {
+		addf("system worker-idle must be %s (leave it out for auto), got %q", strings.Join(workerIdleValues, " or "), v)
+	}
 	validateGeoIP(c, addf)
 	validateLB(c, addf)
 	validateBGP(c, addf, addBoot)

@@ -40,7 +40,7 @@ import (
 // in from the NIC rather than the operator; newDP is Start's dataplane
 // constructor (outputs, pool).
 func (r *Runner) startMultiIface(cfg *config.Config, plan *config.QueuePlan,
-	defaulted map[string]bool, newDP func(int, *dataplane.BufferPool) *dataplane.Dataplane) error {
+	defaulted map[string]int, newDP func(int, *dataplane.BufferPool) *dataplane.Dataplane) error {
 
 	// Preflight BEFORE any socket exists, for every AF_XDP interface whose
 	// width the operator wrote: it must already be that wide. Nothing
@@ -53,7 +53,7 @@ func (r *Runner) startMultiIface(cfg *config.Config, plan *config.QueuePlan,
 	// means binding the first N queues and steering the rest to them -- the
 	// reconcile the single-interface path has always done.
 	for _, ip := range plan.Ifaces {
-		if ip.Driver == "afxdp" && !defaulted[ip.Name] {
+		if ip.Driver == "afxdp" && defaulted[ip.Name] == 0 {
 			if err := afxdp.PreflightQueues(ip.Name, ip.RxQueues); err != nil {
 				return err
 			}

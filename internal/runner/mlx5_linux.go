@@ -9,8 +9,8 @@ package runner
 // is the one the adapter was built for: nothing here touches the datapath.
 // The adapter already branches on CAPABILITIES rather than on backend names,
 // and mlx5 answers three of them differently from AF_PACKET --
-// BlockingPoll=false (there is no descriptor to sleep on, so MultiPort spins
-// briefly and then parks on the wake FDs alone), Offload=false (no GSO
+// BlockingPoll=false (there is no descriptor to sleep on, so its worker polls
+// all the time; workeridle.go), Offload=false (no GSO
 // passthrough, so super-frames are segmented in software before egress), and
 // GatherTx=false (the NIC reads frame memory by DMA long after the call
 // returns, so a packet has to be copied into the registered region first).
