@@ -386,8 +386,8 @@ type CGNATRule struct {
 // nobody has needed yet.
 type NATTimeouts struct {
 	TCPEstablished int `json:"tcpEstablished,omitempty"`
-	// TCPTransitory covers a connection that is not established: a SYN with no
-	// answer, or a half-closed one (RFC 5382 REQ-5). TCPClosed is how long a
+	// TCPTransitory covers a connection that is not established: its handshake is
+	// not complete, or it is half closed (RFC 5382 REQ-5). TCPClosed is how long a
 	// session lingers after a RST or both FINs — the knob that decides how fast
 	// a port comes back, and the first thing to reach for on a box that is
 	// exhausting a pool with short-lived connections.

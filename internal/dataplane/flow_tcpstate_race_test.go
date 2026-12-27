@@ -163,9 +163,8 @@ func TestCGNATTCPStateConcurrentUpdates(t *testing.T) {
 	}
 }
 
-// Closed is final for a CGNAT session too: a FIN after a reset is recorded and
-// leaves the session closed, and only the reset reports the close.
-func TestCGNATTCPClosedIsFinal(t *testing.T) {
+// A FIN after a reset is recorded and leaves the session closed.
+func TestCGNATFinAfterReset(t *testing.T) {
 	var dp Dataplane
 	se := &cgSession{}
 	se.state.Store(cgPackState(protoTCP, cgTCPEstablished, true))
