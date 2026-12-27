@@ -118,8 +118,8 @@ func TestCGNATExpediteKeepsOneSessionInOneChain(t *testing.T) {
 	// session's own index as its successor.
 	now := uint32(time.Now().Unix())
 	for _, idx := range live {
-		st.expedite(idx, now)
-		st.expedite(idx, now)
+		closeAndExpedite(st, idx, now)
+		closeAndExpedite(st, idx, now)
 	}
 
 	// Verify() is the general form of this test, and it has to see the same
@@ -202,7 +202,7 @@ func TestCGNATExpediteUnderSweepKeepsAccountingSane(t *testing.T) {
 			soakInject(dp, 0, mkL4(src, wanHost, protoTCP, uint16(4000+round*128+i), 80))
 		}
 		for _, idx := range liveIndices(st) {
-			st.expedite(idx, now)
+			closeAndExpedite(st, idx, now)
 		}
 		now++
 		h.SweepSessionsAt(now)

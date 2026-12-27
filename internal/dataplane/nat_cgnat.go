@@ -129,7 +129,7 @@ func (dp *Dataplane) natPATcg(data []byte, l3, ihl int, proto uint8, src uint32,
 	dp.natCount(t, mr.rule, m, true)
 	release(sh)
 	if closed {
-		st.expedite(idx, nowSec) // takes the shard write lock: only once we are out
+		st.expedite(idx, nowSec, fk) // takes the shard write lock: only once we are out
 	}
 
 	// Forward-VRF steering, as in natPAT: send the translated packet out
@@ -253,10 +253,13 @@ func (dp *Dataplane) natReturnCg(data []byte, l3, ihl int, proto uint8, src uint
 		closed = dp.cgTrackTCP(st, se, idx, data, l3, ihl, true, nowSec)
 	}
 	dp.natCount(t, cover.rule, m, false)
-	release(sh)
-	if closed {
-		st.expedite(idx, nowSec)
+	if !closed {
+		release(sh)
+		return natDone
 	}
+	fwd := se.keyOf(false) // not after the release: the record may be another session's by then
+	release(sh)
+	st.expedite(idx, nowSec, fwd)
 	return natDone
 }
 
