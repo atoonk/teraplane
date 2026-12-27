@@ -9,7 +9,7 @@ changes.
 | `tailscale.com` | github.com/atoonk/teraplane-tailscale, `teraplane` | `a9f4b6651` | `cd34d441b` (v1.103.0-pre) | `tailscale-patches/` (11 patches) and the fork's `FORK.md` |
 | `github.com/tailscale/wireguard-go` (the Tailscale driver's WireGuard) | github.com/atoonk/teraplane-wireguard-go, `main` | `1c2908d` | tailscale/wireguard-go `2e01ba5b00f0` | `wireguard-go-patches/` (5 patches) |
 | `golang.zx2c4.com/wireguard` (static WireGuard) | github.com/atoonk/wireguard-go, `packetio` | `8a29059` | zx2c4 wireguard-go `ecfc5a8d5446` | `docs/CHANGES-TO-WIREGUARD-GO.md` in github.com/atoonk/packetio-wireguard |
-| `github.com/osrg/gobgp/v3` | github.com/atoonk/teraplane-gobgp, `teraplane` | `6223d6ef4` | GoBGP v3.37.0 (`9bc8e113`) | the fork's commits on top of the upstream tag |
+| `github.com/osrg/gobgp/v3` | github.com/atoonk/teraplane-gobgp, `teraplane` | `bb0db7dfd` | GoBGP v3.37.0 (`9bc8e113`) | the fork's commits on top of the upstream tag |
 
 `go.mod` holds the exact pins. `github.com/atoonk/packetio` and
 `github.com/atoonk/go-afxdp` are not forks; they are ordinary requirements at
@@ -62,6 +62,8 @@ changes. In short:
   session, treat-as-withdraw for an attribute that overruns the attribute
   field (RFC 7606), and a route too long for one 4096-byte message filtered
   like a policy reject.
+- The connections of a deleted peer are closed whatever state it was in, and
+  a delete as the hold timer expires does not wait for the receiver.
 - `table.SelectionOptions` and `table.UseMultiplePaths` held in atomics.
   They are plain package globals upstream, which is safe with one server per
   process; with one speaker per routing table they are a data race.
