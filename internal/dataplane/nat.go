@@ -94,6 +94,11 @@ type natTable struct {
 	outAddr map[uint32]natTarget   // outside dst addr → new dst (1:1 static)
 	outPF   map[natL4Key]natTarget // outside (dst addr,port,proto) → new dst (port-fwd)
 	rules   []NATRuleStat
+	// hasStatic says that there is a static rule, so that the four maps above
+	// have something in them. With masquerade alone they are empty, and packets
+	// do not search them. A new kind of static rule has to be added where SetNAT
+	// sets this, in NATConfig.hasRules, and in the test (staticTableConfigs).
+	hasStatic bool
 
 	// PAT / masquerade. masq is per-worker (immutable rule list); the session
 	// table and port allocator live in the shared, concurrent CGNAT store
@@ -109,6 +114,17 @@ type natTable struct {
 	// frags is where a datagram's later fragments find what its first fragment
 	// was translated to (nat_frag.go). Shared by all workers; never nil.
 	frags *NATFragTable
+}
+
+// oneToOne searches inAddr or outAddr, the maps of the 1:1 rules, unless there is
+// no static rule. The maps of the port forwards are asked for under hasStatic too,
+// where the packet path searches them.
+func (t *natTable) oneToOne(rules map[uint32]natTarget, addr uint32) (natTarget, bool) {
+	if !t.hasStatic {
+		return natTarget{}, false
+	}
+	tg, ok := rules[addr]
+	return tg, ok
 }
 
 // natMasq is one compiled masquerade rule: inside sources matching
@@ -479,6 +495,7 @@ func (dp *Dataplane) SetNAT(c NATConfig) {
 			}
 		}
 	}
+	t.hasStatic = len(c.Static)+len(c.PortForward) != 0
 	dp.nat = t
 	dp.Pool.keepArrivals() // for packets whose conversation the input reads through a translation
 }
@@ -755,7 +772,7 @@ func (dp *Dataplane) natTranslate(id BufferID, m *PacketBuffer, role uint8, t *n
 		// address:port the rule publishes. This also completes a hairpinned
 		// reply, whose destination was just restored above — the client dialled
 		// the public address and will only accept an answer from it.
-		if hasL4 {
+		if hasL4 && t.hasStatic {
 			if tg, ok := t.inPF[natL4Key{src, sport, proto}]; ok {
 				dp.natRewrite(data, l3, ihl, proto, false, tg, m.GSOType != 0)
 				dp.natCount(t, tg.rule, m, true)
@@ -777,7 +794,7 @@ func (dp *Dataplane) natTranslate(id BufferID, m *PacketBuffer, role uint8, t *n
 		// used to hang off the `else` of "this packet has ports", so only
 		// ICMP ever reached it.)
 		hairpinned := false
-		if hasL4 {
+		if hasL4 && t.hasStatic {
 			if tg, ok := t.outPF[natL4Key{dst, dport, proto}]; ok {
 				dp.natRewrite(data, l3, ihl, proto, true, tg, m.GSOType != 0)
 				dp.natCount(t, tg.rule, m, false)
@@ -788,7 +805,7 @@ func (dp *Dataplane) natTranslate(id BufferID, m *PacketBuffer, role uint8, t *n
 			}
 		}
 		if !hairpinned {
-			if tg, ok := t.outAddr[dst]; ok && tg.addr != src {
+			if tg, ok := t.oneToOne(t.outAddr, dst); ok && tg.addr != src {
 				dp.natRewrite(data, l3, ihl, proto, true, tg, m.GSOType != 0)
 				dp.natCount(t, tg.rule, m, false)
 				dst = tg.addr
@@ -820,7 +837,7 @@ func (dp *Dataplane) natTranslate(id BufferID, m *PacketBuffer, role uint8, t *n
 				return natDone
 			}
 		}
-		if tg, ok := t.inAddr[src]; ok {
+		if tg, ok := t.oneToOne(t.inAddr, src); ok {
 			if dp.dstIsLocalV4(fib, dst) {
 				return natPass
 			}
@@ -856,7 +873,7 @@ func (dp *Dataplane) natTranslate(id BufferID, m *PacketBuffer, role uint8, t *n
 		return natPass
 	}
 	// natOutside → rewrite DESTINATION
-	if hasL4 {
+	if hasL4 && t.hasStatic {
 		if tg, ok := t.outPF[natL4Key{dst, dport, proto}]; ok {
 			dp.natRewrite(data, l3, ihl, proto, true, tg, m.GSOType != 0)
 			dp.natCount(t, tg.rule, m, false)
@@ -871,7 +888,7 @@ func (dp *Dataplane) natTranslate(id BufferID, m *PacketBuffer, role uint8, t *n
 			return r
 		}
 	}
-	if tg, ok := t.outAddr[dst]; ok {
+	if tg, ok := t.oneToOne(t.outAddr, dst); ok {
 		dp.natRewrite(data, l3, ihl, proto, true, tg, m.GSOType != 0)
 		dp.natCount(t, tg.rule, m, false)
 		return natDone
