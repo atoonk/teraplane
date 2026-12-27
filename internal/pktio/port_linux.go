@@ -15,6 +15,7 @@ package pktio
 
 import (
 	"log/slog"
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -395,38 +396,55 @@ func (p *Port) readBatch(dp *dataplane.Dataplane, f *dataplane.Frame, max int) i
 		p.fillRx()
 		return 0
 	}
+	// One buffer for each frame, taken in one go. The pool may have fewer. ids
+	// is the frame's own array, so a buffer is already in place; it becomes the
+	// graph's when f.N moves past it. n is both the packets kept and the next
+	// unused buffer.
 	pool := dp.Pool
+	ids := f.Buffers[f.N : f.N+len(descs)]
+	have := pool.AllocN(ids)
+	// What Region.Frame gives for a descriptor, without a call per packet
+	// through the interface. Do not keep this slice: the memory is unmapped when
+	// the device closes.
+	mem := p.reg.Bytes()
 	n := 0
+	bytes := uint64(0)
 	for i := range descs {
-		id, ok := pool.Alloc()
-		if !ok {
+		if n == have {
 			// The frames are already out of the ring; there is nowhere to put
 			// them, so they are lost. Counted apart from truncation because
 			// the fix is a bigger pool, not a bigger MTU.
 			p.RxNoBuffer += uint64(len(descs) - i)
 			break
 		}
-		src := p.reg.Frame(descs[i])
+		var src []byte // stays empty for a descriptor that names nothing in the region
+		if at, end := descs[i].Addr, descs[i].Addr+uint64(descs[i].Len); at < uint64(len(mem)) && end <= uint64(len(mem)) {
+			src = mem[at:end:end]
+		}
 		// Deposit at Headroom: ip4-rewrite may prepend a longer L2 header.
 		// Frames arrive as they came off the wire -- VLAN tags are the
 		// graph's business (ethernet-input demuxes subinterfaces).
-		buf := pool.Data(id)[dataplane.Headroom:]
-		ln := len(src)
-		if ln > len(buf) {
+		id := ids[n]
+		buf := pool.Arrival(id)
+		if len(src) > len(buf) {
 			// Dropped whole, never delivered short: a clipped packet is one
 			// whose IP length promises bytes that are not there, and every
-			// node past this one would forward it as if they were.
+			// node past this one would forward it as if they were. Its buffer
+			// goes to the next frame.
 			p.RxOversize++
-			pool.Free(id)
 			continue
 		}
-		copy(buf[:ln], src)
-		pool.Meta(id).Reset(dataplane.Headroom, uint16(ln), p.Port)
-		f.Buffers[f.N] = id
-		f.N++
+		copy(buf, src)
+		pool.Meta(id).Reset(dataplane.Headroom, uint16(len(src)), p.Port)
+		bytes += uint64(len(src))
 		n++
-		p.RxBytes += uint64(ln)
 	}
+	for have > n { // unused, back in the order they were in
+		have--
+		pool.Free(ids[have])
+	}
+	f.N += n
+	p.RxBytes += bytes
 	// Every descriptor goes home, including any the pool could not take:
 	// they belong to the receive pool, and holding one back leaks a frame.
 	p.rxq.Recycle(descs)
@@ -481,7 +499,7 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 	// path: drop it whole rather than put half a packet on the wire. The
 	// graph software-segments at any chain-incapable egress, so this is a
 	// backstop, not the normal route.
-	w := 0
+	//
 	// A packet longer than a backend frame goes the same way: SendFunc's copy
 	// would send the head, and the wire would carry a packet whose IP length
 	// promises bytes that were cut off. The pool is sized from the biggest
@@ -489,14 +507,18 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 	// differ; the graph's MTU check keeps this unreachable, and TxOversize
 	// says when it was not.
 	maxLen := uint16(p.maxFrame)
-	for _, id := range ids {
+	if maxLen == 0 { // no limit
+		maxLen = math.MaxUint16
+	}
+	w, bytes := pool.PlainRun(ids, maxLen)
+	for _, id := range ids[w:] { // nearly always none
 		m := pool.Meta(id)
 		if m.GSOType != 0 {
 			p.TxDropped++
 			pool.FreeChain(id)
 			continue
 		}
-		if maxLen > 0 && m.Length > maxLen {
+		if m.Length > maxLen {
 			p.TxOversize++
 			p.TxDropped++
 			pool.Free(id)
@@ -504,6 +526,7 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 		}
 		ids[w] = id
 		w++
+		bytes += uint64(m.Length)
 	}
 	ids = ids[:w]
 	if len(ids) == 0 {
@@ -539,9 +562,10 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 	}
 	// Bytes are counted for what went out, not for what was built: a retried
 	// frame is copied again, and a dropped one was never on the wire.
-	for _, id := range ids[:sent] {
-		p.TxBytes += uint64(pool.Meta(id).Length)
+	for _, id := range ids[sent:] { // nearly always none
+		bytes -= uint64(pool.Meta(id).Length)
 	}
+	p.TxBytes += bytes
 	p.TxPackets += uint64(sent)
 	p.TxDropped += uint64(len(ids) - sent)
 	p.txRem = nil // the ids belong to the caller's frame, not to the port
