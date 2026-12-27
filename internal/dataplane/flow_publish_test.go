@@ -270,9 +270,12 @@ func TestInterimExportSkipsAHalfMadeRecord(t *testing.T) {
 }
 
 // Creation, resets, expiry and clearing of the same conversations by many
-// workers at about the same time, so that they meet. 240,000 attempts, and a table in order at the end.
+// workers at about the same time, so that they meet. At least 240,000 attempts, and a
+// table in order at the end.
 func TestFlowCreateExpireClearStress(t *testing.T) {
-	const workers, each = 6, 40_000
+	// With few CPUs the workers can be done before a sweeper has had its turn. So they
+	// go on until something was expired and cleared, up to a limit.
+	const workers, each, limit = 6, 40_000, 1_000_000
 	ft := newFlowTable(4096, 1_000_000)
 	ft.setTimeouts(flowTimeouts{tcpTransitory: 1, tcpClosed: 1, udp: 1})
 	key := func(w, i int) sessKey {
@@ -286,6 +289,7 @@ func TestFlowCreateExpireClearStress(t *testing.T) {
 		}
 		return k
 	}
+	met := func() bool { return ft.expired.Load() != 0 && ft.cleared.Load() != 0 }
 	var clock atomic.Int64 // the table's, moved on by the workers
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
@@ -293,7 +297,7 @@ func TestFlowCreateExpireClearStress(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := 0; i < each; i++ {
+			for i := 0; i < each || i < limit && !met(); i++ {
 				k, now := key(w, i), uint32(clock.Add(1)/64)
 				ft.create(k, 0, now, tcpFlagSYN, k.proto() == flowProtoTCP)
 				ft.admit(k, flowStAdmitted)
@@ -327,7 +331,6 @@ func TestFlowCreateExpireClearStress(t *testing.T) {
 			now := 1_000_000 + clock.Load()/64
 			ft.sweepControlPlane(now)
 			ft.sweepBudget(now)
-			runtime.Gosched()
 		}
 	}()
 	go func() {
@@ -345,7 +348,7 @@ func TestFlowCreateExpireClearStress(t *testing.T) {
 	close(stop)
 	sweepers.Wait()
 	wantClean(t, "after the storm", ft)
-	if ft.created.Load() < workers*each/100 || ft.expired.Load() == 0 || ft.cleared.Load() == 0 {
+	if ft.created.Load() < workers*each/100 || !met() {
 		t.Fatalf("setup: %d created, %d expired, %d cleared: nothing met", ft.created.Load(), ft.expired.Load(), ft.cleared.Load())
 	}
 	ft.clear(1_100_000, func(*flowRec) bool { return true })
