@@ -46,6 +46,9 @@ pid=$!
 wait "$pid"
 rc=$?
 kill -9 -- "-$pid" 2>/dev/null
-[ -n "$ns" ] && ip netns del "$ns" 2>/dev/null
+if [ -n "$ns" ]; then # what became a daemon there (FRR) has left the group
+	ip netns pids "$ns" 2>/dev/null | xargs -r kill -9 2>/dev/null
+	ip netns del "$ns" 2>/dev/null
+fi
 [ "$rc" -eq 124 ] && printf '\033[1;31m  (%s: timed out after %ss)\033[0m\n' "$lab" "$secs"
 exit "$rc"

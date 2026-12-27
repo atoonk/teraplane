@@ -49,8 +49,8 @@ info() { printf '  .... %s\n' "$*"; }
 # --- self-timeout watchdog --------------------------------------------------
 # A hard backstop so a scenario can never run forever, even when invoked directly (the
 # Makefile ALSO wraps each scenario in `timeout`, which fires first at 120s when run via
-# `make`; this covers `bash NN/run.sh`). Started BEFORE the lock fd is opened so the
-# watchdog subshell never inherits — and holds — the lock. On expiry it SIGTERMs the main
+# `make`; this covers `bash NN/run.sh`). Started BEFORE the wait for the
+# lock, so it covers that too. On expiry it SIGTERMs the main
 # shell (whose trap runs _cleanup then exits), then SIGKILLs as a last resort.
 #
 # The limit is SCENARIO_TIMEOUT when the scenario sets one, else the budget its lab.env
@@ -122,18 +122,28 @@ preflight() {
 		echo "SKIP: missing tools:$missing"
 		exit $E2E_SKIP
 	fi
-	_watchdog_start   # arm the self-timeout BEFORE taking the lock (so it can't hold it)
-	# serialize daemon-owning tests across concurrent runs (mirrors LockE2E). Use an
-	# auto-assigned fd ({LOCKFD}): bash marks it close-on-exec, so exec'd children
-	# (teraplane, ping, tcpdump, teractl) do NOT inherit the lock. Otherwise a lingering
-	# background process holds the fd, the lock stays taken after this test exits, and the
-	# next test's blocking flock wedges until its timeout. Wait bounded, not forever, so a
-	# genuinely stuck holder fails fast (and loudly) instead of silently hanging the suite.
-	exec {LOCKFD}>/tmp/teraplane-synthetic-e2e.lock
-	if ! flock -w 60 "$LOCKFD"; then
-		echo "FATAL: could not acquire the e2e lock within 60s (a previous test leaked a holder)"
+	_watchdog_start   # arm the self-timeout BEFORE taking the lock
+	_lock
+}
+
+# _lock makes scenarios take turns, across concurrent runs too (mirrors LockE2E). It
+# waits for its turn for 60 s and no longer, so that a stuck holder shows. The lock is
+# held by a process of its own, for as long as this shell lives and however it ends. This
+# shell cannot hold it: bash gives its descriptors to every child, and one FRR daemon
+# left behind by a scenario that was killed then kept every other lab waiting.
+_lock() {
+	local got holder; got=$(mktemp)
+	setsid -w flock -o -w 60 /tmp/teraplane-synthetic-e2e.lock \
+		sh -c 'echo got >"$1"; exec tail -s 0.1 --pid="$2" -f /dev/null' _ "$got" $$ >/dev/null 2>&1 </dev/null &
+	holder=$!
+	disown "$holder"
+	while [ ! -s "$got" ] && kill -0 "$holder" 2>/dev/null; do sleep 0.05; done
+	if [ ! -s "$got" ]; then
+		rm -f "$got"
+		echo "FATAL: could not acquire the e2e lock within 60s (another scenario is running)"
 		exit 1
 	fi
+	rm -f "$got"
 }
 
 # build teraplane + teractl, unconditionally. The old exists-check ran the whole
@@ -498,9 +508,11 @@ _cleanup() {
 	[ -n "${_CLEANED:-}" ] && return; _CLEANED=1   # idempotent: EXIT + a signal trap both fire
 	local p ns l
 	_watchdog_stop   # cancel the self-timeout (subshell + its sleep child)
+	# FRR's daemons are nobody's children: a scenario that starts them where Teraplane
+	# runs has a frr_stop, which it calls itself when it gets to its end.
+	declare -F frr_stop >/dev/null && frr_stop
 	# kill each tracked PID AND its children: a backgrounded `ip netns exec <cmd>`
-	# forks the real worker (ping/tcpdump/...), which would otherwise survive and,
-	# if it inherited the flock fd, block the next test from acquiring the lock.
+	# forks the real worker (ping/tcpdump/...), which would otherwise survive.
 	for p in "${_PIDS[@]:-}"; do pkill -9 -P "$p" 2>/dev/null; kill "$p" 2>/dev/null; done
 	# Give SIGTERM room, and SAY SO when it was not enough. A fixed 0.2s before
 	# SIGKILL was a shade over the measured shutdown (~0.11s for a daemon with a
@@ -527,8 +539,7 @@ _cleanup() {
 	# Belt and braces: a backgrounded `ip netns exec <ns> ping ...` whose parent was
 	# killed directly leaves the ping orphaned (re-parented to init) but still INSIDE the
 	# netns. Kill everything left in each of this test's namespaces before deleting them,
-	# so nothing lingers to hold resources (the flock is close-on-exec, but stray pings
-	# are still noise). Then delete the namespaces and links.
+	# so nothing lingers to hold resources. Then delete the namespaces and links.
 	for ns in "${_NS[@]:-}"; do
 		ip netns pids "$ns" 2>/dev/null | xargs -r kill -9 2>/dev/null
 		ip netns del "$ns" 2>/dev/null
