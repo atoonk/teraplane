@@ -957,6 +957,9 @@ func TestLCPLeaseWrittenWhenTheTwinsAreBuilt(t *testing.T) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.dhcpLeases = map[config.LogicalIf]dhcp.Lease{{Device: "a"}: {Addr: dhLeaseA, Router: dhRouter(dhLeaseA)}}
+	again := make(chan string, 16) // this process runs this test only
+	lcpAnnounceAfter = []time.Duration{0}
+	lcpAnnounceAddr = func(a netlink.Addr) error { again <- a.IPNet.String(); return nil }
 	e.startLinuxCPLocked(e.active.Load().Effective, g.r, nil)
 	if e.lcp == nil {
 		if p := strings.Join(e.lcpProblems, "; "); strings.Contains(p, "open tap") {
@@ -970,6 +973,16 @@ func TestLCPLeaseWrittenWhenTheTwinsAreBuilt(t *testing.T) {
 		t.Errorf("the twin, just built, holds %v, want the lease that was bound before it: %s", h, dhLeaseA)
 	}
 	wantDefaults(t, "when the twins are built", "via "+dhRouter(dhLeaseA).String()+" dev lcp-a proto 16 metric 254")
+	e.mu.Unlock()
+	select { // lcp_announce.go
+	case a := <-again:
+		if a != dhLeaseA.String() {
+			t.Errorf("announced %s again, want %s", a, dhLeaseA)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the twins' addresses are not announced again")
+	}
+	e.mu.Lock()
 }
 
 // A commit that deletes dhcp takes the address from the twin when it stands,

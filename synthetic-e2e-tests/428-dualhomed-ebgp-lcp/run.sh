@@ -152,7 +152,8 @@ ok=""; for i in $(seq 1 60); do [ "$(sel)" = "10.231.31.2" ] && { ok=1; break; }
 section "the router restarts under a running FRR: both twins come back"
 # lost <device> : says so when zebra threw the device's address away. zebra 8.4.4
 # reads devices and addresses on two sockets; on a busy host it can come to the
-# address of a new device first, and then drops it: a known way to fail here.
+# address of a new device first, and then drops it. Teraplane announces it again
+# after 1, 5 and 15 s, so zebra has it in the end.
 lost() {
 	local n; n=$(cat /sys/class/net/$1/ifindex)
 	grep -A1 "INTF_ADDR_ADD, ifindex ($n)" $FR/zebra.log | grep "can't find ifp" | sed 's/^/  zebra dropped an address: /'
