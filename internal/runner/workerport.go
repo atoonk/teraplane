@@ -155,8 +155,8 @@ type sharedMember struct {
 // pinned worker with a running holder the yield is never reached, so the
 // rig numbers above are the pure spinlock's -- the local benchmark is
 // unchanged by the bound. What it buys is the oversubscribed case:
-// TestQueueLockPinnedThreads (8 threads on one cpu) takes 6ms with the
-// yield and 13ms without.
+// TestQueueLockPinnedThreads (8 threads on one cpu) uses the CPU time of the
+// work alone with the yield, and three to five times that without.
 //
 // The yield is sched_yield(2) rather than runtime.Gosched: a worker holds
 // its OS thread (Worker.run calls LockOSThread), so what has to be given

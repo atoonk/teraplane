@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1218,11 +1219,17 @@ func TestVRRPMonitorRuns(t *testing.T) {
 	r := vrrpRunner(t, cfg)
 	var mu sync.Mutex
 	var raw []dataplane.RawFrame
+	var at []time.Time // when each write came
+	wrote := make(chan struct{}, 1)
 	r.linkState = func(string) bool { return true }
 	r.slowTx = func(frames []dataplane.RawFrame) {
 		mu.Lock()
-		raw = append(raw, frames...)
+		raw, at = append(raw, frames...), append(at, time.Now())
 		mu.Unlock()
+		select {
+		case wrote <- struct{}{}:
+		default:
+		}
 	}
 	sent := func() []vrrpSent {
 		mu.Lock()
@@ -1232,7 +1239,7 @@ func TestVRRPMonitorRuns(t *testing.T) {
 			s, _ := vrrpDecode(t, f)
 			out = append(out, s)
 		}
-		raw = nil
+		raw, at = nil, nil
 		return out
 	}
 	waitFor := func(what string, cond func() bool) {
@@ -1252,20 +1259,61 @@ func TestVRRPMonitorRuns(t *testing.T) {
 	if got := kinds(sent()); !strings.HasPrefix(got, "advert/100 arp/192.0.2.1") {
 		t.Fatalf("on taking over: %q", got)
 	}
-	time.Sleep(400 * time.Millisecond)
-	if got := sent(); len(got) < 4 || len(got) > 12 {
-		t.Fatalf("%d advertisements in 0.4 s at one per 0.05 s", len(got))
+	// One per 0.05 s. A busy host makes some late and none early: the shortest
+	// gap says whether the interval is too long, the count whether it is too
+	// short.
+	const interval = 50 * time.Millisecond
+	start := time.Now()
+	written := func() []time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(at)
 	}
-	// A better router: heard at once, not at the next poll or timer.
+	waitFor("nine advertisements", func() bool { return len(written()) >= 9 })
+	times, most := written(), int(time.Since(start)/interval)+2
+	shortest := time.Hour
+	for i := 1; i < len(times); i++ {
+		shortest = min(shortest, times[i].Sub(times[i-1]))
+	}
+	if shortest > interval*3/2 || len(times) > most {
+		t.Fatalf("%d advertisements, at most %d fit; the shortest gap was %v at one per %v", len(times), most, shortest, interval)
+	}
+	// A better router: heard at once, not at the next poll or timer. Its
+	// advertisement comes just after one of ours, when the next timer is a whole
+	// interval away. One try can be late on a busy host, so three of five decide.
+	// Each waits for one more of ours than the last, or all would come equally
+	// long before a poll of the links, which has a rhythm of its own.
 	better := vrrp.Advert{Version: 3, VRID: 10, Priority: 200, Interval: 50 * time.Millisecond, Addrs: []netip.Addr{vrrpVIP}}
 	ifID, _ := r.IfID(vrrpEth0)
-	start := time.Now()
-	r.vrrpRx.VRRPPacket(ifID, better.Frame(netip.MustParseAddr("192.0.2.3"), 0)[14:])
-	waitFor("yielding", func() bool { return !isActive() })
-	if d := time.Since(start); d > 40*time.Millisecond {
-		t.Fatalf("yielding took %v", d)
+	var took []time.Duration
+	for try := range 5 {
+		sent()
+		select { // a write from before
+		case <-wrote:
+		default:
+		}
+		for range try + 1 {
+			select {
+			case <-wrote:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("no advertisement within 5 s")
+			}
+		}
+		start = time.Now()
+		r.vrrpRx.VRRPPacket(ifID, better.Frame(netip.MustParseAddr("192.0.2.3"), 0)[14:])
+		for isActive() {
+			if time.Since(start) > 5*time.Second {
+				t.Fatalf("yielding: not within 5 s")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		took = append(took, time.Since(start))
+		waitFor("taking over again", isActive)
 	}
-	waitFor("taking over again", isActive)
+	slices.Sort(took)
+	if took[2] > interval/2 {
+		t.Fatalf("yielding took %v", took)
+	}
 	sent()
 
 	done := make(chan struct{})
@@ -1894,6 +1942,7 @@ type blockingHandler struct {
 	release chan struct{}
 	mu      sync.Mutex
 	lines   []string
+	dropped uint64 // the sum of what the notes of dropped lines say
 }
 
 func (h *blockingHandler) Enabled(context.Context, slog.Level) bool { return true }
@@ -1901,6 +1950,14 @@ func (h *blockingHandler) Handle(_ context.Context, r slog.Record) error {
 	<-h.release
 	h.mu.Lock()
 	h.lines = append(h.lines, r.Message)
+	if strings.Contains(r.Message, "dropped") {
+		r.Attrs(func(a slog.Attr) bool {
+			if a.Key == "lines" {
+				h.dropped += a.Value.Uint64()
+			}
+			return true
+		})
+	}
 	h.mu.Unlock()
 	return nil
 }
@@ -1908,45 +1965,57 @@ func (h *blockingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *blockingHandler) WithGroup(string) slog.Handler      { return h }
 
 // A log that blocks does not hold VRRP up: noting a change, which happens
-// with the VRRP lock held, returns at once, and what the log missed while
-// it was stuck is said once it moves again.
+// with the VRRP lock held, does not wait for it, and once the log moves again
+// every change is either written or counted in a note of what was dropped.
+// Where that note comes among the lines depends on when the writer took its
+// first batch: the queue can fill again behind it.
 func TestVRRPSlowLogDoesNotStallVRRP(t *testing.T) {
+	v := newVRRPRig(t, vrrpSrc(vrrpV4Only, ""))
+	rt := v.router(vrrpK4)
+	// Only now: the rig logs as it starts, and must not be what gets stuck.
 	h := &blockingHandler{release: make(chan struct{})}
 	old := slog.Default()
 	slog.SetDefault(slog.New(h))
 	t.Cleanup(func() { slog.SetDefault(old) })
 
-	v := newVRRPRig(t, vrrpSrc(vrrpV4Only, ""))
-	rt := v.router(vrrpK4)
-	start := time.Now()
-	const n = vrrpLogMax + 5000
-	for i := 0; i < n; i++ {
-		v.r.vrrpNote(rt, "state", "backup", "active", "")
-	}
-	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("noting %d changes against a blocked log took %v", n, d)
+	// More than the writer's batch and a full queue behind it.
+	const n = 2*vrrpLogMax + 1000
+	noted := make(chan struct{})
+	go func() {
+		defer close(noted)
+		for i := 0; i < n; i++ {
+			v.r.vrrpNote(rt, "flood", "backup", "active", "")
+		}
+	}()
+	// The log is stuck until it is released, so a note that waits for it
+	// never returns: the time only has to be more than a busy host needs.
+	select {
+	case <-noted:
+	case <-time.After(30 * time.Second):
+		close(h.release)
+		t.Fatalf("noting %d changes waits for a blocked log", n)
 	}
 	close(h.release)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		h.mu.Lock()
-		got := len(h.lines)
-		last := ""
-		if got > 0 {
-			last = h.lines[got-1]
+		written, all, dropped := 0, len(h.lines), h.dropped
+		for _, l := range h.lines {
+			if l == "vrrp flood" {
+				written++
+			}
 		}
 		h.mu.Unlock()
-		if strings.Contains(last, "dropped") {
-			// The rig's own start logged a line or two before the flood.
-			if got < vrrpLogMax {
-				t.Fatalf("%d lines written, want at least the %d queued", got, vrrpLogMax)
+		// Lines of the rig's own start can be among the dropped ones.
+		if uint64(written)+dropped >= n {
+			// And among the queued ones, so this counts every line.
+			if all < vrrpLogMax || dropped == 0 {
+				t.Fatalf("%d lines written and %d dropped, want at least the %d queued and some dropped", all, dropped, vrrpLogMax)
 			}
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("after the log moved again: %d lines, the last %q; want the queue, then a note of what was dropped", got, last)
+			t.Fatalf("after the log moved again: %d changes written and %d said to be dropped, of %d", written, dropped, n)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 
