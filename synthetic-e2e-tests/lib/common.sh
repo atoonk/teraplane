@@ -16,6 +16,7 @@ set -uo pipefail
 # --- locations --------------------------------------------------------------
 COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$COMMON_DIR/../.." && pwd)"
+. "$COMMON_DIR/proc.sh"
 BIN="$REPO/bin"
 TERAPLANE="$BIN/teraplane"
 TERACTL="$BIN/teractl"
@@ -128,13 +129,16 @@ preflight() {
 
 # _lock makes scenarios take turns, across concurrent runs too (mirrors LockE2E). It
 # waits for its turn for 60 s and no longer, so that a stuck holder shows. The lock is
-# held by a process of its own, for as long as this shell lives and however it ends. This
-# shell cannot hold it: bash gives its descriptors to every child, and one FRR daemon
-# left behind by a scenario that was killed then kept every other lab waiting.
+# held by a process of its own, until this shell and the runlab.sh that started it have
+# both ended, in whatever way. This shell cannot hold it: bash gives its descriptors to
+# every child, and one FRR daemon left behind by a scenario that was killed then kept
+# every other lab waiting.
 _lock() {
 	local got holder; got=$(mktemp)
-	setsid -w flock -o -w 60 /tmp/teraplane-synthetic-e2e.lock \
-		sh -c 'echo got >"$1"; exec tail -s 0.1 --pid="$2" -f /dev/null' _ "$got" $$ >/dev/null 2>&1 </dev/null &
+	env -u E2E_RUN setsid -w flock -o -w 60 /tmp/teraplane-synthetic-e2e.lock \
+		bash -c '. "$1"; got=$2; shift 2; up() { local p; for p; do proc_is "$p" && return; done; return 1; }
+			up "$@" && sleep 0.1 && echo got >"$got"; while up "$@"; do sleep 0.1; done' \
+		_ "$COMMON_DIR/proc.sh" "$got" "$(proc_id $$)" ${E2E_RUNLAB:-} >/dev/null 2>&1 </dev/null &
 	holder=$!
 	disown "$holder"
 	while [ ! -s "$got" ] && kill -0 "$holder" 2>/dev/null; do sleep 0.05; done
@@ -179,7 +183,8 @@ build_ts_binaries() {
 # nsadd <ns>            : create a namespace (lo up), tracked for cleanup
 nsadd() {
 	ip netns del "$1" 2>/dev/null
-	ip netns add "$1"
+	ip netns add "$1" && [ -n "${E2E_RUN:-}" ] && # for runlab.sh, should this shell be killed
+		echo "$1 $(stat -Lc %i "/run/netns/$1")" >>"$E2E_RUN"
 	ip -n "$1" link set lo up
 	ip netns exec "$1" sysctl -qw net.ipv4.conf.all.rp_filter=0 2>/dev/null
 	# An interface takes the namespace's default, and the strictest of the two

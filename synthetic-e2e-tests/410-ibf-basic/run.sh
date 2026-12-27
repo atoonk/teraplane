@@ -72,17 +72,15 @@ expect_show "the policy's terms are visible with their groups" "$SOCK" "web.*onl
 
 # send1 <sport> <dport> : one TCP SYN from the LAN host toward 203.0.113.5
 send1() {
-	innns $T-l python3 -c "
-from scapy.all import *
+	send $T-l "
 sendp(Ether(dst='$IMAC')/IP(src='10.0.0.10',dst='203.0.113.5')/TCP(sport=$1,dport=$2,flags='S'),
-      iface='eth0', verbose=0)" 2>/dev/null
+      iface='eth0', verbose=0)"
 }
 # sendmany <first-sport> <count> <dport>
 sendmany() {
-	innns $T-l python3 -c "
-from scapy.all import *
+	send $T-l "
 pkts=[Ether(dst='$IMAC')/IP(src='10.0.0.10',dst='203.0.113.5')/TCP(sport=$1+i,dport=$3,flags='S') for i in range($2)]
-sendp(pkts, iface='eth0', inter=0.004, verbose=0)" 2>/dev/null
+sendp(pkts, iface='eth0', inter=0.004, verbose=0)"
 }
 
 section "DATA PLANE: a matched flow leaves by the member, not the routed path"
@@ -104,10 +102,9 @@ printf '%s' "$out" | grep -q "up-b" && pass "explain names the member the flow w
 
 section "a flow is pinned: every packet of one 5-tuple takes one member"
 both_caps 3
-innns $T-l python3 -c "
-from scapy.all import *
+send $T-l "
 pkts=[Ether(dst='$IMAC')/IP(src='10.0.0.10',dst='203.0.113.5')/TCP(sport=4444,dport=9000,flags='S') for _ in range(20)]
-sendp(pkts, iface='eth0', inter=0.01, verbose=0)" 2>/dev/null
+sendp(pkts, iface='eth0', inter=0.01, verbose=0)"
 end_caps 20
 info "of 20 packets: A saw $NA, B saw $NB"
 if { [ "$NA" -ge 18 ] && [ "$NB" -eq 0 ]; } || { [ "$NB" -ge 18 ] && [ "$NA" -eq 0 ]; }; then

@@ -162,16 +162,21 @@ lost() {
 kill "$PIDA" 2>/dev/null; wait "$PIDA" 2>/dev/null
 # One twin is left over with its address, as after a crash. A daemon that missed
 # the address the first time learns it only if Teraplane announces it again.
-ip tuntap add dev $TAP mode tap; ip link add link $TAP name $V54 type vlan id 2154; ip addr add 10.231.54.3/24 dev $V54
-_LINK+=($TAP); LEFT=$(cat /sys/class/net/$V54/ifindex)
-ip monitor address >"$RUNDIR/addr.log" & MON=$!; _PIDS+=($MON); sleep 0.5
+# announced : the kernel said that the twin has its address (not that it lost it:
+# those lines begin with "Deleted").
+announced() { grep -qE "^$LEFT: $V54 .*inet 10\.231\.54\.3/24" "$RUNDIR/addr.log"; }
+_LINK+=($TAP); ip tuntap add dev $TAP mode tap && ip link add link $TAP name $V54 type vlan id 2154; LEFT=$(cat /sys/class/net/$V54/ifindex)
+ip monitor address >>"$RUNDIR/addr.log" & MON=$!; _PIDS+=($MON)
+for i in 1 2 3; do sleep 0.5; ip addr replace 10.231.54.3/24 dev $V54 && wait_for 3 announced && break; done
+if [ -n "$LEFT" ] && announced; then pass "a twin is left over, with its address"; else fail "no twin with its address could be left over: the checks on it below prove nothing"; fi
+: >"$RUNDIR/addr.log" # from here on it is Teraplane that announces
 start_teraplane "$RUNDIR/a.conf" "$SOCKA" || { fail "teraplane(a) restart"; frr_stop; finish; exit 1; }
 for i in $(seq 1 60); do ip link show "$V54" >/dev/null 2>&1 && break; sleep 0.1; done
 for i in $(seq 1 60); do [ "$(zaddr $V31 10.231.31.1/24)" = 1 ] && [ "$(zaddr $V54 10.231.54.3/24)" = 1 ] && break; sleep 0.5; done
 [ "$(zaddr $V31 10.231.31.1/24)" = 1 ] && pass "after restart, zebra has $V31's address" || { fail "after restart, zebra lost $V31's address"; lost $V31; }
 [ "$(zaddr $V54 10.231.54.3/24)" = 1 ] && pass "after restart, zebra has $V54's address" || { fail "after restart, zebra lost $V54's address: the session on it can never come up"; lost $V54; ip -o addr show $V54 | sed 's/^/  kernel: /'; V -c "show interface $V54" | grep inet | sed 's/^/  zebra: /'; }
-[ "$(cat /sys/class/net/$V54/ifindex)" = "$LEFT" ] && pass "the twin left over was taken over, not made anew" || fail "$V54 is another device: the next check proves nothing"
-kill $MON 2>/dev/null; grep -q "$V54 .*inet 10.231.54.3/24" "$RUNDIR/addr.log" && pass "its address was announced again" || fail "its address was not announced again: a daemon that missed it never learns it"
+[ -n "$LEFT" ] && [ "$(cat /sys/class/net/$V54/ifindex)" = "$LEFT" ] && pass "the twin left over was taken over, not made anew" || fail "$V54 is another device: the next check proves nothing"
+wait_for 5 announced; kill $MON 2>/dev/null; announced && pass "its address was announced again" || fail "its address was not announced again: a daemon that missed it never learns it"
 V -c "clear bgp *" >/dev/null 2>&1   # skip FRR's reconnect backoff; the assertion is that they CAN come back, not how patiently
 ok=""; for i in $(seq 1 300); do bgpup 10.231.31.2 && bgpup 10.231.54.2 && { ok=1; break; }; sleep 0.5; done
 [ -n "$ok" ] && pass "both sessions re-establish after the restart" || { fail "a session did not come back after the restart"; V -c "show bgp summary" | sed 's/^/  /'; rc "$SOCKA" show bgp 2>/dev/null | sed 's/^/  a: /'; rc "$SOCKB" show bgp | sed 's/^/  b: /'; grep -iE "nexthop_set|intf \(Unknown\)" $FR/bgpd.log 2>/dev/null | tail -3 | sed 's/^/  /'; }

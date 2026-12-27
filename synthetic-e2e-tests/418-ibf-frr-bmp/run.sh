@@ -283,20 +283,18 @@ count() { # <dst-pattern> : the flows to it that each upstream has got
 }
 arrived() { count "$1"; [ "$TOT" -ge "$2" ]; }
 endcaps() { # <dst-pattern> <flows> : wait for that many, 5 s at most
-	wait_for 5 arrived "$1" "$2"; sleep 0.2; kill $QA $QB 2>/dev/null; wait $QA $QB 2>/dev/null
+	wait_for 5 arrived "$1" "$2"; sleep 0.2; wire_end $QA "$CA"; wire_end $QB "$CB"
 	count "$1"
 }
 flows() { # <first-sport> <count> <dst-prefix e.g. 100.100.0.>
-	innns $T-l python3 -c "
-from scapy.all import *
+	send $T-l "
 pkts=[Ether(dst='$IMAC')/IP(src='10.0.0.10',dst='$3%d'%(1+(i%250)))/TCP(sport=$1+i,dport=443,flags='S') for i in range($2)]
-sendp(pkts, iface='eth0', inter=0.004, verbose=0)" 2>/dev/null
+sendp(pkts, iface='eth0', inter=0.004, verbose=0)"
 }
 flows6() { # <first-sport> <count> <dst-prefix e.g. 2001:db8:100::>
-	innns $T-l python3 -c "
-from scapy.all import *
+	send $T-l "
 pkts=[Ether(dst='$IMAC')/IPv6(src='2001:db8::10',dst='$3%x'%(1+(i%250)))/TCP(sport=$1+i,dport=443,flags='S') for i in range($2)]
-sendp(pkts, iface='eth0', inter=0.004, verbose=0)" 2>/dev/null
+sendp(pkts, iface='eth0', inter=0.004, verbose=0)"
 }
 
 section "(2b) on the wire: the shared prefix splits, A's own prefix does not"
