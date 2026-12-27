@@ -243,17 +243,31 @@ func (s *sessSlab) live() int {
 // load every four billion probes. And deletion can compute any slot's ideal
 // position as hash&mask without touching memory, which is what makes
 // backward-shift deletion cheap.
-type cgSlot struct {
-	hash uint32 // full key hash; ideal slot is hash&mask
-	sess uint32 // cgNil = empty; bit31 = reverse entry; bits 30..0 = index
+//
+// Both halves are one atomic word, so that a slot can be looked at without the
+// shard's lock and is never seen half changed. What is seen that way is a hint:
+// the entry may move or go at any time, and the session it names may be
+// another's a moment later. Changes are made under the write lock.
+//
+//	bits 63..32  sess: cgNil = empty; else bit 31 = reverse entry, bits 30..0 = index
+//	bits 31..0   hash: full key hash; ideal slot is hash&mask
+//
+// Only load and store may touch the word, and newCGIndex before anybody else has the
+// index. The type does not enforce that. With -race TestCGSlotReadWithoutTheLock and
+// TestCGSlotMovedWithoutTheLock look for other accesses.
+type cgSlot struct{ word uint64 }
+
+func (s *cgSlot) load() (hash, sess uint32) {
+	w := atomic.LoadUint64(&s.word)
+	return uint32(w), uint32(w >> 32)
 }
+
+func (s *cgSlot) store(hash, sess uint32) { atomic.StoreUint64(&s.word, uint64(sess)<<32|uint64(hash)) }
 
 const (
 	cgSlotRevBit  = uint32(1) << 31
 	cgSlotIdxMask = cgSlotRevBit - 1
 )
-
-func (s *cgSlot) empty() bool { return s.sess == cgNil }
 
 // cgIndexShards matches the session store's existing shard count: 256 shards
 // over up to 48 workers has measured fine (93.5 Mpps through the NAT-4 store),
@@ -291,8 +305,12 @@ func newCGIndex(capacity uint32) *cgIndex {
 		sh := &ix.shards[i]
 		sh.slots = make([]cgSlot, perShard)
 		sh.mask = perShard - 1
+		// Plain writes, because nobody else has the index yet: the workers get the
+		// store in a command of their mailbox or before they start. Atomic ones would
+		// cost the race detector a record per slot, more than 2 GB for a store of the
+		// default size.
 		for j := range sh.slots {
-			sh.slots[j].sess = cgNil
+			sh.slots[j].word = uint64(cgNil) << 32
 		}
 	}
 	return ix
@@ -366,12 +384,12 @@ func (st *cgStore) lookup(k cgKey) (uint32, bool, bool) {
 func (st *cgStore) probe(sh *cgIndexShard, k cgKey, h uint32) (uint32, bool, bool) {
 	i := h & sh.mask
 	for {
-		s := &sh.slots[i]
-		if s.sess == cgNil {
+		hash, sess := sh.slots[i].load()
+		if sess == cgNil {
 			return 0, false, false // an empty slot ends the probe sequence
 		}
-		if s.hash == h {
-			idx, rev := s.sess&cgSlotIdxMask, s.sess&cgSlotRevBit != 0
+		if hash == h {
+			idx, rev := sess&cgSlotIdxMask, sess&cgSlotRevBit != 0
 			if st.sessions.at(idx).keyOf(rev) == k {
 				return idx, rev, true
 			}
@@ -402,15 +420,16 @@ func (st *cgStore) insertLocked(sh *cgIndexShard, k cgKey, h, sessIdx uint32, re
 	i := h & sh.mask
 	for {
 		s := &sh.slots[i]
-		if s.sess == cgNil {
-			s.hash, s.sess = h, v
+		hash, sess := s.load()
+		if sess == cgNil {
+			s.store(h, v)
 			sh.used++
 			return true
 		}
-		if s.hash == h {
-			idx, rev := s.sess&cgSlotIdxMask, s.sess&cgSlotRevBit != 0
+		if hash == h {
+			idx, rev := sess&cgSlotIdxMask, sess&cgSlotRevBit != 0
 			if st.sessions.at(idx).keyOf(rev) == k {
-				s.sess = v // same key, new session: replace
+				s.store(h, v) // same key, new session: replace
 				return true
 			}
 		}
@@ -434,12 +453,12 @@ func (st *cgStore) remove(k cgKey) bool {
 func (st *cgStore) removeLocked(sh *cgIndexShard, k cgKey, h uint32) bool {
 	i := h & sh.mask
 	for {
-		s := &sh.slots[i]
-		if s.sess == cgNil {
+		hash, sess := sh.slots[i].load()
+		if sess == cgNil {
 			return false
 		}
-		if s.hash == h {
-			idx, rev := s.sess&cgSlotIdxMask, s.sess&cgSlotRevBit != 0
+		if hash == h {
+			idx, rev := sess&cgSlotIdxMask, sess&cgSlotRevBit != 0
 			if st.sessions.at(idx).keyOf(rev) == k {
 				break
 			}
@@ -450,17 +469,17 @@ func (st *cgStore) removeLocked(sh *cgIndexShard, k cgKey, h uint32) bool {
 	// ideal slot is at or before the hole, so no probe sequence is cut.
 	hole := i
 	for j := (i + 1) & sh.mask; ; j = (j + 1) & sh.mask {
-		s := &sh.slots[j]
-		if s.sess == cgNil {
+		hash, sess := sh.slots[j].load()
+		if sess == cgNil {
 			break
 		}
-		ideal := s.hash & sh.mask
+		ideal := hash & sh.mask
 		if !cyclicBetween(hole, ideal, j) {
-			sh.slots[hole] = *s
+			sh.slots[hole].store(hash, sess)
 			hole = j
 		}
 	}
-	sh.slots[hole].sess = cgNil
+	sh.slots[hole].store(0, cgNil)
 	sh.used--
 	return true
 }

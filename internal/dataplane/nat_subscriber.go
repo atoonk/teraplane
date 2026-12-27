@@ -384,13 +384,13 @@ func (st *cgStore) subLookup(k cgKey) (uint32, bool) {
 	i := h & sh.mask
 	for {
 		s := &sh.slots[i]
-		if s.sess == cgNil {
+		if s.idx == cgNil {
 			return 0, false
 		}
 		if s.hash == h {
-			sub := st.subs.at(s.sess)
+			sub := st.subs.at(s.idx)
 			if subKey(sub.inAddr.Load(), sub.vrf.Load()) == k {
-				return s.sess, true
+				return s.idx, true
 			}
 		}
 		i = (i + 1) & sh.mask
@@ -408,8 +408,8 @@ func (st *cgStore) subInsert(k cgKey, idx uint32) bool {
 	i := h & sh.mask
 	for {
 		s := &sh.slots[i]
-		if s.sess == cgNil {
-			s.hash, s.sess = h, idx
+		if s.idx == cgNil {
+			s.hash, s.idx = h, idx
 			sh.used++
 			return true
 		}
@@ -428,11 +428,11 @@ func (st *cgStore) subRemove(k cgKey) bool {
 	i := h & sh.mask
 	for {
 		s := &sh.slots[i]
-		if s.sess == cgNil {
+		if s.idx == cgNil {
 			return false
 		}
 		if s.hash == h {
-			sub := st.subs.at(s.sess)
+			sub := st.subs.at(s.idx)
 			if subKey(sub.inAddr.Load(), sub.vrf.Load()) == k {
 				break
 			}
@@ -442,7 +442,7 @@ func (st *cgStore) subRemove(k cgKey) bool {
 	hole := i
 	for j := (i + 1) & sh.mask; ; j = (j + 1) & sh.mask {
 		s := &sh.slots[j]
-		if s.sess == cgNil {
+		if s.idx == cgNil {
 			break
 		}
 		if !cyclicBetween(hole, s.hash&sh.mask, j) {
@@ -450,7 +450,7 @@ func (st *cgStore) subRemove(k cgKey) bool {
 			hole = j
 		}
 	}
-	sh.slots[hole].sess = cgNil
+	sh.slots[hole].idx = cgNil
 	sh.used--
 	return true
 }

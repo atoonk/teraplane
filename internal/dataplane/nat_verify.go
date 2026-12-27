@@ -443,12 +443,12 @@ func (st *cgStore) verify() []CGViolation {
 		sh := &st.index.shards[shard]
 		used := 0
 		for j := range sh.slots {
-			s := &sh.slots[j]
-			if s.empty() {
+			_, sess := sh.slots[j].load()
+			if sess == cgNil {
 				continue
 			}
 			used++
-			si := s.sess & cgSlotIdxMask
+			si := sess & cgSlotIdxMask
 			if si >= next {
 				add("index-range", si, "index slot in shard %d points past the high water "+
 					"mark %d", shard, next)
