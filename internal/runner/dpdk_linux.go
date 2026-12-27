@@ -38,6 +38,7 @@ package runner
 import (
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 
 	"github.com/atoonk/packetio"
@@ -187,7 +188,7 @@ func (r *Runner) openDpdkDevice(cfg *config.Config, name string, rx, tx int) (*p
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("dpdk %s (%s): %w", name, device, err)
+		return nil, fmt.Errorf("dpdk %s (%s): %w", name, device, dpdkOpenError{err})
 	}
 	info := dev.Info()
 	caps := dev.Capabilities()
@@ -265,6 +266,31 @@ func (r *Runner) openDpdkDevice(cfg *config.Config, name string, rx, tx int) (*p
 	return dev, nil
 }
 
+// dpdkOpenError is packetio's error in Teraplane's words: without the advice to
+// use an option of packetio that Teraplane does not have, and with what to do
+// when memory was short.
+type dpdkOpenError struct{ error }
+
+func (e dpdkOpenError) Unwrap() error { return e.error }
+func (e dpdkOpenError) Error() string {
+	s := e.error.Error()
+	return strings.Replace(s, ": reserve more, or open every device with WithPowerOfTwoFrames", "", 1) + dpdkMemoryHint(s)
+}
+
+// dpdkMemoryHint is what to do about a port that found too little memory for
+// its frames or its descriptor rings, or empty for anything else that packetio
+// said. There is no error value for it, only these words. A bare -12 is not one
+// of them: a driver that cannot be opened a second time says that too.
+func dpdkMemoryHint(said string) string {
+	if strings.Contains(said, "for this port already exists") {
+		return "" // the device is open already
+	}
+	if strings.Contains(said, "frame memory") || strings.Contains(said, "the mempool for") || strings.Contains(said, "descriptors: -12") {
+		return "; reserve more hugepages and restart Teraplane (with `hugepages off`, raise `memory` under `system dpdk`)"
+	}
+	return ""
+}
+
 // dpdkEALOptions is the process-wide part of every Open: what
 // `system { dpdk { ... } }` says, and the hugepages default when it says
 // nothing -- off when every dpdk interface is a virtual device (a lab
@@ -328,12 +354,16 @@ func (r *Runner) logDpdkOpen(name string, dev *pktdpdk.Device, p *pktio.Port, rx
 		"coexists", info.Coexists,
 		"mac", fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", info.MAC[0], info.MAC[1], info.MAC[2], info.MAC[3], info.MAC[4], info.MAC[5]),
 		"link_up", info.LinkUp, "speed_mbps", info.SpeedMbps, "iova", info.IOVAMode,
-		"frames", info.Frames, "frame_size", info.FrameSize, "max_frame", p.MaxFrame(),
+		"frames", info.Frames, "frame_size", info.FrameSize, "frame_distance", info.Stride, "max_frame", p.MaxFrame(),
 		"offload", p.GSOEnabled(),
 		// False means every worker spins instead of sleeping: expected here,
 		// and the reason this many cores read as busy with no traffic.
 		"parks_on_fd", caps.BlockingPoll,
 		"steering", "promiscuous (the kernel gets nothing on this port)")
+	if info.StrideReason != "" {
+		slog.Info("dpdk: this port does not use the faster frame layout; it works, with a little more CPU per packet",
+			"interface", name, "why", info.StrideReason+dpdkMemoryHint(info.StrideReason))
+	}
 }
 
 // openMultiDpdk opens one device per interface and bundles them into the

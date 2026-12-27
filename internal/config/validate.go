@@ -40,11 +40,12 @@ const mlx5MaxQueues = 16
 // dpdkMaxQueues caps a dpdk interface. The runner refuses at Open anything
 // above the device's own ceiling (Capabilities().MaxQueues); this is the cap
 // on what a config may ask for before any device is open. packetio
-// allows 64 per device, but every queue costs frame memory the backend sizes
-// as nextPow2(2 * (tx*depth + rx*depth)) and pins in hugepages: 32 transmit
-// plus 16 receive queues at depth 1024 is already 128K frames of 4 KB, half a
-// gigabyte per port. The rigs carry 2 GB of hugepages; 64 would double that
-// for no forwarder that exists.
+// allows 64 per device, but every queue costs frame memory that the backend
+// pins in hugepages (dpdk/shares.go there): at least twice its depth in frames,
+// and a receive queue gets more when it feeds several transmit queues. At depth
+// 1024 with 4 KB frames a port with 32 receive and 32 transmit queues takes
+// 528 MB, and one with 1 and 32 takes 639 MB. The rigs carry 2 GB of hugepages;
+// 64 would about double that for no forwarder that exists.
 const dpdkMaxQueues = 32
 
 // ifnameRe is the shape of a Linux interface name: up to 15 bytes, no
