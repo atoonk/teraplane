@@ -17,8 +17,8 @@ github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be h1:9AeTilPcZAjCFI
 github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be/go.mod h1:ySMOLuWl6zY27l47sB3qLNK6tF2fkHG55UZxx8oIVo4=
 github.com/atoonk/go-afxdp v0.12.0 h1:ZP1iVBZDlrBu69ZoBCF1R821/gVTisQCS0yRe9y5Pb0=
 github.com/atoonk/go-afxdp v0.12.0/go.mod h1:ipiAvzdDnAivvbR/GbOvKgEQidjDGjkeIkv1Lv0aJVU=
-github.com/atoonk/packetio v0.2.0 h1:jlac6edEZZu4IcpOFNhtbp3tEwONhCScgT/lS9Hu1zY=
-github.com/atoonk/packetio v0.2.0/go.mod h1:I/9BIzdnu2O3Y5i0MMFXA2R8m20NElGsDzjbh0EN4D8=
+github.com/atoonk/packetio v0.2.1 h1:QgeKnErzjlLyqijpVM5rMUnENjWeZwdbVG/5eN9Jo1k=
+github.com/atoonk/packetio v0.2.1/go.mod h1:I/9BIzdnu2O3Y5i0MMFXA2R8m20NElGsDzjbh0EN4D8=
 github.com/atoonk/teraplane-gobgp/v3 v3.0.0-20261227022909-bb0db7dfd72c h1:NV72uM18E5+nTHWrqVDKthE1PaZXZmfFFAkOvJzqn/I=
 github.com/atoonk/teraplane-gobgp/v3 v3.0.0-20261227022909-bb0db7dfd72c/go.mod h1:kVHVFy1/fyZHJ8P32+ctvPeJogn9qKwa1YCeMRXXrP0=
 github.com/atoonk/teraplane-tailscale v0.0.0-20261206174350-a9f4b66516b8 h1:xbjufOLtoQktegwSjEcarO/VuLjzCdfeyMVWES3ojD4=
