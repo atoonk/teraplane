@@ -170,7 +170,7 @@ func TestRedistributeFollowsLinkWithSpeakers(t *testing.T) {
 	p := netip.MustParsePrefix
 	ip := netip.MustParseAddr
 	g.e.mu.Lock()
-	err := g.e.enableHostStackLocked([]netip.Prefix{p("10.0.0.1/24"), p("10.0.0.2/24"), p("10.0.1.1/24"), p("10.0.1.2/24")}, 1500, slog.Default(), false)
+	err := testHostStackLocked(g.e, "10.0.0.2/24", "10.0.1.2/24")
 	stk := g.e.host
 	g.e.mu.Unlock()
 	if err != nil {
@@ -344,7 +344,7 @@ func TestRedistributeForgetsAStoppedSpeaker(t *testing.T) {
 routing { table main { route 192.0.2.0/24 { discard; } } bgp { local-as 65001; router-id 10.0.0.1; redistribute static; neighbor 10.0.0.2 { peer-as 65002; } } }`)
 	e := g.e
 	e.mu.Lock()
-	err := e.enableHostStackLocked([]netip.Prefix{netip.MustParsePrefix("10.0.0.1/24")}, 1500, slog.Default(), false)
+	err := testHostStackLocked(e)
 	e.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)

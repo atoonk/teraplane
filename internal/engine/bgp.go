@@ -25,6 +25,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/atoonk/teraplane/internal/bgp"
 	"github.com/atoonk/teraplane/internal/config"
@@ -62,7 +63,7 @@ func tableKey(t string) string {
 func (e *Engine) StartBGP(log *slog.Logger) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.bgpLog = log
+	e.bgpLog, e.bgpStarted = log, true
 	if len(e.bgpMgrs) > 0 {
 		return nil
 	}
@@ -108,42 +109,34 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 		return nil
 	}
 
-	// interface address -> (its subnet prefix, its table). An address two
-	// interfaces have is the first one's, in the order every plan walks
-	// them (sortedUnits): the same plan every time. The units are put in
-	// that order once per plan, not once per neighbor.
+	// A table's interface address -> its subnet prefix. By table: two tables
+	// may own one address, each with a subnet of its own. An address two
+	// interfaces of a table have is the first one's, in the order every plan
+	// walks them (sortedUnits): the same plan every time. The units are put
+	// in that order once per plan, not once per neighbor.
 	units := sortedUnits(full)
-	ownerPfx := map[netip.Addr]netip.Prefix{}
-	ownerTbl := map[netip.Addr]string{}
+	type owned struct {
+		table string
+		addr  netip.Addr
+	}
+	ownerPfx := map[owned]netip.Prefix{}
 	for _, u := range units {
 		for _, a := range u.addrs {
-			if _, had := ownerPfx[a.Addr()]; !had {
-				ownerPfx[a.Addr()] = a
-				ownerTbl[a.Addr()] = u.table
+			if k := (owned{u.table, a.Addr()}); !ownerPfx[k].IsValid() {
+				ownerPfx[k] = a
 			}
 		}
 	}
-	listenPfx := func(l netip.Addr) netip.Prefix {
-		if p, ok := ownerPfx[l]; ok {
+	listenPfx := func(table string, l netip.Addr) netip.Prefix {
+		if p, ok := ownerPfx[owned{table, l}]; ok {
 			return p
 		}
-		bits := 32
-		if l.Is6() {
-			bits = 128
-		}
-		return netip.PrefixFrom(l, bits)
+		return netip.PrefixFrom(l, l.BitLen())
 	}
-	listenTbl := func(l netip.Addr) string {
-		if t := ownerTbl[l]; t != "" {
-			return t
-		}
-		return "main"
-	}
-
-	_ = listenTbl // (interface owner-table lookup no longer needed here)
 
 	type acc struct {
 		neighbors map[netip.Addr]*config.BGPNeighbor
+		own       map[netip.Addr]netip.Addr // the source each neighbor brings to the listens
 		srcSeen   map[netip.Addr]bool
 		listens   []netip.Addr
 	}
@@ -151,7 +144,7 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 	get := func(t string) *acc {
 		a := byTable[t]
 		if a == nil {
-			a = &acc{neighbors: map[netip.Addr]*config.BGPNeighbor{}, srcSeen: map[netip.Addr]bool{}}
+			a = &acc{neighbors: map[netip.Addr]*config.BGPNeighbor{}, own: map[netip.Addr]netip.Addr{}, srcSeen: map[netip.Addr]bool{}}
 			byTable[t] = a
 		}
 		return a
@@ -169,6 +162,9 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 				src = s
 			}
 		}
+		if src.IsValid() {
+			a.own[ip] = src
+		}
 		if src.IsValid() && !a.srcSeen[src] {
 			a.srcSeen[src] = true
 			a.listens = append(a.listens, src)
@@ -180,7 +176,7 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 		sort.Slice(a.listens, func(i, j int) bool { return a.listens[i].Less(a.listens[j]) })
 		nets := make([]netip.Prefix, len(a.listens))
 		for i, l := range a.listens {
-			nets[i] = listenPfx(l)
+			nets[i] = listenPfx(t, l)
 		}
 		out[t] = bgpInstance{
 			cfg: &config.BGPConfig{
@@ -195,7 +191,7 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 				Neighbors: a.neighbors,
 			},
 			listenNets: nets,
-			sources:    plannedSources(a.neighbors, nets),
+			sources:    plannedSources(a.neighbors, a.own, nets),
 		}
 	}
 	return out
@@ -203,7 +199,9 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 
 // plannedSources is the address each neighbor's session is sourced from when
 // its speaker, listening on listens (sorted), is given it: its local-address,
-// or the first listen whose subnet has the neighbor in it. It is where the
+// or the first listen whose subnet has the neighbor in it, or else the address
+// it brought to the listens (own), which is listened on with another subnet
+// when an interface before its own has the address too. It is where the
 // rule is decided, for the hold and for the speaker, which is told the answer
 // (bgp.Manager.SetSources): a configuration keeps the source it has always
 // had. Two other functions hold a part of the same rule, and agree with it:
@@ -216,12 +214,15 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 // 10.0.0.5/24 and 10.0.0.3/24 on one interface and another neighbor sourced
 // from .3, every neighbor of that subnet is sourced from .3, the lower
 // listen, and its peer is configured for that.
-func plannedSources(neighbors map[netip.Addr]*config.BGPNeighbor, listens []netip.Prefix) map[netip.Addr]netip.Addr {
+func plannedSources(neighbors map[netip.Addr]*config.BGPNeighbor, own map[netip.Addr]netip.Addr, listens []netip.Prefix) map[netip.Addr]netip.Addr {
 	out := make(map[netip.Addr]netip.Addr, len(neighbors))
 	for ip, n := range neighbors {
 		if n.LocalAddress.IsValid() {
 			out[ip] = n.LocalAddress
 			continue
+		}
+		if own[ip].IsValid() {
+			out[ip] = own[ip]
 		}
 		for _, l := range listens {
 			if l.Addr().Is4() == ip.Is4() && l.Contains(ip) {
@@ -234,8 +235,6 @@ func plannedSources(neighbors map[netip.Addr]*config.BGPNeighbor, listens []neti
 }
 
 // samePrefixes reports whether two source-address sets are equal (both are sorted).
-// A change here means a session source was added/removed, so the speaker restarts to
-// rebind its listen addresses.
 func samePrefixes(a, b []netip.Prefix) bool {
 	if len(a) != len(b) {
 		return false
@@ -296,35 +295,6 @@ func sortedUnits(full *config.Config) []unitAddrs {
 	return out
 }
 
-// effectiveBGPListens is the set of source/listen addresses the speaker actually
-// uses: each neighbor's source -- its explicit `local-address`, or the router's
-// address on its connected link (auto). The host stack already owns all router
-// addresses, so binding any of them is free.
-func effectiveBGPListens(full *config.Config) []netip.Addr {
-	bg := full.Routing.BGP
-	if bg == nil {
-		return nil
-	}
-	seen := map[netip.Addr]bool{}
-	var out []netip.Addr
-	add := func(a netip.Addr) {
-		if a.IsValid() && !seen[a] {
-			seen[a] = true
-			out = append(out, a)
-		}
-	}
-	units := sortedUnits(full)
-	for ip, n := range bg.Neighbors {
-		if n.LocalAddress.IsValid() {
-			add(n.LocalAddress)
-		} else if a, ok := connectedSourceIn(units, ip, tableKey(n.Table)); ok {
-			add(a)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Less(out[j]) })
-	return out
-}
-
 // applyBGPLocked brings the running set of speakers in line with new (the just-
 // committed config), diffing against old (nil at boot). The caller holds e.mu.
 // Non-fatal: it logs warnings and never aborts the commit.
@@ -339,9 +309,18 @@ func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 	// The link holds, against new: decided before a speaker is started or
 	// reconciled, so that none is given a held neighbor, with each
 	// neighbor's session sourced as this commit leaves it
-	// (bgpSourceAfter); and enforced once the speakers are in line with
-	// new.
-	e.bgpHoldDecideLocked(new, e.bgpSourceAfter(oldPlan, newPlan))
+	// (bgpSourceAfterLocked); and enforced once the speakers are in line with
+	// new, which is also when a neighbor whose source is another one now is
+	// taken out and added again (bgp.Manager.SetHeld).
+	up := map[peerKey]bool{}
+	for t, m := range e.bgpMgrs {
+		for ip := range m.NoteRunning() {
+			up[peerKey{Table: t, Peer: ip}] = true
+		}
+	}
+	srcs, planned := e.bgpSrcs, e.bgpPlanned
+	e.bgpDecideLocked(new, oldPlan, newPlan, nil)
+	problems = append(problems, e.bgpSourceWarningsLocked(addrOwnersOf(new), srcs, planned, up, oldPlan, newPlan)...)
 	defer e.bgpHoldSyncLocked(new)
 	e.buildPeerTableLocked(new.Routing.BGP) // host-stack egress map covers ALL peers
 
@@ -372,8 +351,8 @@ func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 	}
 	// Then every address a speaker that stays is to stop listening on is
 	// released, before any speaker binds one: an interface that moves to
-	// another table takes its address from one speaker to another, and the
-	// speakers below are walked in no particular order. A speaker that is
+	// another table takes its address from one speaker to another, whichever
+	// of the two comes first below. A speaker that is
 	// to be restarted is stopped here for the same reason, and started
 	// below as a new one.
 	for t, m := range e.bgpMgrs {
@@ -387,12 +366,13 @@ func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 		// By address: one whose subnet alone changed (a /24 made a /25)
 		// stays, and its listener is not closed and opened again.
 		var keep []netip.Prefix
-		for _, l := range oldInst.listenNets {
-			if slices.ContainsFunc(inst.listenNets, func(n netip.Prefix) bool { return n.Addr() == l.Addr() }) {
+		now, next := m.Listens(), e.bgpListensLocked(t, inst)
+		for _, l := range now {
+			if slices.ContainsFunc(next, func(n netip.Prefix) bool { return n.Addr() == l.Addr() }) {
 				keep = append(keep, l)
 			}
 		}
-		if len(keep) == len(oldInst.listenNets) {
+		if len(keep) == len(now) {
 			continue
 		}
 		if err := m.SetListens(keep); err != nil {
@@ -402,8 +382,11 @@ func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 			problems = append(problems, fmt.Sprintf("bgp table %s: %v", t, err))
 		}
 	}
-	// Create / reconcile / restart each table's speaker.
-	for t, inst := range newPlan {
+	// Create / reconcile / restart each table's speaker, in the same order
+	// every time: when two tables ask for one address, the one that gets it
+	// is the same after every restart.
+	for _, t := range bgpTables(newPlan) {
+		inst := newPlan[t]
 		m := e.bgpMgrs[t]
 		oldInst := oldPlan[t]
 		switch {
@@ -429,8 +412,10 @@ func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 			// neighbor that is held, one this commit configures included.
 			m.PlanHeld(e.bgpHeldLocked(t))
 			m.SetSources(e.bgpSourcesLocked(t))
-			if !reflect.DeepEqual(oldInst.cfg, inst.cfg) || !samePrefixes(oldInst.listenNets, inst.listenNets) ||
-				!m.PeersInSync(inst.cfg) {
+			// The listeners likewise: against what the speaker has open, not
+			// what it was last asked to.
+			listens := e.bgpListensLocked(t, inst)
+			if !reflect.DeepEqual(oldInst.cfg, inst.cfg) || !m.ListensInSync(listens) || !m.PeersInSync(inst.cfg) {
 				// What no longer qualifies leaves first, under the policies
 				// the peers were told it with: a relaxed export would
 				// otherwise announce it before the origination below
@@ -441,7 +426,7 @@ func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 				if err := e.withdrawObsoleteLocked(t, m, e.originRoutesLocked(new, t, inst.listenNets)); err != nil && e.bgpLog != nil {
 					e.bgpLog.Warn("bgp: obsolete routes could not be withdrawn before the policies changed", "table", t, "err", err)
 				}
-				if err := m.SetListens(inst.listenNets); err != nil {
+				if err := m.SetListens(listens); err != nil {
 					if e.bgpLog != nil {
 						e.bgpLog.Warn("bgp: listen addresses", "table", t, "err", err)
 					}
@@ -459,6 +444,13 @@ func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 				}
 			}
 			_ = e.originateLocked(new, t, m, inst.listenNets)
+		}
+	}
+	// An address that is another table's: a speaker that did not start has said
+	// so already.
+	for _, t := range slices.Sorted(maps.Keys(e.bgpMgrs)) {
+		for _, why := range e.bgpTakenListensLocked(t, newPlan[t]) {
+			problems = append(problems, fmt.Sprintf("bgp table %s: %s; the neighbors sourced from it are held", t, why))
 		}
 	}
 	// Report any speaker whose filters are not enforcing what the config says --
@@ -494,53 +486,113 @@ func (e *Engine) BGPPolicyHealth() map[string]bgp.PolicyHealth {
 	return out
 }
 
-// rebindBGPForAddrsLocked restarts any speaker whose session source is one of
-// addrs — once per speaker, however many of its addresses just appeared.
-// Needed when a router address is LEARNED rather than configured: a tailscale
-// interface's tailnet address arrives after boot, so a speaker told to peer
-// from it could not bind its listener when it started. Restarting once the
-// address exists is what makes "BGP over the tailscale tunnel" work.
-// No-op when no speaker uses any of the addresses. Caller holds e.mu.
-func (e *Engine) rebindBGPForAddrsLocked(addrs []netip.Addr) {
-	if len(e.bgpMgrs) == 0 || len(addrs) == 0 {
-		return
+// bgpListensLocked is the addresses the speaker of table is to listen on,
+// sorted: those of its plan inst, each with its interface's subnet, and those
+// the plan would not choose but a session has as its source, or had it last and
+// can have again (bgpSourceAfterLocked): its peer connects to that address when it
+// reconnects. Not only those whose link is up: a link that comes up changes the
+// source of a neighbor, and opens no listener.
+// Only addresses the router has, and that are this table's (bgpOwnersLocked): a
+// listener on another one cannot open, and at the start of a speaker that
+// would be the end of it. The neighbors they are missing for are held, and say
+// so. Caller holds e.mu, with the sources decided for the plan
+// (bgpHoldDecideLocked).
+func (e *Engine) bgpListensLocked(table string, inst bgpInstance) []netip.Prefix {
+	var out []netip.Prefix
+	for _, l := range inst.listenNets {
+		if e.hostHasLocked(l.Addr()) && e.bgpTakenLocked(table, l.Addr()) == "" {
+			out = append(out, l)
+		}
 	}
-	full := e.active.Load().Effective
-	plan := bgpPlan(full)
-	for t, inst := range plan {
-		m := e.bgpMgrs[t]
-		if m == nil {
+	extra := slices.Collect(maps.Values(e.bgpSourcesLocked(table)))
+	for k, src := range e.bgpNotes.worked {
+		if k.Table == table {
+			extra = append(extra, src)
+		}
+	}
+	for _, src := range extra {
+		if !e.hostHasLocked(src) || e.bgpTakenLocked(table, src) != "" || slices.ContainsFunc(out, func(l netip.Prefix) bool { return l.Addr() == src }) {
 			continue
 		}
-		uses := false
-		for _, p := range inst.listenNets {
-			for _, a := range addrs {
-				if p.Addr() == a {
-					uses = true
-					break
-				}
+		out = append(out, netip.PrefixFrom(src, src.BitLen()))
+	}
+	slices.SortFunc(out, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+	return out
+}
+
+// bgpTables is the tables of a plan in the order their speakers are started:
+// main, then the others by name.
+func bgpTables(plan map[string]bgpInstance) []string {
+	return slices.SortedFunc(maps.Keys(plan), func(a, b string) int {
+		if (a == "main") != (b == "main") {
+			if a == "main" {
+				return -1
 			}
+			return 1
 		}
-		if !uses {
-			continue
-		}
-		if e.bgpLog != nil {
-			e.bgpLog.Info("bgp: rebinding on a learned address", "table", t, "addresses", addrs)
-		}
-		e.bgpHoldForgetSourcesLocked(t) // a new speaker: its sessions' sources are decided anew
-		e.bgpStopSpeakerLocked(t)
-		e.clearBGPTableLocked(t)
-		if err := e.startInstanceLocked(t, inst, full); err != nil && e.bgpLog != nil {
-			e.bgpLog.Warn("bgp: restart on a learned address", "table", t, "err", err)
+		return strings.Compare(a, b)
+	})
+}
+
+// bgpTakenListensLocked says which addresses the speaker of table is planned to
+// listen on and does not get, another table having them. Caller holds e.mu.
+func (e *Engine) bgpTakenListensLocked(table string, inst bgpInstance) (why []string) {
+	for _, l := range inst.listenNets {
+		if t := e.bgpTakenLocked(table, l.Addr()); t != "" {
+			why = append(why, bgpTakenWhy(t, l.Addr()))
 		}
 	}
-	e.bgpHoldSyncLocked(full)
+	return why
+}
+
+// bgpListeningLocked says whether every table with neighbors under eff has a
+// speaker, and each listens where it should. Caller holds e.mu.
+func (e *Engine) bgpListeningLocked(eff *config.Config) bool {
+	for t, inst := range bgpPlan(eff) {
+		if m := e.bgpMgrs[t]; m == nil || !m.ListensInSync(e.bgpListensLocked(t, inst)) {
+			return false
+		}
+	}
+	return true
 }
 
 // startInstanceLocked starts one table's speaker and seeds its redistribution.
-func (e *Engine) startInstanceLocked(table string, inst bgpInstance, full *config.Config) error {
-	m, err := bgp.Start(inst.cfg, inst.listenNets, e.host, e.bgpLog, e.bgpOnBest(table, e.bgpEpoch[table]),
-		append([]bgp.StartOption{bgp.WithHeld(e.bgpHeldLocked(table)), bgp.WithSources(e.bgpSourcesLocked(table))}, e.bgpStartOpts...)...)
+// What kept it from starting is remembered for the views of its neighbors
+// (bgpNotUp), without the words the commit's warning puts before it.
+func (e *Engine) startInstanceLocked(table string, inst bgpInstance, full *config.Config) (err error) {
+	defer func() {
+		delete(e.bgpNotUp, table)
+		if err != nil {
+			if e.bgpNotUp == nil {
+				e.bgpNotUp = map[string]string{}
+			}
+			e.bgpNotUp[table] = strings.TrimPrefix(err.Error(), "bgp table "+table+": the speaker did not start: ")
+		}
+	}()
+	listens := e.bgpListensLocked(table, inst)
+	if len(listens) == 0 {
+		// Never started without one: GoBGP takes an empty list for every
+		// address of the router. Either the router has none of those that are
+		// planned, or none is: every neighbor is multihop with no
+		// local-address.
+		missing := make([]string, len(inst.listenNets))
+		for i, l := range inst.listenNets {
+			missing[i] = l.Addr().String()
+		}
+		why := "no neighbor gives it an address to listen on"
+		if taken := e.bgpTakenListensLocked(table, inst); len(taken) > 0 {
+			why = strings.Join(taken, "; ")
+		} else if len(missing) > 0 {
+			why = "source address not available: " + strings.Join(missing, ", ")
+		}
+		if e.bgpLog != nil {
+			e.bgpLog.Warn("bgp: start", "table", table, "err", why)
+		}
+		return fmt.Errorf("bgp table %s: the speaker did not start: %s", table, why)
+	}
+	m, err := bgp.Start(inst.cfg, listens, e.host, e.bgpLog, e.bgpOnBest(table, e.bgpEpoch[table]),
+		append([]bgp.StartOption{bgp.WithHeld(e.bgpHeldLocked(table)), bgp.WithSources(e.bgpSourcesLocked(table)),
+			bgp.WithEstablished(e.bgpNoteWorked(table)), bgp.WithLost(e.bgpLost)}, e.bgpStartOpts...)...)
 	if err != nil {
 		if e.bgpLog != nil {
 			e.bgpLog.Warn("bgp: start", "table", table, "err", err)
@@ -972,7 +1024,7 @@ func (e *Engine) pushEligibility(table string, routes []bgp.Route) {
 // no flag and no restart. Suppressed only by --no-host-stack (hostStackAllowed).
 func (e *Engine) reconcileBGPLocked(old, new *config.Config) []string {
 	if new.Routing.BGP != nil && e.host == nil && e.hostStackAllowed {
-		if err := e.enableHostStackLocked(routerAddrs(new), e.hostStackMTU, e.bgpLog, false); err != nil {
+		if err := e.enableHostStackLocked(e.hostStackMTU, e.bgpLog, false); err != nil {
 			if e.bgpLog != nil {
 				e.bgpLog.Warn("bgp: auto-enable host stack", "err", err)
 			}
@@ -980,7 +1032,15 @@ func (e *Engine) reconcileBGPLocked(old, new *config.Config) []string {
 			e.bgpLog.Info("host stack auto-enabled (a bgp block was committed)")
 		}
 	}
-	return e.applyBGPLocked(old, new)
+	if e.host == nil {
+		return e.applyBGPLocked(old, new)
+	}
+	// The addresses first and last (hostaddrs.go), whether or not the bgp
+	// block changed: an interface added or renumbered is reason enough.
+	missing, _ := e.markHostAddressesLocked(new)
+	problems := e.addHostAddressesLocked(missing)
+	problems = append(problems, e.applyBGPLocked(old, new)...)
+	return append(problems, e.removeHostAddressesLocked()...)
 }
 
 // buildPeerTableLocked publishes the peer-IP -> routing-table map the host-stack
@@ -996,19 +1056,52 @@ func (e *Engine) buildPeerTableLocked(cfg *config.BGPConfig) {
 	e.peerTable.Store(&m)
 }
 
-// BGPListens returns the effective source/listen addresses the speaker binds
-// (explicit `listen` plus auto-derived connected sources), for `show bgp`.
+// BGPListens returns the addresses the speakers listen on, which are the ones
+// their sessions are sourced from, for `show bgp`.
 func (e *Engine) BGPListens() []netip.Addr {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return effectiveBGPListens(e.active.Load().Effective)
+	var out []netip.Addr
+	for _, m := range e.bgpMgrs {
+		for _, l := range m.Listens() {
+			out = append(out, l.Addr())
+		}
+	}
+	slices.SortFunc(out, netip.Addr.Compare)
+	return slices.Compact(out)
 }
 
-// BGPEnabled reports whether any BGP speaker is running (for show bgp / metrics).
+// BGPEnabled reports whether any BGP speaker is running, or should be: a
+// neighbor is configured (for show bgp / metrics).
 func (e *Engine) BGPEnabled() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return len(e.bgpMgrs) > 0
+	return len(e.bgpMgrs) > 0 || len(e.bgpWaitingLocked()) > 0
+}
+
+// bgpWaitingLocked is the configured neighbors whose table has no speaker, as
+// the views list them: IDLE, and held for want of their source, or not started
+// for what kept the speaker from starting. Caller holds e.mu.
+func (e *Engine) bgpWaitingLocked() (out []bgp.NeighborState) {
+	bg := e.active.Load().Effective.Routing.BGP
+	if bg == nil {
+		return nil
+	}
+	for ip, n := range bg.Neighbors {
+		t := tableKey(n.Table)
+		if e.bgpMgrs[t] != nil {
+			continue
+		}
+		ns := bgp.NeighborState{Address: ip.String(), PeerAS: n.PeerAS, SessionState: "IDLE",
+			Table: n.Table, Import: n.Import, Export: n.Export}
+		if h := e.bgpHolds[peerKey{Table: t, Peer: ip}]; h != nil && h.held {
+			ns.Held, ns.HeldSince, ns.HeldIfs = h.why, h.since, e.bgpHeldIfsLocked(peerKey{Table: t, Peer: ip})
+		} else if ns.NotStarted = e.bgpNotUp[t]; ns.NotStarted == "" {
+			ns.NotStarted = "no BGP speaker runs in table " + t
+		}
+		out = append(out, ns)
+	}
+	return out
 }
 
 // speakerForPeerLocked resolves a neighbor address to the speaker that owns it.
@@ -1019,7 +1112,7 @@ func (e *Engine) speakerForPeerLocked(peer string) (*bgp.Manager, netip.Addr, er
 		return nil, netip.Addr{}, fmt.Errorf("bad neighbor address %q", peer)
 	}
 	pt := e.peerTable.Load()
-	if pt == nil || len(e.bgpMgrs) == 0 {
+	if pt == nil || len(*pt) == 0 {
 		return nil, ip, fmt.Errorf("bgp not configured")
 	}
 	tbl, ok := (*pt)[ip]
@@ -1028,9 +1121,25 @@ func (e *Engine) speakerForPeerLocked(peer string) (*bgp.Manager, netip.Addr, er
 	}
 	m := e.bgpMgrs[tableKey(tbl)]
 	if m == nil {
+		for _, n := range e.bgpWaitingLocked() {
+			if n.Address == ip.String() {
+				return nil, ip, waitingError(n)
+			}
+		}
 		return nil, ip, fmt.Errorf("no bgp speaker for neighbor %s", peer)
 	}
 	return m, ip, nil
+}
+
+// waitingError is what is said of a neighbor whose table has no speaker.
+type waitingError bgp.NeighborState
+
+func (w waitingError) Error() string {
+	why := w.NotStarted
+	if w.Held != "" {
+		why = "held, " + w.Held
+	}
+	return fmt.Sprintf("bgp neighbor %s has no session yet: %s", w.Address, why)
 }
 
 // BGPPeerRoutes returns a peer's received (advertised=false) or advertised
@@ -1064,8 +1173,12 @@ func (e *Engine) BGPPeerFilters(peer string) ([]bgp.InstalledPolicy, error) {
 // already exchanged instead, and leaves the session up. note says what was
 // asked for; the clear does not wait for the session.
 //
-// A neighbor held for its link (bgphold.go) is not started by it: note says
-// so, and that it starts when the link is used again.
+// A neighbor held out of its speaker (bgphold.go) is not started by it: note
+// says so, and why.
+//
+// It is about this one neighbor, and does not change the address its session
+// is sourced from: a session that is down is tried from each it can use in
+// turn, cleared or not (bgpSourceAfterLocked).
 //
 // A clear that could not add the neighbor it was asked for says that the add
 // is tried again, when it is: the hold's retry is set for it here. What
@@ -1074,6 +1187,9 @@ func (e *Engine) ClearBGPPeer(peer string, soft bool) (note string, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	m, ip, err := e.speakerForPeerLocked(peer)
+	if w := (waitingError{}); errors.As(err, &w) && w.Held != "" && !soft {
+		return bgp.HeldNote(w.Held), nil // as for one that is held in a speaker that runs
+	}
 	if err != nil {
 		return "", err
 	}
@@ -1089,11 +1205,14 @@ func (e *Engine) ClearBGPPeer(peer string, soft bool) (note string, err error) {
 	if err != nil {
 		return "", err
 	}
+	e.bgpTurnArmLocked() // one that was shut down for its prefix limit takes turns again
+	k := peerKey{Table: tableKey((*e.peerTable.Load())[ip]), Peer: ip}
+	if h, next := e.bgpHolds[k], e.bgpNextLocked(k); h != nil && h.held && next.IsValid() {
+		note += fmt.Sprintf("; after about a minute it is tried from %s", next)
+	}
 	return note, nil
 }
 
-// BGPNeighbors aggregates per-neighbor session state across every table's speaker,
-// sorted by address for stable output (for show bgp / metrics).
 // BGPSessions is every peer's address and session state, without route
 // counts. It never walks a RIB, so a caller on a timer can afford it at any
 // table size (BGPNeighbors walks the RIB, under e.mu).
@@ -1104,10 +1223,15 @@ func (e *Engine) BGPSessions() []bgp.Session {
 	for _, m := range e.bgpMgrs {
 		out = append(out, m.Sessions()...)
 	}
+	for _, n := range e.bgpWaitingLocked() {
+		out = append(out, bgp.Session{Address: n.Address, State: n.SessionState, Down: n.HeldSince})
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Address < out[j].Address })
 	return out
 }
 
+// BGPNeighbors aggregates per-neighbor session state across every table's speaker,
+// sorted by address for stable output (for show bgp / metrics).
 func (e *Engine) BGPNeighbors() []bgp.NeighborState {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1120,6 +1244,21 @@ func (e *Engine) BGPNeighbors() []bgp.NeighborState {
 				}
 			}
 			out = append(out, n)
+		}
+	}
+	out = append(out, e.bgpWaitingLocked()...)
+	for i := range out {
+		peer, err := netip.ParseAddr(out[i].Address)
+		if err != nil {
+			continue
+		}
+		k := peerKey{Table: tableKey(out[i].Table), Peer: peer}
+		out[i].Source, out[i].PlannedSource, out[i].LastSource = e.bgpSrcs[k], e.bgpPlanned[k], e.bgpWorkedFrom(k)
+		if out[i].SessionState != "ESTABLISHED" && out[i].ShutdownReason == "" {
+			out[i].NextSource = e.bgpNextLocked(k)
+		}
+		if m := e.bgpMgrs[k.Table]; m != nil && !out[i].Source.IsValid() {
+			out[i].Source, _ = m.AddedSource(peer) // multihop: the speaker's own choice (listenFor)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Address < out[j].Address })

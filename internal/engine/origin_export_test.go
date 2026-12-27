@@ -70,7 +70,7 @@ func newExportPeer(t *testing.T, text string) *exportPeer {
 	vrWait(t, "follower", func() bool { return vfRIB(g, "198.51.100.0/24", rib.SourceConnected) })
 	p, ip := netip.MustParsePrefix, netip.MustParseAddr
 	g.e.mu.Lock()
-	err := g.e.enableHostStackLocked([]netip.Prefix{p("192.0.2.2/24"), p("192.0.2.9/24")}, 1500, slog.Default(), false)
+	err := testHostStackLocked(g.e, "192.0.2.2/24", "192.0.2.9/24")
 	stk := g.e.host
 	g.e.mu.Unlock()
 	if err != nil {

@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	api "github.com/osrg/gobgp/v3/api"
 	gobgpsrv "github.com/osrg/gobgp/v3/pkg/server"
@@ -28,6 +30,9 @@ type Manager struct {
 	cancel  context.CancelFunc
 	listens []netip.Prefix // listen addresses WITH their interface subnet, so a
 	// session can be sourced from the router's address on the peer's own link
+	// listenOwed says the speaker could not open or close one of them
+	// (SetListens). Under the engine's lock, as listens is.
+	listenOwed bool
 
 	mu            sync.RWMutex          // guards neighborTable + neighborIBGP
 	neighborTable map[netip.Addr]string // peer IP -> its configured routing table ("" = main)
@@ -45,8 +50,15 @@ type Manager struct {
 	// (SetHeld, ClearPeer): mu is for the readers that are not (the views).
 	neighbors  map[netip.Addr]*config.BGPNeighbor
 	peerSource map[netip.Addr]netip.Addr
-	held       map[netip.Addr]Hold
-	limitOut   map[netip.Addr]bool
+	// downSince is when each one in the speaker was added, or when its last
+	// session ended (Trying), and clearedFrom that of one a clear deleted, until
+	// it is added again. Under mu.
+	downSince     map[netip.Addr]time.Time
+	clearedFrom   map[netip.Addr]tried
+	held          map[netip.Addr]Hold
+	limitOut      map[netip.Addr]bool
+	onEstablished func(peer, src netip.Addr) // WithEstablished
+	onLost        func()                     // WithLost
 	// sources is the address each neighbor is to be added with, when the
 	// engine has said (SetSources). Under the engine's lock.
 	sources map[netip.Addr]netip.Addr
@@ -65,6 +77,7 @@ type Manager struct {
 	// delPeerTest, when set, is called with every neighbor the speaker is
 	// about to delete (WithTestDeletePeer; tests).
 	delPeerTest func(netip.Addr)
+	upTest      func(netip.Addr) bool
 	// prefixLimits is each peer's configured limit, and prefixLimitWarned how far
 	// it has been reported -- latched so a peer over its limit is one log line
 	// per crossing rather than one per push.
@@ -226,14 +239,21 @@ const (
 // and thus advertise next-hop-self -- from the router's address on the peer's link.
 func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.Stack, log *slog.Logger, onBest func([]Route), opts ...StartOption) (*Manager, error) {
 	UseHostStack(stack)
-	s := gobgpsrv.NewBgpServer()
-	go s.Serve()
-	ctx, cancel := context.WithCancel(context.Background())
 	listenStrs := make([]string, len(listenNets))
 	for i, l := range listenNets {
 		listenStrs[i] = l.Addr().String()
 	}
-	if err := s.StartBgp(ctx, &api.StartBgpRequest{Global: &api.Global{
+	// The listeners first, and no server when one of them does not open: a
+	// server leaves a goroutine behind whether or not it starts (gobgp's Serve
+	// does not return), and a start that fails is tried again and again.
+	done, err := openListeners(listenStrs, 179)
+	if err != nil {
+		return nil, fmt.Errorf("bgp: start: %w", err)
+	}
+	s := gobgpsrv.NewBgpServer()
+	go s.Serve()
+	ctx, cancel := context.WithCancel(context.Background())
+	err = s.StartBgp(ctx, &api.StartBgpRequest{Global: &api.Global{
 		Asn:             cfg.LocalAS,
 		RouterId:        cfg.RouterID.String(),
 		ListenPort:      179,
@@ -241,7 +261,9 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 		// gobgp needs this to keep equal-best paths in its own table at all;
 		// which of them we install is decided in pushBest.
 		UseMultiplePaths: cfg.Multipath,
-	}}); err != nil {
+	}})
+	done()
+	if err != nil {
 		cancel()
 		s.Stop()
 		return nil, fmt.Errorf("bgp: start: %w", err)
@@ -256,6 +278,8 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 		neighborExport:    expF,
 		neighbors:         cfg.Neighbors,
 		peerSource:        map[netip.Addr]netip.Addr{},
+		downSince:         map[netip.Addr]time.Time{},
+		clearedFrom:       map[netip.Addr]tried{},
 		prefixLimits:      prefixLimitsOf(cfg.Neighbors),
 		prefixLimitWarned: map[netip.Addr]limitLevel{},
 		multipath:         cfg.Multipath,
@@ -349,6 +373,7 @@ func (m *Manager) addPeer(ip netip.Addr, n *config.BGPNeighbor) error {
 		a, _ := netip.ParseAddr(src) // "" (no listen of its family) is no address
 		m.mu.Lock()
 		m.peerSource[ip] = a
+		m.startClockLocked(ip, a)
 		m.mu.Unlock()
 	}
 	return err
@@ -526,13 +551,24 @@ func NeedsRestart(old, new *config.BGPConfig) bool {
 // passive peer, or one that won a collision, never established), and a removed
 // source address went on accepting. `show bgp` listed the config, not the
 // sockets, so it looked right either way.
-func (m *Manager) SetListens(nets []netip.Prefix) error {
+func (m *Manager) SetListens(nets []netip.Prefix) (err error) {
 	m.listens = nets
+	defer func() { m.listenOwed = err != nil }()
 	addrs := make([]string, len(nets))
 	for i, l := range nets {
 		addrs[i] = l.Addr().String()
 	}
 	return m.s.SetListenAddresses(m.ctx, addrs)
+}
+
+// Listens is the addresses the speaker was last told to accept connections on.
+func (m *Manager) Listens() []netip.Prefix { return m.listens }
+
+// ListensInSync reports whether the speaker accepts connections on exactly
+// nets (sorted, as SetListens was given them): not when it was asked to and
+// could not open or close one of them.
+func (m *Manager) ListensInSync(nets []netip.Prefix) bool {
+	return !m.listenOwed && slices.Equal(m.listens, nets)
 }
 
 // Reconcile brings the running speaker in line with the new BGP config without a
@@ -671,6 +707,8 @@ func (m *Manager) deletePeer(ip netip.Addr) error {
 	m.forgetPeer(ip.String())
 	m.mu.Lock()
 	delete(m.peerSource, ip)
+	delete(m.downSince, ip)
+	delete(m.clearedFrom, ip)
 	m.mu.Unlock()
 	if m.pushes != nil {
 		m.pushes.urgent()

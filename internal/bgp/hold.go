@@ -12,13 +12,14 @@ import (
 	"github.com/atoonk/teraplane/internal/config"
 )
 
-// Link hold: a neighbor the engine holds (SetHeld: its link is one routing
-// does not use) is absent from the running speaker. It has no FSM, so it
-// neither connects nor accepts, and its paths left the table when it was
-// deleted, at once and whatever its session was doing. Released, it is added
-// again as any neighbor is: with the source the engine hands over (SetSources:
-// the one it was held with), and with the filters and the limit of that
-// moment.
+// Hold: a neighbor the engine holds (SetHeld: its link is one routing does
+// not use, or its source is an address the router does not have, or one that
+// the speaker of another table uses) is absent
+// from the running speaker. It has no FSM, so it neither connects nor
+// accepts, and its paths left the table when it was deleted, at once and
+// whatever its session was doing. Released, it is added again as any
+// neighbor is: with the source the engine hands over then (SetSources), and
+// with the filters and the limit of that moment.
 //
 // The speaker therefore runs the configured neighbors less the held ones, and
 // everything that compares the two knows it (Reconcile, PeersInSync). A held
@@ -54,9 +55,155 @@ func WithSources(src map[netip.Addr]netip.Addr) StartOption {
 // on, in place of the one the speaker would choose (its local-address, or
 // the listen on its subnet): the engine decides whether a neighbor's link is
 // down from the interface that owns its source, and the session must be
-// sourced from that one. A neighbor that is in the speaker keeps the source
-// it has. Serialized with every add by the engine's lock.
-func (m *Manager) SetSources(src map[netip.Addr]netip.Addr) { m.sources = src }
+// sourced from that one. A neighbor that is in the speaker with another
+// source is taken out and added again by the next SetHeld. Serialized with
+// every add by the engine's lock.
+func (m *Manager) SetSources(src map[netip.Addr]netip.Addr) {
+	m.sources = src
+	for ip := range src {
+		if m.sourceMoved(ip) {
+			m.owed = true
+		}
+	}
+}
+
+// sourceMoved says whether the speaker has ip with another source than the
+// one it is to have now. The source of a neighbor cannot be changed in place.
+func (m *Manager) sourceMoved(ip netip.Addr) bool {
+	has, in := m.AddedSource(ip)
+	want := m.sources[ip]
+	return in && want.IsValid() && has != want
+}
+
+// WithEstablished has fn told of every session that comes up, with the source
+// it came up from: an address its peer is known to accept. A commit is told of
+// those that are up as well (NoteRunning). fn must not call the Manager.
+func WithEstablished(fn func(peer, src netip.Addr)) StartOption {
+	return func(m *Manager) { m.onEstablished = fn }
+}
+
+// WithLost has fn told of every established session that ends, other than by
+// the neighbor being deleted. fn must not call the Manager.
+func WithLost(fn func()) StartOption {
+	return func(m *Manager) { m.onLost = fn }
+}
+
+// noteUp reports that ip has an established session, from src: the address of
+// its connection, or, where that is not known (not valid), the source ip was
+// added with.
+func (m *Manager) noteUp(ip, src netip.Addr) {
+	if !src.IsValid() || src.IsUnspecified() {
+		src, _ = m.AddedSource(ip)
+	}
+	if src.IsValid() && m.onEstablished != nil {
+		m.onEstablished(ip, src)
+	}
+}
+
+// noteDown records that ip's session ended now.
+func (m *Manager) noteDown(ip netip.Addr) {
+	m.mu.Lock()
+	if _, in := m.downSince[ip]; in {
+		m.downSince[ip] = time.Now()
+	}
+	m.mu.Unlock()
+	if m.onLost != nil {
+		m.onLost()
+	}
+}
+
+// tried is since when a neighbor has been without a session on source src.
+type tried struct {
+	src   netip.Addr
+	since time.Time
+}
+
+// keepClock has the next add of ip go on with the time it has been trying,
+// was, when it is added with the same source: a clear is no new start of that
+// (Trying). A delete for any other reason forgets it.
+func (m *Manager) keepClock(ip netip.Addr, was tried) {
+	if was.since.IsZero() {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.clearedFrom[ip] = was
+}
+
+// clock is since when ip has been trying, and from where.
+func (m *Manager) clock(ip netip.Addr) tried {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return tried{src: m.peerSource[ip], since: m.downSince[ip]}
+}
+
+// startClockLocked begins ip's time of trying from src, or goes on with the one
+// a clear kept (keepClock). Caller holds m.mu.
+func (m *Manager) startClockLocked(ip, src netip.Addr) {
+	m.downSince[ip] = time.Now()
+	if was, ok := m.clearedFrom[ip]; ok && was.src == src {
+		m.downSince[ip] = was.since
+	}
+	delete(m.clearedFrom, ip)
+}
+
+// NoteRunning reports every session that is established now (WithEstablished),
+// and returns those neighbors. The watch reports them too, a moment after a
+// session comes up: a commit in that moment must not miss it. Serialized with
+// every add and delete by the engine's lock.
+func (m *Manager) NoteRunning() map[netip.Addr]bool {
+	up := m.establishedPeers()
+	for ip := range m.neighbors {
+		if m.upTest != nil && m.upTest(ip) {
+			up[ip] = true
+		}
+	}
+	for ip := range up {
+		m.noteUp(ip, netip.Addr{})
+	}
+	return up
+}
+
+// Trying is the neighbors that are without a session and trying to get one, and
+// for how long from the source they have: since their last session ended, or
+// since they were added, a clear not counted as either. One that is about to
+// have a session is in it with 0. Not one that does not try: held, shut down or
+// not in the speaker. One question to the speaker for all.
+func (m *Manager) Trying() map[netip.Addr]time.Duration {
+	out := map[netip.Addr]time.Duration{}
+	_ = m.s.ListPeer(m.ctx, &api.ListPeerRequest{}, func(p *api.Peer) {
+		if p.Conf == nil || p.State == nil || p.State.AdminState != api.PeerState_UP {
+			return
+		}
+		if p.State.SessionState == api.PeerState_ESTABLISHED {
+			return
+		}
+		ip, err := netip.ParseAddr(p.Conf.NeighborAddress)
+		if err != nil || m.out(ip) || m.upTest != nil && m.upTest(ip) {
+			return
+		}
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		if since, in := m.downSince[ip]; in {
+			switch p.State.SessionState {
+			case api.PeerState_OPENSENT, api.PeerState_OPENCONFIRM:
+				out[ip] = 0
+			default:
+				out[ip] = time.Since(since)
+			}
+		}
+	})
+	return out
+}
+
+// SessionUp says whether ip has an established session.
+func (m *Manager) SessionUp(ip netip.Addr) bool {
+	if m.upTest != nil && m.upTest(ip) {
+		return true
+	}
+	st, err := m.speakerState(ip)
+	return err == nil && st != nil && st.SessionState == api.PeerState_ESTABLISHED
+}
 
 // WithTestAddPeer has fn called with every neighbor this speaker is about to
 // be given; an error from it is the add's. Tests only.
@@ -68,6 +215,12 @@ func WithTestAddPeer(fn func(netip.Addr) error) StartOption {
 // to delete, before it does. Tests only.
 func WithTestDeletePeer(fn func(netip.Addr)) StartOption {
 	return func(m *Manager) { m.delPeerTest = fn }
+}
+
+// WithTestUp has the sessions fn names count as established where a source
+// is decided (NoteRunning, SessionUp, Trying), with no peer there. Tests only.
+func WithTestUp(fn func(netip.Addr) bool) StartOption {
+	return func(m *Manager) { m.upTest = fn }
 }
 
 // PlanHeld makes want the held neighbors without touching the speaker: what
@@ -103,13 +256,15 @@ func (m *Manager) setHeld(want map[netip.Addr]string) (changed bool) {
 
 // SetHeld makes want (neighbor to reason) the neighbors held out of the
 // speaker, and brings the speaker in line: a held neighbor it has is deleted,
-// with its paths (deletePeer), and a configured one it lacks that is not held
-// is added. The error says what is still owed.
+// with its paths (deletePeer), a configured one it lacks that is not held is
+// added, and one whose source is another now (SetSources) is deleted and
+// added. The error says what is still owed.
 //
 // The speaker is asked what it holds only when it may differ from what it
-// should: the held neighbors changed, or something is owed (an add or a
-// delete failed, here, at Start or in a Reconcile). Then it goes by what the
-// speaker holds and never by what changed, so whatever failed is made again:
+// should: the held neighbors changed, or something is owed (a source changed,
+// or an add or a delete failed, here, at Start or in a Reconcile). Then it
+// goes by what the speaker holds and never by what changed, so whatever
+// failed is made again:
 // the add of a configured neighbor, and the removal of a held one. A peer
 // the speaker still has of a neighbor that is no longer configured (its
 // delete failed in a Reconcile) is not removed here: the next Reconcile does
@@ -136,9 +291,9 @@ func (m *Manager) SetHeld(want map[netip.Addr]string) error {
 // left undone is owed (SetHeld). It walks the configured neighbors only: a
 // peer of one that is no longer configured is left to Reconcile.
 //
-// A neighbor that is deleted for a hold with its prefix limit exceeded stays
-// out after the hold (limitOut), on what there is to read of it before the
-// delete: the speaker has it shut down for the limit, or it has received
+// A neighbor that is deleted for a hold, or for a new source, with its prefix
+// limit exceeded stays out after it (limitOut), on what there is to read of it
+// before the delete: the speaker has it shut down for the limit, or it has received
 // more than an enforced limit allows (the comparison the speaker makes; for
 // a session whose writer is blocked, as on a link that is down, where the
 // speaker marks the shutdown only when its notification is sent).
@@ -153,16 +308,14 @@ func (m *Manager) level() map[netip.Addr]error {
 	for _, ip := range sortedNeighborIPs(m.neighbors) {
 		switch out := m.out(ip); {
 		case out && actual[ip]:
-			if m.limitTripped(ip) || m.limitExceeded(ip) {
-				m.mu.Lock()
-				if m.limitOut == nil {
-					m.limitOut = map[netip.Addr]bool{}
-				}
-				m.limitOut[ip] = true
-				m.mu.Unlock()
-			}
-			if err := m.deletePeer(ip); err != nil {
+			if err := m.deleteForNow(ip); err != nil {
 				errs[ip] = fmt.Errorf("hold %s: %w", ip, err)
+			}
+		case !out && actual[ip] && m.sourceMoved(ip):
+			if err := m.deleteForNow(ip); err != nil {
+				errs[ip] = fmt.Errorf("change the source of %s: %w", ip, err)
+			} else if err := m.admit(ip, m.neighbors[ip]); err != nil {
+				errs[ip] = err
 			}
 		case !out && !actual[ip]:
 			if err := m.admit(ip, m.neighbors[ip]); err != nil {
@@ -174,6 +327,20 @@ func (m *Manager) level() map[netip.Addr]error {
 	m.owed, m.notDone = len(errs) > 0, errs
 	m.mu.Unlock()
 	return errs
+}
+
+// deleteForNow deletes a neighbor that is to come back, keeping what the
+// speaker would forget with it: that its prefix limit shut it down.
+func (m *Manager) deleteForNow(ip netip.Addr) error {
+	if m.limitTripped(ip) || m.limitExceeded(ip) {
+		m.mu.Lock()
+		if m.limitOut == nil {
+			m.limitOut = map[netip.Addr]bool{}
+		}
+		m.limitOut[ip] = true
+		m.mu.Unlock()
+	}
+	return m.deletePeer(ip)
 }
 
 // Owed says whether the speaker may not hold the neighbors it should: the
@@ -319,7 +486,12 @@ func (m *Manager) outStates() []NeighborState {
 // its session: it is held, and starts when the hold ends. Empty otherwise.
 func (m *Manager) HeldNote(ip netip.Addr) string {
 	if h, ok := m.heldFor(ip); ok {
-		return fmt.Sprintf("the session is held (%s) and starts when the link is used again", h.Reason)
+		return HeldNote(h.Reason)
 	}
 	return ""
+}
+
+// HeldNote is what is said of a session held for why.
+func HeldNote(why string) string {
+	return fmt.Sprintf("the session is held (%s) and starts by itself when that is over", why)
 }

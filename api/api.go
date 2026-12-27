@@ -717,7 +717,12 @@ type BondEvent struct {
 // BGPNeighborEvent is a session state transition of one neighbor, or, with
 // Reason set and no From or To, the router holding the neighbor out of its
 // speaker because routing uses none of its links ("held: link down on
-// eth1"), or releasing it ("hold released"), with those Interfaces.
+// eth1", with those Interfaces) or its source address cannot be used ("held:
+// source address 100.64.0.1 is not available", or "held: the BGP speaker of
+// table blue has 10.0.0.1, ...", with none), or releasing it ("hold released").
+// When what ended the hold is another source address, the release says which
+// ("hold released: its session is sourced from 10.0.0.1 now, ..."), with the
+// Interfaces of that one: the link it was held for may still be down.
 type BGPNeighborEvent struct {
 	Address    string   `json:"address"`
 	PeerAS     uint32   `json:"peerAS"`
@@ -1535,13 +1540,31 @@ type BGPNeighborInfo struct {
 	// ShutdownReason says why an IDLE session is down when the speaker shut it
 	// down deliberately -- a tripped prefix limit reads IDLE like anything else.
 	ShutdownReason string `json:"shutdownReason,omitempty"`
+	// Source is the router's address the session is sourced from, or will be.
+	// PlannedSource is set only when a restart of the router would choose
+	// another one: a session keeps its source when an address is added beside
+	// it. LastSource is the address the last established session was from since
+	// the daemon started, and is set when there was one: while the session is
+	// down it is used again at once when it can be again, its link included.
+	// NextSource is set only while the session is down and has two sources to
+	// try, the planned one and the last one: they take turns of about a minute,
+	// and this is the one that is next. Not while the neighbor is shut down, or
+	// the link of that one is. `local-address` pins one.
+	Source        string `json:"source,omitempty"`
+	PlannedSource string `json:"plannedSource,omitempty"`
+	LastSource    string `json:"lastSource,omitempty"`
+	NextSource    string `json:"nextSource,omitempty"`
 	// Held says why the router keeps the session down itself: routing uses
 	// none of the links of a directly connected neighbor ("link down on
-	// eth1", "bond0 below min-links", "eth1 is up, in hold-up").
-	// HeldInterfaces is those links' interfaces, HeldSince since when
-	// (RFC 3339), and HeldSecs for how long, by the router's clock, as
-	// UptimeSecs is. The session starts by itself when a link is used again;
-	// it is not an administrative shutdown.
+	// eth1", "bond0 below min-links", "eth1 is up, in hold-up"), or the
+	// address it is sourced from cannot be used: the router does not have it
+	// ("source address 100.64.0.1 is not available"), or another table's BGP
+	// speaker uses it ("the BGP speaker of table blue has 10.0.0.1, and only
+	// one table can use an address for BGP"). HeldInterfaces is those links' interfaces, none for
+	// an address, HeldSince since when (RFC 3339), and HeldSecs for how long,
+	// by the router's clock, as UptimeSecs is. The session starts by itself
+	// when a link is used again or the address can be used; it is not an
+	// administrative shutdown.
 	Held           string   `json:"held,omitempty"`
 	HeldInterfaces []string `json:"heldInterfaces,omitempty"`
 	HeldSince      string   `json:"heldSince,omitempty"`

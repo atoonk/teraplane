@@ -532,6 +532,6 @@ func (e *Engine) Close() {
 		close(e.hostDone)
 		<-e.hostPumped
 		e.host.Close()
-		e.host = nil
+		e.host, e.hostAddrs = nil, nil
 	}
 }

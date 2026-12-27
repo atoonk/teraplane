@@ -57,8 +57,8 @@ type Stack struct {
 	drainM sync.Mutex            // serializes WriteNotify so packets egress in FIFO order
 
 	// One default route per family, ever: gVisor's AddRoute appends without
-	// deduplication, so AddAddress must know whether New already routed the
-	// family.
+	// deduplication, so AddAddress must know whether the family has one. It
+	// stays when the family's last address goes.
 	routeMu     sync.Mutex
 	haveV4Route bool
 	haveV6Route bool
@@ -100,38 +100,10 @@ func New(addrs []netip.Prefix, mtu int, hostGSO bool, onOut func([]byte, GSOInfo
 	if e := s.stack.CreateNIC(nicID, s.ep); e != nil {
 		return nil, fmt.Errorf("host-stack: CreateNIC: %v", e)
 	}
-	var hasV4, hasV6 bool
 	for _, p := range addrs {
-		ip := p.Addr()
-		var proto tcpip.NetworkProtocolNumber
-		switch {
-		case ip.Is4():
-			proto, hasV4 = ipv4.ProtocolNumber, true
-		case ip.Is6():
-			proto, hasV6 = ipv6.ProtocolNumber, true
-		default:
-			continue
+		if err := s.AddAddress(p); err != nil {
+			return nil, err
 		}
-		pa := tcpip.ProtocolAddress{
-			Protocol: proto,
-			AddressWithPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpip.AddrFromSlice(ip.AsSlice()),
-				PrefixLen: p.Bits(),
-			},
-		}
-		if e := s.stack.AddProtocolAddress(nicID, pa, stack.AddressProperties{}); e != nil {
-			return nil, fmt.Errorf("host-stack: AddProtocolAddress(%v): %v", ip, e)
-		}
-	}
-	// Default routes out the NIC: the dataplane does the real FIB lookup, so the
-	// stack only needs "everything leaves via NIC 1".
-	if hasV4 {
-		s.stack.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: nicID})
-		s.haveV4Route = true
-	}
-	if hasV6 {
-		s.stack.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: nicID})
-		s.haveV6Route = true
 	}
 	return s, nil
 }
@@ -195,12 +167,15 @@ func (s *Stack) InjectInbound(ip []byte) {
 	pkb.DecRef()
 }
 
-// AddAddress binds one more router address to the stack at runtime, so
-// services can terminate on an address that was not known when the stack was
-// built. The tailscale integration needs this: a node's tailnet address is
-// ASSIGNED by the control plane after boot, and without it the stack silently
-// refuses everything sent to that address (a BGP session over the tunnel never
-// establishes, with no error anywhere).
+// AddAddress binds one more router address to the stack, when it is built and
+// at any time after. Without it the stack silently refuses everything sent to
+// the address: a BGP session on it never establishes, with no error anywhere.
+//
+// The stack is given the address alone, not its subnet: the subnet belongs to
+// the dataplane, which does every lookup. With the subnet, the stack drops
+// packets from what it takes for the subnet's broadcast address, and it cannot
+// change it: a /30 made a /24 would refuse the neighbor at the old broadcast
+// address for as long as the stack lives.
 //
 // Idempotent: re-adding an address the stack already has is not an error.
 func (s *Stack) AddAddress(p netip.Prefix) error {
@@ -218,7 +193,7 @@ func (s *Stack) AddAddress(p netip.Prefix) error {
 		Protocol: proto,
 		AddressWithPrefix: tcpip.AddressWithPrefix{
 			Address:   tcpip.AddrFromSlice(ip.AsSlice()),
-			PrefixLen: p.Bits(),
+			PrefixLen: ip.BitLen(),
 		},
 	}
 	if e := s.stack.AddProtocolAddress(nicID, pa, stack.AddressProperties{}); e != nil {
@@ -240,6 +215,21 @@ func (s *Stack) AddAddress(p netip.Prefix) error {
 		s.haveV6Route = true
 	}
 	s.routeMu.Unlock()
+	return nil
+}
+
+// RemoveAddress takes a router address off the stack: nothing listens on it or
+// dials from it any more. It does not end the connections made on it, which
+// keep the address until they are closed; that is for whoever owns them.
+//
+// Idempotent: removing an address the stack does not have is not an error.
+func (s *Stack) RemoveAddress(ip netip.Addr) error {
+	if e := s.stack.RemoveAddress(nicID, tcpip.AddrFromSlice(ip.AsSlice())); e != nil {
+		if _, absent := e.(*tcpip.ErrBadLocalAddress); absent {
+			return nil
+		}
+		return fmt.Errorf("host-stack: RemoveAddress(%v): %v", ip, e)
+	}
 	return nil
 }
 

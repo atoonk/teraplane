@@ -763,8 +763,18 @@ func (e *Engine) tsApplyStatus(n *tsNode, st *ipnstate.Status, log *slog.Logger)
 	sortTailscalePeers(peers)
 
 	n.mu.Lock()
-	changed := len(addrs) > 0 && !samePrefixes(n.addrs, addrs)
-	n.addrs = addrs
+	// No address in a status says one of two things. The node is up, or is
+	// waiting for a login: it has none any more. In any other state, or with
+	// nothing about the node itself, the status does not know, and the
+	// addresses stay as they were.
+	lost := st.Self != nil && (st.BackendState == "Running" || st.BackendState == "NeedsLogin")
+	// The first status that knows counts as a change even with none: a node
+	// started in the place of another is still taken to have that one's.
+	first := lost && n.addrGen.Load() == 0
+	changed := (len(addrs) > 0 || lost) && !samePrefixes(n.addrs, addrs) || first
+	if changed {
+		n.addrs = addrs
+	}
 	ifID := n.ifID
 	if st.Self != nil {
 		n.self = st.Self.HostName
@@ -777,7 +787,8 @@ func (e *Engine) tsApplyStatus(n *tsNode, st *ipnstate.Status, log *slog.Logger)
 	n.mu.Unlock()
 
 	// Program the node's own tailnet address on the interface the first time we
-	// learn it (or when control changes it), so the graph treats it as local.
+	// learn it (or when control changes it, or takes it back), so the graph
+	// treats it as local.
 	if changed {
 		// The host-stack/BGP side needs e.mu, and this function runs on the
 		// node's own goroutine — the one stopTailscaleNodeLocked waits for
@@ -790,18 +801,22 @@ func (e *Engine) tsApplyStatus(n *tsNode, st *ipnstate.Status, log *slog.Logger)
 		if run := e.run.Load(); run != nil {
 			run.SetTailscaleAddrs(ifID, addrs)
 			if log != nil {
-				log.Info("tailscale: address learned", "interface", n.name, "addresses", addrs)
+				if len(addrs) == 0 {
+					log.Info("tailscale: the tailnet took the addresses back", "interface", n.name)
+				} else {
+					log.Info("tailscale: address learned", "interface", n.name, "addresses", addrs)
+				}
 			}
 		}
 	}
 }
 
-// tsBindLearnedAddrs adds a node's learned tailnet addresses to the host stack
-// and rebinds any BGP speaker configured to source from one of them. The host
-// stack was built from the CONFIG addresses, and a tailnet address is assigned
-// by control afterwards; without this the stack drops everything sent to it,
-// so a service reachable over the tunnel (the built-in BGP speaker peering on
-// tailnet addresses, for instance) never comes up and nothing reports why.
+// tsBindLearnedAddrs makes a node's learned tailnet addresses, all of them,
+// the router's: in the RIB, on the host stack, and for the BGP speakers. A
+// tailnet address is assigned by control and never in the config; without this
+// the stack drops everything sent to it, so a service reachable over the
+// tunnel (the built-in BGP speaker peering on tailnet addresses, for instance)
+// never comes up and nothing reports why.
 func (e *Engine) tsBindLearnedAddrs(n *tsNode, gen uint64, addrs []netip.Prefix, log *slog.Logger) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -812,22 +827,12 @@ func (e *Engine) tsBindLearnedAddrs(n *tsNode, gen uint64, addrs []netip.Prefix,
 		return // a newer address set superseded this one while we waited
 	}
 	e.tsMirrorAddrsLocked(n.name, addrs)
-	if e.host == nil {
-		return
-	}
-	var added []netip.Addr
-	for _, a := range addrs {
-		if err := e.host.AddAddress(a); err != nil {
-			if log != nil {
-				log.Error("tailscale: host stack address", "interface", n.name, "addr", a, "err", err)
-			}
-			continue
+	for _, p := range e.hostAddrsFollowLocked(e.active.Load().Effective) {
+		if log != nil {
+			// About the host stack or BGP, not about the tailnet.
+			log.Warn("after a tailnet address change: "+p, "interface", n.name)
 		}
-		added = append(added, a.Addr())
 	}
-	// One rebind for the whole set: a speaker listening on both families would
-	// otherwise be restarted once per address, flapping every session twice.
-	e.rebindBGPForAddrsLocked(added)
 }
 
 func sortTailscaleStates(s []TailscaleState) {

@@ -73,22 +73,7 @@ func mirrorsOf(c *config.Config) []rib.Entry {
 // its peers are reached by the routes of the `tailscale` source. Caller holds
 // e.mu.
 func (e *Engine) mirrorsLocked(eff *config.Config) []rib.Entry {
-	out := mirrorsOf(eff)
-	for name, addrs := range e.tsAddrs {
-		ifc := eff.Interfaces[name]
-		if ifc == nil || ifc.Tailscale == nil || ifc.Inactive {
-			continue
-		}
-		table := ifc.Table
-		if table == "" {
-			table = "main"
-		}
-		for _, a := range addrs {
-			out = append(out, rib.Entry{Table: table,
-				Prefix: netip.PrefixFrom(a.Addr(), a.Addr().BitLen()),
-				Source: rib.SourceLocal, If: config.LogicalIf{Device: name}})
-		}
-	}
+	out := append(mirrorsOf(eff), e.tsMirrors(eff)...)
 	// And one for each virtual address this router holds as the Active Router
 	// of a VRRP virtual router (vrrp.go): run-time state of the same kind.
 	// And the leased addresses of DHCP clients (dhcp.go).
@@ -113,6 +98,27 @@ func (e *Engine) mirrorsLocked(eff *config.Config) []rib.Entry {
 		}
 	}
 	return present
+}
+
+// tsMirrors is the local entries of the addresses the tailnets assigned to
+// the tailscale interfaces of eff. Caller holds e.mu.
+func (e *Engine) tsMirrors(eff *config.Config) (out []rib.Entry) {
+	for name, addrs := range e.tsAddrs {
+		ifc := eff.Interfaces[name]
+		if ifc == nil || ifc.Tailscale == nil || ifc.Inactive {
+			continue
+		}
+		table := ifc.Table
+		if table == "" {
+			table = "main"
+		}
+		for _, a := range addrs {
+			out = append(out, rib.Entry{Table: table,
+				Prefix: netip.PrefixFrom(a.Addr(), a.Addr().BitLen()),
+				Source: rib.SourceLocal, If: config.LogicalIf{Device: name}})
+		}
+	}
+	return out
 }
 
 // floatingRoute says whether rt is a floating static route: next-hops of more
