@@ -306,6 +306,14 @@ func (p *BufferPool) Bytes(id BufferID, m *PacketBuffer) []byte {
 	return p.data[off : off+int(m.Length)]
 }
 
+// Arrival is where a received frame goes in a buffer: behind the headroom, to
+// the end. For the loops that copy every packet: it takes one bounds check,
+// Data and a slice of it take several.
+func (p *BufferPool) Arrival(id BufferID) []byte {
+	off := int(id) * p.bufSize
+	return p.data[off+Headroom : off+p.bufSize : off+p.bufSize]
+}
+
 // ip4Header is a packet's IPv4 header. For the nodes behind ip4-input, which
 // has checked that the header is inside the packet. (A view of constant size
 // takes one bounds check; Bytes and Data take several.)
@@ -328,6 +336,27 @@ func (p *BufferPool) Alloc() (id BufferID, ok bool) {
 	return id, true
 }
 
+// AllocN fills ids with free buffers: the ones that calling Alloc for each would
+// give, in the same order. It returns how many there were, fewer than len(ids)
+// when the pool runs short.
+func (p *BufferPool) AllocN(ids []BufferID) int {
+	free := p.free
+	n := min(len(ids), len(free))
+	ids = ids[:n]
+	k := len(free)
+	for i := range ids {
+		k--
+		ids[i] = free[k]
+	}
+	p.free = free[:k]
+	if p.dbg != nil {
+		for _, id := range ids {
+			p.debugAlloc(id)
+		}
+	}
+	return n
+}
+
 // Free returns one buffer to the pool.
 func (p *BufferPool) Free(id BufferID) {
 	if p.dbg != nil {
@@ -343,6 +372,22 @@ func (p *BufferPool) Free(id BufferID) {
 		p.unwait(id)
 	}
 	p.free = append(p.free, id)
+}
+
+// PlainRun is about a batch to transmit: how many packets at its start are
+// single buffers (no super-frame chain) of at most maxLen bytes, and how many
+// bytes those are together.
+func (p *BufferPool) PlainRun(ids []BufferID, maxLen uint16) (n int, bytes uint64) {
+	meta := p.meta
+	for _, id := range ids {
+		m := &meta[id]
+		if m.GSOType != 0 || m.Length > maxLen {
+			break
+		}
+		bytes += uint64(m.Length)
+		n++
+	}
+	return n, bytes
 }
 
 // FreeN returns a batch of buffers to the pool. It is the FAST, chain-UNAWARE
