@@ -2,19 +2,20 @@ package dataplane
 
 // Packet tracing: arming costs a map insert per traced packet, but when tracing
 // is off the entire feature is one predictable `if dp.tracing` branch per
-// frame. Because dispatch is run-to-completion, every traced packet's journey
-// finishes within the same RunPending call, so the trace map never sees a
-// recycled BufferID.
+// frame. Dispatch is run-to-completion, so a traced packet's journey finishes
+// within the same RunPending call, unless it is parked on a neighbor that is
+// not resolved yet: then it goes on when the answer comes, if tracing is still
+// on for the same capture.
 
 // ArmTrace records the node-by-node path of the next n packets entering the
 // dataplane.
 func (dp *Dataplane) ArmTrace(n int) {
 	dp.tracing = true
 	dp.traceLeft = n
-	dp.Traces = nil // each arm starts a fresh capture
-	if dp.traceIdx == nil {
-		dp.traceIdx = make(map[BufferID]int)
-	}
+	// Each arm starts afresh, the index too: a packet of the last capture that
+	// waits for ARP or ND is still in it, with a slot that is gone now.
+	dp.Traces = nil
+	dp.traceIdx = make(map[BufferID]int)
 }
 
 // CopyTraces returns a snapshot of the captured packet traces — each is the
@@ -63,8 +64,9 @@ func (dp *Dataplane) traceForget(f *Frame) {
 }
 
 // traceDisarm turns tracing fully off once all requested packets have been
-// captured. Called by the runners after a run-to-completion pass, at which
-// point every traced journey has finished and no live packet is in the map.
+// captured. Called by the runners after a run-to-completion pass. Every traced
+// journey has finished by then, but for a packet that is parked on an unresolved
+// neighbor: its trace ends there, since dropping the index forgets the packet.
 func (dp *Dataplane) traceDisarm() {
 	if dp.traceLeft == 0 {
 		dp.tracing = false
