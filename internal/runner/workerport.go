@@ -248,6 +248,9 @@ func newWorkerPort(ports, rx []queueMember) *workerPort {
 		if m.MustPoll() {
 			wp.mustPoll = true
 		}
+		if p, ok := m.(pktioMember); ok {
+			p.SharesWorker(len(rx))
+		}
 	}
 	return wp
 }

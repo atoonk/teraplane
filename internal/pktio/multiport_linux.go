@@ -49,7 +49,7 @@ type MultiPort struct {
 	// which turns Wait into sweep-and-yield for the whole set, or into no wait
 	// at all when such a port receives (idlePoll).
 	blocking bool
-	// idlePoll is whether a port in RX must be polled (refreshWait).
+	// idlePoll is whether a port in RX must be polled (refresh).
 	idlePoll bool
 
 	// Hold batches the reads of low-latency ports under load; see
@@ -85,7 +85,7 @@ func NewMultiPort(ports ...*Port) *MultiPort {
 				"interface", p.ifName, "backend", p.caps.Backend)
 		}
 	}
-	mp.refreshWait()
+	mp.refresh()
 	return mp
 }
 
@@ -102,7 +102,7 @@ func (mp *MultiPort) AddPort(p *Port, slot uint16) {
 	mp.Ports[slot] = p
 	mp.RX = mp.Ports // appending may have moved the backing array
 	mp.pfds = nil    // Wait rebuilds lazily
-	mp.refreshWait()
+	mp.refresh()
 }
 
 // RemovePort tombstones a slot and drops its descriptor from the poll set.
@@ -114,24 +114,34 @@ func (mp *MultiPort) RemovePort(slot uint16) {
 		mp.Ports[slot] = nil
 		mp.RX = mp.Ports
 		mp.pfds = nil
-		mp.refreshWait()
+		mp.refresh()
 	}
 }
 
 // IdlePolls reports whether Wait never sleeps.
 func (mp *MultiPort) IdlePolls() bool { return mp.idlePoll }
 
-// refreshWait works out from the ports that are there how Wait waits.
-func (mp *MultiPort) refreshWait() {
+// refresh works out from the ports that are there how Wait waits, and tells them
+// how many they are.
+func (mp *MultiPort) refresh() {
 	mp.idlePoll, mp.blocking = false, true
 	for _, p := range mp.Ports {
 		if p != nil && !p.Blocking() {
 			mp.blocking = false
 		}
 	}
+	n := 0
 	for _, p := range mp.RX {
+		if p != nil && p.Receives() {
+			n++
+		}
 		if p != nil && p.MustPoll() {
 			mp.idlePoll = true
+		}
+	}
+	for _, p := range mp.RX {
+		if p != nil {
+			p.SharesWorker(n)
 		}
 	}
 }

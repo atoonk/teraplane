@@ -65,6 +65,18 @@ func refReadBatch(p *Port, dp *dataplane.Dataplane, f *dataplane.Frame, max int)
 	return n
 }
 
+// refTurn is a port's whole turn, in calls of the old loop: a second call when
+// the first gave exactly 32 frames and there are buffers for the rest of the
+// vector, and never a third.
+func refTurn(p *Port, q *loopRx, dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
+	n := refReadBatch(p, dp, f, max)
+	if q.last != 32 || max == 32 || f.N+dp.Pool.NumFree() < 256 {
+		return n
+	}
+	p.Sweeps-- // one turn
+	return n + refReadBatch(p, dp, f, min(max-32, 32))
+}
+
 func refWriteIDs(p *Port, dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 	if len(ids) == 0 {
 		return
@@ -138,20 +150,36 @@ func (r *loopRegion) Writable(d packetio.Desc) []byte {
 func (r *loopRegion) FrameSize() int { return r.stride }
 func (r *loopRegion) NumFrames() int { return len(r.mem) / r.stride }
 
-// loopRx gives out next, at most max at a time.
+// loopRx gives out next, at most max at a time and at most burst, as a driver
+// with a cap does. From call dead on (counted from 1) it gives nothing, like a
+// queue that failed.
 type loopRx struct {
 	fakeRx
 	reg      *loopRegion
 	next     []packetio.Desc
 	recycled []packetio.Desc
 	fills    int
+	burst    int // 0: no cap
+	dead     int
+	calls    int
+	last     int             // what the last call gave
+	later    []packetio.Desc // arrive after the first call
 }
 
 func (q *loopRx) Region() packetio.Region { return q.reg }
 func (q *loopRx) Fill(int) int            { q.fills++; return 0 }
 func (q *loopRx) Receive(max int) []packetio.Desc {
-	d := q.next[:min(max, len(q.next))]
-	q.next = q.next[len(d):]
+	q.calls++
+	n := min(max, len(q.next))
+	if q.burst != 0 {
+		n = min(n, q.burst)
+	}
+	if q.dead != 0 && q.calls >= q.dead {
+		n = 0
+	}
+	d := q.next[:n]
+	q.next, q.last = q.next[n:], n
+	q.next, q.later = append(q.next, q.later...), nil
 	return d
 }
 func (q *loopRx) Recycle(d []packetio.Desc) { q.recycled = append(q.recycled, d...) }
@@ -240,7 +268,7 @@ func (g *loopRig) state(f *dataplane.Frame) string {
 	}
 	for i, p := range g.ports {
 		fmt.Fprintln(&b, i, p.Sweeps, p.RxPackets, p.RxBytes, p.RxNoBuffer, p.RxOversize, p.TxPackets, p.TxBytes, p.TxErrors, p.TxDropped,
-			p.TxRingFull, p.TxOversize, p.TxRetry, g.rx[i].recycled, g.rx[i].next, g.rx[i].fills, g.tx[i].calls)
+			p.TxRingFull, p.TxOversize, p.TxRetry, g.rx[i].recycled, g.rx[i].next, g.rx[i].fills, g.rx[i].calls, g.tx[i].calls)
 		for _, w := range g.tx[i].wire {
 			fmt.Fprintf(&b, "%x\n", w)
 		}
@@ -275,7 +303,7 @@ func TestLoopsMatchReference(t *testing.T) {
 	seen := map[string]int{}
 	for seed := int64(0); seed < 600; seed++ {
 		r := rand.New(rand.NewSource(seed))
-		ports, buffers := 1+r.Intn(3), []int{4, 40, 700}[r.Intn(3)]
+		ports, buffers := 1+r.Intn(3), []int{4, 40, 300, 700}[r.Intn(4)]
 		maxFrame := []int{0, 1000, 2048, 1 << 16}[r.Intn(4)]
 		got, want := newLoopRig(ports, buffers, maxFrame), newLoopRig(ports, buffers, maxFrame)
 		rigs := []*loopRig{got, want}
@@ -294,7 +322,7 @@ func TestLoopsMatchReference(t *testing.T) {
 			// Receive: one sweep over the ports into one frame.
 			for i := range got.ports {
 				var descs []packetio.Desc
-				for k := r.Intn(4) * r.Intn(90); k > 0; k-- {
+				for k := []int{0, r.Intn(270), r.Intn(270), 32, 64, 32 + r.Intn(32)}[r.Intn(6)]; k > 0; k-- {
 					d := packetio.Desc{Addr: uint64(r.Intn(299)*loopStride + 128), Len: uint32(14 + r.Intn(1500))}
 					switch r.Intn(25) {
 					case 0:
@@ -312,12 +340,28 @@ func TestLoopsMatchReference(t *testing.T) {
 					descs = append(descs, d)
 				}
 				got.rx[i].next, want.rx[i].next = descs, slices.Clone(descs)
+				burst, dead := []int{0, 20, 32, 32, 32, 64}[r.Intn(6)], r.Intn(3)*r.Intn(3)
+				for _, g := range rigs {
+					g.rx[i].burst, g.rx[i].dead, g.rx[i].calls = burst, dead, 0
+				}
 			}
-			max := []int{0, 7, 32, 256}[r.Intn(4)]
+			max := []int{0, 7, 32, 40, 256, 256}[r.Intn(6)]
 			frames := []*dataplane.Frame{{}, {}}
 			for i := range got.ports {
 				a := got.ports[i].readBatch(got.dp, frames[0], max)
-				b := refReadBatch(want.ports[i], want.dp, frames[1], max)
+				b := refTurn(want.ports[i], want.rx[i], want.dp, frames[1], max)
+				if q := want.rx[i]; q.calls == 1 && q.last == 32 && max > 32 {
+					seen["second call left out for the pool"]++
+				} else if q.calls == 2 {
+					switch {
+					case q.dead == 2:
+						seen["failed between the calls"]++
+					case q.last == 32:
+						seen["two full calls"]++
+					case q.last != 0:
+						seen["short second call"]++
+					}
+				}
 				if a != b {
 					t.Fatalf("seed %d step %d port %d: received %d, want %d", seed, step, i, a, b)
 				}
@@ -397,7 +441,8 @@ func TestLoopsMatchReference(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"no buffer", "received too long", "ring full", "sent", "dropped", "too long to send", "errors", "super-frames",
-		"part sent, then an error", "and frames outstanding", "waited for the ring"} {
+		"part sent, then an error", "and frames outstanding", "waited for the ring",
+		"failed between the calls", "second call left out for the pool", "two full calls", "short second call"} {
 		if seen[name] < 20 {
 			t.Errorf("%q happened %d times only: the test does not cover it", name, seen[name])
 		}

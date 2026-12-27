@@ -169,6 +169,8 @@ type Port struct {
 	RxSocketErrors uint64
 
 	hold rxHold
+	// oneCall: the worker reads so many ports that each gets one call a turn.
+	oneCall bool
 	// sockEv answers for what poll reports on fd besides readable data; nil
 	// when the backend has no such method.
 	sockEv socketEventer
@@ -370,6 +372,27 @@ func (p *Port) BackendCounter(name string) (uint64, bool) {
 	return v, ok
 }
 
+// driverBurst is the most that ixgbe's vector receive returns in a call, however
+// many packets wait.
+const driverBurst = 32
+
+// rxVector is how many packets a port with such a driver takes in its turn. On
+// an X550 (64 bytes, one worker) at a fixed 1.78 GHz, 64 saved 22 of 413 cycles
+// a packet without NAT and 31 of 795 with it. Larger turns may gain more at full
+// clock speed; that is left for later, because two busy ports would then fill a
+// whole vector. There is at most one more call: raising this alone does nothing
+// for a driver that gives 32.
+const rxVector = 64
+
+// moreCallPorts is up to how many ports a worker makes that call. With more of
+// them the vector is large already, and it would hold fewer of them: a port with
+// little traffic beside busy ones waited four times as long.
+const moreCallPorts = 4
+
+// SharesWorker tells the port how many ports its worker reads, itself included.
+// Called where such a set is built or changed; a port on its own needs no call.
+func (p *Port) SharesWorker(ports int) { p.oneCall = ports > moreCallPorts }
+
 // readBatch copies up to max ready frames into pool buffers. No blocking.
 func (p *Port) readBatch(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
 	if p.gso {
@@ -379,11 +402,27 @@ func (p *Port) readBatch(dp *dataplane.Dataplane, f *dataplane.Frame, max int) i
 	if p.rxq == nil {
 		return 0
 	}
+	n, taken := p.readBurst(dp, f, max)
+	// The graph costs less a packet with a larger vector, so ask once more
+	// after a full burst. After exactly 32 packets, more may be waiting. Only
+	// when the pool has buffers for all that this vector can still take, or the
+	// frames would cost the next port its own. A port with a receive hold may
+	// have been left alone until a batch had gathered: it is read once.
+	if taken == driverBurst && !p.oneCall && p.hold.waiter == nil && dp.Pool.NumFree() >= dataplane.MaxFrame-f.N {
+		more, _ := p.readBurst(dp, f, min(max, rxVector)-driverBurst)
+		n += more
+	}
+	return n
+}
+
+// readBurst is one Receive of up to max frames: n are now in the vector, of
+// taken that came out of the ring.
+func (p *Port) readBurst(dp *dataplane.Dataplane, f *dataplane.Frame, max int) (n, taken int) {
 	if room := dataplane.MaxFrame - f.N; max > room {
 		max = room
 	}
 	if max <= 0 {
-		return 0
+		return 0, 0
 	}
 	descs := p.rxq.Receive(max)
 	if len(descs) == 0 {
@@ -394,7 +433,7 @@ func (p *Port) readBatch(dp *dataplane.Dataplane, f *dataplane.Frame, max int) i
 		// again, forever. AF_PACKET hides this -- the kernel owns that ring
 		// and fills it itself -- which is why it took a NIC to find it.
 		p.fillRx()
-		return 0
+		return 0, 0
 	}
 	// One buffer for each frame, taken in one go. The pool may have fewer. ids
 	// is the frame's own array, so a buffer is already in place; it becomes the
@@ -407,7 +446,6 @@ func (p *Port) readBatch(dp *dataplane.Dataplane, f *dataplane.Frame, max int) i
 	// through the interface. Do not keep this slice: the memory is unmapped when
 	// the device closes.
 	mem := p.reg.Bytes()
-	n := 0
 	bytes := uint64(0)
 	for i := range descs {
 		if n == have {
@@ -450,7 +488,7 @@ func (p *Port) readBatch(dp *dataplane.Dataplane, f *dataplane.Frame, max int) i
 	p.rxq.Recycle(descs)
 	p.fillRx()
 	p.RxPackets += uint64(n)
-	return n
+	return n, len(descs)
 }
 
 // fillRx hands the receive queue every free buffer it will take. Cheap and
