@@ -135,7 +135,7 @@ func TestCGNATICMPEcho(t *testing.T) {
 }
 
 // TCP state tracking: a session starts SYN-sent, becomes established when the
-// far end answers, and goes to closed on RST — which is what lets the port
+// handshake is complete, and goes to closed on RST — which is what lets the port
 // come back in seconds instead of ten minutes.
 func TestCGNATTCPStateTracking(t *testing.T) {
 	dp, h := cgRig(t, 1024)
@@ -153,8 +153,12 @@ func TestCGNATTCPStateTracking(t *testing.T) {
 	}
 
 	natInject(t, dp, 1, mkTCPFlags(wanHost, natExt, 80, extPort, 0x12)) // SYN-ACK
+	if got := cgTCPOf(sess.state.Load()); got != cgTCPSynSent {
+		t.Fatalf("a SYN-ACK should wait for the last ACK, got state %d", got)
+	}
+	natInject(t, dp, 0, mkTCPFlags(lanHost, wanHost, 1234, 80, 0x10)) // ACK
 	if got := cgTCPOf(sess.state.Load()); got != cgTCPEstablished {
-		t.Fatalf("a reply should establish the session, got state %d", got)
+		t.Fatalf("the last ACK should establish the session, got state %d", got)
 	}
 
 	natInject(t, dp, 0, mkTCPFlags(lanHost, wanHost, 1234, 80, 0x04)) // RST

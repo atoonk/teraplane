@@ -117,7 +117,7 @@ type cgTimeouts struct {
 // wearing a compliance badge.
 func (t *cgTimeouts) setDefaults() {
 	t.tcpEstablished.Store(600)
-	t.tcpTransitory.Store(240) // RFC 5382 REQ-5: SYN sent, or half-closed
+	t.tcpTransitory.Store(240) // RFC 5382 REQ-5: handshake not complete, or half closed
 	t.tcpClosed.Store(10)      // RST or both FINs: the port comes back fast
 	t.udp.Store(300)
 	t.icmp.Store(60) // RFC 5508 REQ-2

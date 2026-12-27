@@ -954,7 +954,7 @@ func (st *cgStore) Active() int { return st.sessions.live() }
 // the config to the sweeper.
 type NATTimeoutSet struct {
 	TCPEstablished uint32
-	TCPTransitory  uint32 // SYN sent, or half-closed (RFC 5382 REQ-5)
+	TCPTransitory  uint32 // handshake not complete, or half closed (RFC 5382 REQ-5)
 	TCPClosed      uint32 // RST, or both FINs: how fast the port comes back
 	UDP            uint32
 	ICMP           uint32

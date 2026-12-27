@@ -97,13 +97,21 @@ const (
 	// in). The answer to such a packet needs its source translated too; the
 	// answer to one sent straight to an inside address needs only the session.
 	cgStateHairpin = 1 << 8
+	// The handshake of a connection that is being opened (cgNextTCP). Ask: the
+	// inside host (Fwd) or the remote (Rev) has sent an opening SYN. Answered:
+	// the other side has sent the SYN-ACK to it. An established session has none
+	// of them.
+	cgStateAskFwd      = 1 << 9
+	cgStateAskRev      = 1 << 10
+	cgStateAnsweredFwd = 1 << 11
+	cgStateAnsweredRev = 1 << 12
 )
 
 // TCP connection states. Deliberately coarse: enough to pick a timeout class
 // and reclaim a port quickly after close, not a TCP implementation.
 const (
 	cgTCPNone        = 0 // not TCP
-	cgTCPSynSent     = 1 // outbound SYN, nothing back yet
+	cgTCPSynSent     = 1 // being opened: no complete handshake yet
 	cgTCPEstablished = 2
 	cgTCPClosing     = 3 // a FIN has been seen in at least one direction
 	cgTCPClosed      = 4 // RST, or FIN both ways

@@ -283,43 +283,16 @@ func (dp *Dataplane) cgTrackTCP(st *cgStore, se *cgSession, idx uint32,
 		return false
 	}
 	flags := data[l4+13]
-	const (
-		tcpFIN = 0x01
-		tcpSYN = 0x02
-		tcpRST = 0x04
-		tcpACK = 0x10
-	)
 	// The other direction of the connection can be on another worker, holding
 	// the same shard read lock, so the word is updated by compare-and-swap: a
 	// plain store would drop what that worker wrote since the load (its FIN, a
-	// reset, the hairpin mark). Closed is final, as in flowTableG.trackTCP: a
-	// FIN after a reset is recorded and does not put the session back on the
-	// transitory timeout.
+	// reset, the hairpin mark).
 	for {
 		old := se.state.Load()
-		state := old
-		switch {
-		case flags&tcpRST != 0:
-			state = state&^cgStateTCPMask | cgTCPClosed | cgStateRST
-		case flags&tcpFIN != 0:
-			if fromRemote {
-				state |= cgStateFinRev
-			} else {
-				state |= cgStateFinFwd
-			}
-			switch {
-			case cgTCPOf(old) == cgTCPClosed:
-			case state&cgStateFinFwd != 0 && state&cgStateFinRev != 0:
-				state = state&^cgStateTCPMask | cgTCPClosed
-			default:
-				state = state&^cgStateTCPMask | cgTCPClosing
-			}
-		case cgTCPOf(state) == cgTCPSynSent && fromRemote && flags&tcpACK != 0:
-			// Anything coming back from the remote on a SYN-sent session means
-			// the far end answered: the connection is established, and it
-			// graduates from the transitory timeout to the established one.
-			state = state&^cgStateTCPMask | cgTCPEstablished
+		if flags&(tcpFlagSYN|tcpFlagFIN|tcpFlagRST) == 0 && cgTCPOf(old) == cgTCPEstablished {
+			return false // nearly every packet
 		}
+		state := cgNextTCP(old, flags, fromRemote)
 		if state == old {
 			return false
 		}
@@ -328,3 +301,123 @@ func (dp *Dataplane) cgTrackTCP(st *cgStore, se *cgSession, idx uint32,
 		}
 	}
 }
+
+// cgNextTCP is the state of a TCP session after a packet with these flags.
+//
+// A session that begins with an opening SYN is established when the handshake
+// is complete: the SYN, the other side's SYN-ACK, and the ACK of the side that
+// asked. If both sides have asked, their two SYN-ACKs complete it too. Until then
+// it has the timeout of a new session, unless it is closed. A session that is
+// picked up in the middle of a connection has no SYN, and is established by the
+// remote's first ACK.
+//
+// The same two sockets can connect again while the session of their last
+// connection is still listed. The new connection then uses it too, with the same
+// external port, and it has to get the timeout of a live connection again. Late
+// packets of the old connection must not give it that, and must not take it from
+// the new one:
+//
+//   - Closed: a SYN from inside begins a new session's timeout at once, for the
+//     host could open one as well. A SYN from the remote is remembered and leaves
+//     the closed timeout in force until the inside host answers.
+//   - Closing: a SYN is remembered and changes nothing else until it is answered.
+//     It can be a late copy, and a connection that one side has closed still
+//     carries data.
+//   - A reset closes the session, but the handshake goes on where it was. A host
+//     that is connecting answers a late packet of the old connection with a reset
+//     and goes on connecting, so a reset does not say that it has given up. Its
+//     reset can pass before the SYN-ACK or after it.
+//   - A new SYN on a closed session needs a new answer.
+//
+// What flags cannot tell: a late SYN, SYN-ACK and ACK look like a new connection,
+// and so does a late ACK of a host that has refused the SYN-ACK. A late reset
+// ends a new connection once it is established, and a late FIN after the SYN-ACK
+// counts as the new connection's. If packets change places, a host's SYN can come
+// after the SYN-ACK and the host's own reset. It is taken for a new question, and
+// without a second SYN-ACK the session keeps the timeout of a new one.
+//
+// The flow table must not copy this. A session here belongs to these two sockets,
+// and opening it again lets nobody else in. A flow record says that the filters
+// have admitted the connection, and a new one has to be asked about anew.
+func cgNextTCP(state uint32, flags uint8, fromRemote bool) uint32 {
+	const (
+		fins     = uint32(cgStateFinFwd | cgStateFinRev)
+		answered = uint32(cgStateAnsweredFwd | cgStateAnsweredRev)
+		marks    = answered | cgStateAskFwd | cgStateAskRev
+	)
+	if state&cgStateDying != 0 {
+		return state
+	}
+	// Of the side that sent the packet: its SYN, the answer to it, and its FIN.
+	ask, askAnswered, fin := uint32(cgStateAskFwd), uint32(cgStateAnsweredFwd), uint32(cgStateFinFwd)
+	otherAsk, otherAnswered := uint32(cgStateAskRev), uint32(cgStateAnsweredRev)
+	if fromRemote {
+		ask, otherAsk = otherAsk, ask
+		askAnswered, otherAnswered = otherAnswered, askAnswered
+		fin = cgStateFinRev
+	}
+	tcp := cgTCPOf(state)
+	syn, ack := flags&tcpFlagSYN != 0, flags&tcpFlagACK != 0
+
+	switch {
+	case flags&tcpFlagRST != 0:
+		return cgWithTCP(state, cgTCPClosed) | cgStateRST
+
+	case ack && !syn && state&askAnswered != 0: // the handshake is complete
+		if flags&tcpFlagFIN != 0 {
+			state |= fin
+		}
+		return cgConnected(state &^ (marks | cgStateRST))
+
+	case flags&tcpFlagFIN != 0:
+		switch {
+		case tcp == cgTCPSynSent && state&marks != 0 && state&answered == 0:
+			return state // of the old connection: the new one has no answer yet
+		case tcp == cgTCPClosed, tcp == cgTCPSynSent && state&marks != 0:
+			return state | fin
+		}
+		return cgConnected(state | fin)
+
+	case tcp == cgTCPEstablished:
+		return state
+
+	case syn && !ack:
+		if tcp == cgTCPClosed {
+			state &^= askAnswered
+			if !fromRemote {
+				state = cgWithTCP(state, cgTCPSynSent) &^ (fins | cgStateRST)
+			}
+		}
+		return state | ask
+
+	case syn && state&otherAsk != 0:
+		// Only at the first answer: a FIN seen after it belongs to the new
+		// connection, and the SYN-ACK can come twice.
+		if state&answered == 0 {
+			state &^= fins
+		}
+		state = cgWithTCP(state, cgTCPSynSent)&^cgStateRST | otherAnswered
+		if state&answered == answered { // both sides have asked, and both have answered
+			return cgConnected(state &^ marks)
+		}
+		return state
+
+	case tcp == cgTCPSynSent && state&marks == 0 && fromRemote && ack:
+		return cgWithTCP(state, cgTCPEstablished) // picked up, and the far end answers
+	}
+	return state
+}
+
+// cgConnected is the state of a connection by the FINs it has seen.
+func cgConnected(state uint32) uint32 {
+	const fins = cgStateFinFwd | cgStateFinRev
+	switch state & fins {
+	case 0:
+		return cgWithTCP(state, cgTCPEstablished)
+	case fins:
+		return cgWithTCP(state, cgTCPClosed)
+	}
+	return cgWithTCP(state, cgTCPClosing)
+}
+
+func cgWithTCP(state, tcp uint32) uint32 { return state&^cgStateTCPMask | tcp }
