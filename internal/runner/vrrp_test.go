@@ -1894,6 +1894,7 @@ type blockingHandler struct {
 	release chan struct{}
 	mu      sync.Mutex
 	lines   []string
+	dropped uint64 // the sum of what the notes of dropped lines say
 }
 
 func (h *blockingHandler) Enabled(context.Context, slog.Level) bool { return true }
@@ -1901,6 +1902,14 @@ func (h *blockingHandler) Handle(_ context.Context, r slog.Record) error {
 	<-h.release
 	h.mu.Lock()
 	h.lines = append(h.lines, r.Message)
+	if strings.Contains(r.Message, "dropped") {
+		r.Attrs(func(a slog.Attr) bool {
+			if a.Key == "lines" {
+				h.dropped += a.Value.Uint64()
+			}
+			return true
+		})
+	}
 	h.mu.Unlock()
 	return nil
 }
@@ -1908,45 +1917,57 @@ func (h *blockingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *blockingHandler) WithGroup(string) slog.Handler      { return h }
 
 // A log that blocks does not hold VRRP up: noting a change, which happens
-// with the VRRP lock held, returns at once, and what the log missed while
-// it was stuck is said once it moves again.
+// with the VRRP lock held, does not wait for it, and once the log moves again
+// every change is either written or counted in a note of what was dropped.
+// Where that note comes among the lines depends on when the writer took its
+// first batch: the queue can fill again behind it.
 func TestVRRPSlowLogDoesNotStallVRRP(t *testing.T) {
+	v := newVRRPRig(t, vrrpSrc(vrrpV4Only, ""))
+	rt := v.router(vrrpK4)
+	// Only now: the rig logs as it starts, and must not be what gets stuck.
 	h := &blockingHandler{release: make(chan struct{})}
 	old := slog.Default()
 	slog.SetDefault(slog.New(h))
 	t.Cleanup(func() { slog.SetDefault(old) })
 
-	v := newVRRPRig(t, vrrpSrc(vrrpV4Only, ""))
-	rt := v.router(vrrpK4)
-	start := time.Now()
-	const n = vrrpLogMax + 5000
-	for i := 0; i < n; i++ {
-		v.r.vrrpNote(rt, "state", "backup", "active", "")
-	}
-	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("noting %d changes against a blocked log took %v", n, d)
+	// More than the writer's batch and a full queue behind it.
+	const n = 2*vrrpLogMax + 1000
+	noted := make(chan struct{})
+	go func() {
+		defer close(noted)
+		for i := 0; i < n; i++ {
+			v.r.vrrpNote(rt, "flood", "backup", "active", "")
+		}
+	}()
+	// The log is stuck until it is released, so a note that waits for it
+	// never returns: the time only has to be more than a busy host needs.
+	select {
+	case <-noted:
+	case <-time.After(30 * time.Second):
+		close(h.release)
+		t.Fatalf("noting %d changes waits for a blocked log", n)
 	}
 	close(h.release)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		h.mu.Lock()
-		got := len(h.lines)
-		last := ""
-		if got > 0 {
-			last = h.lines[got-1]
+		written, all, dropped := 0, len(h.lines), h.dropped
+		for _, l := range h.lines {
+			if l == "vrrp flood" {
+				written++
+			}
 		}
 		h.mu.Unlock()
-		if strings.Contains(last, "dropped") {
-			// The rig's own start logged a line or two before the flood.
-			if got < vrrpLogMax {
-				t.Fatalf("%d lines written, want at least the %d queued", got, vrrpLogMax)
+		// Lines of the rig's own start can be among the dropped ones.
+		if uint64(written)+dropped >= n {
+			// And among the queued ones, so this counts every line.
+			if all < vrrpLogMax || dropped == 0 {
+				t.Fatalf("%d lines written and %d dropped, want at least the %d queued and some dropped", all, dropped, vrrpLogMax)
 			}
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("after the log moved again: %d lines, the last %q; want the queue, then a note of what was dropped", got, last)
+			t.Fatalf("after the log moved again: %d changes written and %d said to be dropped, of %d", written, dropped, n)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 
