@@ -35,12 +35,28 @@ const (
 )
 
 // dhcpAttachLocked makes run the runner whose leases the RIB follows: at boot
-// and after every port restart. Caller holds e.mu.
-func (e *Engine) dhcpAttachLocked(run *runner.Runner) {
+// and after every port restart; cfg is what the runner was started with.
+// Caller holds e.mu.
+func (e *Engine) dhcpAttachLocked(run *runner.Runner, cfg *config.Config) {
 	// The bell first, as for VRRP: a lease that arrives between the two lines
 	// is then either read here or rung for.
 	run.SetDHCPHook(e.dhcpBell)
 	e.dhcpLeases = run.DHCPLeases()
+	// A rule that takes its address from an interface has the lease this
+	// runner carried, which the program it was started with may not have had.
+	run.RefreshNAT(cfg)
+}
+
+// natFollowLocked has the NAT follow the interfaces a masquerade's `to
+// interface` names: the runner reads the same leases the RIB mirrors and
+// pushes the program again if an address moved. At the end of a commit that
+// stands, when a lease changes, and when a runner takes over;
+// never inside a commit step, where a lease a changed client has parked is no
+// address yet. Caller holds e.mu.
+func (e *Engine) natFollowLocked() {
+	if run := e.run.Load(); run != nil {
+		run.RefreshNAT(e.active.Load().Effective)
+	}
 }
 
 // dhcpBell is the runner's doorbell. It runs with the runner's DHCP lock held,
@@ -62,6 +78,9 @@ func (e *Engine) dhcpSync() {
 	}
 	eff := e.active.Load().Effective
 	e.dhcpSyncLocked(eff)
+	// The NAT reads the runner's leases only, so it goes before the twins,
+	// whose kernel writes may be refused and waited on.
+	e.natFollowLocked()
 	// The twins follow the leases here, outside a commit, and at the end of
 	// one (syncLinuxCPAttrsLocked) or of its undo: not in the middle of one,
 	// where the runner keeps the lease until the commit stands and the twin

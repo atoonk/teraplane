@@ -419,7 +419,14 @@ type PortForward struct {
 // dynamically-allocated source port (like iptables MASQUERADE / SNAT-to-one).
 type Masquerade struct {
 	From []netip.Prefix `json:"from"` // inside source prefixes (repeatable)
-	To   netip.Addr     `json:"to"`   // external address
+	// To is the external address. It is zero when ToInterface is set: the two
+	// forms of `to` are exclusive, and an address is written as it always was.
+	To netip.Addr `json:"to,omitzero"`
+	// ToInterface names the interface whose IPv4 address is the external
+	// (`to interface wan`): the lease its dhcp client uses, or its first
+	// configured IPv4 address. A port, `eth0.100`, a bond or `irb.10`. The
+	// runner resolves it (runner/nat.go natResolved); it is never stored here.
+	ToInterface string `json:"to-interface,omitempty"`
 	// InTable scopes the rule (and its PAT sessions) to one routing table.
 	// Empty means any ingress table. Scoping is required when several VRFs use
 	// the same private range (overlapping "VPCs"): without it, two inside hosts

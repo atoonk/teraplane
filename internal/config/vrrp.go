@@ -158,26 +158,41 @@ func SplitIfRef(ref string) (dev string, vid uint16, sub bool) {
 	return ref[:i], uint16(n), true
 }
 
-// VRRPAt finds a virtual router by the interface it is on and its id, and
-// the addresses of that interface. Nil if there is none, or its interface
-// is deactivated.
-func VRRPAt(c *Config, ref string, vrid uint8) (g *VRRPGroup, lif LogicalIf, ifAddrs []netip.Prefix) {
-	if ifc := c.Interfaces[ref]; ifc != nil { // a device whose name has a dot in it
+// IfRef resolves an interface reference ("eth0", "eth0.100", "irb.10") to its
+// logical interface, its configured addresses and its dhcp statement. ok is
+// false when there is no such interface or unit, or it is deactivated. A
+// device whose name has a dot in it is found first.
+func IfRef(c *Config, ref string) (lif LogicalIf, addrs []netip.Prefix, d *DHCPConfig, ok bool) {
+	if ifc := c.Interfaces[ref]; ifc != nil {
 		if ifc.Inactive {
-			return nil, LogicalIf{}, nil
+			return LogicalIf{}, nil, nil, false
 		}
-		return ifc.VRRP[vrid], LogicalIf{Device: ref}, ifc.Addrs
+		return LogicalIf{Device: ref}, ifc.Addrs, ifc.DHCP, true
 	}
 	dev, vid, isSub := SplitIfRef(ref)
 	ifc := c.Interfaces[dev]
 	if !isSub || ifc == nil || ifc.Inactive {
-		return nil, LogicalIf{}, nil
+		return LogicalIf{}, nil, nil, false
 	}
 	sub := ifc.VLANs[vid]
 	if sub == nil || sub.Inactive {
+		return LogicalIf{}, nil, nil, false
+	}
+	return LogicalIf{Device: dev, VLAN: vid}, sub.Addrs, sub.DHCP, true
+}
+
+// VRRPAt finds a virtual router by the interface it is on and its id, and
+// the addresses of that interface. Nil if there is none, or its interface
+// is deactivated.
+func VRRPAt(c *Config, ref string, vrid uint8) (g *VRRPGroup, lif LogicalIf, ifAddrs []netip.Prefix) {
+	lif, addrs, _, ok := IfRef(c, ref)
+	if !ok {
 		return nil, LogicalIf{}, nil
 	}
-	return sub.VRRP[vrid], LogicalIf{Device: dev, VLAN: vid}, sub.Addrs
+	if c.Interfaces[ref] != nil { // a device (its name may have a dot); a unit 0 is a unit
+		return c.Interfaces[ref].VRRP[vrid], lif, addrs
+	}
+	return c.Interfaces[lif.Device].VLANs[lif.VLAN].VRRP[vrid], lif, addrs
 }
 
 // Leader resolves the virtual router a following one takes its state from,

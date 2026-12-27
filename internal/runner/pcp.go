@@ -140,7 +140,15 @@ func (r *Runner) programPCP(dp *dataplane.Dataplane, cfg *config.Config) {
 // idempotent, so it runs on every NAT and ACL push.
 func (svc *pcpService) refresh(cfg *config.Config) {
 	r := svc.r
-	nc := r.natConfigFor(cfg)
+	// The rules of the program the workers have: the leases are not read
+	// again here, so PCP pins behind the address the store has.
+	view := cfg
+	if last := r.lastNATConfig; last != nil {
+		v := *cfg
+		v.NAT.Masquerade = last.NAT.Masquerade
+		view = &v
+	}
+	nc := r.natConfigResolved(view)
 	snap := pcpSnapshot{roles: nc.Roles, rules: nc.Masquerade, store: r.natCGStore,
 		ifTable: map[uint16]dataplane.FibID{}, logging: cfg.NAT.Logging != nil,
 		local: map[netip.Addr]struct{}{}}
@@ -336,10 +344,15 @@ func (svc *pcpService) Pin(req pcp.PinReq) (pcp.PinGrant, pcp.PinStatus) {
 	// A cgnat rule names no external: the pin is granted from the rule's own
 	// pool, which the store is told by one of its addresses.
 	var poolAddr uint32
+	var noExt bool
 	if m := dataplane.MasqRuleFor(svc.snap.rules, be32(req.InAddr), dataplane.FibID(req.VRF)); m != nil {
-		poolAddr = m.PoolAddr()
+		poolAddr, noExt = m.PoolAddr(), m.NoExternal
 	}
 	svc.mu.RUnlock()
+	if noExt {
+		// A `to interface` with no address now: there is nothing to pin behind.
+		return pcp.PinGrant{}, pcp.PinUnavailable
+	}
 	if store == nil {
 		return pcp.PinGrant{}, pcp.PinUnavailable
 	}
