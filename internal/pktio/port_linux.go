@@ -14,6 +14,8 @@
 package pktio
 
 import (
+	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"sync/atomic"
@@ -84,6 +86,8 @@ type Port struct {
 	// copy_mismatch count, so the warning is said once a port and not once a
 	// second (Runner.RxRingMismatch).
 	MismatchSaid atomic.Bool
+	// FailedSaid is the same for a queue that has failed (Runner.FailedQueues).
+	FailedSaid atomic.Bool
 	// gatherTx is set when the backend can transmit straight from caller
 	// memory: a chain then goes out as segments aimed at pool bytes, no copy.
 	// txSegs/txCnts are its per-batch scratch. See writeGather.
@@ -372,6 +376,30 @@ func (p *Port) BackendCounter(name string) (uint64, bool) {
 	return v, ok
 }
 
+// QueueErr says how many of this port's queues have failed for good, and why.
+// To the worker such a queue looks idle (receive) or full (transmit). Only
+// opening the port again helps. A queue that was closed has not failed. Any
+// goroutine may ask.
+func (p *Port) QueueErr() (failed int, why error) {
+	var rx, tx error
+	if p.rxq != nil {
+		rx = p.rxq.Err()
+	}
+	if p.txq != nil {
+		tx = p.txq.Err()
+	}
+	if errors.Is(rx, packetio.ErrQueueFailed) {
+		failed, why = 1, fmt.Errorf("receive queue %d: %w", p.queue, rx)
+	}
+	if errors.Is(tx, packetio.ErrQueueFailed) {
+		failed++
+		if why == nil {
+			why = fmt.Errorf("transmit queue %d: %w", p.queue, tx)
+		}
+	}
+	return failed, why
+}
+
 // driverBurst is the most that ixgbe's vector receive returns in a call, however
 // many packets wait.
 const driverBurst = 32
@@ -585,11 +613,16 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 		rem := ids[sent:]
 		p.txRem = rem
 		n, err := p.txq.SendFunc(len(rem), p.txBuild)
+		if n == 0 && err == nil {
+			// Not every backend's SendFunc says that its queue has failed.
+			// Waiting for such a queue would only hold up the other ports.
+			err = p.txq.Err()
+		}
 		if err != nil {
-			// The reachable error is a closed queue: the build callback
-			// returns copy(), which is never a bad length. Counted so a dead
-			// port is distinguishable from ordinary congestion; the packets
-			// themselves are in TxDropped below.
+			// The reachable error is a closed or failed queue: the build
+			// callback returns copy(), which is never a bad length. Counted so
+			// a dead port is distinguishable from ordinary congestion; the
+			// packets themselves are in TxDropped below.
 			p.TxErrors++
 		}
 		if n < len(rem) {

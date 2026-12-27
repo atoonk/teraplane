@@ -1,6 +1,7 @@
 package pktio
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -230,6 +231,55 @@ func TestWriteStopsOnAQueueError(t *testing.T) {
 	}
 	if p.TxRetry.ErrorStops != 1 {
 		t.Errorf("retry stats %+v, want one error stop", p.TxRetry)
+	}
+}
+
+// TestWriteStopsOnAFailedQueue: dpdk's SendFunc takes nothing on a queue that
+// has failed, with no error and its frames still in flight, which is what a
+// full ring looks like. The burst must not wait for it, and counts as an error.
+func TestWriteStopsOnAFailedQueue(t *testing.T) {
+	p, tx, dp := fakePort(t, 0)
+	tx.dead = packetio.ErrQueueFailed
+	tx.inFlight = 1024
+
+	p.writeIDs(dp, txBurst(t, dp, 10, 64))
+
+	if tx.calls != 1 || p.TxErrors != 1 || p.TxDropped != 10 || p.TxRetry.Waits != 0 {
+		t.Errorf("%d calls, %d errors, %d dropped, %d waits; want 1, 1, 10, 0", tx.calls, p.TxErrors, p.TxDropped, p.TxRetry.Waits)
+	}
+	if n, why := p.QueueErr(); n != 1 || why == nil {
+		t.Errorf("QueueErr() = %d, %v; want the transmit queue", n, why)
+	}
+}
+
+// TestQueueErr: receive and transmit count separately, a closed queue has not
+// failed, and with both failed the reason is the receive queue's.
+func TestQueueErr(t *testing.T) {
+	failed := func(why string) error { return fmt.Errorf("%w: %s", packetio.ErrQueueFailed, why) }
+	for _, c := range []struct {
+		name   string
+		rx, tx error
+		n      int
+		why    string
+	}{
+		{"healthy", nil, nil, 0, ""},
+		{"both closed", packetio.ErrClosed, packetio.ErrClosed, 0, ""},
+		{"receive failed", failed("lost"), nil, 1, "receive queue 1: packetio: queue failed: lost"},
+		{"transmit failed", nil, failed("stuck"), 1, "transmit queue 1: packetio: queue failed: stuck"},
+		{"receive closed, transmit failed", packetio.ErrClosed, failed("stuck"), 1, "transmit queue 1: packetio: queue failed: stuck"},
+		{"receive failed, transmit closed", failed("lost"), packetio.ErrClosed, 1, "receive queue 1: packetio: queue failed: lost"},
+		{"both failed", failed("lost"), failed("stuck"), 2, "receive queue 1: packetio: queue failed: lost"},
+	} {
+		dev := newFakeDevice(2, packetio.Capabilities{Backend: "fake", MaxFrameSize: 128})
+		dev.rx[1].dead, dev.tx[1].dead = c.rx, c.tx
+		n, err := NewPortOnQueue("fake0", dev, 1).QueueErr()
+		why := ""
+		if err != nil {
+			why = err.Error()
+		}
+		if n != c.n || why != c.why {
+			t.Errorf("%s: QueueErr() = %d, %q; want %d, %q", c.name, n, why, c.n, c.why)
+		}
 	}
 }
 

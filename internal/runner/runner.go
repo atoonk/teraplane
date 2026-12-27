@@ -1184,6 +1184,45 @@ func (r *Runner) RxRingMismatch() map[uint16]uint64 {
 	return out
 }
 
+// FailedQueues is what a physical port's failed queues come to: how many,
+// receive and transmit counted separately, and why one of them failed.
+type FailedQueues struct {
+	Count int
+	Why   string
+}
+
+// FailedQueues returns the physical ports with queues that have failed
+// (packetio's ErrQueueFailed; pktio.Port.QueueErr). Without this a dead receive
+// queue looks like a quiet link and a dead transmit queue like a full ring. It
+// also says so in the log, once for each queue pair, as RxRingMismatch does: the
+// sampler asks every second. Each queue has one pktio.Port here, however many
+// workers send on it, so it is counted once. Only the ports in pktioPorts are
+// asked: an AF_XDP port has no such error today.
+func (r *Runner) FailedQueues() map[uint16]FailedQueues {
+	r.kdropsMu.Lock()
+	defer r.kdropsMu.Unlock()
+	out := map[uint16]FailedQueues{}
+	for port, ps := range r.pktioPorts {
+		for _, p := range ps {
+			n, why := p.QueueErr()
+			if n == 0 {
+				continue
+			}
+			f := out[port]
+			if f.Count == 0 {
+				f.Why = why.Error()
+			}
+			f.Count += n
+			out[port] = f
+			if !p.FailedSaid.Swap(true) {
+				slog.Error("a queue of the network card has failed: its traffic is lost until the port is opened again, by a commit that restarts the ports or a restart of Teraplane; other queues and ports go on",
+					"interface", p.Name(), "why", why)
+			}
+		}
+	}
+	return out
+}
+
 // KernelRxDrops returns, per physical port, the cumulative count of packets
 // the KERNEL discarded on that port's receive path (AF_PACKET's tp_drops, or
 // the summed AF_XDP XSK rx drop counters; see XskStats for the breakdown)

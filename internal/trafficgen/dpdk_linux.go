@@ -73,9 +73,13 @@ type dpdkTx struct{ q *pktdpdk.TxQueue }
 // SendBatch copies each frame into the port's own memory and transmits the
 // batch; the backend pins the goroutine on first use.
 func (t *dpdkTx) SendBatch(frames [][]byte) (int, error) {
-	return t.q.SendFunc(len(frames), func(i int, frame []byte) int {
+	n, err := t.q.SendFunc(len(frames), func(i int, frame []byte) int {
 		return copy(frame, frames[i])
 	})
+	if n == 0 && err == nil {
+		err = t.q.Err() // a queue that has failed takes nothing, like a full one
+	}
+	return n, err
 }
 
 func (t *dpdkTx) Close() error { return nil }

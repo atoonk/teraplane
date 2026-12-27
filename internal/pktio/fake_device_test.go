@@ -28,6 +28,7 @@ type fakeRx struct {
 	filled   int
 	polls    int // Poll calls, to see whether an idle wait looked at the queue
 	receives int
+	dead     error // what Err says
 }
 
 func (q *fakeRx) Region() packetio.Region { return &q.region }
@@ -44,7 +45,7 @@ func (q *fakeRx) Receive(max int) []packetio.Desc {
 	q.filled--
 	return []packetio.Desc{{Len: uint32(len(q.region.frame))}}
 }
-func (q *fakeRx) Err() error                       { return nil }
+func (q *fakeRx) Err() error                       { return q.dead }
 func (q *fakeRx) Recycle([]packetio.Desc)          {}
 func (q *fakeRx) NumFreeFillSlots() int            { return 4 - q.filled }
 func (q *fakeRx) NumReceived() int                 { return q.filled }
@@ -64,12 +65,13 @@ type fakeTx struct {
 	inFlight int   // frames the "NIC" holds; the port waits for a retry only while this is nonzero
 	script   []int // when set, call i takes script[i] (the last entry repeats) instead of take
 	err      error // returned by every SendFunc
+	dead     error // what Err says
 }
 
 func (q *fakeTx) Region() packetio.Region                      { return &q.region }
 func (q *fakeTx) Alloc(n int) []packetio.Desc                  { return nil }
 func (q *fakeTx) Transmit([]packetio.Desc) int                 { return 0 }
-func (q *fakeTx) Err() error                                   { return nil }
+func (q *fakeTx) Err() error                                   { return q.dead }
 func (q *fakeTx) Complete(int) int                             { return 0 }
 func (q *fakeTx) Reclaim(int, []packetio.Desc) []packetio.Desc { return nil }
 func (q *fakeTx) Free([]packetio.Desc)                         {}

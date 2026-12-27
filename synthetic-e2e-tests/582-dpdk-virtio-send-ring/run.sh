@@ -33,7 +33,10 @@ vlink ${T}c $T-c eth0
 innns $T-c ip addr add 10.9.0.2/24 dev eth0
 innns $T-c ip route add default via 10.9.0.1
 cat >"$RUNDIR/teraplane.conf" <<EOC
-system { hostname $T; dpdk { hugepages off; memory 256; } }
+system {
+    hostname $T; dpdk { hugepages off; memory 256; }
+    metrics { listen 127.0.0.1; port 19582; }
+}
 interfaces {
     ${T}c { driver afpacket; address 10.9.0.1/24; }
     dv0   { driver dpdk; dpdk { device "net_virtio_user0,path=/dev/vhost-net,iface=${T}v,queues=1,queue_size=1024"; } address 10.0.1.1/24; }
@@ -72,6 +75,8 @@ got=$(innns $T-c ping -q -i 0.002 -W 1 -c $PINGS 10.0.1.10 2>/dev/null | sed -n 
 [ "${got:-0}" -ge $((PINGS * 99 / 100)) ] && pass "then $got of $PINGS pings are answered" || fail "then ${got:-0} of $PINGS pings are answered: dv0 stopped sending"
 
 section "sanity"
+failed=$(curl -s -m 5 "http://127.0.0.1:19582/metrics" | sed -n 's/^teraplane_interface_failed_queues{interface="dv0"} //p')
+[ "$failed" = 0 ] && pass "dv0 reports 0 failed queues" || fail "dv0 reports '$failed' failed queues, want 0"
 if c=$(rc "$SOCK" show counters 2>&1) && [ -n "$c" ]; then
 	echo "$c" | grep -qiE "panic.*[1-9]" && fail "panics nonzero" || pass "panics counter is zero"
 else
