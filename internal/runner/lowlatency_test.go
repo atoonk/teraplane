@@ -238,18 +238,26 @@ func (d *mismatchDev) TxQueue(int) packetio.TxQueue        { return nil }
 func (d *mismatchDev) RxQueue(int) packetio.RxQueue        { return &d.rx }
 func (d *mismatchDev) Close() error                        { return nil }
 
-type mismatchRx struct{ n atomic.Uint64 }
+type mismatchRx struct {
+	n   atomic.Uint64
+	err atomic.Pointer[error]
+}
 
 func (q *mismatchRx) Region() packetio.Region         { return nil }
 func (q *mismatchRx) Fill(n int) int                  { return n }
 func (q *mismatchRx) Poll(time.Duration) (int, error) { return 0, nil }
 func (q *mismatchRx) Receive(int) []packetio.Desc     { return nil }
-func (q *mismatchRx) Err() error                      { return nil }
 func (q *mismatchRx) Recycle([]packetio.Desc)         {}
 func (q *mismatchRx) NumFreeFillSlots() int           { return 0 }
 func (q *mismatchRx) NumReceived() int                { return 0 }
 func (q *mismatchRx) NumFreeFrames() int              { return 0 }
 func (q *mismatchRx) Close() error                    { return nil }
+func (q *mismatchRx) Err() error {
+	if e := q.err.Load(); e != nil {
+		return *e
+	}
+	return nil
+}
 func (q *mismatchRx) Stats() (packetio.RxStats, error) {
 	return packetio.RxStats{Backend: map[string]uint64{"copy_mismatch": q.n.Load()}}, nil
 }

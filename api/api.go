@@ -341,6 +341,14 @@ type Interface struct {
 	// afpacket only.
 	RxRingMismatch uint64 `json:"rxRingMismatch,omitempty"`
 
+	// FailedQueues is how many of the port's queues have failed and must not be
+	// relied on, receive and transmit counted separately, and QueueError why one
+	// of them did. Their traffic is lost until the port is opened again, by a
+	// commit that restarts the ports or a restart of Teraplane; other queues and
+	// ports go on. Drivers dpdk and mlx5.
+	FailedQueues int    `json:"failedQueues,omitempty"`
+	QueueError   string `json:"queueError,omitempty"`
+
 	// PeerMemoryFaults is how many times the interface gave up a peer
 	// connection because the shared memory the peer provides became
 	// inaccessible, in use or already during the handshake. The interface

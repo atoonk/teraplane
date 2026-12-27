@@ -178,6 +178,22 @@ func peerMemoryLost(ifs []api.Interface) string {
 	return b.String()
 }
 
+// queuesFailed lists the interfaces with failed queues, or is empty.
+func queuesFailed(ifs []api.Interface) string {
+	var b strings.Builder
+	for _, i := range ifs {
+		if i.FailedQueues == 0 {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString("Failed queues, receive and transmit counted separately. Their traffic is lost until the port is opened again,\n" +
+				"by a commit that restarts the ports or a restart of Teraplane; other queues and ports go on:\n")
+		}
+		fmt.Fprintf(&b, "  %-10s %d failed; %s\n", i.Name, i.FailedQueues, i.QueueError)
+	}
+	return b.String()
+}
+
 // linkLine is the detail line of a port's link for `show interfaces <name>`.
 func linkLine(i api.Interface) string {
 	line := fmt.Sprintf("%s link %s", i.Name, i.Link)
@@ -1794,6 +1810,10 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 						"             ethtool -K <lower device> gro off lro off; see the daemon log\n")
 				}
 			}
+		}
+		if s := queuesFailed(ifs); s != "" {
+			tw.Flush()
+			fmt.Print("\n" + s)
 		}
 		if s := peerMemoryLost(ifs); s != "" {
 			tw.Flush()

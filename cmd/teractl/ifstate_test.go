@@ -1,9 +1,18 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/atoonk/teraplane/api"
+	"github.com/atoonk/teraplane/client"
 )
 
 func TestIfaceState(t *testing.T) {
@@ -74,6 +83,59 @@ func TestLinkLine(t *testing.T) {
 			t.Errorf("%q, want %q", got, c.want)
 		}
 	}
+}
+
+// TestQueuesFailed: only interfaces with failed queues are listed, under a
+// heading that says what is lost and what brings it back, and `show interfaces`
+// prints it.
+func TestQueuesFailed(t *testing.T) {
+	if s := queuesFailed([]api.Interface{{Name: "eth0"}}); s != "" {
+		t.Errorf("no queue has failed: %q", s)
+	}
+	ifs := []api.Interface{{Name: "eth0"}, {Name: "eth1", FailedQueues: 2, QueueError: "receive queue 3: packetio: queue failed: x"}}
+	got := queuesFailed(ifs)
+	want := "Failed queues, receive and transmit counted separately. Their traffic is lost until the port is opened again,\n" +
+		"by a commit that restarts the ports or a restart of Teraplane; other queues and ports go on:\n" +
+		"  eth1       2 failed; receive queue 3: packetio: queue failed: x\n"
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+	if out := showInterfacesText(t, ifs); !strings.Contains(out, "\n\n"+want) {
+		t.Errorf("`show interfaces` does not have it:\n%s", out)
+	}
+	if out := showInterfacesText(t, ifs[:1]); strings.Contains(out, "Failed queues") {
+		t.Errorf("`show interfaces` with no failed queue:\n%s", out)
+	}
+}
+
+// showInterfacesText is what `show interfaces` prints when the daemon has ifs.
+func showInterfacesText(t *testing.T, ifs []api.Interface) string {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "s")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		res, _ := json.Marshal(ifs)
+		json.NewEncoder(w).Encode(map[string]json.RawMessage{"result": res})
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = w
+	err = show(context.Background(), client.New(sock), "interfaces", nil, false)
+	os.Stdout = stdout
+	w.Close()
+	out, _ := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
 }
 
 // TestPeerMemoryLost: only interfaces that gave up a connection are listed,

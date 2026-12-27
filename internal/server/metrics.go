@@ -110,6 +110,10 @@ func renderMetrics(m metricsSnapshot) string {
 		"Packets the low-latency AF_PACKET ring read from the socket queue that did not match their ring slot. "+
 			"Any value above zero means the kernel does not behave as that ring expects: set TERAPLANE_AFPACKET_LOW_LATENCY=0.",
 		m.ifs, func(e api.Interface) uint64 { return e.RxRingMismatch })
+	family(&b, "teraplane_interface_failed_queues", "gauge",
+		"Failed queues of the interface, receive and transmit counted separately (expected 0). Their traffic is lost until the port is opened again, "+
+			"by a commit that restarts the ports or a restart of Teraplane; other queues and ports go on.",
+		m.ifs, func(e api.Interface) uint64 { return uint64(e.FailedQueues) })
 	family(&b, "teraplane_interface_peer_memory_faults_total", "counter",
 		"Times a memif or vhost-user interface gave up a peer connection because the shared memory became inaccessible, the handshake included. "+
 			"Starts at 0 again when the port restarts.",

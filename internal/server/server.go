@@ -2000,6 +2000,7 @@ func (s *Server) gatherInterfaces() []api.Interface {
 	kdrops := run.KernelRxDrops()
 	oversize := run.RxOversize()
 	mismatch := run.RxRingMismatch()
+	failedQueues := run.FailedQueues()
 	txOversize := run.TxOversize()
 	txdrops, txerrs := run.TxDrops()
 	xsk := run.XskStats()
@@ -2072,6 +2073,7 @@ func (s *Server) gatherInterfaces() []api.Interface {
 			e.RxKernelDrops = kdrops[port]
 			e.RxOversize = oversize[port]
 			e.RxRingMismatch = mismatch[port]
+			e.FailedQueues, e.QueueError = failedQueues[port].Count, failedQueues[port].Why
 			// NIC-ring drops (rx_out_of_buffer etc.) live only in the driver's
 			// private ethtool stats. Only a real Ethernet port has them, and its
 			// config name is the netdev name.
@@ -3330,7 +3332,7 @@ func txErrorText(errno int32) string {
 		// means the transmit call itself failed rather than the ring being
 		// full, which is the difference between a dead socket and ordinary
 		// congestion.
-		return "transmit failed (socket closed)"
+		return "transmit failed (socket closed or queue failed)"
 	case errno > 0:
 		return syscall.Errno(errno).Error()
 	default:

@@ -276,7 +276,8 @@ function renderInterfaces() {
     const [lt, lc] = linkText(i);
     tr.appendChild(td(i.name, 'mono'));
     tr.appendChild(td(i.driver));
-    tr.appendChild(td(lt, lc));
+    const dead = i.failedQueues ? 'queue failed' : '';
+    tr.appendChild(td([lt, dead].filter(Boolean).join(', '), dead ? 'bad' : lc));
     tr.appendChild(td(i.mtu, 'num'));
     tr.appendChild(td(now ? human(now.rxBps, 'bps') + '  ' + human(now.rxPps, 'pps') : '—', 'num'));
     tr.appendChild(td(now ? human(now.txBps, 'bps') + '  ' + human(now.txPps, 'pps') : '—', 'num'));
@@ -326,6 +327,7 @@ async function renderDetail() {
     ['tx drops', i.txDrops ? count(i.txDrops) : null, 'bad'],
     ['rx oversize', i.rxOversize ? count(i.rxOversize) : null, 'bad'],
     ['tx oversize', i.txOversize ? count(i.txOversize) : null, 'bad'],
+    ['failed queues', i.failedQueues ? `${count(i.failedQueues)} (${i.queueError})` : null, 'bad'],
     ['peer memory faults', i.peerMemoryFaults ? count(i.peerMemoryFaults) : null, 'bad'],
     ['tx last error', i.txLastError, 'bad'],
     ['memif socket', i.memifSocket], ['vhost socket', i.vhostSocket], ['guest mtu', i.vhostGuestMTU],
