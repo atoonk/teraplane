@@ -346,6 +346,7 @@ type Dataplane struct {
 	// NAT (nat.go): per-worker role table + compiled rule set + counters.
 	// Present only when NAT is configured; nat == nil = no rules.
 	natRole []uint8
+	natVec  *natVector // for the look ahead of nat44; nil until there is a masquerade rule
 	nat     *natTable
 	Nat     NatStats
 	// natInFrag is set while natTranslateFragment runs natTranslate for a

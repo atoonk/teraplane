@@ -180,8 +180,23 @@ func (s *mapSlab) live() int {
 // own mapping, and reverse, for an inbound packet finding the mapping an
 // external port belongs to (endpoint-independent filtering, and hairpinning).
 
+// cgMapSlot is a slot of these two tables and of the subscribers' one: a cgSlot
+// without the atomic word. Nothing looks at them without the shard's lock.
+type cgMapSlot struct {
+	hash uint32 // full key hash; ideal slot is hash&mask
+	idx  uint32 // the record; cgNil = empty
+}
+
+type cgMapShard struct {
+	mu    sync.RWMutex
+	slots []cgMapSlot
+	mask  uint32
+	used  int
+	_     [24]byte // as cgIndexShard
+}
+
 type cgMapIndex struct {
-	shards [cgIndexShards]cgIndexShard
+	shards [cgIndexShards]cgMapShard
 }
 
 func newCGMapIndex(capacity uint32) *cgMapIndex {
@@ -193,16 +208,16 @@ func newCGMapIndex(capacity uint32) *cgMapIndex {
 	ix := &cgMapIndex{}
 	for i := range ix.shards {
 		sh := &ix.shards[i]
-		sh.slots = make([]cgSlot, perShard)
+		sh.slots = make([]cgMapSlot, perShard)
 		sh.mask = perShard - 1
 		for j := range sh.slots {
-			sh.slots[j].sess = cgNil
+			sh.slots[j].idx = cgNil
 		}
 	}
 	return ix
 }
 
-func (ix *cgMapIndex) shardFor(h uint32) *cgIndexShard {
+func (ix *cgMapIndex) shardFor(h uint32) *cgMapShard {
 	return &ix.shards[(h>>24)&(cgIndexShards-1)]
 }
 
@@ -260,15 +275,15 @@ func (st *cgStore) mapLookupRef(ix *cgMapIndex, k cgKey, reverse bool) (mappingS
 	}, idx, true
 }
 
-func (st *cgStore) mapProbe(sh *cgIndexShard, k cgKey, h uint32, reverse bool) (uint32, bool) {
+func (st *cgStore) mapProbe(sh *cgMapShard, k cgKey, h uint32, reverse bool) (uint32, bool) {
 	i := h & sh.mask
 	for {
 		s := &sh.slots[i]
-		if s.sess == cgNil {
+		if s.idx == cgNil {
 			return 0, false
 		}
 		if s.hash == h {
-			idx := s.sess
+			idx := s.idx
 			m := st.mappings.at(idx)
 			mk := m.fwdKey()
 			if reverse {
@@ -293,19 +308,19 @@ func (st *cgStore) mapInsert(ix *cgMapIndex, k cgKey, idx uint32, reverse bool) 
 	i := h & sh.mask
 	for {
 		s := &sh.slots[i]
-		if s.sess == cgNil {
-			s.hash, s.sess = h, idx
+		if s.idx == cgNil {
+			s.hash, s.idx = h, idx
 			sh.used++
 			return true
 		}
 		if s.hash == h {
-			m := st.mappings.at(s.sess)
+			m := st.mappings.at(s.idx)
 			mk := m.fwdKey()
 			if reverse {
 				mk = m.revKey()
 			}
 			if mk == k {
-				s.sess = idx
+				s.idx = idx
 				return true
 			}
 		}
@@ -321,11 +336,11 @@ func (st *cgStore) mapRemove(ix *cgMapIndex, k cgKey, reverse bool) bool {
 	i := h & sh.mask
 	for {
 		s := &sh.slots[i]
-		if s.sess == cgNil {
+		if s.idx == cgNil {
 			return false
 		}
 		if s.hash == h {
-			m := st.mappings.at(s.sess)
+			m := st.mappings.at(s.idx)
 			mk := m.fwdKey()
 			if reverse {
 				mk = m.revKey()
@@ -339,7 +354,7 @@ func (st *cgStore) mapRemove(ix *cgMapIndex, k cgKey, reverse bool) bool {
 	hole := i
 	for j := (i + 1) & sh.mask; ; j = (j + 1) & sh.mask {
 		s := &sh.slots[j]
-		if s.sess == cgNil {
+		if s.idx == cgNil {
 			break
 		}
 		if !cyclicBetween(hole, s.hash&sh.mask, j) {
@@ -347,7 +362,7 @@ func (st *cgStore) mapRemove(ix *cgMapIndex, k cgKey, reverse bool) bool {
 			hole = j
 		}
 	}
-	sh.slots[hole].sess = cgNil
+	sh.slots[hole].idx = cgNil
 	sh.used--
 	return true
 }

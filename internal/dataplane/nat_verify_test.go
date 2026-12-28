@@ -295,7 +295,11 @@ func TestCGNATVerifyCostAtScale(t *testing.T) {
 	}
 	// Generous, because CI hardware varies. It exists to catch a return to
 	// per-session allocation, which was 20x slower than this.
-	if perSession := took.Nanoseconds() / int64(n); perSession > 2000 {
+	limit := int64(2000)
+	if raceEnabled {
+		limit = 4000 // the race detector makes each atomic load of a slot expensive
+	}
+	if perSession := took.Nanoseconds() / int64(n); perSession > limit {
 		t.Errorf("Verify() costs %d ns/session; it allocates per session again, and at "+
 			"a two-million-session table that is a forwarding outage", perSession)
 	}

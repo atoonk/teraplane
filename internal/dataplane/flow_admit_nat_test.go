@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"testing"
+	"time"
 )
 
 // Admission where the packet that leaves does not carry the tuple it came
@@ -662,4 +663,114 @@ func TestAdmitICMPErrorIsUntracked(t *testing.T) {
 	back := mkICMPEchoReq(aWan, aLan, 1, 1)
 	back[EthHeaderLen+IPv4HeaderLen] = 3
 	r.send("an error in", 1, back, false)
+}
+
+// A session that is there when the input asks and another one when nat44 does:
+// it ended in between, and its external port went to a new session with the same
+// remote. The packet is delivered to the new owner, and the conversation it was
+// recorded under is not admitted by that. The controls show that it is admitted,
+// in its own table, if nothing changes. TestAdmitMappingThatDoesNotDeliver is
+// the same for a remote that has no session yet.
+func TestAdmitSessionChangesHandsOnTheWay(t *testing.T) {
+	type owner struct {
+		addr uint32
+		port uint16
+		ifID uint16 // the inside interface; 2 is in table 10
+	}
+	first, inTable := owner{lanHost, 5000, 0}, owner{lanHost, 5000, 2}
+	for _, tc := range []struct {
+		name     string
+		from, to owner
+	}{
+		{"control", first, first},
+		{"control, in another table", inTable, inTable},
+		{"another host", first, owner{adfB, 5000, 0}},
+		{"another port of the host", first, owner{lanHost, 6000, 0}},
+		{"the same address in another table", first, inTable},
+		{"the same address, from another table", inTable, first},
+	} {
+		for _, out := range []string{"output filters", "no output filter"} {
+			for _, proto := range []uint8{protoUDP, protoTCP} {
+				t.Run(fmt.Sprintf("%s, %s, protocol %d", tc.name, out, proto), func(t *testing.T) {
+					store := NewCGStore(1024, wholeRange(natExt), nil)
+					// open gives o the external port 40000 and a session with the
+					// remote, as an answered one, without the filters' knowledge.
+					open := func(o owner) {
+						req := cgCreateReq{Proto: proto, InAddr: o.addr, InPort: o.port, RemAddr: wanHost, RemPort: 9999, RetIf: o.ifID, ExtAddr: natExt,
+							NowSec: store.st.nowSec(time.Now().UnixNano())}
+						if o.ifID == 2 {
+							req.VRF = 10
+						}
+						pin, res := store.PinMapping(CGPinReq{Proto: proto, InAddr: o.addr, InPort: o.port, VRF: req.VRF, RetIf: o.ifID, PreferPort: 40000})
+						if res != CGPinOK || pin.ExtPort != 40000 {
+							t.Fatalf("setup: pin: %v, port %d", res, pin.ExtPort)
+						}
+						se, _ := store.st.create(req)
+						store.UnpinMapping(pin.MapIdx, pin.SubIdx)
+						if se == nil || se.extPort != 40000 {
+							t.Fatal("setup: no session at the port")
+						}
+						if proto == protoTCP {
+							se.state.Store(se.state.Load()&^cgStateTCPMask | cgTCPEstablished)
+						}
+					}
+					swapped := false
+					dp := admitForwarderWith(Feature{Name: "swap", Fn: func(dp *Dataplane, n *Node, in *Frame) {
+						if !swapped && tc.from != tc.to {
+							if store.Clear(0, nil) != 1 {
+								t.Error("setup: the session is not there")
+							}
+							open(tc.to)
+						}
+						swapped = true
+						var nexts [MaxFrame]uint8
+						dp.EnqueueByNext(n, in, &nexts)
+					}})
+					dp.V4FibIndex(10)
+					dp.BindInterfaceV4Fib(2, 10)
+					dp.AddNeighborStatic(2, lanHost, [6]byte{2, 2, 2, 2, 2, 5})
+					dp.AddRouteV4(0x0a000000, 24, lanHost, 2)
+					nat := NATConfig{Roles: map[uint16]uint8{0: natInside, 1: natOutside, 2: natInside}, Masquerade: admitMasq}
+					nat.SetCGStore(store)
+					dp.SetNAT(nat)
+					at := map[uint16]ACLAttach{1: aclIn("resume-in")}
+					if out == "output filters" { // on an interface that this packet does not use
+						at[2-tc.to.ifID] = aclOut("all")
+					}
+					dp.SetACL(admitACL(nil, at))
+					dp.SetFeature("acl-output", dp.hasOutFilter)
+					h := NewFlowTable(4096, 1_000_000)
+					dp.InitFlowsFromHandle(h)
+
+					open(tc.from)
+					q := mkUDPPol(wanHost, natExt, 9999, 40000)
+					if proto == protoTCP {
+						q = mkTCPFlagsPkt(wanHost, natExt, 9999, 40000, tcpFlagACK)
+					}
+					o, m := inject(t, dp, 1, q)
+					if o == nil {
+						t.Fatalf("not delivered (drops %v)", dp.Drops)
+					}
+					if _, dst, _, dport := tuple(o); dst != tc.to.addr || dport != tc.to.port || m.OutputIf != tc.to.ifID {
+						t.Fatalf("delivered to %08x:%d on %d", dst, dport, m.OutputIf)
+					}
+					if dp.natVec.short != 1 {
+						t.Fatal("it did not take the short path through NAT")
+					}
+					noKeys(t, "delivered", dp.Pool)
+					f := oneFlow(t, h) // the one the input foresaw, whatever became of it
+					scope := uint32(0)
+					if tc.from.ifID == 2 {
+						scope = 10
+					}
+					if f.Dst.String() != "10.0.0.5" || f.DstPort != 5000 || f.Scope != scope || f.Packets != 1 {
+						t.Fatalf("the record: %+v", f)
+					}
+					if admitted := f.Admission != "observed"; admitted != (tc.from == tc.to) {
+						t.Fatalf("the record is %q", f.Admission)
+					}
+				})
+			}
+		}
+	}
 }

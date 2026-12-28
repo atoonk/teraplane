@@ -69,7 +69,7 @@ func (k NATLogKind) String() string {
 // never an allocation.
 //
 // There is no session start time here because cgSession does not carry one — it
-// holds only lastSeen, and widening it past 56 bytes would cost the hot path a
+// holds only lastSeen, and widening it past 64 bytes would cost the hot path a
 // cache line to serve a cold feature. Events are timestamped when emitted
 // instead, which for block events (minutes to hours long) is far finer than the
 // thing being described.
@@ -358,7 +358,7 @@ func (h *CGStoreHandle) InjectNATLogEvent(e NATLogEvent) bool {
 // Epoch is the wall-clock instant the store's relative timestamps count from.
 //
 // Sessions and events carry seconds since this point rather than absolute time,
-// because a cgSession is 56 bytes and one cache line and a wall-clock stamp
+// because a cgSession is 64 bytes and one cache line and a wall-clock stamp
 // does not fit in either. The exporter converts on the way out, which is the
 // only place absolute time is needed.
 func (h *CGStoreHandle) Epoch() time.Time {

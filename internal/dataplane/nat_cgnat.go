@@ -16,7 +16,8 @@ package dataplane
 // natPATcg is natPAT against the CGNAT store: find the session, or create one,
 // then rewrite the source. Returns natDone, or natDrop when no port or no
 // session slot is available (both counted), or when the packet is a hairpin
-// that address-dependent filtering refuses (dropped as filtered).
+// that address-dependent filtering refuses (dropped as filtered). Packets of live
+// sessions mostly take the short path (natShort), which has to do the same.
 func (dp *Dataplane) natPATcg(data []byte, l3, ihl int, proto uint8, src uint32, sport uint16,
 	dst uint32, dport uint16, scope uint32, m *PacketBuffer, t *natTable, mr *natMasq, nowSec uint32, hairpin bool) int {
 
@@ -186,6 +187,9 @@ func (dp *Dataplane) natFragmentOut(data []byte, l3, ihl int, proto uint8,
 // hairpin request — an inside host dialling another inside host's public
 // address — into an inbound acceptance, delivering it without translating the
 // source, so the answer would go to a private address that never asked.
+//
+// Packets of live sessions mostly take the short path (natShort), which has to do
+// the same.
 func (dp *Dataplane) natReturnCg(data []byte, l3, ihl int, proto uint8, src uint32, sport uint16,
 	dst uint32, dport uint16, m *PacketBuffer, t *natTable, nowSec uint32, allowEIF bool) int {
 
@@ -275,6 +279,8 @@ func (dp *Dataplane) natReturnCg(data []byte, l3, ihl int, proto uint8, src uint
 //
 // fromRemote says which direction the packet came from, so a FIN is attributed
 // to the right half of the connection.
+//
+// Packets that the short path takes do not come here: they change nothing (natShort).
 func (dp *Dataplane) cgTrackTCP(st *cgStore, se *cgSession, idx uint32,
 	data []byte, l3, ihl int, fromRemote bool, nowSec uint32) (closed bool) {
 
@@ -339,6 +345,9 @@ func (dp *Dataplane) cgTrackTCP(st *cgStore, se *cgSession, idx uint32,
 // The flow table must not copy this. A session here belongs to these two sockets,
 // and opening it again lets nobody else in. A flow record says that the filters
 // have admitted the connection, and a new one has to be asked about anew.
+//
+// natShort does not call this for packets that change nothing here. Whoever adds
+// something that they change has to look there.
 func cgNextTCP(state uint32, flags uint8, fromRemote bool) uint32 {
 	const (
 		fins     = uint32(cgStateFinFwd | cgStateFinRev)
