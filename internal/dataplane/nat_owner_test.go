@@ -1022,9 +1022,11 @@ func TestNobodySeesHalfASession(t *testing.T) {
 		if !waitForStacks("(*cgStore).publish(", 1) {
 			t.Error("setup: the worker did not get to its publishing")
 		}
-		if l, n := h.SnapshotFiltered(NATSessionFilter{}, func(uint32, uint32) string { return "" }); n != 0 {
-			t.Errorf("a session is listed that is not published: %+v", l)
-		}
+		listed := make(chan int)
+		go func() { // it waits for the shard too
+			_, n := h.SnapshotFiltered(NATSessionFilter{}, func(uint32, uint32) string { return "" })
+			listed <- n
+		}()
 		seen := make(chan bool)
 		go func() { _, ok := st.lookup(k, dir); seen <- ok }()
 		found := false
@@ -1039,6 +1041,9 @@ func TestNobodySeesHalfASession(t *testing.T) {
 		}
 		if seen != nil {
 			found = <-seen
+		}
+		if n := <-listed; n != 0 {
+			t.Error("a session is listed that does not come to be")
 		}
 		if found {
 			t.Errorf("the %s entry was seen of a session that does not come to be", cgEntryName[dir])
@@ -1085,6 +1090,173 @@ func TestSessionListDuringTwins(t *testing.T) {
 		}
 	}
 	ownerSound(t, h, conversations)
+}
+
+// The listing has noted a shard's entries. Before it reads the records, a session ends, and
+// its record is a new session's: one that is published, or one that is not published
+// before the listing is through. No session is listed that is over, or not there yet, and
+// none as a mixture of two.
+func TestListedSessionEndsAndItsRecordIsUsedAgain(t *testing.T) {
+	deadline(t)
+	defer func() { testHookSessList = nil }()
+	names := func(uint32, uint32) string { return "" }
+	port, rem := portsWith(t, func(f, r uint32) bool { return f>>24 == 7 && r>>24 == 9 })
+	old := mkReq(protoUDP, lanHost, port, wanHost, rem, 100)
+	// A request whose forward entry goes to shard f, and its reverse one to a shard before 7.
+	to := func(f uint32) cgCreateReq {
+		for in := uint32(lanHost + 1); ; in++ {
+			for p := uint16(4000); p < 5000; p++ {
+				if cgMakeKey(protoUDP, in, wanHost, 4000, p, 0).hash()>>24 == f &&
+					cgMakeKey(protoUDP, wanHost, natExt, p, 4000, 0).hash()>>24 < 7 {
+					return mkReq(protoUDP, in, 4000, wanHost, p, 100)
+				}
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		shard uint32
+		held  bool // the new one is not published before the listing is through
+		again bool // the old conversation starts again, in another record
+		want  int
+	}{
+		{"in the same shard", 7, false, false, 0}, // it came after the entries were noted
+		{"in a later shard", 200, false, false, 1},
+		{"in an earlier shard", 3, false, false, 0},
+		{"in an earlier shard, and the old one again", 3, false, true, 0},
+		{"not published, in the same shard", 7, true, false, 0},
+		{"not published, in a later shard", 200, true, false, 0},
+	} {
+		h := NewCGStore(64, wholeRange(natExt), nil)
+		st := h.st
+		if _, idx := st.create(old); idx != 0 {
+			t.Fatal("setup")
+		}
+		req, shards := to(tc.shard), 0
+		done, release := make(chan struct{}), func() {}
+		testHookSessList = func() {
+			if shards++; shards != 8 {
+				return
+			}
+			h.Clear(0, nil)
+			if !tc.held {
+				if _, idx := st.create(req); idx != 0 {
+					t.Error("setup: another record")
+				}
+				if tc.again {
+					if _, idx := st.create(old); idx == 0 || idx == cgNil {
+						t.Error("setup: the old conversation has its record again")
+					}
+				}
+				close(done)
+				return
+			}
+			// The worker waits for the shard of its reverse entry, which it locks first.
+			// The listing is past that one.
+			first := st.index.shardFor(cgMakeKey(protoUDP, wanHost, natExt, req.RemPort, 4000, 0).hash())
+			first.mu.Lock()
+			release = first.mu.Unlock
+			go func() { defer close(done); st.newSession(req) }()
+			if !waitForStacks("(*cgStore).publish(", 1) {
+				t.Error("setup: the worker did not get to its publishing")
+			}
+		}
+		l, n := h.SnapshotFiltered(NATSessionFilter{}, names)
+		release()
+		<-done
+		testHookSessList = nil
+		if idx, ok := st.lookup(cgMakeKey(protoUDP, req.InAddr, wanHost, 4000, req.RemPort, 0), cgFwd); !ok || idx != 0 {
+			t.Errorf("%s: setup: the new session has record %d", tc.name, idx)
+		}
+		if n != tc.want {
+			t.Errorf("%s: %d listed, want %d: %+v", tc.name, n, tc.want, l)
+		}
+		for _, s := range l {
+			if s.InAddr != req.InAddr || s.InPort != 4000 || s.RemPort != req.RemPort || s.ExtPort != 4000 {
+				t.Errorf("%s: listed %+v", tc.name, s)
+			}
+		}
+		left := 1
+		if tc.again {
+			left = 2
+		}
+		ownerSound(t, h, left)
+	}
+}
+
+// A listing gets every session of a shard that is as full as it can be.
+func TestSessionListOfAFullShard(t *testing.T) {
+	h := NewCGStore(1<<14, wholeRange(natExt), nil)
+	st := h.st
+	sh, made := &st.index.shards[7], 0
+	for i := uint32(0); sh.used < len(sh.slots)-1; i++ {
+		in, rem := lanHost+i>>16, uint16(i)
+		if f := cgMakeKey(protoUDP, in, wanHost, 3000, rem, 0); f.hash()>>24 == 7 {
+			if se, _ := st.create(mkReq(protoUDP, in, 3000, wanHost, rem, 100)); se != nil {
+				made++
+			}
+		}
+	}
+	if made < 3*cgListBatch {
+		t.Fatal("setup: only", made)
+	}
+	seen := map[[2]uint32]bool{}
+	l, n := h.SnapshotFiltered(NATSessionFilter{}, func(uint32, uint32) string { return "" })
+	for _, s := range l {
+		seen[[2]uint32{s.InAddr, uint32(s.RemPort)}] = true
+	}
+	if n != made || len(seen) != made {
+		t.Errorf("%d sessions made, %d listed, %d different ones", made, n, len(seen))
+	}
+	ownerSound(t, h, made)
+}
+
+// The sessions are listed while they come, some twice at the same moment, expire and are
+// cleared, and their records are used again at once. Each is listed as it is.
+func TestSessionListWhileSessionsComeAndGo(t *testing.T) {
+	deadline(t)
+	h := NewCGStore(256, wholeRange(natExt), nil)
+	st := h.st
+	remOf := func(in uint32, port uint16) uint32 { return wanHost + in*7 + uint32(port)*13 }
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	run := func(f func(i uint32)) {
+		wg.Go(func() {
+			for i := uint32(0); ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+					f(i)
+				}
+			}
+		})
+	}
+	for range 3 {
+		run(func(i uint32) {
+			in, port := lanHost+i%11, uint16(3000+i%17)
+			st.newSession(mkReq(protoUDP, in, port, remOf(in, port), port+1, 100))
+		})
+	}
+	run(func(uint32) { sweepAll(st, 100000) })
+	run(func(i uint32) { h.Clear(lanHost+i%11, nil) })
+	rounds, listed := 300, 0
+	if raceEnabled {
+		rounds = 60
+	}
+	for i := 0; i < rounds || listed < 1000; i++ { // the workers can be late
+		l, _ := h.SnapshotFiltered(NATSessionFilter{}, func(uint32, uint32) string { return "" })
+		for _, s := range l {
+			if s.Proto != protoUDP || s.InAddr-lanHost >= 11 || s.InPort-3000 >= 17 || s.RemAddr != remOf(s.InAddr, s.InPort) || s.RemPort != s.InPort+1 || s.ExtAddr != natExt {
+				t.Errorf("listed %+v", s)
+			}
+		}
+		listed += len(l)
+	}
+	close(stop)
+	wg.Wait()
+	h.Clear(0, nil)
+	ownerSound(t, h, 0)
 }
 
 // A live session has a key of the one that a packet asks for, and is another mapping's.

@@ -77,6 +77,28 @@ func mkReq(proto uint8, in uint32, inPort uint16, rem uint32, remPort uint16, no
 		RemAddr: rem, RemPort: remPort, NowSec: now}
 }
 
+// eachSession visits every session record of a store at rest: it holds no lock.
+func (st *cgStore) eachSession(fn func(idx uint32, se *cgSession) bool) {
+	st.sessions.mu.Lock()
+	n := st.sessions.next
+	st.sessions.mu.Unlock()
+	for idx := uint32(0); idx < n; idx++ {
+		c := st.sessions.chunks[idx>>cgChunkBits].Load()
+		if c == nil {
+			continue
+		}
+		se := &c[idx&cgChunkMask]
+		// A freed slot is zeroed, and a new session has no state before it is
+		// published.
+		if se.state.Load() == 0 {
+			continue
+		}
+		if !fn(idx, se) {
+			return
+		}
+	}
+}
+
 // A created session must be findable by both the forward key (the inside
 // host's own tuple) and the reverse key (what the remote sends back). That
 // bidirectional visibility is the whole reason the store is shared between

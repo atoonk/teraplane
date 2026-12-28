@@ -366,7 +366,7 @@ func (st *cgStore) install(mapIdx, subIdx uint32, m mappingSnapshot, remAddr uin
 		if m.proto == protoTCP {
 			tcp = cgTCPSynSent
 		}
-		// All but the state: it is zero until the session is published (eachSession).
+		// The state is zero until the session is published.
 		state := cgPackState(m.proto, tcp, m.proto == protoTCP || m.proto == protoUDP || m.proto == protoICMP)
 		if got = st.publish(idx, state, nowSec); got == cgSessNew {
 			return idx, got
@@ -1015,28 +1015,76 @@ func (st *cgStore) clearMatching(spec cgClearSpec, nowSec uint32) int {
 	return n
 }
 
-// eachSession visits every live session. Used by Clear and by observability;
-// never by the datapath.
-func (st *cgStore) eachSession(fn func(idx uint32, se *cgSession) bool) {
-	st.sessions.mu.Lock()
-	n := st.sessions.next
-	st.sessions.mu.Unlock()
-	for idx := uint32(0); idx < n; idx++ {
-		c := st.sessions.chunks[idx>>cgChunkBits].Load()
-		if c == nil {
-			continue
+// cgListed is a copy of a session, for the listing.
+type cgListed struct {
+	inAddr, remAddr, extAddr, vrf uint32
+	inPort, extPort, remPort      uint16
+	state, lastSeen, pkts         uint32
+	bytes                         uint64
+}
+
+// cgListBatch is how many sessions the listing copies under one hold of a shard's lock.
+const cgListBatch = 64
+
+// listSessions calls fn with a copy of every session in the index, shard by shard. A
+// session that is there all the while is listed once. One that comes or goes meanwhile
+// may be listed or not.
+//
+// The records cannot be walked without the index: an unlocked one can be freed and be
+// another session's at any time (find). So the slots of a shard are copied first, and then
+// the records are read, a batch at a time, each only if its entry is still there.
+// That holds the shard's lock for a short time only, which matters because a creation that
+// waits for it makes the packets of the shard's sessions wait too. No lock is held during
+// fn. It gets the copy for the time of the call.
+func (st *cgStore) listSessions(fn func(s *cgListed)) {
+	type entry struct{ hash, idx uint32 }
+	entries := make([]entry, len(st.index.shards[0].slots)) // all shards have as many
+	batch := make([]cgListed, 0, cgListBatch)
+	for i := range st.index.shards {
+		sh := &st.index.shards[i]
+		sh.mu.RLock()
+		for j := range entries {
+			entries[j].hash, entries[j].idx = sh.slots[j].load()
 		}
-		se := &c[idx&cgChunkMask]
-		// A freed slot is zeroed, and a new session has no state before it is
-		// published, so a zero state means "not a live session".
-		if se.state.Load() == 0 {
-			continue
+		sh.mu.RUnlock()
+		n := 0
+		for _, e := range entries {
+			if e.idx&cgSlotRevBit == 0 { // a forward entry: an empty slot has this bit too
+				entries[n] = e
+				n++
+			}
 		}
-		if !fn(idx, se) {
-			return
+		if testHookSessList != nil {
+			testHookSessList()
+		}
+		for rest := entries[:n]; len(rest) > 0; {
+			now := rest[:min(len(rest), cgListBatch)]
+			rest = rest[len(now):]
+			batch = batch[:0]
+			sh.mu.RLock()
+			for _, e := range now {
+				if !sh.has(e.hash, e.idx, cgFwd) {
+					continue
+				}
+				se := st.sessions.at(e.idx)
+				batch = append(batch, cgListed{
+					inAddr: se.inAddr, remAddr: se.remAddr, extAddr: se.extAddr, vrf: se.vrf,
+					inPort: se.inPort, extPort: se.extPort, remPort: se.remPort,
+					state: se.state.Load(), lastSeen: se.lastSeen.Load(),
+					pkts: se.pkts.Load(), bytes: se.bytes.Load(),
+				})
+			}
+			sh.mu.RUnlock()
+			for k := range batch {
+				fn(&batch[k])
+			}
 		}
 	}
 }
+
+// testHookSessList is nil in production. A test changes the store with it after the
+// listing has noted a shard's entries and before it reads their records.
+var testHookSessList func()
 
 // Active is the live session count, from the slab's own accounting.
 func (st *cgStore) Active() int { return st.sessions.live() }
@@ -1111,7 +1159,9 @@ func (h *CGStoreHandle) Counters() (created, expired, full, noPort uint64) {
 }
 
 // SnapshotFiltered lists matching sessions, bounded by f.Limit, and reports
-// how many matched in total.
+// how many matched in total. The order is that of the index, so it says nothing about age;
+// it is the same again as long as no session comes or goes.
+//
 // ruleName is given the session's INGRESS VRF as well as its external address.
 // Keying on the address alone is wrong whenever several rules share one
 // external IP, which is the whole point of a shared NAT gateway: the rules
@@ -1123,36 +1173,34 @@ func (h *CGStoreHandle) SnapshotFiltered(f NATSessionFilter, ruleName func(ext, 
 	nowSec := st.nowSec(time.Now().UnixNano())
 	var out []NATSessionInfo
 	matched := 0
-	st.eachSession(func(idx uint32, se *cgSession) bool {
-		state := se.state.Load()
-		proto := cgProtoOf(state)
+	st.listSessions(func(se *cgListed) {
+		proto := cgProtoOf(se.state)
 		switch {
 		case f.Inside != 0 && se.inAddr != f.Inside:
-			return true
+			return
 		case f.External != 0 && se.extAddr != f.External:
-			return true
+			return
 		case f.ExtPort != 0 && se.extPort != f.ExtPort:
-			return true
+			return
 		case f.Remote != 0 && se.remAddr != f.Remote:
-			return true
+			return
 		case f.HasProto && proto != f.Proto:
-			return true
+			return
 		}
 		matched++
 		if f.Limit > 0 && len(out) >= f.Limit {
-			return true
+			return
 		}
 		out = append(out, NATSessionInfo{
 			Proto: proto, InAddr: se.inAddr, InPort: se.inPort,
 			RemAddr: se.remAddr, RemPort: se.remPort,
 			ExtAddr: se.extAddr, ExtPort: se.extPort,
-			Pkts:  uint64(se.pkts.Load()),
-			Bytes: se.bytes.Load(),
-			AgeNs: int64(cgIdle(nowSec, se.lastSeen.Load())) * int64(time.Second),
+			Pkts:  uint64(se.pkts),
+			Bytes: se.bytes,
+			AgeNs: int64(cgIdle(nowSec, se.lastSeen)) * int64(time.Second),
 			Rule:  ruleName(se.extAddr, se.vrf),
-			State: cgTCPStateName(state),
+			State: cgTCPStateName(se.state),
 		})
-		return true
 	})
 	return out, matched
 }

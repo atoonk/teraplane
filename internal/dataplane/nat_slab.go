@@ -225,8 +225,7 @@ func (s *sessSlab) free(idx uint32) {
 
 // putBack puts an index on the free list whose record has no state: one that free has
 // cleared, or one of a session that was never published. The next session overwrites all
-// that is set before the publishing. The state is not written here, for eachSession may
-// be looking at it.
+// that is set before the publishing.
 func (s *sessSlab) putBack(idx uint32) {
 	s.freeMu.Lock()
 	s.at(idx).wheelNext = s.freeHead
@@ -535,6 +534,19 @@ func (st *cgStore) remove(h, idx uint32, dir cgDir) bool {
 	ok := sh.remove(h, idx, dir)
 	sh.mu.Unlock()
 	return ok
+}
+
+// has reports whether there is an entry that names session idx in this direction under the
+// hash h. Then the record is that session's for as long as the caller holds the shard's
+// lock, a read lock at least.
+func (sh *cgIndexShard) has(h, idx uint32, dir cgDir) bool {
+	own := idx | cgSlotDir(dir)
+	for i := h & sh.mask; ; i = (i + 1) & sh.mask {
+		hash, sess := sh.slots[i].load()
+		if sess == cgNil || hash == h && sess == own {
+			return sess != cgNil
+		}
+	}
 }
 
 // remove closes the gap with backward-shift deletion so probe
