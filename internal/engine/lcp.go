@@ -177,7 +177,7 @@ type lcpManager struct {
 	pairs  map[uint16]*lcpPair // by logical ifID (the punt key)
 	byVif  map[int]*lcpPair    // by TAP Linux ifindex (the netlink key)
 	inject chan lcpInject      // all TAP readers funnel here -> a single pump -> TxRawFrames
-	done   chan struct{}       // closed to stop the netlink listener + inject pump
+	done   chan struct{}       // closed to stop everything startLinuxCPLocked started for it
 	cntMu  sync.Mutex          // guards the per-pair routes/neighs sets + mplsLabels (observability)
 	// mplsSyncMu serializes a whole AF_MPLS dump-and-apply (lcp_mpls.go).
 	// The watcher loop and the post-restart replay can both call
@@ -965,6 +965,7 @@ func (e *Engine) startLinuxCPLocked(cfg *config.Config, run *runner.Runner, log 
 	go e.lcpNetlink(m)
 	go e.lcpMplsWatch(m) // AF_MPLS label routes (lcp_mpls.go)
 	go e.lcpEVPNWatch(m) // zebra's bridge FDB (lcp_evpn.go)
+	go e.lcpAnnounceAgain(m)
 }
 
 // replayLinuxCP re-attaches the Linux Control Plane to a fresh runner after a

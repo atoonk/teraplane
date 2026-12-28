@@ -3,7 +3,6 @@ package engine
 import (
 	"net"
 	"net/netip"
-	"slices"
 	"sort"
 
 	"github.com/atoonk/teraplane/internal/config"
@@ -120,10 +119,7 @@ func (e *Engine) syncLinuxCPAttrsLocked(m *lcpManager, old, cfg *config.Config) 
 			}
 		}
 
-		want := addrsOf(cfg, dev, vid)
-		if l, ok := e.lcpLeased[p.lif]; ok && l.vif == p.vif && l.addr.IsValid() {
-			want = append(slices.Clone(want), l.addr)
-		}
+		want := e.twinAddrsLocked(cfg, p)
 		have := haveOf(link)
 		if old != nil {
 			for _, a := range addrsOf(old, dev, vid) {
@@ -169,7 +165,7 @@ func (e *Engine) syncLinuxCPAttrsLocked(m *lcpManager, old, cfg *config.Config) 
 	}
 }
 
-// lcpAddrList is netlink.AddrList; a test counts the dumps through it.
+// lcpAddrList is netlink.AddrList; tests put their own in its place.
 var lcpAddrList = netlink.AddrList
 
 // twinAddrsByLink is every address in the namespace, by link index, from one
