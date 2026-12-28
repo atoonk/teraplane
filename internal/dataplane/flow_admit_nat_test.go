@@ -754,6 +754,9 @@ func TestAdmitSessionChangesHandsOnTheWay(t *testing.T) {
 					if _, dst, _, dport := tuple(o); dst != tc.to.addr || dport != tc.to.port || m.OutputIf != tc.to.ifID {
 						t.Fatalf("delivered to %08x:%d on %d", dst, dport, m.OutputIf)
 					}
+					if dp.natVec.short != 1 {
+						t.Fatal("it did not take the short path through NAT")
+					}
 					noKeys(t, "delivered", dp.Pool)
 					f := oneFlow(t, h) // the one the input foresaw, whatever became of it
 					scope := uint32(0)

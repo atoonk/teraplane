@@ -39,12 +39,12 @@ import (
 	"sync/atomic"
 )
 
-// cgSession is one translated conversation: 56 bytes, within one cache line,
+// cgSession is one translated conversation: 64 bytes, one cache line,
 // no pointers. The translation fields are copied in at creation so neither
 // direction dereferences the mapping on the hot path.
 //
 // Field order is chosen for size, not aesthetics: the 32-bit addresses first,
-// then the 16-bit ports, keeps the struct at 56 bytes with no padding.
+// then the 16-bit ports, leaves only four bytes unused, between pkts and bytes.
 type cgSession struct {
 	inAddr  uint32 // inside (subscriber) address
 	remAddr uint32 // remote peer
@@ -108,7 +108,8 @@ const (
 )
 
 // TCP connection states. Deliberately coarse: enough to pick a timeout class
-// and reclaim a port quickly after close, not a TCP implementation.
+// and reclaim a port quickly after close, not a TCP implementation. The order counts:
+// natShort takes a session from cgTCPEstablished on.
 const (
 	cgTCPNone        = 0 // not TCP
 	cgTCPSynSent     = 1 // being opened: no complete handshake yet
@@ -205,7 +206,8 @@ func (s *sessSlab) alloc() uint32 {
 }
 
 // free returns an index to the free list. The caller must already have removed
-// the session's index entries, so no reader can still reach it.
+// the session's index entries. A worker can still hold the index from before that,
+// and may not read the record (natShort).
 func (s *sessSlab) free(idx uint32) {
 	se := s.at(idx)
 	*se = cgSession{} // clear state, counters, and the old links

@@ -97,7 +97,8 @@ type natTable struct {
 	// hasStatic says that there is a static rule, so that the four maps above
 	// have something in them. With masquerade alone they are empty, and packets
 	// do not search them. A new kind of static rule has to be added where SetNAT
-	// sets this, in NATConfig.hasRules, and in the test (staticTableConfigs).
+	// sets this, in NATConfig.hasRules, in staticMayApply (nat_ahead.go), and in the
+	// tests (staticTableConfigs, natCmpConfs).
 	hasStatic bool
 
 	// PAT / masquerade. masq is per-worker (immutable rule list); the session
@@ -425,6 +426,9 @@ func (c NATConfig) Empty() bool {
 // SetNAT compiles a NAT program into per-worker state. Runs on the worker
 // goroutine (mailbox), so it just replaces the tables between batches.
 func (dp *Dataplane) SetNAT(c NATConfig) {
+	if dp.natVec != nil {
+		clear(dp.natVec.pkts[:]) // it points to the rules and sessions there were
+	}
 	// role table, sized like the interface arrays
 	maxIf := len(dp.RxPerIf)
 	for id := range c.Roles {
@@ -495,6 +499,9 @@ func (dp *Dataplane) SetNAT(c NATConfig) {
 			}
 		}
 	}
+	if t.cg != nil && dp.natVec == nil {
+		dp.natVec = &natVector{}
+	}
 	t.hasStatic = len(c.Static)+len(c.PortForward) != 0
 	dp.nat = t
 	dp.Pool.keepArrivals() // for packets whose conversation the input reads through a translation
@@ -562,8 +569,13 @@ func natReservedPorts(c NATConfig) map[uint32][]uint16 {
 // Nat44Fn is the `nat44` feature NodeFn. It runs between ip4-input and
 // ip4-lookup only when NAT is configured; the non-NAT graph never contains
 // it, so the fast path pays nothing. When present, a packet on a role-less
-// interface costs one array load + branch.
-func Nat44Fn(dp *Dataplane, n *Node, in *Frame) {
+// interface costs little: a look at its interface's role, and one at its headers
+// if its vector looks ahead (natWorthLooking).
+func Nat44Fn(dp *Dataplane, n *Node, in *Frame) { dp.nat44(n, in, true) }
+
+// nat44 is the node. Without short every packet takes the long path; the tests
+// compare the two (TestNATCompare).
+func (dp *Dataplane) nat44(n *Node, in *Frame, short bool) {
 	var nexts [MaxFrame]uint8
 	p := dp.Pool
 	t := dp.nat
@@ -581,6 +593,10 @@ func Nat44Fn(dp *Dataplane, n *Node, in *Frame) {
 		nowSec = t.cg.nowSec(now)
 		dp.Nat.SessExpired += uint64(t.cg.sweepBudget(nowSec))
 	}
+	var ahead []natAhead // the packets that may take the short path (nat_ahead.go)
+	if short && t != nil && t.cg != nil && dp.natWorthLooking(in, t) {
+		ahead = dp.natLookAhead(in, t)
+	}
 	for i := 0; i < in.N; i++ {
 		nexts[i] = NextForward
 		id := in.Buffers[i]
@@ -588,13 +604,19 @@ func Nat44Fn(dp *Dataplane, n *Node, in *Frame) {
 		if t == nil || int(m.InputIf) >= len(roles) || roles[m.InputIf] == natNone {
 			continue // the cheap path: no NAT on this interface
 		}
-		role := roles[m.InputIf]
-		switch dp.natTranslate(id, m, role, t, now, nowSec) {
-		case natDone: // translated + counted inside natTranslate
-		case natDrop:
-			nexts[i] = NextDrop
-		default:
-			dp.Nat.Passthrough++
+		role, done := roles[m.InputIf], false
+		if len(ahead) > 0 && ahead[0].at == i {
+			done = dp.natShort(&ahead[0], m, t, nowSec)
+			ahead = ahead[1:]
+		}
+		if !done {
+			switch dp.natTranslate(id, m, role, t, now, nowSec) {
+			case natDone: // translated + counted inside natTranslate
+			case natDrop:
+				nexts[i] = NextDrop
+			default:
+				dp.Nat.Passthrough++
+			}
 		}
 		if role == natOutside && nexts[i] == NextForward && p.waiting(id) {
 			dp.natCheckArrival(id, m)
@@ -653,6 +675,8 @@ func natParseTuple(data []byte, l3, ihl int, proto uint8, role uint8) (natTuple,
 // natDrop pool-exhausted). Static rules are tried first (cheap, stateless);
 // masquerade/PAT is the fallback for inside sources and the shared session
 // store is the reverse fallback on the outside. now is the batch clock.
+// Packets of live sessions mostly do not come here but take the short path
+// (natShort), which has to do the same.
 func (dp *Dataplane) natTranslate(id BufferID, m *PacketBuffer, role uint8, t *natTable, now int64, nowSec uint32) int {
 	data := dp.Pool.Bytes(id, m)
 	l3 := int(m.L3Off)
@@ -1039,6 +1063,8 @@ func (dp *Dataplane) natCount(t *natTable, rule int, m *PacketBuffer, snat bool)
 // every emitted segment. The seed is also stored the other way up: a finished
 // checksum is the complement of the sum, the partial is the sum itself, so the
 // address delta has the opposite sign (checksumPartialUpdate32).
+//
+// The short path has its own (natAhead.rewrite), which has to do the same.
 func (dp *Dataplane) natRewrite(data []byte, l3, ihl int, proto uint8, dstSide bool, tg natTarget, partialCsum bool) {
 	addrOff := l3 + 12
 	if dstSide {

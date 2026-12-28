@@ -5,8 +5,8 @@ package dataplane
 // those that are sent; the sessions; the flow records; the counters of NAT, its rules,
 // its store, the filters and the drops. A packet that is dropped shows only in the
 // counters, and of a super-frame that is not sent only the first buffer and the length
-// are compared. This is for a second way through NAT that has to do what the first
-// one does. Until there is one, both routers run the same code.
+// are compared. The first router sends every packet the long path through NAT, the
+// second one uses the short path too (nat_ahead.go).
 // TestNATCompareFinds plants differences and asks that each is seen.
 
 import (
@@ -30,6 +30,7 @@ type natCmpConf struct {
 	nat   NATConfig
 	vrf   bool
 	vlan  bool // the inside is VLAN 100 of port 0
+	own   bool // the inside is in table 8
 	adf   bool // address-dependent filtering
 	acl   map[uint16]ACLAttach
 	prep  func(r *natCmpRig)
@@ -37,9 +38,13 @@ type natCmpConf struct {
 	// between runs in the middle of each vector, after the input filter and
 	// before NAT.
 	between func(r *natCmpRig, vector int)
+	twin    bool // two workers on one store, which get the vectors in turn
 }
 
 const natCmpVLAN = 100
+
+// nat44Long is nat44 without the short path.
+func nat44Long(dp *Dataplane, n *Node, in *Frame) { dp.nat44(n, in, false) }
 
 func natCmpConfs() []natCmpConf {
 	roles := map[uint16]uint8{0: natInside, 1: natOutside}
@@ -53,7 +58,9 @@ func natCmpConfs() []natCmpConf {
 		PortForward: []NATPortForwardRule{{Name: "pf", Proto: protoUDP, ExtAddr: natExt, ExtPort: 53, IntAddr: 0x0a000003, IntPort: 3003},
 			// ports that sessions may hold already
 			{Name: "pu", Proto: protoUDP, ExtAddr: natExt, ExtPort: 1026, IntAddr: 0x0a000003, IntPort: 3002},
-			{Name: "pt", Proto: protoTCP, ExtAddr: natExt, ExtPort: 1027, IntAddr: 0x0a000003, IntPort: 3001}}}
+			{Name: "pt", Proto: protoTCP, ExtAddr: natExt, ExtPort: 1027, IntAddr: 0x0a000003, IntPort: 3001},
+			// on an address that is no masquerade external
+			{Name: "pe", Proto: protoUDP, ExtAddr: natExt + 8, ExtPort: 80, IntAddr: 0x0a000003, IntPort: 3004}}}
 	rules := func(c NATConfig) func(*natCmpRig) {
 		return func(r *natCmpRig) { c.SetCGStore(r.h); r.dp.SetNAT(c) }
 	}
@@ -74,9 +81,21 @@ func natCmpConfs() []natCmpConf {
 				changes[v/25%len(changes)](r)
 			}
 		}},
+		// The second worker always has the rules that the first one had before.
+		{name: "rules of different age", twin: true, nat: masq, every: func(r *natCmpRig, v int) {
+			if v%25 == 24 {
+				n := v / 25
+				changes[n%len(changes)](r)
+				if n > 0 {
+					changes[(n-1)%len(changes)](r.twin)
+				}
+			}
+		}},
 		{name: "static rules", nat: static},
 		{name: "steered", vrf: true, adf: true, nat: steered},
 		{name: "VLAN", vlan: true, nat: masq},
+		{name: "inside in its own table", own: true, nat: NATConfig{Roles: roles, Masquerade: []NATMasqRule{
+			{Name: "main", Prefix: 0x0a000000, Mask: 0xffffff00, ExtAddr: natExt + 1, Scoped: true}, {Name: "own", Prefix: 0x0a000000, Mask: 0xffffff00, ExtAddr: natExt, Scoped: true, Table: 8}}}},
 		{name: "address-dependent filtering", nat: NATConfig{Roles: roles, Masquerade: []NATMasqRule{pool}}, every: func(r *natCmpRig, v int) {
 			if v%50 == 25 {
 				r.h.SetFiltering(v%100 == 25)
@@ -125,6 +144,7 @@ type natCmpRig struct {
 	sec    int64 // the store's clock, see tick
 	pins   []CGPinResult
 	vector int                            // the one that is on its way
+	twin   *natCmpRig                     // the second worker
 	spoil  func(dp *Dataplane, in *Frame) // runs right after NAT
 	super  int                            // super-frames that came through NAT
 	badSum []string                       // super-frames that were sent with a wrong checksum
@@ -132,6 +152,7 @@ type natCmpRig struct {
 	// from inside that were translated on their way to that host since.
 	gaveBack bool
 	toFar    int
+	steered  int // see countSteered
 	// packets that waited for an admission, before and after NAT
 	arrived, waits int
 }
@@ -139,7 +160,7 @@ type natCmpRig struct {
 func newNATCmpRig(c natCmpConf, nat44 func(*Dataplane, *Node, *Frame)) *natCmpRig {
 	r := &natCmpRig{h: NewCGStore(1<<12, wholeRange(natExt, natExt+1), nil), sec: 1000}
 	r.tick(0)
-	features := []Feature{{Name: "nat44", Fn: nat44}, {Name: "spy", Fn: r.spy}}
+	features := []Feature{{Name: "nat44", Fn: r.countSteered(nat44)}, {Name: "spy", Fn: r.spy}}
 	if c.acl != nil {
 		between := func(dp *Dataplane, n *Node, in *Frame) {
 			for _, id := range in.Buffers[:in.N] {
@@ -178,6 +199,11 @@ func newNATCmpRig(c natCmpConf, nat44 func(*Dataplane, *Node, *Frame)) *natCmpRi
 		dp.BindInterfaceV4Fib(2, 7)
 		dp.AddRouteV4MultiLabelsIn(7, 0xcb007100, 24, []uint32{0xcb007209}, []uint16{2}, make([][]uint32, 1), []uint16{1})
 	}
+	if c.own {
+		dp.BindInterfaceV4Fib(0, 8)
+		dp.AddRouteV4MultiLabelsIn(8, 0xcb007100, 24, []uint32{natCmpFar}, []uint16{1}, make([][]uint32, 1), []uint16{1})
+		dp.AddRouteV4MultiLabelsIn(8, 0x0a000000, 24, []uint32{lanHost}, []uint16{0}, make([][]uint32, 1), []uint16{1})
+	}
 	r.h.st.eif.Store(!c.adf)
 	if c.prep != nil {
 		c.prep(r)
@@ -205,7 +231,41 @@ func newNATCmpRig(c natCmpConf, nat44 func(*Dataplane, *Node, *Frame)) *natCmpRi
 			r.badSum = append(r.badSum, fmt.Sprintf("vector %d: %v", r.vector, err))
 		}
 	}
+	if c.twin {
+		c.twin = false
+		r.twin = newNATCmpRig(c, nat44)
+		r.twin.share(r, c.nat)
+	}
 	return r
+}
+
+// share puts r on the store of o, as another worker with these rules.
+func (r *natCmpRig) share(o *natCmpRig, rules NATConfig) {
+	r.h, r.sec = o.h, o.sec
+	rules.SetCGStore(o.h)
+	r.dp.SetNAT(rules)
+}
+
+// countSteered counts, vector by vector, the packets from inside that the short path has
+// steered to the table of the rule's outside interface. If some packets of a vector tried
+// in vain though the look ahead had seen their session, it takes them all for steered
+// ones and subtracts them, so it never counts too many.
+func (r *natCmpRig) countSteered(nat44 func(*Dataplane, *Node, *Frame)) func(*Dataplane, *Node, *Frame) {
+	return func(dp *Dataplane, n *Node, in *Frame) {
+		v := dp.natVec
+		ids, short, missed := in.Buffers, v.short, v.missed // natAhead.at is a place in this frame
+		nat44(dp, n, in)
+		short, missed = v.short-short, v.missed-missed
+		steered, inVain := 0, int(missed)
+		for _, x := range v.pkts[:short+missed] {
+			if x.sess == cgNil {
+				inVain--
+			} else if x.rev == 0 && dp.Pool.steered[ids[x.at]] != 0 {
+				steered++
+			}
+		}
+		r.steered += max(0, steered-inVain)
+	}
 }
 
 // spy writes down each packet as NAT leaves it.
@@ -239,6 +299,9 @@ func (r *natCmpRig) spy(dp *Dataplane, n *Node, in *Frame) {
 // the next tick. Outside of one it goes on, and the next second begins after 0.7 s.
 func (r *natCmpRig) tick(d int64) {
 	r.sec += d
+	if r.twin != nil {
+		r.twin.sec = r.sec
+	}
 	r.h.st.epoch = time.Now().UnixNano() - r.sec*1e9 - 3e8
 }
 
@@ -289,8 +352,18 @@ type natCmpPkt struct {
 }
 
 func (r *natCmpRig) run(v []natCmpPkt) {
+	if r.twin != nil && r.vector%2 == 1 {
+		r.twin.run(v)
+		r.out = r.twin.out
+		return
+	}
 	r.tick(0)
 	r.out = r.out[:0]
+	r.runFrame(v)
+}
+
+// runFrame sends a vector and leaves the clock alone.
+func (r *natCmpRig) runFrame(v []natCmpPkt) {
 	f := r.dp.GetFrame()
 	p := r.dp.Pool
 	for _, q := range v {
@@ -354,6 +427,9 @@ func (r *natCmpRig) state() []string {
 		fmt.Sprintf("table: %v", r.h.Verify()),
 		fmt.Sprintf("free buffers %d", len(dp.Pool.free)),
 	}, r.sessions()...)
+	if r.twin != nil {
+		s = append(s, r.twin.state()...)
+	}
 	if r.flows != nil {
 		all, _ := r.flows.Snapshot(FlowFilter{}, time.Now().Unix())
 		var fl []string
@@ -418,12 +494,16 @@ func (g *natCmpGen) one() natCmpPkt {
 
 // inStore asks the store whether both packets still belong to one session.
 func (g *natCmpGen) inStore(l natCmpLive) bool {
-	key := func(b []byte) cgKey {
+	key := func(b []byte, table uint32) cgKey {
 		h := b[EthHeaderLen:]
-		return cgMakeKey(h[9], binary.BigEndian.Uint32(h[12:]), binary.BigEndian.Uint32(h[16:]), binary.BigEndian.Uint16(h[20:]), binary.BigEndian.Uint16(h[22:]), 0)
+		return cgMakeKey(h[9], binary.BigEndian.Uint32(h[12:]), binary.BigEndian.Uint32(h[16:]), binary.BigEndian.Uint16(h[20:]), binary.BigEndian.Uint16(h[22:]), table)
 	}
-	i, rev, ok := g.st.lookup(key(l.out.b))
-	k, rev2, ok2 := g.st.lookup(key(l.in.b))
+	table := uint32(0)
+	if g.cfg.own {
+		table = 8
+	}
+	i, rev, ok := g.st.lookup(key(l.out.b, table))
+	k, rev2, ok2 := g.st.lookup(key(l.in.b, 0))
 	return ok && ok2 && i == k && !rev && rev2
 }
 
@@ -439,9 +519,9 @@ func (g *natCmpGen) live() natCmpPkt {
 func (g *natCmpGen) again(o natCmpPkt, flags uint8) natCmpPkt {
 	h := o.b[EthHeaderLen:]
 	n := g.rng.Intn(70)
-	if o.gso = g.rng.Intn(12) == 0 && h[9] == protoTCP && !g.cfg.vrf && !g.cfg.vlan; o.gso {
+	if o.gso = g.rng.Intn(12) == 0 && !g.cfg.vrf && !g.cfg.vlan; o.gso {
 		n = 5000
-		g.kind["super-frame"]++
+		g.kind[map[bool]string{true: "UDP super-frame", false: "TCP super-frame"}[h[9] == protoUDP]]++
 	}
 	o.b = natCmpBytes(binary.BigEndian.Uint32(h[12:]), binary.BigEndian.Uint32(h[16:]), h[9], binary.BigEndian.Uint16(h[20:]),
 		binary.BigEndian.Uint16(h[22:]), n, flags, false, 0, g.rng.Intn(4) > 0)
@@ -474,6 +554,8 @@ func (g *natCmpGen) other() natCmpPkt {
 		dst = routerIP
 	case 4:
 		dst = natCmpInIP + uint32(rng.Intn(6))
+	case 5:
+		dst = natExt + 8
 	}
 	flags, pay, l4 := natCmpFlags[rng.Intn(len(natCmpFlags))], rng.Intn(70), []uint8{protoUDP, protoTCP}[rng.Intn(2)]
 	switch k := rng.Intn(26); {
@@ -769,7 +851,7 @@ func TestNATCompare(t *testing.T) {
 	}
 	for i, cfg := range natCmpConfs() {
 		t.Run(cfg.name, inBubble(func(t *testing.T) {
-			a, b := newNATCmpRig(cfg, Nat44Fn), newNATCmpRig(cfg, Nat44Fn)
+			a, b := newNATCmpRig(cfg, nat44Long), newNATCmpRig(cfg, Nat44Fn)
 			g := &natCmpGen{cfg: cfg, rng: rand.New(rand.NewSource(int64(i))), kind: map[string]int{}}
 			if v, err := natCompare(cfg, a, b, g, vectors, nil); err != nil {
 				t.Fatalf("vector %d, %v", v, err)
@@ -779,12 +861,20 @@ func TestNATCompare(t *testing.T) {
 			}
 			// The comparison says nothing about what never came.
 			st := b.h.st
-			t.Logf("created %d, expired %d, expedited %d, super-frames %d, waited %d and %d, to the remote again %d, %v", st.created.Load(), st.expired.Load(), st.expedited.Load(), b.super, b.arrived, b.waits, b.toFar, g.kind)
+			t.Logf("created %d, expired %d, expedited %d, super-frames %d, waited %d and %d, to the remote again %d, steered %d, %v", st.created.Load(), st.expired.Load(), st.expedited.Load(), b.super, b.arrived, b.waits, b.toFar, b.steered, g.kind)
 			if st.created.Load() < uint64(500/part) || st.expired.Load() < uint64(100/part) || st.expedited.Load() < uint64(20/part) {
 				t.Error("hardly a session came and went")
 			}
-			if b.super == 0 && !cfg.vrf && !cfg.vlan {
-				t.Error("no super-frame")
+			tried := b.dp.natVec.short + b.dp.natVec.missed
+			t.Logf("%d of %d packets took the short path", b.dp.natVec.short, tried)
+			if b.dp.natVec.short < uint64(1000/part) || b.dp.natVec.missed < uint64(100/part) || b.dp.natVec.missed > tried*2/3 {
+				t.Error("too few packets took the short path, or too few tried in vain")
+			}
+			if a.dp.natVec.short+a.dp.natVec.missed != 0 {
+				t.Error("setup: the first router took the short path")
+			}
+			if !cfg.vrf && !cfg.vlan && (b.super == 0 || g.kind["UDP super-frame"] < 8/part || g.kind["TCP super-frame"] < 8/part) {
+				t.Error("too few super-frames")
 			}
 			if cfg.acl != nil && b.arrived < 300/part {
 				t.Error("hardly a packet waited for its admission before NAT", b.arrived)
@@ -795,13 +885,59 @@ func TestNATCompare(t *testing.T) {
 					t.Errorf("%q came %d times", k, g.kind[k])
 				}
 			}
-			if bad := append(a.badSum, b.badSum...); len(bad) != 0 {
+			if cfg.nat.Masquerade[0].HasOutIf && b.steered < 1000/part {
+				t.Error("hardly a packet from inside was steered on the short path", b.steered)
+			}
+			bad := append(a.badSum, b.badSum...)
+			if cfg.twin {
+				bad = append(append(bad, a.twin.badSum...), b.twin.badSum...)
+			}
+			if len(bad) != 0 {
 				t.Errorf("%d bad super-frames, %s", len(bad), bad[0])
 			}
 			if strings.HasPrefix(cfg.name, "rules ") && b.toFar < 200/part {
 				t.Error("hardly a packet to the remote host after the router gave its address back", b.toFar)
 			}
 		}))
+	}
+}
+
+// The count of steered packets takes neither one from outside for them, nor one that
+// comes after a dropped packet for another one.
+func TestNATCompareCountsSteered(t *testing.T) {
+	confs := natCmpConfs()
+	g := natAheadRigsFor(t, confs[slices.IndexFunc(confs, func(c natCmpConf) bool { return c.name == "steered" })])
+	one := natAheadFlow{natCmpInIP, 3000, 80, natCmpFar, protoUDP}
+	g.open(one)
+	// A host may have one session, so a second one is refused.
+	g.a.h.st.limits.maxSessions.Store(1)
+	g.b.h.st.limits.maxSessions.Store(1)
+	dropped := natAheadFlow{natCmpInIP, 3001, 80, natCmpFar, protoUDP}.out(0)
+	for _, tc := range []struct {
+		kinds string // dropped, inside, or an answer from outside
+		want  int
+	}{{"i", 1}, {"a", 0}, {"di", 1}, {"dia", 1}, {"daiaddi", 2}, {"iiad", 2}} {
+		before := g.b.steered
+		short, _ := g.run(nil, func(r *natCmpRig) (v []natCmpPkt) {
+			for _, k := range tc.kinds {
+				v = append(v, map[rune]natCmpPkt{'d': dropped, 'i': one.out(0), 'a': one.answer(t, r, 0)}[k])
+			}
+			return v
+		})
+		d := strings.Count(tc.kinds, "d")
+		if len(g.b.out) != 2*(len(tc.kinds)-d) || int(short) != len(tc.kinds)-d {
+			t.Fatalf("setup: %s: %d took the short path, %v", tc.kinds, short, g.b.out)
+		}
+		if n := g.b.steered - before; n != tc.want {
+			t.Errorf("%s: counted %d steered packets, want %d", tc.kinds, n, tc.want)
+		}
+	}
+}
+
+// A session fills one cache line, which is what the look ahead fetches.
+func TestNATCompareSessionSize(t *testing.T) {
+	if n := unsafe.Sizeof(cgSession{}); n != 64 {
+		t.Errorf("a session has %d bytes, want 64", n)
 	}
 }
 
@@ -812,7 +948,7 @@ func TestNATCompareChecksums(t *testing.T) {
 	cfg := natCmpConfs()[0]
 	for _, pr := range []uint8{protoUDP, protoTCP} {
 		for _, ext := range []uint16{3000, 4001} { // the external port: the inside one, and another
-			a, b := newNATCmpRig(cfg, Nat44Fn), newNATCmpRig(cfg, Nat44Fn)
+			a, b := newNATCmpRig(cfg, nat44Long), newNATCmpRig(cfg, Nat44Fn)
 			both := func(v ...natCmpPkt) {
 				a.run(v)
 				b.run(v)
@@ -830,6 +966,8 @@ func TestNATCompareChecksums(t *testing.T) {
 			in := natCmpBytes(natCmpFar, natExt, pr, 80, ext, 20, 0x12, false, 0, true)
 			both(natCmpPkt{outside: 1, b: in})
 			out[EthHeaderLen+33], in[EthHeaderLen+33] = 0x10, 0x10
+			both(natCmpPkt{b: out}) // the ACK that completes the handshake
+			b.dp.natVec.vain = false
 			at := map[uint8]int{protoUDP: EthHeaderLen + 26, protoTCP: EthHeaderLen + 36}[pr]
 			for dir, p := range [][]byte{out, in} {
 				none := 0
@@ -842,7 +980,11 @@ func TestNATCompareChecksums(t *testing.T) {
 						binary.BigEndian.PutUint16(q[at:], natCmpL4Sum(q[EthHeaderLen:], 20))
 						v[i] = natCmpPkt{outside: uint16(dir), b: q}
 					}
+					short := b.dp.natVec.short
 					both(v...)
+					if n := b.dp.natVec.short - short; n != 64 {
+						t.Fatalf("protocol %d, direction %d: %d of 64 packets took the short path", pr, dir, n)
+					}
 					for _, line := range b.out[64:] {
 						q, err := hex.DecodeString(line[strings.LastIndexByte(line, ' ')+1:])
 						if err != nil {
@@ -954,7 +1096,7 @@ func TestNATCompareFinds(t *testing.T) {
 		t.Run(tc.name, inBubble(func(t *testing.T) {
 			confs := natCmpConfs()
 			cfg := confs[slices.IndexFunc(confs, func(c natCmpConf) bool { return c.name == tc.conf })]
-			a, b := newNATCmpRig(cfg, Nat44Fn), newNATCmpRig(cfg, Nat44Fn)
+			a, b := newNATCmpRig(cfg, nat44Long), newNATCmpRig(cfg, Nat44Fn)
 			g := &natCmpGen{cfg: cfg, rng: rand.New(rand.NewSource(1)), kind: map[string]int{}}
 			now, done := 0, -1
 			b.spoil = func(dp *Dataplane, in *Frame) {
