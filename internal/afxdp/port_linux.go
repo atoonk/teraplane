@@ -581,7 +581,11 @@ func (p *Port) UmemPool() *dataplane.BufferPool {
 	if p.zcPool == nil {
 		// reg.Bytes() is the socket's UMEM (packetio's afxdp Region aliases
 		// it, no copy), so BufferID = Addr/FrameSize arithmetic below holds.
-		p.zcPool = dataplane.NewExternalPool(p.reg.Bytes(), p.reg.FrameSize())
+		pool, err := dataplane.NewExternalPool(p.reg.Bytes(), p.reg.FrameSize(), p.reg.FrameSize())
+		if err != nil {
+			panic("afxdp: " + err.Error()) // the socket is open: its region has frames
+		}
+		p.zcPool = pool
 		// Mirror the library's own split (NumFrames-TxFrames frames of RX,
 		// then the TX region); ringOpts asks for 8192/4096 on the native
 		// path. Recomputed from the live UMEM so an auto-bumped FrameSize
@@ -774,7 +778,7 @@ func (p *Port) readBatchZC(dp *dataplane.Dataplane, f *dataplane.Frame, max int)
 	// the socket's TX frame pool (addresses in the TX region, never a
 	// recycled RX frame).
 	if need := zcAllocReserve - p.zcPool.NumFree(); need > 0 {
-		fs := uint64(p.zcPool.BufSize())
+		fs := uint64(p.zcPool.Stride())
 		for _, d := range p.txq.Alloc(need) {
 			// Park, not Free: these frames come from the socket's own pools
 			// and were never dataplane-owned (the debug checker knows the
@@ -788,7 +792,7 @@ func (p *Port) readBatchZC(dp *dataplane.Dataplane, f *dataplane.Frame, max int)
 		if !ok {
 			break
 		}
-		p.zcScr = append(p.zcScr, packetio.Desc{Addr: uint64(id) * uint64(p.zcPool.BufSize())})
+		p.zcScr = append(p.zcScr, packetio.Desc{Addr: uint64(id) * uint64(p.zcPool.Stride())})
 	}
 	if len(p.zcScr) > 0 {
 		// Recycle pushes unconditionally to the socket's RX pool, while
@@ -819,7 +823,7 @@ func (p *Port) readBatchZC(dp *dataplane.Dataplane, f *dataplane.Frame, max int)
 	if len(descs) == 0 {
 		return 0
 	}
-	fs := uint64(p.zcPool.BufSize())
+	fs := uint64(p.zcPool.Stride())
 	n := 0
 	for i := range descs {
 		d := descs[i]
@@ -1005,7 +1009,7 @@ func padRunt(buf []byte, ln int) int {
 // queued belong to the kernel until completion and must NOT be freed here.
 func (p *Port) writeIDsZC(ids []dataplane.BufferID) {
 	pool := p.zcPool
-	fs := uint64(pool.BufSize())
+	fs, room := uint64(pool.Stride()), pool.Capacity()
 	p.zcTxScr = p.zcTxScr[:0]
 	for _, id := range ids {
 		m := pool.Meta(id)
@@ -1014,7 +1018,7 @@ func (p *Port) writeIDsZC(ids []dataplane.BufferID) {
 			pool.FreeChain(id)
 			continue
 		}
-		if uint64(m.DataOff) >= fs {
+		if int(m.DataOff) >= room {
 			// The descriptor address is id*fs+DataOff and every disposition
 			// below recovers the id as Addr/fs, so an out-of-frame DataOff
 			// would transmit, loan out and later FREE a different, live

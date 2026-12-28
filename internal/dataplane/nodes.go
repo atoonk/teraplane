@@ -211,11 +211,11 @@ func (dp *Dataplane) ethAlike(in *Frame, i int, port uint16) (n int) {
 	}
 	mac, tag := macKey(d), ethTagKey(d)
 	bytes := uint64(0)
-	meta, data, size := p.meta, p.data, p.bufSize
+	meta, data, stride := p.meta, p.data, p.stride
 	rest := in.Buffers[i+1 : in.N]
 	for _, id := range rest {
 		m := &meta[id]
-		off := int(id)*size + int(m.DataOff)
+		off := int(id)*stride + int(m.DataOff)
 		if m.InputIf != port || m.Length < ethKeyLen || m.GSOType != 0 {
 			break // another port, too short to compare, or a chain, whose bytes LiveLen counts
 		}
@@ -288,7 +288,7 @@ func ip4InputFn(dp *Dataplane, n *Node, in *Frame) {
 // returns the index of the first packet that is not like that, or in.N.
 func (dp *Dataplane) ip4SkipPlain(in *Frame, i int) int {
 	p := dp.Pool
-	meta, data, size := p.meta, p.data, p.bufSize
+	meta, data, stride := p.meta, p.data, p.stride
 	for ; i < in.N; i++ {
 		id := in.Buffers[i]
 		m := &meta[id]
@@ -296,7 +296,7 @@ func (dp *Dataplane) ip4SkipPlain(in *Frame, i int) int {
 		if room < IPv4HeaderLen {
 			break
 		}
-		off := int(id)*size + int(m.DataOff) + int(m.L3Off)
+		off := int(id)*stride + int(m.DataOff) + int(m.L3Off)
 		h := (*[IPv4HeaderLen]byte)(data[off : off+IPv4HeaderLen : off+IPv4HeaderLen])
 		if !ipv4Plain(h, room) || !checksumValid20(h) {
 			break
@@ -424,7 +424,7 @@ func ip4RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 // close to the limit; TestShortLoopsMakeNoCalls looks at the machine code.
 func (dp *Dataplane) ip4RewriteRun(in *Frame, i int, readyToRewrite bool, nexts *[MaxFrame]uint8) int {
 	p := dp.Pool
-	adjs, meta, data, size := dp.Adj, p.meta, p.data, p.bufSize
+	adjs, meta, data, stride := dp.Adj, p.meta, p.data, p.stride
 	allSpecial := dp.hasTCPMSS
 	hasBond, hasLocal := dp.hasBond, p.localLive != 0
 	// Consecutive packets usually leave by the same interface: its MTU is read
@@ -436,7 +436,7 @@ func (dp *Dataplane) ip4RewriteRun(in *Frame, i int, readyToRewrite bool, nexts 
 		m := &meta[id]
 		adj := &adjs[m.NextHop]
 		l3 := int(m.DataOff) + int(m.L3Off)
-		off := int(id)*size + l3
+		off := int(id)*stride + l3
 		h := (*[IPv4HeaderLen]byte)(data[off : off+IPv4HeaderLen : off+IPv4HeaderLen])
 		if adj.IfID != ifID {
 			dp.countTxLog(ifID, pkts, bytes)

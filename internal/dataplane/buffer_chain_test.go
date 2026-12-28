@@ -17,15 +17,15 @@ func chainLen(p *BufferPool, head BufferID) int {
 	}
 }
 
-// poolTiers are the buffer strides a pool is built with (config.PoolBufSize):
-// the default, and the jumbo tier. The chain geometry must hold for both,
+// poolTiers are the capacities a pool is built with (config.PoolBufSize): the
+// default, the middle and the jumbo tier. The chain geometry must hold for all,
 // because a GSO super-frame chains across whichever the config chose.
-var poolTiers = []int{2048, 9344}
+var poolTiers = []int{2048, 4096, 9344}
 
 func TestChainCapacityGeometry(t *testing.T) {
 	for _, bufSize := range poolTiers {
 		p := NewBufferPool(64, bufSize)
-		headCap := bufSize - Headroom // 1984 at the default stride
+		headCap := bufSize - Headroom // 1984 in the default tier
 		cases := map[int]int{
 			1:                     1,
 			headCap:               1,

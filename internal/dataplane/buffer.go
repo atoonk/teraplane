@@ -1,6 +1,10 @@
 package dataplane
 
-import "unsafe"
+import (
+	"fmt"
+	"math"
+	"unsafe"
+)
 
 // BufferID is a 32-bit index into a BufferPool: frames carry these
 // instead of pointers. Index->memory translation is a multiply+add.
@@ -11,8 +15,8 @@ type BufferID uint32
 // arrived — e.g. untagged ingress, 802.1Q-tagged egress — by writing backwards
 // instead of shifting the packet.
 //
-// It is exactly one cache line so packet data stays line-aligned (buffers
-// are 2048-stride): a smaller value makes every minimum-size packet
+// It is exactly one cache line so packet data stays line-aligned (as long as
+// the stride of the pool is a multiple of one, too): a smaller value makes every minimum-size packet
 // straddle two lines and measurably slows every node (~10% on the
 // in-memory pipeline).
 const Headroom = 64
@@ -70,16 +74,19 @@ type chainRec struct {
 	csumOff   uint16 // checksum field offset within the L4 header
 }
 
-// BufferPool is a preallocated arena of fixed-size packet buffers plus a
+// BufferPool is a preallocated arena of equal packet buffers plus a
 // parallel metadata array and a LIFO free stack. Everything is allocated
 // once at startup; steady-state alloc/free is a stack push/pop and the Go GC
 // never sees per-packet objects.
 type BufferPool struct {
-	meta    []PacketBuffer
-	data    []byte // one arena: buffer i occupies data[i*bufSize : (i+1)*bufSize]
-	free    []BufferID
-	bufSize int
-	chain   []chainRec // sparse super-frame sidecar (touched only for GSO chains)
+	meta []PacketBuffer
+	data []byte // one arena: buffer i is data[i*stride : i*stride+capacity]
+	free []BufferID
+	// How much a buffer holds, and how far it is from one buffer to the next.
+	// Whatever finds a buffer needs the stride, whatever fills one the capacity.
+	// What lies between two buffers is not the pool's.
+	capacity, stride int
+	chain            []chainRec // sparse super-frame sidecar (touched only for GSO chains)
 	// steered is a second sparse sidecar: for a packet whose FIB lookup NAT has
 	// sent through another interface's table, the (+1-biased) interface it
 	// really arrived on; 0 for every other packet. Written by steerLookup,
@@ -170,17 +177,20 @@ func (p *BufferPool) debugFree(id BufferID) {
 	}
 }
 
-func NewBufferPool(nBuffers, bufSize int) *BufferPool {
-	p := &BufferPool{
-		meta:    make([]PacketBuffer, nBuffers),
-		data:    make([]byte, nBuffers*bufSize),
-		free:    make([]BufferID, nBuffers),
-		bufSize: bufSize,
-		chain:   make([]chainRec, nBuffers),
-		steered: make([]uint16, nBuffers),
-		local:   make([]bool, nBuffers),
-		waits:   make([]uint8, nBuffers),
+// NewBufferPool makes a pool of nBuffers that hold capacity bytes each, end to end.
+func NewBufferPool(nBuffers, capacity int) *BufferPool {
+	return newOwnPool(nBuffers, capacity, capacity)
+}
+
+// newOwnPool is NewBufferPool with buffers that lie stride bytes apart. It panics
+// where NewExternalPool returns an error: the numbers are the program's own.
+func newOwnPool(nBuffers, capacity, stride int) *BufferPool {
+	need, err := arenaSize(nBuffers, capacity, stride)
+	if err != nil {
+		panic("BufferPool: " + err.Error())
 	}
+	p := newPool(make([]byte, need), nBuffers, capacity, stride)
+	p.free = p.free[:nBuffers]
 	for i := range p.free {
 		// LIFO: hand out low IDs first so recently-freed (cache-warm) buffers
 		// are reused immediately.
@@ -189,33 +199,87 @@ func NewBufferPool(nBuffers, bufSize int) *BufferPool {
 	return p
 }
 
+// newPool is a pool over data with nothing on its free list.
+func newPool(data []byte, n, capacity, stride int) *BufferPool {
+	return &BufferPool{
+		meta:     make([]PacketBuffer, n),
+		data:     data[:len(data):len(data)],
+		free:     make([]BufferID, 0, n),
+		capacity: capacity,
+		stride:   stride,
+		chain:    make([]chainRec, n),
+		steered:  make([]uint16, n),
+		local:    make([]bool, n),
+		waits:    make([]uint8, n),
+	}
+}
+
+// arenaSize is how many bytes n buffers take, up to the end of the last one: nothing
+// has to follow it. The error says why there can be no such pool.
+func arenaSize(n, capacity, stride int) (int, error) {
+	if err := checkCapacity(capacity); err != nil {
+		return 0, err
+	}
+	switch {
+	case stride < capacity:
+		return 0, fmt.Errorf("buffers of %d bytes, only %d apart", capacity, stride)
+	case n < 1 || uint64(n) > maxBuffers:
+		return 0, fmt.Errorf("%d buffers, not between 1 and %d", n, uint64(maxBuffers))
+	case n-1 > (math.MaxInt-capacity)/stride:
+		return 0, fmt.Errorf("%d buffers, %d apart, are more memory than there can be", n, stride)
+	}
+	return (n-1)*stride + capacity, nil
+}
+
+// checkCapacity comes before any arithmetic with a capacity. PacketBuffer has 16 bits for
+// an offset and for a length.
+func checkCapacity(capacity int) error {
+	if capacity <= Headroom || capacity > math.MaxUint16 {
+		return fmt.Errorf("a buffer of %d bytes; it must hold more than the headroom of %d, and at most %d", capacity, Headroom, math.MaxUint16)
+	}
+	return nil
+}
+
+// maxBuffers is one less than a BufferID has values: chainRec.next holds an ID plus one,
+// and that must fit too.
+const maxBuffers = math.MaxUint32
+
 // NewExternalPool wraps caller-owned memory (e.g. an AF_XDP UMEM) as a
 // buffer pool: BufferID = frame index into mem, no copy between the wire
-// and the graph. Ownership differs from a normal pool: the free stack
-// starts EMPTY because every frame initially belongs to the I/O backend
-// (kernel fill ring). Buffers enter the dataplane when the backend wraps a
-// received frame in a BufferID, and Free/FreeN park them on the free stack
-// until the backend drains it (PopFree) to hand frames back to the kernel.
-// Alloc still works for anything the backend has parked, but a source that
-// generates packets should use a normal pool.
+// and the graph. The first buffer starts where mem does, each holds capacity
+// bytes, and the next one starts stride bytes further on. There are as many as
+// fit whole. The pool neither reads nor writes what lies between two of them.
+//
+// Ownership differs from a normal pool: the free stack starts EMPTY because
+// every frame initially belongs to the I/O backend (kernel fill ring). Buffers
+// enter the dataplane when the backend wraps a received frame in a BufferID,
+// and Free/FreeN park them on the free stack until the backend drains it
+// (PopFree) to hand frames back to the kernel. Alloc still works for anything
+// the backend has parked, but a source that generates packets should use a
+// normal pool.
 //
 // History: built and reverted in July (docs/RESULTS-UMEM-POOL.md: at 64B on
 // 10G the copy acts as a prefetch, so removing it lost). Restored for the
 // DESIGN-INUMEM premise gate: 100G profiling showed the copies are 23% of
 // the box at 80B, and the July A/B never measured above 64B.
-func NewExternalPool(mem []byte, frameSize int) *BufferPool {
-	n := len(mem) / frameSize
-	return &BufferPool{
-		meta:     make([]PacketBuffer, n),
-		data:     mem[: n*frameSize : n*frameSize],
-		free:     make([]BufferID, 0, n),
-		bufSize:  frameSize,
-		chain:    make([]chainRec, n), // keep chain ops safe (GSO postdates e30645b)
-		steered:  make([]uint16, n),
-		local:    make([]bool, n),
-		waits:    make([]uint8, n),
-		external: true,
+func NewExternalPool(mem []byte, capacity, stride int) (*BufferPool, error) {
+	if err := checkCapacity(capacity); err != nil {
+		return nil, err
 	}
+	n := 1 // the last buffer needs only its capacity; every other one a whole stride
+	if stride > 0 && len(mem) > capacity {
+		n += (len(mem) - capacity) / stride
+	}
+	need, err := arenaSize(n, capacity, stride)
+	if err != nil {
+		return nil, err
+	}
+	if len(mem) < need {
+		return nil, fmt.Errorf("%d bytes of memory do not hold a buffer of %d", len(mem), capacity)
+	}
+	p := newPool(mem[:need], n, capacity, stride)
+	p.external = true
+	return p, nil
 }
 
 // External reports whether this pool wraps caller-owned memory (an I/O
@@ -289,20 +353,26 @@ func (p *BufferPool) Park(id BufferID) {
 
 func (p *BufferPool) Cap() int     { return len(p.meta) }
 func (p *BufferPool) NumFree() int { return len(p.free) }
-func (p *BufferPool) BufSize() int { return p.bufSize }
+
+// Capacity is how many bytes a buffer holds, the headroom among them.
+func (p *BufferPool) Capacity() int { return p.capacity }
+
+// Stride is how many bytes lie between the starts of two neighbouring buffers:
+// buffer id starts at id*Stride() in the arena.
+func (p *BufferPool) Stride() int { return p.stride }
 
 // Meta returns the metadata record for a buffer.
 func (p *BufferPool) Meta(id BufferID) *PacketBuffer { return &p.meta[id] }
 
 // Data returns the whole backing buffer for a buffer ID.
 func (p *BufferPool) Data(id BufferID) []byte {
-	off := int(id) * p.bufSize
-	return p.data[off : off+p.bufSize]
+	off := int(id) * p.stride
+	return p.data[off : off+p.capacity]
 }
 
 // Bytes returns the live packet bytes for a buffer.
 func (p *BufferPool) Bytes(id BufferID, m *PacketBuffer) []byte {
-	off := int(id)*p.bufSize + int(m.DataOff)
+	off := int(id)*p.stride + int(m.DataOff)
 	return p.data[off : off+int(m.Length)]
 }
 
@@ -310,11 +380,11 @@ func (p *BufferPool) Bytes(id BufferID, m *PacketBuffer) []byte {
 // the end. For the loops that copy every packet: it takes one bounds check,
 // Data and a slice of it take several.
 func (p *BufferPool) Arrival(id BufferID) []byte {
-	off := int(id) * p.bufSize
-	return p.data[off+Headroom : off+p.bufSize : off+p.bufSize]
+	off := int(id) * p.stride
+	return p.data[off+Headroom : off+p.capacity : off+p.capacity]
 }
 
-// Arena is the memory of all buffers, BufSize apart in the order of their IDs, and
+// Arena is the memory of all buffers, Stride apart in the order of their IDs, and
 // Metas the metadata in the same order. For the loops that describe a batch to a
 // driver, or a driver's batch to the graph.
 func (p *BufferPool) Arena() []byte         { return p.data }
@@ -324,7 +394,7 @@ func (p *BufferPool) Metas() []PacketBuffer { return p.meta }
 // has checked that the header is inside the packet. (A view of constant size
 // takes one bounds check; Bytes and Data take several.)
 func (p *BufferPool) ip4Header(id BufferID, m *PacketBuffer) *[IPv4HeaderLen]byte {
-	off := int(id)*p.bufSize + int(m.DataOff) + int(m.L3Off)
+	off := int(id)*p.stride + int(m.DataOff) + int(m.L3Off)
 	return (*[IPv4HeaderLen]byte)(p.data[off : off+IPv4HeaderLen : off+IPv4HeaderLen])
 }
 
@@ -687,14 +757,14 @@ func (p *BufferPool) FreeChainN(ids []BufferID) {
 }
 
 // ChainCapacity returns how many buffers a frame of frameLen live bytes needs:
-// the head holds bufSize-Headroom bytes (it reserves headroom like an RX
-// buffer), each tail holds bufSize. Derived from real geometry — no magic length.
+// the head holds capacity-Headroom bytes (it reserves headroom like an RX
+// buffer), each tail holds capacity.
 func (p *BufferPool) ChainCapacity(frameLen int) int {
-	headCap := p.bufSize - Headroom
+	headCap := p.capacity - Headroom
 	if frameLen <= headCap {
 		return 1
 	}
-	return 1 + (frameLen-headCap+p.bufSize-1)/p.bufSize
+	return 1 + (frameLen-headCap+p.capacity-1)/p.capacity
 }
 
 // AllocChainFrom builds a buffer chain holding src, head data starting at
@@ -704,7 +774,7 @@ func (p *BufferPool) ChainCapacity(frameLen int) int {
 // (last == 0), so it never depends on a recycled buffer's prior link. The head's
 // chain/GSO metadata (Total, GSOType, ...) is the caller's to fill after.
 func (p *BufferPool) AllocChainFrom(src []byte) (BufferID, bool) {
-	headCap := p.bufSize - Headroom
+	headCap := p.capacity - Headroom
 	head, ok := p.Alloc()
 	if !ok {
 		return 0, false
@@ -728,8 +798,8 @@ func (p *BufferPool) AllocChainFrom(src []byte) (BufferID, bool) {
 			return 0, false
 		}
 		c := n - off
-		if c > p.bufSize {
-			c = p.bufSize
+		if c > p.capacity {
+			c = p.capacity
 		}
 		copy(p.Data(tail), src[off:off+c])
 		tm := &p.meta[tail]
@@ -770,7 +840,7 @@ func (p *BufferPool) AllocChainFromSegs(segs [][]byte, skip, total int) (BufferI
 		}
 	}()
 	cur := head
-	curCap := p.bufSize - Headroom
+	curCap := p.capacity - Headroom
 	curLen := 0
 	dst := p.Data(head)[Headroom:]
 	remaining := total
@@ -793,7 +863,7 @@ func (p *BufferPool) AllocChainFromSegs(segs [][]byte, skip, total int) (BufferI
 				p.meta[tail] = PacketBuffer{}
 				p.chain[tail] = chainRec{}
 				p.chain[cur].next = tail + 1 // +1-biased link
-				cur, curCap, curLen = tail, p.bufSize, 0
+				cur, curCap, curLen = tail, p.capacity, 0
 				dst = p.Data(tail)
 			}
 			room := curCap - curLen

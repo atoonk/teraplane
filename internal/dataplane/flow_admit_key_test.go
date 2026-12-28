@@ -56,7 +56,7 @@ func TestArrivalKeyEndsWithTheBuffer(t *testing.T) {
 		pool := func() (*BufferPool, []BufferID) {
 			var p *BufferPool
 			if external {
-				p = NewExternalPool(make([]byte, 16*2048), 2048)
+				p = newExternal(t, 16, 2048, 2048)
 				for i := 0; i < 16; i++ {
 					p.Park(BufferID(i))
 				}
@@ -111,7 +111,7 @@ func TestArrivalKeyEndsWithTheBuffer(t *testing.T) {
 // free. What NAT noted about its last packet must not be there either: it says
 // which interface, and so which subscriber's table, a packet came from.
 func TestLoanedOutFrameIsNotSteered(t *testing.T) {
-	p := NewExternalPool(make([]byte, 4*2048), 2048)
+	p := newExternal(t, 4, 2048, 2048)
 	m := p.Meta(1)
 	m.Reset(Headroom, 60, 3)
 	p.steerLookup(m, 5)

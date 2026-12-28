@@ -1,8 +1,8 @@
 package config
 
-// Buffer-pool tiers. The dataplane's packet buffers are one fixed stride per
+// Buffer-pool tiers. The dataplane's packet buffers are of one fixed size per
 // worker, allocated once at Start; a packet has to fit one buffer (the graph
-// chains only GSO super-frames), so the stride is chosen from the largest MTU
+// chains only GSO super-frames), so the size is chosen from the largest MTU
 // anywhere in the config. Three tiers rather than an exact fit, so an MTU
 // change inside a tier stays a live commit and the default configs keep the
 // 2048-byte buffers whose cache footprint the fast path was measured with.
@@ -18,7 +18,7 @@ const (
 	poolBufOverhead = 64 + 18
 )
 
-// PoolBufSize is the packet-buffer stride the config needs: the smallest tier
+// PoolBufSize is how much a packet buffer has to hold for the config: the smallest tier
 // that carries every configured MTU. An unset MTU is the 1500 default.
 func PoolBufSize(c *Config) int {
 	return PoolBufSizeFor(MaxConfiguredMTU(c))
@@ -36,7 +36,7 @@ func PoolBufSizeFor(mtu int) int {
 	}
 }
 
-// PoolMTUCeiling is the largest MTU a pool of this stride delivers.
+// PoolMTUCeiling is the largest MTU a pool of buffers of this size delivers.
 func PoolMTUCeiling(bufSize int) int {
 	return bufSize - poolBufOverhead
 }

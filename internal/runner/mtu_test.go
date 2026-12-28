@@ -17,14 +17,14 @@ import (
 // re-derived rather than silently allowing undeliverable MTUs.
 func TestMaxMTUFitsBufferPool(t *testing.T) {
 	dp := dataplane.NewForwarder(dataplane.Config{Routes: -1, BufSize: config.PoolBufSizeFor(config.MaxMTU)})
-	limit := dp.Pool.BufSize() - dataplane.Headroom - (dataplane.EthHeaderLen + dataplane.VlanTagLen)
+	limit := dp.Pool.Capacity() - dataplane.Headroom - (dataplane.EthHeaderLen + dataplane.VlanTagLen)
 	if config.MaxMTU > limit {
 		t.Fatalf("config.MaxMTU %d exceeds the deliverable maximum %d (bufSize %d - headroom %d - L2 %d)",
-			config.MaxMTU, limit, dp.Pool.BufSize(), dataplane.Headroom,
+			config.MaxMTU, limit, dp.Pool.Capacity(), dataplane.Headroom,
 			dataplane.EthHeaderLen+dataplane.VlanTagLen)
 	}
-	if got := config.PoolMTUCeiling(dp.Pool.BufSize()); got != limit {
-		t.Fatalf("config.PoolMTUCeiling(%d) = %d, the pool delivers %d", dp.Pool.BufSize(), got, limit)
+	if got := config.PoolMTUCeiling(dp.Pool.Capacity()); got != limit {
+		t.Fatalf("config.PoolMTUCeiling(%d) = %d, the pool delivers %d", dp.Pool.Capacity(), got, limit)
 	}
 	if config.MaxMTU != limit {
 		t.Logf("note: config.MaxMTU %d < deliverable max %d (allowed, but headroom is unused)", config.MaxMTU, limit)

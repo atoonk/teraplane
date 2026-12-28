@@ -329,15 +329,8 @@ func (dp *Dataplane) segmentChain(id BufferID, m *PacketBuffer, mtu uint16, out 
 		l2, _ = gsoL2Len(eth)
 	}
 	segCap := int(mtu) + l2
-	if max := p.BufSize() - Headroom; segCap > max {
+	if max := p.Capacity() - Headroom; segCap > max {
 		segCap = max // a segment must fit one buffer, whatever the egress MTU says
-	}
-	// PacketBuffer.Length is 16-bit. Unreachable with the default 2048-byte
-	// buffers, but Config.BufSize is a public field and the clamp above derives
-	// segCap from it, so this stays as the invariant that keeps a large BufSize
-	// from silently overflowing a segment length.
-	if segCap > 65535 {
-		segCap = 65535
 	}
 	_, gsoSize, hdrLen, csumStart, _ := p.GSO(id)
 	plan, ok := PlanGSO(m.GSOType, gsoSize, hdrLen, csumStart, eth, n, segCap)

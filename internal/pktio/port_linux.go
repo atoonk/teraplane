@@ -668,7 +668,7 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 	var w int
 	var bytes uint64
 	if from != nil {
-		w, bytes = leaving(ids, p.fromDescs[:], pool.Metas(), pool.BufSize(), maxLen)
+		w, bytes = leaving(ids, p.fromDescs[:], pool.Metas(), pool.Stride(), maxLen)
 	} else {
 		w, bytes = pool.PlainRun(ids, maxLen)
 	}
@@ -687,7 +687,7 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 		}
 		ids[w] = id
 		if from != nil {
-			p.fromDescs[w] = departure(id, m, pool.BufSize())
+			p.fromDescs[w] = departure(id, m, pool.Stride())
 		}
 		w++
 		bytes += uint64(m.Length)

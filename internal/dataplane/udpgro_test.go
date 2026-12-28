@@ -83,7 +83,7 @@ func udpGRODeliver(t *testing.T, dp *Dataplane, frame []byte, gsoSize int) {
 	m.L3Off = EthHeaderLen
 	m.Length = uint16(len(frame))
 	if dp.Pool.hasChain(id) {
-		m.Length = uint16(dp.Pool.BufSize() - Headroom)
+		m.Length = uint16(dp.Pool.Capacity() - Headroom)
 	}
 	m.GSOType = gsoTypeUDPL4
 	dp.Pool.SetGSO(id, 0, gsoSize, 14+20+8, 34, 6)
@@ -154,8 +154,8 @@ func TestUDPGROSplitsAcrossBufferChain(t *testing.T) {
 
 	const dgram, n = 1200, 20 // 24000B: several buffers
 	frame, want := udpGROFrame(dgram, n, dgram)
-	if len(frame) <= dp.Pool.BufSize() {
-		t.Fatalf("test frame %dB does not exceed one %dB buffer", len(frame), dp.Pool.BufSize())
+	if len(frame) <= dp.Pool.Capacity() {
+		t.Fatalf("test frame %dB does not exceed one %dB buffer", len(frame), dp.Pool.Capacity())
 	}
 	udpGRODeliver(t, dp, frame, dgram)
 
@@ -255,7 +255,7 @@ func TestUDPGROSplitsIPv6(t *testing.T) {
 	m.L3Off = EthHeaderLen
 	m.Length = uint16(len(frame))
 	if dp.Pool.hasChain(id) {
-		m.Length = uint16(dp.Pool.BufSize() - Headroom)
+		m.Length = uint16(dp.Pool.Capacity() - Headroom)
 	}
 	m.GSOType = gsoTypeUDPL4
 	dp.Pool.SetGSO(id, 0, dgram, 14+40+8, 54, 6)

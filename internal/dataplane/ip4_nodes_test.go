@@ -363,8 +363,10 @@ func (r *nodesRig) diff(ref *nodesRig) string {
 			return fmt.Sprintf("%s: %v\nwant %v", c.name, c.a, c.b)
 		}
 	}
-	if !bytes.Equal(a.Pool.data, b.Pool.data) {
-		return "buffer contents"
+	for id := range BufferID(a.Pool.Cap()) {
+		if !bytes.Equal(a.Pool.Data(id), b.Pool.Data(id)) {
+			return fmt.Sprintf("the contents of buffer %d", id)
+		}
 	}
 	return ""
 }
@@ -380,11 +382,14 @@ func captured(dp *Dataplane) (frames [][]byte) {
 
 // nodesCompare sends the same random traffic through two routers, one with the
 // reference nodes, changes their configuration in between, and compares them
-// completely after every vector.
+// completely after every vector. The buffers of the first may lie further apart than
+// those of the other: nothing of that shows.
 func nodesCompare(t *testing.T, seed int64, vectors int, switches ...int) (sent uint64) {
 	rnd := rand.New(rand.NewSource(seed))
 	clock := time.Unix(1000, 0)
 	rigs := []*nodesRig{newNodesRig(&clock), newNodesRig(&clock)}
+	pool := rigs[0].dp.Pool
+	rigs[0].dp.Pool = newOwnPool(pool.Cap(), pool.Capacity(), pool.Capacity()+[]int{0, 64, 2112}[seed%3])
 	name := ""
 	for _, r := range rigs {
 		name = ""

@@ -39,10 +39,7 @@ func (dp *Dataplane) puntToHostStack(id BufferID, m *PacketBuffer) bool {
 		dp.localStack.InjectInbound(p.Bytes(id, m)[m.L3Off:])
 		return true
 	}
-	mtu := p.BufSize() - Headroom - EthHeaderLen // only bounds a segment; gso_size sets the split
-	if mtu > 65535 {
-		mtu = 65535
-	}
+	mtu := p.Capacity() - Headroom - EthHeaderLen // only bounds a segment; gso_size sets the split
 	var segs [gsoMaxOutSegs]BufferID
 	n, ok := dp.segmentChain(id, m, uint16(mtu), &segs)
 	if !ok {
@@ -68,10 +65,7 @@ func (dp *Dataplane) puntLocalToTap(id BufferID, m *PacketBuffer) bool {
 	if m.GSOType == 0 || dp.puntSink == nil {
 		return dp.puntToTap(m.InputIf, p.Bytes(id, m))
 	}
-	mtu := p.BufSize() - Headroom - EthHeaderLen
-	if mtu > 65535 {
-		mtu = 65535
-	}
+	mtu := p.Capacity() - Headroom - EthHeaderLen
 	var segs [gsoMaxOutSegs]BufferID
 	n, ok := dp.segmentChain(id, m, uint16(mtu), &segs)
 	if !ok {
