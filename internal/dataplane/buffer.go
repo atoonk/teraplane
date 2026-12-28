@@ -364,16 +364,19 @@ func (p *BufferPool) Stride() int { return p.stride }
 // Meta returns the metadata record for a buffer.
 func (p *BufferPool) Meta(id BufferID) *PacketBuffer { return &p.meta[id] }
 
-// Data returns the whole backing buffer for a buffer ID.
+// Data returns the whole backing buffer for a buffer ID. The slice ends with it: an
+// append makes a copy and does not write into what lies behind.
 func (p *BufferPool) Data(id BufferID) []byte {
 	off := int(id) * p.stride
-	return p.data[off : off+p.capacity]
+	return p.data[off : off+p.capacity : off+p.capacity]
 }
 
-// Bytes returns the live packet bytes for a buffer.
+// Bytes returns the live packet bytes for a buffer. The slice ends with them, as that
+// of Data does with the buffer: what is behind a packet is not the packet's.
 func (p *BufferPool) Bytes(id BufferID, m *PacketBuffer) []byte {
 	off := int(id)*p.stride + int(m.DataOff)
-	return p.data[off : off+int(m.Length)]
+	end := off + int(m.Length)
+	return p.data[off:end:end]
 }
 
 // Arrival is where a received frame goes in a buffer: behind the headroom, to

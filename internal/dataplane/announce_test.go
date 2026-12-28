@@ -17,6 +17,11 @@ type announced struct {
 func announceTx(dp *Dataplane, fn func()) (got []announced) {
 	dp.TxHook = func(_ BufferID, m *PacketBuffer, b []byte) {
 		a := announced{outIf: m.OutputIf, src: [6]byte(b[6:12])}
+		if binary.BigEndian.Uint16(b[12:14]) == EtherTypeVlan {
+			// Without the tag. The packet itself stays as it is: the first part has no
+			// room behind it, so append makes a copy.
+			b = append(b[:12:12], b[12+VlanTagLen:]...)
+		}
 		if binary.BigEndian.Uint16(b[12:14]) == etherTypeARP {
 			a.arp = binary.BigEndian.Uint32(b[EthHeaderLen+14:])
 		} else {

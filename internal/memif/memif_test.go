@@ -139,6 +139,61 @@ func TestRingLoopback(t *testing.T) {
 	}
 }
 
+// TestPeerDropsWhatDoesNotFit: a peer that forwards takes a frame that fills its pool's
+// buffer to the last byte. A longer one is dropped whole and counted, and its place in the
+// ring is free again.
+func TestPeerDropsWhatDoesNotFit(t *testing.T) {
+	p := openMaster(t, "memif0", 0)
+	pr := connectPeer(t, p.Socket(), 0)
+	waitConnected(t, p)
+	from := dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 1, PoolSize: 64, BufSize: 4096})
+	dp := dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 1, PoolSize: 1024})
+	room := dp.Pool.Capacity() - dataplane.Headroom
+
+	const rounds = 300 // more than the ring has places
+	in := dp.GetFrame()
+	for range rounds { // nothing but one that is too long
+		id, _ := from.Pool.Alloc()
+		from.Pool.Meta(id).Reset(dataplane.Headroom, uint16(room+1), 0)
+		f := from.GetFrame()
+		f.Buffers[0], f.N = id, 1
+		p.Write(from, f)
+		if n := pr.Read(dp, in, 16); n != 0 || in.N != 0 {
+			t.Fatalf("%d packets, want none", n)
+		}
+	}
+	for i := range rounds {
+		f := from.GetFrame()
+		for _, size := range []int{room + 1, room, room + 1} {
+			id, _ := from.Pool.Alloc()
+			data := from.Pool.Data(id)[dataplane.Headroom:][:size]
+			for k := range data {
+				data[k] = byte(k ^ k>>8 ^ i)
+			}
+			from.Pool.Meta(id).Reset(dataplane.Headroom, uint16(size), 0)
+			f.Buffers[f.N] = id
+			f.N++
+		}
+		want := bytes.Clone(from.Pool.Data(f.Buffers[1])[dataplane.Headroom:][:room])
+		p.Write(from, f)
+
+		in.N = 0
+		if n := pr.Read(dp, in, 16); n != 1 || in.N != 1 {
+			t.Fatalf("round %d: %d packets, want the one that fits", i, n)
+		}
+		if got := dp.Pool.Bytes(in.Buffers[0], dp.Pool.Meta(in.Buffers[0])); !bytes.Equal(got, want) {
+			t.Fatalf("round %d: another packet than was sent, %d bytes", i, len(got))
+		}
+		dp.Pool.FreeN(in.Buffers[:in.N])
+	}
+	if got := pr.RxDrops(); got != 3*rounds {
+		t.Errorf("%d drops counted, want %d", got, 3*rounds)
+	}
+	if free := dp.Pool.NumFree(); free != dp.Pool.Cap() {
+		t.Errorf("%d of %d buffers are free", free, dp.Pool.Cap())
+	}
+}
+
 // Route an injected packet from one memif to another through the real graph
 // (no daemon): assert egress interface, TTL decrement, checksum, and L2 rewrite.
 func TestForwardingBetweenMemifs(t *testing.T) {

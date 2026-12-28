@@ -18,8 +18,8 @@ import (
 // mplsFuzzRig is a small MPLS-enabled rig reaching every label disposition:
 // swap, PHP (both EOS states), pop-to-v4, pop-to-v6, and a labelled IP route
 // so imposition is reachable from the same frame stream.
-func mplsFuzzRig(t testing.TB) *Dataplane {
-	dp := NewForwarder(Config{Routes: -1, Outputs: 2, PoolSize: 128})
+func mplsFuzzRig(t testing.TB, bufSize int) *Dataplane {
+	dp := NewForwarder(Config{Routes: -1, Outputs: 2, PoolSize: 128, BufSize: bufSize})
 	dp.Pool.EnableDebug()
 	dp.SetPortMAC(0, [6]byte{0x02, 0, 0, 0, 0, 1})
 	dp.SetPortMAC(1, [6]byte{0x02, 0, 0, 0, 0, 2})
@@ -48,10 +48,14 @@ func mplsFuzzRig(t testing.TB) *Dataplane {
 // asserts the pool is whole afterwards.
 func mplsSurvives(t testing.TB, frame []byte) {
 	for _, port := range []uint16{0, 1} {
-		dp := mplsFuzzRig(t)
+		bufSize, rx := fuzzBufSize(frame)
+		dp := mplsFuzzRig(t, bufSize)
 		src := &rawSource{pkts: [][]byte{append([]byte(nil), frame...)}, port: port}
 		dp.RunVector(src, 64, 64)
 		dp.RunPending()
+		if dp.RxPackets != rx {
+			t.Fatalf("%d packets went in, want %d (port %d, %d-byte frame)", dp.RxPackets, rx, port, len(frame))
+		}
 		if dp.Pool.NumFree() != dp.Pool.Cap() {
 			t.Fatalf("buffer leak: NumFree %d != Cap %d (port %d, %d-byte frame % x)",
 				dp.Pool.NumFree(), dp.Pool.Cap(), port, len(frame), frame)

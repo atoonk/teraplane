@@ -66,7 +66,9 @@ func (s *featSource) Read(dp *dataplane.Dataplane, f *dataplane.Frame, max int) 
 		if s.next == len(s.tmpls) {
 			s.next = 0
 		}
-		copy(pool.Data(id)[dataplane.Headroom:], t)
+		if copy(pool.Data(id)[dataplane.Headroom:], t) != len(t) {
+			panic(fmt.Sprintf("a packet of %d bytes does not fit into a buffer", len(t)))
+		}
 		pool.Meta(id).Reset(dataplane.Headroom, uint16(len(t)), 0)
 		f.Buffers[f.N] = id
 		f.N++

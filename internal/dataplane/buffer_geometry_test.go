@@ -1,6 +1,7 @@
 package dataplane
 
 import (
+	"bytes"
 	"math"
 	"math/bits"
 	"strings"
@@ -111,4 +112,36 @@ func TestPoolRefusesAGeometry(t *testing.T) {
 	}
 	mustPanic(t, "a pool without buffers", func() { NewBufferPool(0, 2048) })
 	mustPanic(t, "a buffer that is all headroom", func() { NewBufferPool(4, Headroom) })
+}
+
+// TestSlicesEndWithTheirBytes: whoever appends to what the pool hands out, or slices
+// beyond its end, does not reach the memory behind it.
+func TestSlicesEndWithTheirBytes(t *testing.T) {
+	for _, stride := range []int{2048, 4160} {
+		mem := bytes.Repeat([]byte{0xa5}, 2*stride+2048)
+		p, err := NewExternalPool(mem, 2048, stride)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := p.Meta(1)
+		m.Reset(Headroom, 100, 0)
+		for _, c := range []struct {
+			name     string
+			b        []byte
+			at, size int
+		}{
+			{"Data", p.Data(1), stride, 2048},
+			{"Bytes", p.Bytes(1, m), stride + Headroom, 100},
+			{"Arrival", p.Arrival(1), stride + Headroom, 2048 - Headroom},
+			{"Data of the last", p.Data(2), 2 * stride, 2048},
+		} {
+			if &c.b[0] != &mem[c.at] || len(c.b) != c.size || cap(c.b) != c.size {
+				t.Errorf("stride %d, %s: %d bytes, room for %d, want %d at %d", stride, c.name, len(c.b), cap(c.b), c.size, c.at)
+			}
+			_ = append(c.b, 1, 2, 3)
+		}
+		if n := bytes.Count(mem, []byte{0xa5}); n != len(mem) {
+			t.Errorf("stride %d: %d bytes were written", stride, len(mem)-n)
+		}
+	}
 }

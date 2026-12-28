@@ -20,11 +20,11 @@ import (
 // fuzzRig builds a dual-stack dp that reaches as many parsers as possible from
 // one frame: local v4+v6 addresses (→ ip*-local, icmp, ND/ARP), routes and
 // neighbors (→ validate/lookup/rewrite/ttl/mtu), on two ports.
-func fuzzRig(t testing.TB) *Dataplane {
+func fuzzRig(t testing.TB, bufSize int) *Dataplane {
 	// small pool: a single-frame inject needs few buffers, and a fresh rig per
 	// fuzz exec makes the default 8192-buffer pool the throughput bottleneck.
 	// NumFree()==Cap() leak-checks correctly at any size.
-	dp := NewForwarder(Config{Routes: -1, Outputs: 2, PoolSize: 128})
+	dp := NewForwarder(Config{Routes: -1, Outputs: 2, PoolSize: 128, BufSize: bufSize})
 	// Ownership checks + poison-on-free: a double-free or use-after-free found
 	// by the fuzzer panics at the bug (no recover here), instead of surfacing
 	// later as an unexplained leak-check failure.
@@ -42,10 +42,11 @@ func fuzzRig(t testing.TB) *Dataplane {
 }
 
 // feedFrame runs one raw frame through a path (RunVector or RunScalar) on a
-// fresh rig and asserts the buffer pool is whole afterwards. A panic in the
+// fresh rig, with buffers that hold it if there are such, and asserts the buffer pool is whole afterwards. A panic in the
 // parse propagates (no recover) and fails the test — which is the point.
 func feedFrame(t testing.TB, vector bool, port uint16, frame []byte) {
-	dp := fuzzRig(t)
+	bufSize, rx := fuzzBufSize(frame)
+	dp := fuzzRig(t, bufSize)
 	src := &rawSource{pkts: [][]byte{append([]byte(nil), frame...)}, port: port}
 	if vector {
 		dp.RunVector(src, 64, 64)
@@ -53,10 +54,24 @@ func feedFrame(t testing.TB, vector bool, port uint16, frame []byte) {
 		dp.RunScalar(src, 64, 64)
 	}
 	dp.RunPending()
+	if dp.RxPackets != rx {
+		t.Fatalf("%d packets went in, want %d (path vector=%v, %d-byte frame)", dp.RxPackets, rx, vector, len(frame))
+	}
 	if dp.Pool.NumFree() != dp.Pool.Cap() {
 		t.Fatalf("buffer leak: NumFree %d != Cap %d (path vector=%v, %d-byte frame % x)",
 			dp.Pool.NumFree(), dp.Pool.Cap(), vector, len(frame), frame)
 	}
+}
+
+// fuzzBufSize is the least size of a buffer that holds frame, and how many packets the
+// router then gets: none if there is no such size.
+func fuzzBufSize(frame []byte) (bufSize int, packets uint64) {
+	for _, bufSize = range poolTiers {
+		if len(frame) <= bufSize-Headroom {
+			return bufSize, 1
+		}
+	}
+	return bufSize, 0
 }
 
 // survives feeds a frame through both the vector and scalar parse paths on two
@@ -112,6 +127,26 @@ func malformedCorpus() map[string][]byte {
 func TestMalformedCorpus(t *testing.T) {
 	for name, frame := range malformedCorpus() {
 		t.Run(name, func(t *testing.T) { survives(t, frame) })
+	}
+}
+
+// TestFuzzSourceRefusesWhatDoesNotFit: a frame may fill its buffer to the last byte. One
+// that is longer is used up and nothing else happens.
+func TestFuzzSourceRefusesWhatDoesNotFit(t *testing.T) {
+	for _, bufSize := range poolTiers {
+		room := bufSize - Headroom
+		dp := fuzzRig(t, bufSize)
+		src := &rawSource{pkts: [][]byte{make([]byte, room+1), make([]byte, room), make([]byte, room+1)}}
+		f := dp.GetFrame()
+		if n := src.Read(dp, f, MaxFrame); n != 1 || f.N != 1 || len(src.pkts) != 0 {
+			t.Fatalf("buffers of %d: %d packets in, %d left, want 1 and 0", bufSize, n, len(src.pkts))
+		}
+		if m := dp.Pool.Meta(f.Buffers[0]); int(m.Length) != room {
+			t.Errorf("buffers of %d: took %d bytes, want %d", bufSize, m.Length, room)
+		}
+		if free := dp.Pool.NumFree(); free != dp.Pool.Cap()-1 {
+			t.Errorf("buffers of %d: %d of %d free", bufSize, free, dp.Pool.Cap()-1)
+		}
 	}
 }
 

@@ -7,6 +7,7 @@ package memio
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math/rand"
 
 	"github.com/atoonk/teraplane/internal/dataplane"
@@ -207,9 +208,12 @@ func buildPacket(cfg Config, class, flow int, rng *rand.Rand) []byte {
 }
 
 // Read implements dataplane.Source: copy the next templates into freshly
-// allocated pool buffers.
+// allocated pool buffers. It panics if they are too small for Config.PacketSize.
 func (s *Source) Read(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
 	pool := dp.Pool
+	if room := pool.Capacity() - dataplane.Headroom; s.pktSize > room {
+		panic(fmt.Sprintf("memio: packets of %d bytes, and a buffer has room for %d", s.pktSize, room))
+	}
 	n := 0
 	for n < max {
 		id, ok := pool.Alloc()
