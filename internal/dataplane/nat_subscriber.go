@@ -235,6 +235,13 @@ func blkIdleAge(nowRel, stamp uint32) int {
 // subKey identifies a subscriber: inside address within its VRF.
 func subKey(inAddr, vrf uint32) cgKey { return cgMakeKey(0, inAddr, 0, 0, 0, vrf) }
 
+// cgSubLock is one stripe of the subscriber lock, and the number of session reservations
+// made under it (see booksBegun).
+type cgSubLock struct {
+	sync.Mutex
+	begun uint64
+}
+
 // subscriberAcquire finds or creates the subscriber for an inside address and
 // reserves one session against its quota in the same step. ok is false when
 // the subscriber is at its session limit (counted by reason) or the table is
@@ -281,6 +288,7 @@ func (st *cgStore) subscriberAcquire(inAddr, vrf, nowSec uint32) (uint32, *cgSub
 		st.notifyQuota(sub, uint32(max), nowSec)
 		return cgNil, nil, false
 	}
+	lk.begun++ // before the reservation can be seen
 	sub.sessions.Add(1)
 	return idx, sub, true
 }
@@ -417,9 +425,11 @@ func (st *cgStore) subInsert(k cgKey, idx uint32) bool {
 	}
 }
 
-// subRemove deletes a subscriber's index entry, with the backward-shift
-// deletion the open-addressing tables use: an unconditional hole would cut the
-// probe chain of every key that hashed past it.
+// subRemove deletes a subscriber's index entry. It goes by the key, which is enough here:
+// a subscriber is made and freed under the lock of its address (subLocks), so there are
+// never two with one key. The deletion is the backward-shift one the open-addressing
+// tables use: an unconditional hole would cut the probe chain of every key that hashed
+// past it.
 func (st *cgStore) subRemove(k cgKey) bool {
 	h := k.hash()
 	sh := st.subIndex.shardFor(h)
@@ -623,6 +633,7 @@ type CGRefusals struct {
 	PortlessCollision uint64 // two inside hosts, one external, GRE/ESP
 	BlockGridFull     uint64 // ports free but no room for another port block
 	DetGround         uint64 // the external named is a deterministic pool address
+	KeyTaken          uint64 // a session or mapping of another socket had the key: a fault, not a limit
 }
 
 // Refusals reports how many session creations were refused, by reason.
@@ -635,6 +646,7 @@ func (h *CGStoreHandle) Refusals() CGRefusals {
 		PortlessCollision: h.st.collide.Load(),
 		BlockGridFull:     h.st.gridFull.Load(),
 		DetGround:         h.st.ports.detRefused.Load(),
+		KeyTaken:          h.st.taken.Load(),
 	}
 }
 

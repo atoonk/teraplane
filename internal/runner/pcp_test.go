@@ -128,8 +128,8 @@ func TestPCPServiceFollowsTheStore(t *testing.T) {
 	if len(r.PCPLeases()) != 0 || r.natCGStore.PinnedMappings() != 0 {
 		t.Fatalf("clear left %d leases, %d pins", len(r.PCPLeases()), r.natCGStore.PinnedMappings())
 	}
-	if err := r.natCGStore.Verify(); err != nil {
-		t.Fatalf("store invariants: %v", err)
+	if v, counts := r.natCGStore.VerifyCounted(); len(v) != 0 || counts != dataplane.CGCountsCompared {
+		t.Fatalf("store invariants: %v, counts %v", v, counts)
 	}
 
 	// Removing the block stops the service and frees the port.
@@ -261,8 +261,8 @@ func TestPCPRemovalReleasesPins(t *testing.T) {
 	if n := r.natCGStore.PinnedMappings(); n != 0 {
 		t.Fatalf("%d pins survived the removal", n)
 	}
-	if err := r.natCGStore.Verify(); err != nil {
-		t.Fatalf("store invariants: %v", err)
+	if v, counts := r.natCGStore.VerifyCounted(); len(v) != 0 || counts != dataplane.CGCountsCompared {
+		t.Fatalf("store invariants: %v, counts %v", v, counts)
 	}
 	r.buildNATStore(mustParse(t, pcpConf("203.0.113.64/29", "")))
 	if resp, ok := pcpMap(t, r, client, 5000, 1, 600); !ok || resp.Result != pcp.ResultSuccess {

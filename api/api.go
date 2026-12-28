@@ -2459,11 +2459,16 @@ type NATLogTestResult struct {
 
 // NATConsistency is GET /v1/state/nat/consistency -- the CGNAT store's
 // invariant walk. Checked is false when NAT is not configured, so a caller can
-// tell "nothing is wrong" apart from "nothing was checked".
+// tell "nothing is wrong" apart from "nothing was checked". CountsSkipped says
+// that the store was too busy to compare its counts; the rest was checked. A script that
+// wants a full check has to look at it, not only at Count. CountsOpen is set as well if
+// what kept the store busy did not move during the check.
 type NATConsistency struct {
-	Checked    bool           `json:"checked"`
-	Violations []NATViolation `json:"violations"`
-	Count      int            `json:"count"`
+	Checked       bool           `json:"checked"`
+	CountsSkipped bool           `json:"countsSkipped,omitempty"`
+	CountsOpen    bool           `json:"countsOpen,omitempty"`
+	Violations    []NATViolation `json:"violations"`
+	Count         int            `json:"count"`
 }
 
 // NATViolation is one broken invariant, named so it can be acted on.

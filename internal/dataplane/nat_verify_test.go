@@ -5,6 +5,7 @@ package dataplane
 // a real defect broke it, and asserts the check names it.
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -60,7 +61,7 @@ func TestCGNATVerifyCleanStoreIsSilent(t *testing.T) {
 	if h.st.Active() == 0 {
 		t.Fatal("setup: no sessions were created")
 	}
-	if v := h.Verify(); len(v) != 0 {
+	if v := h.verifyAtRest(); len(v) != 0 {
 		dumpViolations(t, v)
 		t.Fatalf("a healthy store reported %d violations; every test below would be "+
 			"meaningless", len(v))
@@ -69,7 +70,7 @@ func TestCGNATVerifyCleanStoreIsSilent(t *testing.T) {
 	// And still silent after the table has churned all the way out.
 	now := uint32(time.Now().Unix())
 	settle(h, now, 3600)
-	if v := h.Verify(); len(v) != 0 {
+	if v := h.verifyAtRest(); len(v) != 0 {
 		dumpViolations(t, v)
 		t.Fatalf("a fully drained store reported %d violations", len(v))
 	}
@@ -84,14 +85,14 @@ func TestCGNATVerifyCatchesDuplicateWheelLink(t *testing.T) {
 		soakInject(dp, 0, mkL4(0x0a000001, wanHost, protoTCP, uint16(3000+i), 80))
 	}
 	st := h.st
-	if v := h.Verify(); len(v) != 0 {
+	if v := h.verifyAtRest(); len(v) != 0 {
 		dumpViolations(t, v)
 		t.Fatalf("setup is already inconsistent: %d violations", len(v))
 	}
 
 	victim := liveIndices(st)[0]
 	se := st.sessions.at(victim)
-	shard := (se.keyOf(false).hash() >> 24) & (cgIndexShards - 1)
+	shard := (se.keyOf(cgFwd).hash() >> 24) & (cgIndexShards - 1)
 	sh := &st.index.shards[shard]
 
 	// The old code, verbatim: link into a slot, leave the previous link alone.
@@ -102,7 +103,7 @@ func TestCGNATVerifyCatchesDuplicateWheelLink(t *testing.T) {
 	w.slots[target] = victim
 	sh.mu.Unlock()
 
-	v := h.Verify()
+	v := h.verifyAtRest()
 	dumpViolations(t, v)
 	if !hasCheck(v, "wheel-duplicate") && !hasCheck(v, "wheel-slot-mismatch") {
 		t.Fatalf("Verify() did not notice a session linked into two chains; it would "+
@@ -120,7 +121,7 @@ func TestCGNATVerifyCatchesWheelCycle(t *testing.T) {
 	st := h.st
 	victim := liveIndices(st)[0]
 	se := st.sessions.at(victim)
-	shard := (se.keyOf(false).hash() >> 24) & (cgIndexShards - 1)
+	shard := (se.keyOf(cgFwd).hash() >> 24) & (cgIndexShards - 1)
 	sh := &st.index.shards[shard]
 
 	sh.mu.Lock()
@@ -130,7 +131,7 @@ func TestCGNATVerifyCatchesWheelCycle(t *testing.T) {
 	w.slots[slot] = victim
 	sh.mu.Unlock()
 
-	v := h.Verify()
+	v := h.verifyAtRest()
 	dumpViolations(t, v)
 	if !hasCheck(v, "wheel-cycle") && !hasCheck(v, "wheel-duplicate") {
 		t.Fatalf("Verify() did not notice a self-referencing chain. Got %d violations", len(v))
@@ -148,7 +149,7 @@ func TestCGNATVerifyCatchesSessionLostFromTheWheel(t *testing.T) {
 	st := h.st
 	victim := liveIndices(st)[0]
 	se := st.sessions.at(victim)
-	shard := (se.keyOf(false).hash() >> 24) & (cgIndexShards - 1)
+	shard := (se.keyOf(cgFwd).hash() >> 24) & (cgIndexShards - 1)
 	sh := &st.index.shards[shard]
 
 	// Unlink it but leave wheelSlot pointing at the slot it thinks it is in.
@@ -173,7 +174,7 @@ func TestCGNATVerifyCatchesSessionLostFromTheWheel(t *testing.T) {
 	se.wheelSlot = slot // still believes it is filed
 	sh.mu.Unlock()
 
-	v := h.Verify()
+	v := h.verifyAtRest()
 	dumpViolations(t, v)
 	if !hasCheck(v, "wheel-orphan") {
 		t.Fatalf("Verify() did not notice a live session that is in no wheel chain; its "+
@@ -190,14 +191,14 @@ func TestCGNATVerifyCatchesDoubleFree(t *testing.T) {
 	st := h.st
 	victim := liveIndices(st)[0]
 	se := st.sessions.at(victim)
-	shard := (se.keyOf(false).hash() >> 24) & (cgIndexShards - 1)
+	shard := (se.keyOf(cgFwd).hash() >> 24) & (cgIndexShards - 1)
 	st.index.shards[shard].mu.Lock()
 	st.wheelUnlinkLocked(shard, victim)
 	st.index.shards[shard].mu.Unlock()
 	st.sessions.free(victim)
 	st.sessions.free(victim) // the same index, twice
 
-	v := h.Verify()
+	v := h.verifyAtRest()
 	dumpViolations(t, v)
 	if !hasCheck(v, "free-list-cycle") && !hasCheck(v, "free-list-count") &&
 		!hasCheck(v, "live-count") {
@@ -214,7 +215,7 @@ func TestCGNATVerifyCatchesGaugeDrift(t *testing.T) {
 		soakInject(dp, 0, mkL4(0x0a000001, wanHost, protoTCP, uint16(3000+i), 80))
 	}
 	h.st.tcpN.Add(-3)
-	v := h.Verify()
+	v := h.verifyAtRest()
 	dumpViolations(t, v)
 	if !hasCheck(v, "gauge-tcp") {
 		t.Fatalf("Verify() did not notice tcpN disagreeing with the table. Got %d", len(v))
@@ -244,7 +245,7 @@ func TestCGNATVerifyCatchesSubscriberPortDrift(t *testing.T) {
 	}
 	st.subs.at(target).ports.Add(5)
 
-	v := h.Verify()
+	v := h.verifyAtRest()
 	dumpViolations(t, v)
 	if !hasCheck(v, "subscriber-ports") {
 		t.Fatalf("Verify() did not notice a subscriber's port count drifting. Got %d", len(v))
@@ -284,23 +285,26 @@ func TestCGNATVerifyCostAtScale(t *testing.T) {
 		t.Fatalf("setup: only %d sessions, wanted about %d", n, want)
 	}
 
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
 	start := time.Now()
-	v := h.Verify()
+	v := h.verifyAtRest()
 	took := time.Since(start)
+	runtime.ReadMemStats(&after)
 	t.Logf("Verify() over %d sessions took %v (%.1f ns/session)",
 		n, took, float64(took.Nanoseconds())/float64(n))
 	if len(v) != 0 {
 		dumpViolations(t, v)
 		t.Fatalf("%d violations in a healthy store", len(v))
 	}
-	// Generous, because CI hardware varies. It exists to catch a return to
-	// per-session allocation, which was 20x slower than this.
-	limit := int64(2000)
-	if raceEnabled {
-		limit = 4000 // the race detector makes each atomic load of a slot expensive
+	// Allocation per session made it 20x slower than this.
+	if got := after.Mallocs - before.Mallocs; got > uint64(n)/100 {
+		t.Errorf("Verify() allocated %d times for %d sessions; at a two-million-session "+
+			"table that is a forwarding outage", got, n)
 	}
-	if perSession := took.Nanoseconds() / int64(n); perSession > limit {
-		t.Errorf("Verify() costs %d ns/session; it allocates per session again, and at "+
-			"a two-million-session table that is a forwarding outage", perSession)
+	// Generous, because CI hardware varies. The race detector's cost for each atomic
+	// load says nothing about a router.
+	if perSession := took.Nanoseconds() / int64(n); perSession > 2000 && !raceEnabled {
+		t.Errorf("Verify() costs %d ns/session", perSession)
 	}
 }

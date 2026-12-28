@@ -476,8 +476,8 @@ exactly_one_reason() { # <label> <want:pool|grid|subsess|subport> <before-row> <
     read -r a0 a1 a2 a3 _ <<<"$(refusals "$4")"
     local d_pool=$((a0-b0)) d_grid=$((a1-b1)) d_sess=$((a2-b2)) d_port=$((a3-b3))
     note "$label refusal deltas: pool-exhausted +${d_pool}, block-grid-full +${d_grid}, subscriber-session-limit +${d_sess}, subscriber-port-limit +${d_port}"
-    # THE OTHER TWO REASONS. There are six -- session-table-full and
-    # portless-collision are the ones with no column of their own -- and the
+    # THE OTHER REASONS. session-table-full, portless-collision and
+    # session-key-taken are the ones with no column of their own, and the
     # first version of this check tracked only four. That is a substitution
     # blind spot exactly where it matters: case 5 ran into session-table-full
     # 29.1 million times, and a check watching four counters would have said
@@ -487,7 +487,7 @@ exactly_one_reason() { # <label> <want:pool|grid|subsess|subport> <before-row> <
     b_tot=$(num "$(f refusals_total "$3")" 0); a_tot=$(num "$(f refusals_total "$4")" 0)
     local d_other=$(( (a_tot-b_tot) - (d_pool+d_grid+d_sess+d_port) ))
     [ "$d_other" -lt 0 ] && d_other=0
-    note "$label: unnamed reasons (session-table-full, portless-collision) +${d_other}"
+    note "$label: unnamed reasons (session-table-full, portless-collision, session-key-taken) +${d_other}"
 
     local want_d others o1 o2 o3 wname
     case "$want" in

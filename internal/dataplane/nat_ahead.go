@@ -213,6 +213,10 @@ func (dp *Dataplane) natShort(x *natAhead, m *PacketBuffer, t *natTable, nowSec 
 		looked   = cgStateHasPort | cgStateHairpin | cgStateDying | answered
 	)
 	se, outside, rule := t.cg.sessions.at(x.sess&cgSlotIdxMask), x.rev != 0, x.rule
+	dir := cgFwd
+	if outside {
+		dir = cgRev
+	}
 	// The slot first. While it names the session, the record is a live one, and stays
 	// so until the lock is released. If it does not, a sweeper may be clearing the
 	// record right now, and no field of it may be read.
@@ -222,7 +226,7 @@ func (dp *Dataplane) natShort(x *natAhead, m *PacketBuffer, t *natTable, nowSec 
 		// It may be another session than the look ahead has seen. From x.tcp on all TCP
 		// states will do: see the order of the cgTCP constants.
 		state := se.state.Load()
-		ok = se.keyOf(outside) == x.key && state&looked == cgStateHasPort && cgTCPOf(state) >= x.tcp
+		ok = se.keyOf(dir) == x.key && state&looked == cgStateHasPort && cgTCPOf(state) >= x.tcp
 	}
 	if ok && outside {
 		rule = t.masqFor(se.inAddr, se.vrf)

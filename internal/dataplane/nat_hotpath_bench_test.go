@@ -96,7 +96,7 @@ func BenchmarkCGFindEstablished(b *testing.B) {
 	k := cgMakeKey(protoUDP, src, dst, sport, dport, 0)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _, _, sh, ok := st.find(k)
+		_, _, sh, ok := st.find(k, cgFwd)
 		if !ok {
 			b.Fatal("session not found: the benchmark is measuring a miss")
 		}
@@ -120,7 +120,7 @@ func BenchmarkCGFindScattered(b *testing.B) {
 	const stride = 524287
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _, _, sh, ok := st.find(keys[(i*stride)%len(keys)])
+		_, _, sh, ok := st.find(keys[(i*stride)%len(keys)], cgFwd)
 		if !ok {
 			b.Fatal("session not found: the benchmark is measuring a miss")
 		}

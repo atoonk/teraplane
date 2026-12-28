@@ -301,7 +301,7 @@ func (r *reopenRig) send(packets string) {
 
 // state is the state of the host's session, or "" if there is none.
 func (r *reopenRig) state() string {
-	idx, _, ok := r.h.st.lookup(cgMakeKey(protoTCP, r.host, wanHost, 3000, reopenRemotePort, 0))
+	idx, ok := r.h.st.lookup(cgMakeKey(protoTCP, r.host, wanHost, 3000, reopenRemotePort, 0), cgFwd)
 	if !ok {
 		return ""
 	}
@@ -310,7 +310,7 @@ func (r *reopenRig) state() string {
 
 func (r *reopenRig) check() {
 	r.t.Helper()
-	if v := r.h.Verify(); len(v) != 0 {
+	if v := r.h.verifyAtRest(); len(v) != 0 {
 		r.t.Fatal(v)
 	}
 }
@@ -724,7 +724,7 @@ func TestReopenSoak(t *testing.T) {
 	var reopened atomic.Int64
 	// look reads a session's record and state, under the shard's lock.
 	look := func(k cgKey) (idx, tcp uint32, ok bool) {
-		se, idx, _, sh, ok := h.st.find(k)
+		se, idx, sh, ok := h.st.find(k, cgFwd)
 		if ok {
 			tcp = cgTCPOf(se.state.Load())
 		}
@@ -780,14 +780,14 @@ func TestReopenSoak(t *testing.T) {
 	}
 	stop.Store(true)
 	wg.Wait()
-	if v := h.Verify(); len(v) != 0 {
+	if v := h.verifyAtRest(); len(v) != 0 {
 		t.Fatal(v)
 	}
 	if n := reopened.Load(); n < 100 {
 		t.Fatalf("only %d closed sessions were seen established again", n)
 	}
 	h.Clear(0, nil)
-	if v := h.Verify(); len(v) != 0 || h.Active() != 0 || h.st.mappings.live() != 0 {
+	if v := h.verifyAtRest(); len(v) != 0 || h.Active() != 0 || h.st.mappings.live() != 0 {
 		t.Fatal(v, h.Active(), h.st.mappings.live())
 	}
 }

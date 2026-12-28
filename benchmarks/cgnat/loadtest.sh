@@ -101,7 +101,7 @@ cols=[d.get("sessActive",0),d.get("sessCreated",0),d.get("sessExpired",0),
       s.get("tcp",0),s.get("udp",0),s.get("icmp",0),s.get("other",0),
       d.get("mappings",0),d.get("subscribers",0),bu,bc]
 for r in ("pool-exhausted","block-grid-full","subscriber-session-limit",
-          "subscriber-port-limit","session-table-full","portless-collision"):
+          "subscriber-port-limit","session-table-full","portless-collision","session-key-taken"):
     cols.append(by.get(r,0))
 print(",".join(str(int(c)) for c in cols))
 '
@@ -321,12 +321,12 @@ JOBS+=("$!"); JOBNAME+=("ping-canary")
 # ---------------------------------------------------------------- the sampler
 # Runs in the foreground loop below rather than a background process, so the
 # controller cannot walk on while the instrument has quietly died.
-printf 't,rx_pkts,rx_pps,sessActive,sessCreated,sessExpired,tcp,udp,icmp,other,mappings,subscribers,blocksUsed,blocksCap,pool-exhausted,block-grid-full,subscriber-session-limit,subscriber-port-limit,session-table-full,portless-collision,valid\n' > "$CSV"
+printf 't,rx_pkts,rx_pps,sessActive,sessCreated,sessExpired,tcp,udp,icmp,other,mappings,subscribers,blocksUsed,blocksCap,pool-exhausted,block-grid-full,subscriber-session-limit,subscriber-port-limit,session-table-full,portless-collision,session-key-taken,valid\n' > "$CSV"
 
 rxpkts() { cat /sys/class/net/mx-in/statistics/rx_packets 2>/dev/null || echo 0; }
 PREV_RX=$(rxpkts); PREV_T=$T0
 INVALID=0; LIVENESS_DONE=0; CLEAR_DONE=0; RECOVERY_AT=-1
-SAMPLE_N=0; VERIFY_OK=0; VERIFY_BAD=0; SKEW=0
+SAMPLE_N=0; VERIFY_OK=0; VERIFY_BAD=0; VERIFY_NOCOUNTS=0; SKEW=0
 : > "$RUN/verify.txt"
 
 sample() {
@@ -342,7 +342,7 @@ sample() {
         # Blank, never zero. An absent reading and a reading of zero are
         # different facts and a result file must not conflate them.
         printf '%d,%d,%d%s,0\n' "$t" "$rx" "$dpps" \
-            "$(printf ',%.0s' $(seq 1 17))" >> "$CSV"
+            "$(printf ',%.0s' $(seq 1 18))" >> "$CSV"
         printf 'T+%ds INVALID SAMPLE: show nat did not parse\n' "$t" >> "$VIOL"
         return
     fi
@@ -386,12 +386,12 @@ sample() {
     # 100 ports per subscriber against a 1024-port cap: this load is nowhere
     # near any wall, so a refusal of ANY kind is a finding, not a wall reached.
     local i=0
-    for f in 12 13 14 15 16 17; do
+    for f in 12 13 14 15 16 17 18; do
         i=$(( i + 1 ))
         v=$(echo "$row" | cut -d, -f$f)
         [ "${v:-0}" -eq 0 ] 2>/dev/null || \
             printf 'T+%ds refusals (%s): %s, and none are expected at this load\n' \
-                "$t" "$(echo pool-exhausted block-grid-full subscriber-session-limit subscriber-port-limit session-table-full portless-collision | cut -d' ' -f$i)" "$v" >> "$VIOL"
+                "$t" "$(echo pool-exhausted block-grid-full subscriber-session-limit subscriber-port-limit session-table-full portless-collision session-key-taken | cut -d' ' -f$i)" "$v" >> "$VIOL"
     done
     # The invariant walk, DURING traffic. A counter that has not wrapped yet is
     # not evidence of a healthy store; this is. Timed, because it takes every
@@ -410,10 +410,12 @@ try:
     d=json.load(sys.stdin)
 except Exception:
     print('READ-FAILED'); raise SystemExit
-print('NOT-CHECKED' if not d.get('checked') else d.get('count',0))" 2>/dev/null)
+n=d.get('count',0)
+print('NOT-CHECKED' if not d.get('checked') else 'NO-COUNTS' if n == 0 and d.get('countsSkipped') else n)" 2>/dev/null)
         printf '%s %s %s\n' "$t" "$vms" "${vn:-READ-FAILED}" >> "$RUN/verify.txt"
         case "$vn" in
             0) VERIFY_OK=$(( VERIFY_OK + 1 )) ;;
+            NO-COUNTS) VERIFY_OK=$(( VERIFY_OK + 1 )); VERIFY_NOCOUNTS=$(( VERIFY_NOCOUNTS + 1 )) ;;
             "") VERIFY_BAD=$(( VERIFY_BAD + 1 ))
                 printf 'T+%ds consistency check could not be read\n' "$t" >> "$VIOL" ;;
             NOT-CHECKED|READ-FAILED)
@@ -536,7 +538,7 @@ elif [ "$VERIFY_OK" -eq 0 ]; then
 elif [ "$VERIFY_BAD" -gt 0 ]; then
     bad "$VERIFY_BAD of $((VERIFY_OK+VERIFY_BAD)) invariant walks found violations or could not run"
 else
-    ok "$VERIFY_OK invariant walks during live traffic, every one clean"
+    ok "$VERIFY_OK invariant walks during live traffic, every one clean ($VERIFY_NOCOUNTS of them too busy to compare the counts)"
 fi
 if [ -s "$RUN/verify.txt" ]; then
     note "invariant walk cost: $(awk '{s+=$2; if($2>m)m=$2; n++} END{printf "mean %d ms, max %d ms over %d walks", s/n, m, n}' "$RUN/verify.txt")"

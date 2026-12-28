@@ -8,7 +8,7 @@ import (
 // wheelShard is the timer-wheel shard a session sits in, so a test can expire
 // one session with sweepSlot and nothing else.
 func wheelShard(se *cgSession) uint32 {
-	return (se.keyOf(false).hash() >> 24) & (cgIndexShards - 1)
+	return (se.keyOf(cgFwd).hash() >> 24) & (cgIndexShards - 1)
 }
 
 // An unsolicited packet arrives for an external port at the instant the
@@ -58,8 +58,8 @@ func TestInboundAcceptRacesLastRelease(t *testing.T) {
 			for k := 0; k < spin; k++ {
 			}
 			// Seen at now+25, so the sweep at now+31 cannot expire it too.
-			s, _, ok := st.acceptInbound(protoUDP, 0xcb008000+uint32(iter&0xffff), 9999, extAddr, extPort, now+25)
-			if ok {
+			s := st.accept(protoUDP, 0xcb008000+uint32(iter&0xffff), 9999, extAddr, extPort, now+25)
+			if s != nil {
 				in, gotAddr, gotPort, gotExt = s, s.inAddr, s.inPort, s.extPort
 			}
 		}()
@@ -86,7 +86,7 @@ func TestInboundAcceptRacesLastRelease(t *testing.T) {
 	if n := st.ports.used()[natExt].Used; n != 0 {
 		t.Errorf("%d ports still held with no mapping left", n)
 	}
-	for _, v := range st.verify() {
+	for _, v := range (&CGStoreHandle{st: st}).verifyAtRest() {
 		t.Errorf("verify: %v", v)
 	}
 	if n := st.subs.live(); n != 0 {
@@ -115,7 +115,7 @@ func TestRefusedInboundOnLastReferenceReturnsThePort(t *testing.T) {
 				t.Fatal("create failed")
 			}
 			// A stranger's packet finds mapping A and takes its reference ...
-			snap, mapIdx, ok := st.mapLookupRef(st.mapRev, mapRevKey(protoUDP, a.extAddr, a.extPort), true)
+			snap, mapIdx, ok := st.mapLookupRef(st.mapRev, mapRevKey(protoUDP, a.extAddr, a.extPort), cgRev)
 			if !ok {
 				t.Fatal("no mapping for the external port")
 			}
@@ -139,7 +139,7 @@ func TestRefusedInboundOnLastReferenceReturnsThePort(t *testing.T) {
 					held = append(held, i)
 				}
 			}
-			if se, _ := st.createOnMapping(mapIdx, snap, 0xcb008001, 9999, 1031); se != nil {
+			if _, got := st.createOnMapping(mapIdx, snap, 0xcb008001, 9999, 1031); got == cgSessNew {
 				t.Fatal("the inbound session was admitted; the test did not reach the refusal")
 			}
 			for _, i := range held {
@@ -153,7 +153,7 @@ func TestRefusedInboundOnLastReferenceReturnsThePort(t *testing.T) {
 			if got, want := int(st.subs.at(subIdx).ports.Load()), st.mappings.live(); got != want {
 				t.Errorf("the subscriber is charged %d ports and owns %d mappings", got, want)
 			}
-			for _, v := range st.verify() {
+			for _, v := range (&CGStoreHandle{st: st}).verifyAtRest() {
 				t.Errorf("verify: %v", v)
 			}
 			// With the count right, the record goes when the subscriber does.
@@ -250,7 +250,7 @@ func TestOutboundCreateRacesLastRelease(t *testing.T) {
 	if n := st.ports.used()[natExt].Used; n != 0 {
 		t.Errorf("%d ports still held with no mapping left", n)
 	}
-	for _, v := range st.verify() {
+	for _, v := range (&CGStoreHandle{st: st}).verifyAtRest() {
 		t.Errorf("verify: %v", v)
 	}
 	if n := st.subs.live(); n != 0 {

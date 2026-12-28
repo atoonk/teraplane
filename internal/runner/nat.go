@@ -853,12 +853,13 @@ func (r *Runner) NATLookup(proto uint8, src uint32, sport uint16, dst uint32, dp
 
 // NATConsistency runs the CGNAT store's invariant walk and returns every
 // violation it found. Nil store means NAT is not configured, which is not a
-// violation, so the second return distinguishes "nothing wrong" from "nothing
+// violation, so checked distinguishes "nothing wrong" from "nothing
 // checked" -- a consistency command that says "ok" when it never ran is the
-// same defect class it exists to catch.
-func (r *Runner) NATConsistency() ([]dataplane.CGViolation, bool) {
+// same defect class it exists to catch. counts says whether the counts were compared.
+func (r *Runner) NATConsistency() (v []dataplane.CGViolation, counts dataplane.CGCounts, checked bool) {
 	if r.natCGStore == nil {
-		return nil, false
+		return nil, dataplane.CGCountsBusy, false
 	}
-	return r.natCGStore.Verify(), true
+	v, counts = r.natCGStore.VerifyCounted()
+	return v, counts, true
 }

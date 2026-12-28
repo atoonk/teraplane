@@ -31,6 +31,47 @@ func newTestStore(t testing.TB, maxSessions uint32, exts ...uint32) *cgStore {
 	return newCGStore(maxSessions, newCGPortSpace(wholeRange(exts...), nil))
 }
 
+// create is newSession for the tests that go on with the session.
+func (st *cgStore) create(req cgCreateReq) (*cgSession, uint32) {
+	idx, _, got := st.newSession(req)
+	if got != cgSessNew {
+		return nil, cgNil
+	}
+	return st.sessions.at(idx), idx
+}
+
+// accept sends an inbound packet to an external port and returns the session it has then.
+func (st *cgStore) accept(proto uint8, remAddr uint32, remPort uint16, extAddr uint32, extPort uint16, nowSec uint32) *cgSession {
+	if _, _, ok := st.acceptInbound(proto, remAddr, remPort, extAddr, extPort, nowSec); !ok {
+		return nil
+	}
+	idx, ok := st.lookup(cgMakeKey(proto, remAddr, extAddr, remPort, extPort, 0), cgRev)
+	if !ok {
+		return nil
+	}
+	return st.sessions.at(idx)
+}
+
+// lookup resolves a key to its session.
+func (st *cgStore) lookup(k cgKey, dir cgDir) (uint32, bool) {
+	_, idx, sh, ok := st.find(k, dir)
+	release(sh)
+	return idx, ok
+}
+
+// insert puts in one entry of a session.
+func (st *cgStore) insert(k cgKey, idx uint32, dir cgDir) {
+	h := k.hash()
+	sh := st.index.shardFor(h)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	slot, sess := st.place(sh, k, h, dir, 0)
+	if sess == cgNil {
+		sh.used++
+	}
+	slot.store(h, idx|cgSlotDir(dir))
+}
+
 func mkReq(proto uint8, in uint32, inPort uint16, rem uint32, remPort uint16, now uint32) cgCreateReq {
 	return cgCreateReq{Proto: proto, InAddr: in, InPort: inPort,
 		RemAddr: rem, RemPort: remPort, NowSec: now}
@@ -51,19 +92,19 @@ func TestCGStoreForwardAndReverse(t *testing.T) {
 	}
 
 	fk := cgMakeKey(protoTCP, lanHost, wanHost, 1234, 80, 0)
-	gotIdx, rev, ok := st.lookup(fk)
-	if !ok || gotIdx != idx || rev {
-		t.Fatalf("forward lookup: idx=%d rev=%v ok=%v (want %d,false,true)", gotIdx, rev, ok, idx)
+	gotIdx, ok := st.lookup(fk, cgFwd)
+	if !ok || gotIdx != idx {
+		t.Fatalf("forward lookup: idx=%d ok=%v (want %d,true)", gotIdx, ok, idx)
 	}
 	rk := cgMakeKey(protoTCP, wanHost, natExt, 80, se.extPort, 0)
-	gotIdx, rev, ok = st.lookup(rk)
-	if !ok || gotIdx != idx || !rev {
-		t.Fatalf("reverse lookup: idx=%d rev=%v ok=%v (want %d,true,true)", gotIdx, rev, ok, idx)
+	gotIdx, ok = st.lookup(rk, cgRev)
+	if !ok || gotIdx != idx {
+		t.Fatalf("reverse lookup: idx=%d ok=%v (want %d,true)", gotIdx, ok, idx)
 	}
 
 	// A tuple nobody created must not resolve — this is the check that keeps
 	// unsolicited inbound traffic out.
-	if _, _, ok := st.lookup(cgMakeKey(protoTCP, wanHost, natExt, 80, 9999, 0)); ok {
+	if _, ok := st.lookup(cgMakeKey(protoTCP, wanHost, natExt, 80, 9999, 0), cgRev); ok {
 		t.Fatal("an unallocated external port resolved to a session")
 	}
 }
@@ -91,7 +132,7 @@ func TestCGStoreVRFScoping(t *testing.T) {
 		vrf  uint32
 		want uint32
 	}{{1, ia}, {2, ib}} {
-		got, _, ok := st.lookup(cgMakeKey(protoTCP, lanHost, wanHost, 1234, 80, tc.vrf))
+		got, ok := st.lookup(cgMakeKey(protoTCP, lanHost, wanHost, 1234, 80, tc.vrf), cgFwd)
 		if !ok || got != tc.want {
 			t.Fatalf("vrf %d resolved to %d, want %d", tc.vrf, got, tc.want)
 		}
@@ -119,7 +160,7 @@ func TestCGStorePortUniqueness(t *testing.T) {
 	// Reclaim everything; every port must come back.
 	for _, idx := range idxs {
 		se := st.sessions.at(idx)
-		st.remove(se.keyOf(false))
+		st.remove(se.keyOf(cgFwd).hash(), idx, cgFwd)
 		st.reclaim(idx)
 	}
 	if n := st.ports.used()[natExt].Used; n != 0 {
@@ -197,8 +238,8 @@ func TestCGStorePortlessProtocol(t *testing.T) {
 	if n := st.ports.used()[natExt].Used; n != 0 {
 		t.Fatalf("a portless session consumed %d ports", n)
 	}
-	got, rev, ok := st.lookup(cgMakeKey(protoGRE, wanHost, natExt, 0, 0, 0))
-	if !ok || got != idx || !rev {
+	got, ok := st.lookup(cgMakeKey(protoGRE, wanHost, natExt, 0, 0, 0), cgRev)
+	if !ok || got != idx {
 		t.Fatal("portless session not findable in the return direction")
 	}
 }
@@ -220,14 +261,21 @@ func TestCGStoreExpiry(t *testing.T) {
 		t.Fatalf("expected 3 sessions, got %d", st.Active())
 	}
 
+	icmpFwd, icmpRev := icmpSe.keyOf(cgFwd), icmpSe.keyOf(cgRev) // the sweep clears the record
+
 	// Sweeping the whole wheel at t=15 must take only the ICMP session
 	// (10s timeout); UDP is 30s and TCP transitory is 240s.
 	sweepAll(st, 15)
 	if st.Active() != 2 {
 		t.Fatalf("at t=15 expected 2 sessions left, got %d", st.Active())
 	}
-	if _, _, ok := st.lookup(icmpSe.keyOf(false)); ok {
-		t.Fatal("the expired ICMP session is still indexed")
+	for i := range st.index.shards {
+		for j := range st.index.shards[i].slots {
+			h, sess := st.index.shards[i].slots[j].load()
+			if sess != cgNil && (sess&cgSlotIdxMask == icmpIdx || h == icmpFwd.hash() || h == icmpRev.hash()) {
+				t.Fatal("the expired ICMP session is still indexed")
+			}
+		}
 	}
 	if st.sessions.at(icmpIdx).state.Load() != 0 {
 		t.Fatal("the expired session's slab slot was not released")
@@ -259,7 +307,7 @@ func TestCGStoreActiveSessionSurvives(t *testing.T) {
 	if st.Active() != 1 {
 		t.Fatal("an active session was reclaimed")
 	}
-	if _, _, ok := st.lookup(se.keyOf(false)); !ok {
+	if _, ok := st.lookup(se.keyOf(cgFwd), cgFwd); !ok {
 		t.Fatal("an active session lost its index entry")
 	}
 }
@@ -276,7 +324,7 @@ func TestCGStoreIndexChurn(t *testing.T) {
 		if len(live) > 2000 || (len(live) > 0 && rng.Intn(2) == 0) {
 			// Reclaim a random live session.
 			for idx, fk := range live {
-				st.remove(fk)
+				st.remove(fk.hash(), idx, cgFwd)
 				st.reclaim(idx)
 				delete(live, idx)
 				break
@@ -289,19 +337,19 @@ func TestCGStoreIndexChurn(t *testing.T) {
 		if se == nil {
 			continue // limits are legitimate; unfindability is not
 		}
-		live[idx] = se.keyOf(false)
+		live[idx] = se.keyOf(cgFwd)
 	}
 
 	// Every session that should be live must still resolve, in both
 	// directions, to itself.
 	for idx, fk := range live {
-		got, rev, ok := st.lookup(fk)
-		if !ok || got != idx || rev {
-			t.Fatalf("session %d lost its forward entry after churn (ok=%v got=%d rev=%v)", idx, ok, got, rev)
+		got, ok := st.lookup(fk, cgFwd)
+		if !ok || got != idx {
+			t.Fatalf("session %d lost its forward entry after churn (ok=%v got=%d)", idx, ok, got)
 		}
-		rk := st.sessions.at(idx).keyOf(true)
-		got, rev, ok = st.lookup(rk)
-		if !ok || got != idx || !rev {
+		rk := st.sessions.at(idx).keyOf(cgRev)
+		got, ok = st.lookup(rk, cgRev)
+		if !ok || got != idx {
 			t.Fatalf("session %d lost its reverse entry after churn", idx)
 		}
 	}
@@ -341,7 +389,7 @@ func TestCGStoreConcurrent(t *testing.T) {
 					// so it is already reclaimable and reading its fields is the
 					// very race this is meant to avoid.
 					key := cgMakeKey(req.Proto, req.InAddr, req.RemAddr, req.InPort, req.RemPort, req.VRF)
-					found, gotIdx, _, sh, ok := st.find(key)
+					found, gotIdx, sh, ok := st.find(key, cgFwd)
 					if !ok {
 						continue // reclaimed already; legitimate under churn
 					}
@@ -362,7 +410,7 @@ func TestCGStoreConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < perWorker; i++ {
-				st.lookup(cgMakeKey(protoTCP, lanHost, wanHost, uint16(1024+i), 80, 0))
+				st.lookup(cgMakeKey(protoTCP, lanHost, wanHost, uint16(1024+i), 80, 0), cgFwd)
 			}
 		}()
 	}
@@ -397,7 +445,7 @@ func TestCGStoreConcurrent(t *testing.T) {
 	live := 0
 	st.eachSession(func(idx uint32, se *cgSession) bool {
 		live++
-		if got, _, ok := st.lookup(se.keyOf(false)); !ok || got != idx {
+		if got, ok := st.lookup(se.keyOf(cgFwd), cgFwd); !ok || got != idx {
 			t.Fatalf("live session %d is not findable", idx)
 		}
 		return true
@@ -516,7 +564,7 @@ func BenchmarkCGStoreLookupHit(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, _, ok := st.lookup(probe); !ok {
+				if _, ok := st.lookup(probe, cgFwd); !ok {
 					b.Fatal("probe session missing")
 				}
 			}
@@ -532,7 +580,7 @@ func BenchmarkCGStoreLookupMiss(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, _, ok := st.lookup(miss); ok {
+				if _, ok := st.lookup(miss, cgFwd); ok {
 					b.Fatal("miss key resolved")
 				}
 			}
@@ -575,7 +623,7 @@ func BenchmarkCGStoreLookupParallel(b *testing.B) {
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			if _, _, ok := st.lookup(probe); !ok {
+			if _, ok := st.lookup(probe, cgFwd); !ok {
 				b.Fatal("probe session missing")
 			}
 		}
@@ -615,7 +663,7 @@ func fillCGStore(b *testing.B, n int) (*cgStore, cgKey) {
 			b.Fatalf("store filled only %d of %d sessions", i, n)
 		}
 		if i == n/2 {
-			probe = se.keyOf(false)
+			probe = se.keyOf(cgFwd)
 		}
 	}
 	return st, probe
@@ -691,7 +739,7 @@ func fillCGStoreT(t *testing.T, n int) (*cgStore, cgKey) {
 			t.Fatalf("store filled only %d of %d sessions", i, n)
 		}
 		if i == n/2 {
-			probe = se.keyOf(false)
+			probe = se.keyOf(cgFwd)
 		}
 	}
 	return st, probe
@@ -780,7 +828,7 @@ func TestMapLookupRefPinsMappingForInboundSession(t *testing.T) {
 	if se == nil {
 		t.Fatal("setup: outbound create failed")
 	}
-	snap, mapIdx, ok := st.mapLookupRef(st.mapRev, mapRevKey(protoTCP, se.extAddr, se.extPort), true)
+	snap, mapIdx, ok := st.mapLookupRef(st.mapRev, mapRevKey(protoTCP, se.extAddr, se.extPort), cgRev)
 	if !ok {
 		t.Fatal("reverse mapping not found")
 	}
@@ -794,14 +842,15 @@ func TestMapLookupRefPinsMappingForInboundSession(t *testing.T) {
 	if st.releaseMapping(mapIdx) {
 		t.Fatal("mapping was freed while mapLookupRef's reference was held")
 	}
-	if _, ok := st.mapLookup(st.mapRev, mapRevKey(protoTCP, se.extAddr, se.extPort), true); !ok {
+	if _, ok := st.mapLookup(st.mapRev, mapRevKey(protoTCP, se.extAddr, se.extPort), cgRev); !ok {
 		t.Fatal("mapping vanished from the reverse index")
 	}
 
-	in, _ := st.createOnMapping(mapIdx, snap, wanHost, 81, 200)
-	if in == nil {
+	idx, got := st.createOnMapping(mapIdx, snap, wanHost, 81, 200)
+	if got != cgSessNew {
 		t.Fatal("inbound session on the referenced mapping was refused")
 	}
+	in := st.sessions.at(idx)
 	if in.inAddr != lanHost || in.extAddr != se.extAddr || in.extPort != se.extPort {
 		t.Fatalf("inbound session has the wrong mapping: %+v", in)
 	}

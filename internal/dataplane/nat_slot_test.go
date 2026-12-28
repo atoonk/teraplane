@@ -99,7 +99,7 @@ func TestCGSlotShiftOverTheEnd(t *testing.T) {
 	type entry struct {
 		k   cgKey
 		idx uint32
-		rev bool
+		dir cgDir
 	}
 	var all []entry
 	for p := uint32(1); len(all) < int(sh.mask)-2; p++ { // hashes of shard 0 that want the last 8 slots or the first 4
@@ -113,13 +113,13 @@ func TestCGSlotShiftOverTheEnd(t *testing.T) {
 		}
 		se := st.sessions.at(idx)
 		se.state.Store(cgPackState(protoUDP, 0, true))
-		rev := len(all)%2 == 1
-		if rev {
+		dir := cgDir(len(all) % 2)
+		if dir == cgRev {
 			se.remAddr, se.extAddr, se.remPort, se.extPort = k.a1, k.a2, uint16(k.ports>>16), uint16(k.ports)
 		} else {
 			se.inAddr, se.remAddr, se.inPort, se.remPort = k.a1, k.a2, uint16(k.ports>>16), uint16(k.ports)
 		}
-		all = append(all, entry{k, idx, rev})
+		all = append(all, entry{k, idx, dir})
 	}
 	in := map[int]bool{}
 	wrapped := 0
@@ -127,12 +127,10 @@ func TestCGSlotShiftOverTheEnd(t *testing.T) {
 		i := rng.Intn(len(all))
 		e := all[i]
 		if !in[i] && (len(in) < 16 || step%2000 < 1000) {
-			if !st.insert(e.k, e.idx, e.rev) {
-				t.Fatal("not taken")
-			}
+			st.insert(e.k, e.idx, e.dir)
 			in[i] = true
 		} else if in[i] {
-			if !st.remove(e.k) {
+			if !st.remove(e.k.hash(), e.idx, e.dir) {
 				t.Fatal("not removed")
 			}
 			delete(in, i)
@@ -146,9 +144,10 @@ func TestCGSlotShiftOverTheEnd(t *testing.T) {
 			t.Fatalf("step %d: %d used, %d in", step, sh.used, len(in))
 		}
 		for j, e := range all {
-			idx, rev, ok := st.lookup(e.k)
-			if ok != in[j] || ok && (idx != e.idx || rev != e.rev) {
-				t.Fatalf("step %d, entry %d: found %v (%d, %v), want %v (%d, %v)", step, j, ok, idx, rev, in[j], e.idx, e.rev)
+			idx, ok := st.lookup(e.k, e.dir)
+			_, other := st.lookup(e.k, cgRev-e.dir)
+			if ok != in[j] || ok && idx != e.idx || other {
+				t.Fatalf("step %d, entry %d: found %v (%d), want %v (%d); the other way round %v", step, j, ok, idx, in[j], e.idx, other)
 			}
 		}
 	}
@@ -186,7 +185,7 @@ func TestCGSlotReadWithoutTheLock(t *testing.T) {
 		})
 	}
 	for i := range uint32(30000) {
-		st.create(mkReq(protoUDP, 0x0a000001+i%50, uint16(3000+i%700), wanHost, 80, 100+i/20))
+		st.create(mkReq(protoUDP, 0x0a000001+i%50, uint16(3000+i%700), wanHost, uint16(i), 100+i/20))
 		if i%200 == 0 {
 			sweepAll(st, 100+i/20)
 		}
@@ -224,10 +223,10 @@ func TestCGSlotMovedWithoutTheLock(t *testing.T) {
 	writer.Go(func() {
 		for !stop.Load() {
 			for i, k := range keys {
-				st.insert(k, recs[i], false)
+				st.insert(k, recs[i], cgFwd)
 			}
-			for _, k := range keys {
-				st.remove(k)
+			for i, k := range keys {
+				st.remove(k.hash(), recs[i], cgFwd)
 			}
 		}
 	})

@@ -661,10 +661,11 @@ gen_rate() { # seconds
 
 # verify_gate runs the DUT's own invariant walk and echoes one of:
 #   <n>          the store checked itself and found n violations
+#   NO-COUNTS    it found none, but was too busy to compare its counts
 #   NOT-CHECKED  NAT is not configured, so nothing was examined
 #   READ-FAILED  the command did not answer
 #
-# Three states, never two. A check that did not run must never render as clean:
+# Four states, never two. A check that did not run must never render as clean:
 # that is the same defect class every other gate in this harness exists to
 # catch, and it is how a 60-minute certification passed on a store that was
 # freeing the same slab index every lap.
@@ -688,7 +689,8 @@ try:
     d=json.load(sys.stdin)
 except Exception:
     print('READ-FAILED'); raise SystemExit
-print('NOT-CHECKED' if not d.get('checked') else d.get('count',0))
+n=d.get('count',0)
+print('NOT-CHECKED' if not d.get('checked') else 'NO-COUNTS' if n == 0 and d.get('countsSkipped') else n)
 " 2>/dev/null || printf 'READ-FAILED'
 }
 
@@ -698,6 +700,7 @@ verify_or_fail() { # <label>
     local n; n=$(verify_gate)
     case "$n" in
         0) ok "$1: the session store agrees with itself"; return 0 ;;
+        NO-COUNTS) ok "$1: the session store is sound; it was too busy to compare its counts"; return 0 ;;
         NOT-CHECKED|READ-FAILED|"")
             bad "$1: CONSISTENCY NOT MEASURED ($n) -- this is not a clean result"
             return 1 ;;

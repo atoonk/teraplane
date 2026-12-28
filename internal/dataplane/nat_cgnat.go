@@ -41,7 +41,7 @@ func (dp *Dataplane) natPATcg(data []byte, l3, ihl int, proto uint8, src uint32,
 	// rig: a second lookup per packet on the hottest path in the system, to
 	// answer a question that is "no" for every packet of every ordinary flow.
 	fk := cgMakeKey(proto, src, dst, sport, dport, scope)
-	se, idx, _, sh, ok := st.find(fk)
+	se, idx, sh, ok := st.find(fk, cgFwd)
 	refuse := false // a hairpinned packet the filtering setting does not admit
 	if !ok {
 		// Hairpin (RFC 4787 REQ-9): an inside host addressing another inside
@@ -76,29 +76,30 @@ func (dp *Dataplane) natPATcg(data []byte, l3, ihl int, proto uint8, src uint32,
 			dst, dport = hp.inAddr, hp.inPort
 			hairpin = true
 			fk = cgMakeKey(proto, src, dst, sport, dport, scope)
-			se, idx, _, sh, ok = st.find(fk)
+			se, idx, sh, ok = st.find(fk, cgFwd)
 		}
 		if !ok {
 			fullBefore := st.full.Load()
-			se, idx = st.create(cgCreateReq{
+			_, made, got := st.newSession(cgCreateReq{
 				Proto: proto, InAddr: src, InPort: sport, RemAddr: dst, RemPort: dport,
 				VRF: scope, RetIf: m.InputIf, ExtAddr: mr.ExtAddr, PoolAddr: mr.poolAddr,
 				NowSec: nowSec,
 			})
-			if se == nil {
-				if st.full.Load() > fullBefore {
+			if got == cgSessNew {
+				dp.Nat.SessCreated++
+			}
+			se, idx, sh, ok = st.findMade(fk, cgFwd, made, got)
+			if !ok {
+				switch {
+				case got == cgSessNew || got == cgSessTwin || got == cgSessTaken:
+					// Counted already as a fault (session-key-taken), or there was a
+					// session and it has gone again before the look: that is no refusal.
+				case st.full.Load() > fullBefore:
 					dp.Nat.TableFull++
-				} else {
+				default:
 					dp.Nat.OutOfPorts++
 				}
 				return natDrop
-			}
-			dp.Nat.SessCreated++
-			// A freshly created session is not behind a lock; take one so the
-			// rest of this function has the same guarantee either way.
-			se, idx, _, sh, ok = st.find(fk)
-			if !ok {
-				return natDrop // reclaimed between create and use: astronomically unlikely
 			}
 		}
 	}
@@ -195,9 +196,8 @@ func (dp *Dataplane) natReturnCg(data []byte, l3, ihl int, proto uint8, src uint
 
 	st := t.cg
 	rk := cgMakeKey(proto, src, dst, sport, dport, 0)
-	se, idx, rev, sh, ok := st.find(rk)
-	if !ok || !rev {
-		release(sh)
+	se, idx, sh, ok := st.find(rk, cgRev)
+	if !ok {
 		if !allowEIF {
 			return natPass
 		}
@@ -210,16 +210,19 @@ func (dp *Dataplane) natReturnCg(data []byte, l3, ihl int, proto uint8, src uint
 		// Not onto a mapping no rule covers any more: that would open a
 		// session, for each new remote, for a host that is no longer behind
 		// this NAT.
-		if hp, ok := st.mappingByExternal(proto, dst, dport); ok && t.masqFor(hp.inAddr, hp.vrf) == nil {
+		hp, ok := st.mappingByExternal(proto, dst, dport)
+		if !ok {
+			return natPass
+		}
+		if t.masqFor(hp.inAddr, hp.vrf) == nil {
 			dp.Nat.StaleReturn++
 			return natPass
 		}
-		var accepted bool
-		se, idx, accepted = st.acceptInbound(proto, src, sport, dst, dport, nowSec)
-		if !accepted {
+		made, got, tried := st.acceptInbound(proto, src, sport, dst, dport, nowSec)
+		if !tried {
 			return natPass
 		}
-		se, idx, _, sh, ok = st.find(rk)
+		se, idx, sh, ok = st.findMade(rk, cgRev, made, got)
 		if !ok {
 			return natPass
 		}
@@ -261,7 +264,7 @@ func (dp *Dataplane) natReturnCg(data []byte, l3, ihl int, proto uint8, src uint
 		release(sh)
 		return natDone
 	}
-	fwd := se.keyOf(false) // not after the release: the record may be another session's by then
+	fwd := se.keyOf(cgFwd) // not after the release: the record may be another session's by then
 	release(sh)
 	st.expedite(idx, nowSec, fwd)
 	return natDone

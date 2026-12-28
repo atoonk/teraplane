@@ -101,9 +101,8 @@ func (dp *Dataplane) natICMPErrorIn(data []byte, l3, ihl int, m *PacketBuffer, t
 	// (qDst:qDport) is the remote. The session that owns it is the one whose
 	// reverse key is (proto, remote, ext, remotePort, extPort).
 	rk := cgMakeKey(qProto, qDst, qSrc, qDport, qSport, 0)
-	se, _, rev, sh, found := t.cg.find(rk)
-	if !found || !rev {
-		release(sh)
+	se, _, sh, found := t.cg.find(rk, cgRev)
+	if !found {
 		dp.Nat.ICMPErrNoSession++
 		return natPass
 	}
@@ -185,9 +184,8 @@ func (dp *Dataplane) natICMPErrorOut(data []byte, l3, ihl int, m *PacketBuffer, 
 		qInPort, qRemPort = qSport, qDport
 	}
 	fk := cgMakeKey(qProto, qDst, qSrc, qInPort, qRemPort, scope)
-	se, _, rev, sh, found := t.cg.find(fk)
-	if !found || rev {
-		release(sh)
+	se, _, sh, found := t.cg.find(fk, cgFwd)
+	if !found {
 		dp.Nat.ICMPErrNoSession++
 		return natPass
 	}

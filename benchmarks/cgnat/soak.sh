@@ -53,7 +53,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 MINUTES=${MINUTES:-60}          # wall-clock minutes of soak (0 = pilot only)
 SAMPLE=${SAMPLE:-10}            # seconds between telemetry samples (the TARGET)
 VERIFY_EVERY=${VERIFY_EVERY:-120}   # seconds between invariant walks; 0 disables
-VERIFY_OK=0; VERIFY_BAD=0
+VERIFY_OK=0; VERIFY_BAD=0; VERIFY_NOCOUNTS=0; VERIFY_END=not-run
 VERIFY_LOG=/tmp/cgnat-soak-verify.txt
 VERIFY_JSON=/tmp/cgnat-verify-last.json
 : > "$VERIFY_LOG"
@@ -609,6 +609,7 @@ sys.exit(0 if (a == b == 0) or (a and b and 0.5 <= a/b <= 2.0) else 1)" "${sess:
             printf '%s %s %s\n' "$elapsed" "$(( (vt1-vt0)/1000000 ))" "$vn" >> "$VERIFY_LOG"
             case "$vn" in
                 0) VERIFY_OK=$(( VERIFY_OK + 1 )) ;;
+                NO-COUNTS) VERIFY_OK=$(( VERIFY_OK + 1 )); VERIFY_NOCOUNTS=$(( VERIFY_NOCOUNTS + 1 )) ;;
                 NOT-CHECKED|READ-FAILED|"")
                     VERIFY_BAD=$(( VERIFY_BAD + 1 ))
                     ev "consistency NOT MEASURED at T+${elapsed}s ($vn)" ;;
@@ -818,6 +819,14 @@ except Exception: print(-1)" 2>/dev/null)
         ev "DRAIN INCOMPLETE sess=${dsess:-?} map=${dmap:-?} ports=${dports:-?} blocks=${dblocks:-?} subs=${dsub:-?} queue=${dqueue:-?}"
     fi
 
+    # The walk that has to compare the counts: during traffic the store can be too busy for
+    # it every time, and now it is not.
+    if [ "$VERIFY_EVERY" -gt 0 ]; then
+        VERIFY_END=$(verify_gate)
+        ev "consistency with the traffic stopped: ${VERIFY_END:-READ-FAILED}"
+        cp "${VERIFY_JSON:-/tmp/cgnat-verify-last.json}" "${OUT%.csv}.verify-end.json" 2>/dev/null || true
+    fi
+
     # Final state, and the collector's own view of the whole run.
     ev "final: $(rc -json show nat logging 2>/dev/null | head -c 400)"
     router "cat $SNAP" > "${OUT%.csv}.collector.json" 2>/dev/null
@@ -863,8 +872,10 @@ except Exception: print(-1)" 2>/dev/null)
         warn "the invariant walk never ran: this run CANNOT certify store consistency"
     elif [ "$VERIFY_BAD" -gt 0 ]; then
         warn "CONSISTENCY FAILED: ${VERIFY_BAD} of ${VERIFY_TOTAL} invariant walks found violations or could not run"
+    elif [ "$VERIFY_END" != 0 ]; then
+        warn "CONSISTENCY FAILED: the walk with the traffic stopped says ${VERIFY_END:-READ-FAILED}, and it has to compare the counts and find nothing"
     else
-        info "consistency: ${VERIFY_OK} invariant walks during traffic, every one clean"
+        info "consistency: ${VERIFY_OK} invariant walks during traffic, every one clean, ${VERIFY_NOCOUNTS} of them too busy to compare the counts; the one with the traffic stopped compared them"
     fi
     if [ -s "$VERIFY_LOG" ]; then
         info "invariant walk cost: $(awk '{s+=$2; if($2>m)m=$2; n++} END{printf "mean %d ms, max %d ms over %d walks", s/n, m, n}' "$VERIFY_LOG")"

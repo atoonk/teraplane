@@ -117,9 +117,8 @@ func (dp *Dataplane) natInsideViewFor(data []byte, l3, ihl int, proto uint8) nat
 	}
 	// PAT/CGNAT: the session store holds the mapping under the same reverse key
 	// the return path uses.
-	se, _, rev, sh, ok := t.cg.find(cgMakeKey(proto, src, dst, sport, dport, 0))
-	if !ok || !rev {
-		release(sh)
+	se, _, sh, ok := t.cg.find(cgMakeKey(proto, src, dst, sport, dport, 0), cgRev)
+	if !ok {
 		return dp.natMappingView(t, proto, dst, dport)
 	}
 	v := natInsideView{addr: se.inAddr, port: se.inPort,
@@ -248,9 +247,8 @@ func (dp *Dataplane) natSourceViewFor(data []byte, l3, ihl int, proto uint8) nat
 	if t.cg == nil {
 		return natInsideView{}
 	}
-	se, _, rev, sh, ok := t.cg.find(cgMakeKey(proto, dst, src, dport, sport, 0))
-	if !ok || !rev {
-		release(sh)
+	se, _, sh, ok := t.cg.find(cgMakeKey(proto, dst, src, dport, sport, 0), cgRev)
+	if !ok {
 		return natInsideView{}
 	}
 	v := natInsideView{addr: se.inAddr, port: se.inPort,

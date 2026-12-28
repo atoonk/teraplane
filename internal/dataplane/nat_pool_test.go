@@ -180,7 +180,7 @@ func TestPoolPortRangeIsEnforced(t *testing.T) {
 	var live []uint32
 	st.eachSession(func(idx uint32, _ *cgSession) bool { live = append(live, idx); return true })
 	for _, idx := range live {
-		st.remove(st.sessions.at(idx).keyOf(false))
+		st.remove(st.sessions.at(idx).keyOf(cgFwd).hash(), idx, cgFwd)
 		st.reclaim(idx)
 	}
 	if p := st.ports.used()[natExt]; p.Used != 0 {

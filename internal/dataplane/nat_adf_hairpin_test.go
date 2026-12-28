@@ -146,7 +146,7 @@ func TestADFHairpinRefusalCostsOneSession(t *testing.T) {
 	if got := h.st.ports.used()[natExt].Used - used; got != 0 {
 		t.Fatalf("a refused packet took %d external ports", got)
 	}
-	if v := h.Verify(); len(v) != 0 {
+	if v := h.verifyAtRest(); len(v) != 0 {
 		t.Fatalf("the store is inconsistent after refusals: %v", v)
 	}
 	// Clearing takes every index lock for writing: a refusal that returned

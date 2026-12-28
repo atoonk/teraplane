@@ -22,6 +22,8 @@ type natAheadRigs struct {
 	t    *testing.T
 	cfg  natCmpConf
 	a, b *natCmpRig
+	// sweep: the change has claimed sessions, and the sweeper reclaims them at the end.
+	sweep bool
 }
 
 func newNATAheadRigs(t *testing.T) *natAheadRigs { return natAheadRigsFor(t, natCmpConfs()[0]) }
@@ -66,7 +68,17 @@ func (g *natAheadRigs) run(change func(r *natCmpRig), pkts func(r *natCmpRig) []
 	if x, y := g.a.state(), g.b.state(); !slices.Equal(x, y) {
 		g.t.Fatalf("the state differs:\n%v\n%v", x, y)
 	}
-	if bad := g.b.h.Verify(); len(bad) != 0 {
+	if g.sweep {
+		st := g.b.h.st
+		st.eachSession(func(idx uint32, se *cgSession) bool {
+			if se.state.Load()&cgStateDying != 0 {
+				st.reclaim(idx)
+				st.bookDone.Add(1)
+			}
+			return true
+		})
+	}
+	if bad := g.b.h.verifyAtRest(); len(bad) != 0 {
 		g.t.Fatal(bad)
 	}
 	return v.short - s0, v.missed - m0
@@ -91,7 +103,7 @@ func (f natAheadFlow) out(flags uint8) natCmpPkt {
 // answer is a packet to the external port that the flow has at this moment.
 func (f natAheadFlow) answer(t *testing.T, r *natCmpRig, flags uint8) natCmpPkt {
 	t.Helper()
-	se, _, _, sh, ok := r.h.st.find(f.key())
+	se, _, sh, ok := r.h.st.find(f.key(), cgFwd)
 	if !ok {
 		t.Fatal("setup: no session for", f)
 	}
@@ -181,14 +193,14 @@ func TestNATShortChangedOnTheWay(t *testing.T) {
 			// third. An answer opens none, and no TCP session is established by that.
 			{"all sessions end", false, func(r *natCmpRig) { r.h.Clear(0, nil) }, map[uint8]uint64{protoUDP: 1, protoTCP: 0}[proto], 0},
 			{"a session becomes a hairpin", false, func(r *natCmpRig) {
-				se, _, _, sh, _ := r.h.st.find(two.key())
+				se, _, sh, _ := r.h.st.find(two.key(), cgFwd)
 				se.state.Or(cgStateHairpin)
 				release(sh)
 			}, 3, 3},
 			{"a sweeper has claimed a session", false, func(r *natCmpRig) {
-				se, _, _, sh, _ := r.h.st.find(two.key())
-				se.state.Or(cgStateDying)
+				_, idx, sh, _ := r.h.st.find(two.key(), cgFwd)
 				release(sh)
+				r.h.st.claim(idx)
 			}, 3, 3},
 			{"a FIN", true, func(r *natCmpRig) { send(r, two.out(tcpFlagFIN|tcpFlagACK)) }, 4, 4},
 			{"a FIN of the remote", true, func(r *natCmpRig) { send(r, two.answer(t, r, tcpFlagFIN|tcpFlagACK)) }, 4, 4},
@@ -208,7 +220,7 @@ func TestNATShortChangedOnTheWay(t *testing.T) {
 				send(r, one.out(tcpFlagSYN))
 				send(r, one.answer(t, r, tcpFlagSYN|tcpFlagACK))
 				send(r, one.answer(t, r, tcpFlagRST))
-				if se, _, _, sh, _ := r.h.st.find(one.key()); cgTCPOf(se.state.Load()) != cgTCPClosed || se.state.Load()&cgStateAnsweredFwd == 0 {
+				if se, _, sh, _ := r.h.st.find(one.key(), cgFwd); cgTCPOf(se.state.Load()) != cgTCPClosed || se.state.Load()&cgStateAnsweredFwd == 0 {
 					t.Error("setup: the session is not closed with an answered SYN")
 				} else {
 					release(sh)
@@ -221,6 +233,7 @@ func TestNATShortChangedOnTheWay(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, protocol %d", tc.name, proto), func(t *testing.T) {
 				for _, answers := range []bool{false, true} {
 					g := newNATAheadRigs(t)
+					g.sweep = tc.name == "a sweeper has claimed a session"
 					g.open(one, two, three)
 					want, pkts := tc.out, natAheadPkts(one, two, one, three)
 					if answers {
@@ -460,12 +473,12 @@ func TestNATShortReclaimedMeanwhile(t *testing.T) {
 			g := newNATAheadRigs(t)
 			one := natAheadFlow{natCmpInIP, 3000, 80, natCmpFar, proto}
 			one.open(t, g.b)
-			pkts := natAheadPkts(one)(g.b)
+			pkts, dir := natAheadPkts(one)(g.b), cgFwd
 			if answers {
-				pkts = natAheadAnswers(t, one)(g.b)
+				pkts, dir = natAheadAnswers(t, one)(g.b), cgRev
 			}
 			st, dp := g.b.h.st, g.b.dp
-			se, idx, _, sh, _ := st.find(one.key())
+			se, idx, sh, _ := st.find(one.key(), cgFwd)
 			shard, slot := (one.key().hash()>>24)&(cgIndexShards-1), se.wheelSlot
 			// The other record is made now: to allocate it takes the lock under which
 			// the old one is freed.
@@ -475,7 +488,7 @@ func TestNATShortReclaimedMeanwhile(t *testing.T) {
 			se2.inPort, se2.extPort, se2.remPort, se2.retIf = se.inPort, se.extPort, se.remPort, se.retIf
 			se2.mapIdx, se2.subIdx, se2.wheelNext, se2.wheelSlot = se.mapIdx, se.subIdx, cgNil, cgNil
 			se2.state.Store(se.state.Load())
-			key2 := se2.keyOf(answers)
+			key2 := se2.keyOf(dir)
 			release(sh)
 			var sweeper sync.WaitGroup
 			dp.natVec.vain = false
@@ -497,7 +510,7 @@ func TestNATShortReclaimedMeanwhile(t *testing.T) {
 					}
 				}
 				if again {
-					st.insert(key2, idx2, answers)
+					st.insert(key2, idx2, dir)
 					if hash, sess := x.slot.load(); hash != x.hash || sess&cgSlotIdxMask != idx2 {
 						t.Error("setup: the new entry is not in the old one's slot")
 					}
@@ -535,7 +548,7 @@ func TestNATShortReclaimedAfterwards(t *testing.T) {
 				if answers {
 					pkts = natAheadAnswers(t, one)(g.b)
 				}
-				se, _, _, sh, _ := st.find(one.key())
+				se, _, sh, _ := st.find(one.key(), cgFwd)
 				shard, slot := (one.key().hash()>>24)&(cgIndexShards-1), se.wheelSlot
 				release(sh)
 				var sweeper sync.WaitGroup
@@ -579,7 +592,7 @@ func TestNATShortWaitsForTheShard(t *testing.T) {
 		sh.mu.Lock()
 		go func() {
 			time.Sleep(20 * time.Millisecond) // for a packet that does not wait
-			st.removeLocked(sh, k, k.hash())
+			sh.remove(k.hash(), v.pkts[0].sess, cgFwd)
 			sh.mu.Unlock()
 		}()
 	}
@@ -994,7 +1007,7 @@ func TestNATShortSoak(t *testing.T) {
 			if s := bad.Load(); s != nil {
 				t.Error(*s)
 			}
-			if v := h.Verify(); len(v) != 0 {
+			if v := h.verifyAtRest(); len(v) != 0 {
 				t.Error(v)
 			}
 			// Everything falls idle and ends.
@@ -1006,7 +1019,7 @@ func TestNATShortSoak(t *testing.T) {
 			if used, _ := h.st.index.stats(); h.Active() != 0 || used != 0 {
 				t.Errorf("%d sessions and %d index entries are left", h.Active(), used)
 			}
-			if v := h.Verify(); len(v) != 0 {
+			if v := h.verifyAtRest(); len(v) != 0 {
 				t.Error("at the end:", v)
 			}
 			t.Logf("short path %d, tried in vain %d, home %d, sessions made %d, expired %d", short.Load(), missed.Load(), home.Load(), h.st.created.Load(), h.st.expired.Load())

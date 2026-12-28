@@ -296,7 +296,8 @@ const usageText = ` [-socket PATH] [-json] <command>
   show dpi                              application classification: engine, results, what got past it
   show applications [-known [-match S]] applications seen | names this build can classify
   show nat sessions [-inside IP] [-external IP] [-port N] [-proto tcp|udp|icmp] [-limit N]
-  show nat consistency                 walk the session store and check its invariants
+  show nat consistency                 walk the session store and check its invariants; this
+                                       pauses forwarding, for about 0.1 s with a million sessions
   show nat subscribers [IP] [-limit N]  per-subscriber sessions, ports, external
   show nat errors                       why session creation is being refused
   show nat lookup <proto> <src[:port]> <dst[:port]>   explain one tuple end to end
@@ -2182,11 +2183,23 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 				fmt.Println("NOT CHECKED: NAT is not configured on this router")
 				return nil
 			}
+			skipped := "The counts were NOT CHECKED: the store was busy. Try again when fewer sessions come and go."
+			if res.CountsOpen {
+				skipped = "The counts were NOT CHECKED: work on a session is open, and did not move during the check. " +
+					"A worker that waits for the CPU can be the reason. If an idle router says this again, please report it."
+			}
+			if res.Count == 0 && res.CountsSkipped {
+				fmt.Println("The indexes, the expiry wheel and the free list are sound. " + skipped)
+				return nil
+			}
 			if res.Count == 0 {
 				fmt.Println("ok: the NAT session store agrees with itself")
 				return nil
 			}
 			fmt.Printf("%d INVARIANT VIOLATION(S)\n\n", res.Count)
+			if res.CountsSkipped {
+				fmt.Println(skipped)
+			}
 			fmt.Fprintln(tw, "CHECK\tSESSION\tDETAIL")
 			for _, v := range res.Violations {
 				idx := "-"

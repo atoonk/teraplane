@@ -464,7 +464,7 @@ func TestCGNATPortAccountedWhenMappingRacesFree(t *testing.T) {
 		}
 		fired = true
 		st := h.st
-		idx, okk := st.mapLookup(st.mapFwd, mapFwdKey(protoUDP, src, racy, 0), false)
+		idx, okk := st.mapLookup(st.mapFwd, mapFwdKey(protoUDP, src, racy, 0), cgFwd)
 		if !okk {
 			return
 		}
@@ -538,7 +538,7 @@ func TestCGNATMappingNotResurrectedOrDoubleFreed(t *testing.T) {
 		t.Fatal("injection failed")
 	}
 	st := h.st
-	idx, ok := st.mapLookup(st.mapFwd, mapFwdKey(protoUDP, src, sport, 0), false)
+	idx, ok := st.mapLookup(st.mapFwd, mapFwdKey(protoUDP, src, sport, 0), cgFwd)
 	if !ok {
 		t.Fatal("setup: no mapping was created")
 	}

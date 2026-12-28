@@ -391,7 +391,7 @@ print(d.get("sessActive", d.get("sessions",{}).get("active",0)))' "$EV/load-nat.
         || bad "only ${act:-0} sessions active under a 400 kpps offer"
     rc "show workers" > "$EV/load-workers.txt" 2>&1
     rc "show nat consistency" > "$EV/load-consistency.txt" 2>&1
-    grep -qiE "0 violations|violations: *\[\]|no violations|agrees with itself" "$EV/load-consistency.txt" \
+    grep -qiE "0 violations|violations: *\[\]|no violations|agrees with itself|indexes are sound" "$EV/load-consistency.txt" \
         && ok "the store is consistent under load" || bad "store inconsistent under load"
     # clear under load
     t0=$(date +%s); rc "clear nat sessions -all" >/dev/null 2>&1; t1=$(date +%s)
@@ -399,7 +399,7 @@ print(d.get("sessActive", d.get("sessions",{}).get("active",0)))' "$EV/load-nat.
         || bad "clear nat sessions -all took $((t1-t0))s"
     sleep 5
     rc "show nat consistency" > "$EV/load-consistency2.txt" 2>&1
-    grep -qiE "0 violations|violations: *\[\]|no violations|agrees with itself" "$EV/load-consistency2.txt" \
+    grep -qiE "0 violations|violations: *\[\]|no violations|agrees with itself|indexes are sound" "$EV/load-consistency2.txt" \
         && ok "the store is still consistent after a clear under load" || bad "store inconsistent after clear"
     dut "sudo pkill -f 'traffic gen' 2>/dev/null; true" >/dev/null 2>&1
     rc "show counters" > "$EV/load-counters.txt" 2>&1

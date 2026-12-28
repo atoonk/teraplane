@@ -760,8 +760,10 @@ func (s *Server) natClearSessions(w http.ResponseWriter, r *http.Request) {
 // than after a counter wrapped past four billion, so it is reachable from an
 // operator's terminal and from a soak harness, not only from a unit test.
 func (s *Server) stateNATConsistency(w http.ResponseWriter, r *http.Request) {
-	v, checked := s.engine.Runner().NATConsistency()
-	out := api.NATConsistency{Checked: checked, Violations: []api.NATViolation{}}
+	v, counts, checked := s.engine.Runner().NATConsistency()
+	out := api.NATConsistency{Checked: checked, Violations: []api.NATViolation{},
+		CountsSkipped: checked && counts != dataplane.CGCountsCompared,
+		CountsOpen:    checked && counts == dataplane.CGCountsOpen}
 	for _, x := range v {
 		out.Violations = append(out.Violations, api.NATViolation{
 			Check: x.Check, Index: x.Index, Detail: x.Detail})
@@ -967,6 +969,10 @@ func natFailureTable(r dataplane.CGRefusals) []api.NATFailure {
 		{Reason: "portless-collision", Count: r.PortlessCollision,
 			Note: "two inside hosts behind one external ran a portless protocol (GRE/ESP); " +
 				"give portless subscribers more pool addresses or a 1:1 mapping"},
+		{Reason: "session-key-taken", Count: r.KeyTaken,
+			Note: "a new session needed an address and port that another one already has. " +
+				"No limit was reached, and more addresses do not help: this is a fault " +
+				"in the router, please report it"},
 	}
 }
 

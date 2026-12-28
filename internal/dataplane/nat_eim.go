@@ -236,11 +236,11 @@ func (m *cgMapping) revKey() cgKey { return mapRevKey(m.proto, m.extAddr, m.extP
 
 // mapLookup resolves a key to a mapping index. Like the session index, a hash
 // match is confirmed against the record, so the key is never stored twice.
-func (st *cgStore) mapLookup(ix *cgMapIndex, k cgKey, reverse bool) (uint32, bool) {
+func (st *cgStore) mapLookup(ix *cgMapIndex, k cgKey, dir cgDir) (uint32, bool) {
 	h := k.hash()
 	sh := ix.shardFor(h)
 	sh.mu.RLock()
-	idx, ok := st.mapProbe(sh, k, h, reverse)
+	idx, ok := st.mapProbe(sh, k, h, dir)
 	sh.mu.RUnlock()
 	return idx, ok
 }
@@ -255,12 +255,12 @@ func (st *cgStore) mapLookup(ix *cgMapIndex, k cgKey, reverse bool) (uint32, boo
 //
 // The snapshot is the caller's view of the mapping after the lock is gone:
 // values, not a pointer into a slab entry that can be freed and reused.
-func (st *cgStore) mapLookupRef(ix *cgMapIndex, k cgKey, reverse bool) (mappingSnapshot, uint32, bool) {
+func (st *cgStore) mapLookupRef(ix *cgMapIndex, k cgKey, dir cgDir) (mappingSnapshot, uint32, bool) {
 	h := k.hash()
 	sh := ix.shardFor(h)
 	sh.mu.RLock()
 	defer sh.mu.RUnlock()
-	idx, ok := st.mapProbe(sh, k, h, reverse)
+	idx, ok := st.mapProbe(sh, k, h, dir)
 	if !ok {
 		return mappingSnapshot{}, 0, false
 	}
@@ -268,14 +268,10 @@ func (st *cgStore) mapLookupRef(ix *cgMapIndex, k cgKey, reverse bool) (mappingS
 	if !m.tryRef() {
 		return mappingSnapshot{}, 0, false
 	}
-	return mappingSnapshot{
-		inAddr: m.inAddr, extAddr: m.extAddr, vrf: m.vrf,
-		inPort: m.inPort, extPort: m.extPort,
-		proto: m.proto, retIf: m.retIf,
-	}, idx, true
+	return m.snapshot(), idx, true
 }
 
-func (st *cgStore) mapProbe(sh *cgMapShard, k cgKey, h uint32, reverse bool) (uint32, bool) {
+func (st *cgStore) mapProbe(sh *cgMapShard, k cgKey, h uint32, dir cgDir) (uint32, bool) {
 	i := h & sh.mask
 	for {
 		s := &sh.slots[i]
@@ -286,7 +282,7 @@ func (st *cgStore) mapProbe(sh *cgMapShard, k cgKey, h uint32, reverse bool) (ui
 			idx := s.idx
 			m := st.mappings.at(idx)
 			mk := m.fwdKey()
-			if reverse {
+			if dir != cgFwd {
 				mk = m.revKey()
 			}
 			if mk == k {
@@ -324,7 +320,7 @@ func (st *cgStore) mapPublish(idx uint32) cgMapPublished {
 	defer fsh.mu.Unlock()
 	rsh.mu.Lock()
 	defer rsh.mu.Unlock()
-	if _, taken := st.mapProbe(rsh, rk, rh, true); taken {
+	if _, taken := st.mapProbe(rsh, rk, rh, cgRev); taken {
 		return cgMapTaken
 	}
 	if fsh.full() || rsh.full() {
@@ -384,7 +380,9 @@ func (ix *cgMapIndex) remove(h, idx uint32) bool {
 // mappingFor returns the mapping for an inside socket, creating one (and
 // allocating its external port) if this is the socket's first conversation.
 // It reports the mapping index, whether it CREATED a new mapping (vs reused an
-// existing one), and ok.
+// existing one), and what the caller is to say if there is none (cgNil): cgSessRefused,
+// also when the mapping table is full, or cgSessTaken for a fault. With a mapping, new
+// or not, that is cgSessNew.
 //
 // The lock is per inside socket rather than global: two workers opening
 // different sockets never meet, and two workers opening the SAME socket at the
@@ -395,7 +393,7 @@ func (ix *cgMapIndex) remove(h, idx uint32) bool {
 // mapping consumed no new port even when the caller thought it was making one
 // (another worker created it in the race window), so counting it would slowly
 // over-charge a subscriber's port quota.
-func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool, bool) {
+func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool, cgPublished) {
 	// req.ExtAddr is the external address wanted for a NEW mapping: 0 for
 	// "let the pool choose", already resolved through pairedAddr by the caller.
 	proto, inAddr, inPort, vrf := req.Proto, req.InAddr, req.InPort, req.VRF
@@ -405,8 +403,8 @@ func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool,
 	// lock held here, the slot could be freed and handed to another socket's
 	// mapping in between, and the reference would land on that mapping: this
 	// subscriber's session translated to another subscriber's port.
-	if _, idx, ok := st.mapLookupRef(st.mapFwd, fk, false); ok {
-		return idx, false, true
+	if _, idx, ok := st.mapLookupRef(st.mapFwd, fk, cgFwd); ok {
+		return idx, false, cgSessNew
 	}
 	// Absent, or found with its last session already gone and releaseMapping
 	// owning it now. The locked path tells the two apart.
@@ -417,15 +415,15 @@ func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool,
 	// Re-check under the lock: another worker may have created it between the
 	// probe above and here. Two steps are safe on this side of the lock: a
 	// mapping for this socket is unindexed and freed only under it.
-	if idx, ok := st.mapLookup(st.mapFwd, fk, false); ok {
+	if idx, ok := st.mapLookup(st.mapFwd, fk, cgFwd); ok {
 		if st.mappings.at(idx).tryRef() {
-			return idx, false, true
+			return idx, false, cgSessNew
 		}
 		// Still indexed, still dying. releaseMapping takes THIS shard lock to
 		// finish, so it cannot make progress while we hold it -- creating a
 		// replacement here would collide with the entry it is about to remove.
-		// Report a retry and let the caller come back once the lock is free.
-		return cgNil, false, false
+		// So this packet is refused, and a later one finds the lock free.
+		return cgNil, false, cgSessRefused
 	}
 
 	hasPort := proto == protoTCP || proto == protoUDP || proto == protoICMP
@@ -457,21 +455,21 @@ func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool,
 			st.noPort.Add(1)
 		}
 		st.notifyAllocFailure(sub, inAddr, wantExt, nowSec)
-		return cgNil, false, false
+		return cgNil, false, cgSessRefused
 	}
 	if !hasPort {
 		// Looked for again under the lock (mapPublish). Here it is for the count: if no
 		// record is left either, it is still the other host that is in the way.
-		if _, taken := st.mapLookup(st.mapRev, mapRevKey(proto, extAddr, extPort), true); taken {
+		if _, taken := st.mapLookup(st.mapRev, mapRevKey(proto, extAddr, extPort), cgRev); taken {
 			st.collide.Add(1)
-			return cgNil, false, false
+			return cgNil, false, cgSessRefused
 		}
 	}
 	idx := st.mappings.alloc()
 	if idx == cgNil {
 		st.ports.free(extAddr, extPort, hasPort)
 		st.full.Add(1)
-		return cgNil, false, false
+		return cgNil, false, cgSessRefused
 	}
 	m := st.mappings.at(idx)
 	m.inAddr, m.vrf, m.extAddr = inAddr, vrf, extAddr
@@ -484,14 +482,7 @@ func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool,
 	m.sessions.Store(1)
 
 	if got := st.mapPublish(idx); got != cgMapNew {
-		// Portless protocols (GRE, ESP) carry no port to demux by, so their reverse
-		// key is (proto, extAddr) alone: there is no field left for a return packet
-		// to tell two inside hosts apart. So there is one inside host per (proto,
-		// external), and one address in two tables is two hosts. The second one is
-		// refused, counted so an operator sizing a pool for GRE/ESP subscribers can
-		// see it. A same-host second flow never reaches here: its forward key hit
-		// the reuse path above.
-		giveBack := true
+		why, giveBack := cgSessRefused, true
 		switch {
 		case got == cgMapFull:
 			st.full.Add(1)
@@ -499,19 +490,26 @@ func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool,
 			// The port space gives a port to one mapping only, so this is a fault. The
 			// port stays reserved: it is the other mapping's, which gives it back when
 			// it goes.
-			st.noPort.Add(1)
-			giveBack = false
+			st.taken.Add(1)
+			why, giveBack = cgSessTaken, false
 		default:
+			// Portless protocols (GRE, ESP) carry no port to demux by, so their
+			// reverse key is (proto, extAddr) alone: there is no field left for a
+			// return packet to tell two inside hosts apart. So there is one inside
+			// host per (proto, external), and one address in two tables is two
+			// hosts. The second one is refused, counted so an operator sizing a pool
+			// for GRE/ESP subscribers can see it. A same-host second flow never
+			// reaches here: its forward key hit the reuse path above.
 			st.collide.Add(1)
 		}
 		st.mappings.free(idx)
 		if giveBack {
 			st.ports.free(extAddr, extPort, hasPort)
 		}
-		return cgNil, false, false
+		return cgNil, false, why
 	}
 	st.mapCreated.Add(1)
-	return idx, true, true
+	return idx, true, cgSessNew
 }
 
 // releaseMapping drops one session's reference; it reports whether that was
@@ -535,7 +533,7 @@ func (st *cgStore) releaseMapping(idx uint32) bool {
 	// longer resolves to this index. Without this, two releasers that both got
 	// past the check above would each push the same slab index onto the free
 	// list, and the free list would hand one slot to two mappings.
-	if cur, ok := st.mapLookup(st.mapFwd, m.fwdKey(), false); !ok || cur != idx {
+	if cur, ok := st.mapLookup(st.mapFwd, m.fwdKey(), cgFwd); !ok || cur != idx {
 		return false
 	}
 	hasPort := m.proto == protoTCP || m.proto == protoUDP || m.proto == protoICMP
@@ -559,6 +557,15 @@ type mappingSnapshot struct {
 	retIf           uint16
 }
 
+// snapshot is for a caller that holds a reference or the lock of one of the entries.
+func (m *cgMapping) snapshot() mappingSnapshot {
+	return mappingSnapshot{
+		inAddr: m.inAddr, extAddr: m.extAddr, vrf: m.vrf,
+		inPort: m.inPort, extPort: m.extPort,
+		proto: m.proto, retIf: m.retIf,
+	}
+}
+
 // mappingByExternal resolves an external socket to its mapping — the inbound
 // half of endpoint-independent filtering, and how a hairpinned packet finds
 // the inside host it is really addressed to.
@@ -575,17 +582,12 @@ func (st *cgStore) mappingByExternal(proto uint8, extAddr uint32, extPort uint16
 	h := k.hash()
 	sh := st.mapRev.shardFor(h)
 	sh.mu.RLock()
-	idx, ok := st.mapProbe(sh, k, h, true)
+	idx, ok := st.mapProbe(sh, k, h, cgRev)
 	if !ok {
 		sh.mu.RUnlock()
 		return mappingSnapshot{}, false
 	}
-	m := st.mappings.at(idx)
-	out := mappingSnapshot{
-		inAddr: m.inAddr, extAddr: m.extAddr, vrf: m.vrf,
-		inPort: m.inPort, extPort: m.extPort,
-		proto: m.proto, retIf: m.retIf,
-	}
+	out := st.mappings.at(idx).snapshot()
 	sh.mu.RUnlock()
 	return out, true
 }
@@ -604,22 +606,25 @@ const cgMapLockShards = 256
 // create mappings. Under address-dependent filtering this returns false and
 // the packet is passed through untranslated, which is the stricter behavior an
 // operator can ask for.
+//
+// ok means that there is a mapping and a session was asked for on it. What came of that
+// is for findMade.
 func (st *cgStore) acceptInbound(proto uint8, remAddr uint32, remPort uint16,
-	extAddr uint32, extPort uint16, nowSec uint32) (*cgSession, uint32, bool) {
+	extAddr uint32, extPort uint16, nowSec uint32) (m mappingSnapshot, got cgPublished, ok bool) {
 
 	if !st.eif.Load() {
-		return nil, cgNil, false
+		return m, cgSessRefused, false
 	}
-	m, mapIdx, ok := st.mapLookupRef(st.mapRev, mapRevKey(proto, extAddr, extPort), true)
+	st.bookBegun.Add(1)
+	defer st.bookDone.Add(1)
+	m, mapIdx, ok := st.mapLookupRef(st.mapRev, mapRevKey(proto, extAddr, extPort), cgRev)
 	if !ok {
-		return nil, cgNil, false
+		return m, cgSessRefused, false
 	}
-	se, idx := st.createOnMapping(mapIdx, m, remAddr, remPort, nowSec)
-	if se == nil {
-		return nil, cgNil, false
+	if _, got = st.createOnMapping(mapIdx, m, remAddr, remPort, nowSec); got == cgSessNew {
+		st.eifAccept.Add(1)
 	}
-	st.eifAccept.Add(1)
-	return se, idx, true
+	return m, got, true
 }
 
 // createOnMapping installs a session for a new remote on an existing mapping.
@@ -627,7 +632,7 @@ func (st *cgStore) acceptInbound(proto uint8, remAddr uint32, remPort uint16,
 // mapLookupRef: this call owns that reference and either transfers it to the
 // new session or releases it on the failure paths.
 func (st *cgStore) createOnMapping(mapIdx uint32, m mappingSnapshot,
-	remAddr uint32, remPort uint16, nowSec uint32) (*cgSession, uint32) {
+	remAddr uint32, remPort uint16, nowSec uint32) (uint32, cgPublished) {
 
 	// The inbound path is subject to the same session quota as the outbound
 	// one. It creates no mapping and consumes no port, but it does consume
@@ -644,53 +649,11 @@ func (st *cgStore) createOnMapping(mapIdx uint32, m mappingSnapshot,
 		if st.releaseMapping(mapIdx) {
 			st.subscriberPortGone(m.inAddr, m.vrf)
 		}
-		return nil, cgNil
+		return cgNil, cgSessRefused
 	}
-
-	idx := st.sessions.alloc()
-	if idx == cgNil {
-		if st.releaseMapping(mapIdx) {
-			st.subs.at(subIdx).ports.Add(-1)
-		}
-		st.subscriberRelease(subIdx)
-		st.full.Add(1)
-		return nil, cgNil
-	}
-	hasPort := m.proto == protoTCP || m.proto == protoUDP || m.proto == protoICMP
-
-	se := st.sessions.at(idx)
-	se.inAddr, se.remAddr, se.extAddr, se.vrf = m.inAddr, remAddr, m.extAddr, m.vrf
-	se.inPort, se.extPort, se.remPort = m.inPort, m.extPort, remPort
-	se.retIf = m.retIf // the flow started outside; steer returns like the mapping's origin
-	se.mapIdx = mapIdx
-	// An inbound-created session belongs to the mapping's subscriber, and like
-	// the outbound path the field has to be set before the session is visible
-	// to the sweeper.
-	se.subIdx = subIdx
-	se.wheelNext = cgNil
-	se.lastSeen.Store(nowSec)
-	tcp := uint32(cgTCPNone)
-	if m.proto == protoTCP {
-		tcp = cgTCPSynSent
-	}
-	se.state.Store(cgPackState(m.proto, tcp, hasPort))
-
-	fk, rk := se.keyOf(false), se.keyOf(true)
-	if !st.insert(rk, idx, true) || !st.insert(fk, idx, false) {
-		st.remove(rk)
-		st.remove(fk)
-		st.sessions.free(idx)
-		if st.releaseMapping(mapIdx) {
-			st.subs.at(subIdx).ports.Add(-1)
-		}
-		st.subscriberRelease(subIdx)
-		st.full.Add(1)
-		return nil, cgNil
-	}
-	st.wheelInsert(idx, nowSec)
-	st.created.Add(1)
-	st.countProto(m.proto, +1)
-	return se, idx
+	// The flow started outside, so its answers are steered like those of the mapping's
+	// origin (m.retIf).
+	return st.install(mapIdx, subIdx, m, remAddr, remPort, nowSec)
 }
 
 // SetFiltering chooses endpoint-independent (the default, RFC 4787 REQ-8) or
