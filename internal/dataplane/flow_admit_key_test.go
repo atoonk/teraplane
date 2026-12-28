@@ -61,7 +61,7 @@ func TestArrivalKeyEndsWithTheBuffer(t *testing.T) {
 					p.Park(BufferID(i))
 				}
 			} else {
-				p = NewBufferPool(16, 2048)
+				p = newOwnPool(16, 2048, 2048) // never checked: Park is not for a held buffer
 			}
 			var ids []BufferID
 			for i := 0; i < 3; i++ {

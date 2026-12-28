@@ -2,8 +2,12 @@ package dataplane
 
 import (
 	"fmt"
+	"log/slog"
 	"math"
+	"sync"
 	"unsafe"
+
+	"github.com/atoonk/teraplane/internal/envknob"
 )
 
 // BufferID is a 32-bit index into a BufferPool: frames carry these
@@ -130,9 +134,13 @@ type BufferPool struct {
 // double-free, a free of a never-allocated id, or (for a future external
 // arena) handing a dataplane-owned frame back to the NIC panics AT THE BUG.
 // Freed buffers are also poisoned, so any use-after-free reads 0xDD instead
-// of stale packet bytes that happen to still parse.
+// of stale packet bytes that happen to still parse. If the pool's own buffers
+// do not lie end to end, what is between them is painted, and looked at whenever
+// a buffer next to it is freed: that finds whoever writes past a buffer's end.
+// Memory of others has no such guard; what is between its buffers is not ours.
 type poolDebug struct {
 	inFlight []uint64 // bit per buffer id: set = allocated (dataplane-owned)
+	guard    bool     // what is between the buffers is painted
 }
 
 // EnableDebug turns on ownership checking and poison-on-free for this pool.
@@ -141,7 +149,44 @@ type poolDebug struct {
 // alloc/free. Cost when on: a bitmap update per alloc/free plus a full
 // buffer poison per free — debug and test builds only.
 func (p *BufferPool) EnableDebug() {
-	p.dbg = &poolDebug{inFlight: make([]uint64, (len(p.meta)+63)/64)}
+	p.dbg = &poolDebug{inFlight: make([]uint64, (len(p.meta)+63)/64), guard: !p.external && p.stride > p.capacity}
+	if p.dbg.guard {
+		for id := range p.meta {
+			g := p.guard(BufferID(id))
+			for i := range g {
+				g[i] = guardByte
+			}
+		}
+	}
+}
+
+// guard is the memory between buffer id and the next one.
+func (p *BufferPool) guard(id BufferID) []byte {
+	off := int(id) * p.stride
+	return p.data[off+p.capacity : off+p.stride]
+}
+
+func (p *BufferPool) checkGuard(id BufferID) {
+	for i, b := range p.guard(id) {
+		if b != guardByte {
+			panic(fmt.Sprintf("BufferPool: byte %d of the gap behind buffer %d was changed: something wrote past the end of that buffer, or in front of the next one", i, id))
+		}
+	}
+}
+
+// checkPacket panics if a packet does not end inside its buffer, or in a chain one of its
+// parts. The graph asks before each node, and Free once more.
+func (p *BufferPool) checkPacket(id BufferID, where string) {
+	for {
+		if m := &p.meta[id]; int(m.DataOff)+int(m.Length) > p.capacity {
+			panic(fmt.Sprintf("BufferPool: %s: %d bytes at %d in buffer %d, which holds %d", where, m.Length, m.DataOff, id, p.capacity))
+		}
+		next := p.chain[id].next
+		if next == 0 {
+			return
+		}
+		id = next - 1
+	}
 }
 
 func (d *poolDebug) set(id BufferID)   { d.inFlight[id>>6] |= 1 << (id & 63) }
@@ -157,7 +202,10 @@ func (p *BufferPool) Owned(id BufferID) bool {
 	return p.dbg != nil && p.dbg.held(id)
 }
 
-const poisonByte = 0xDD
+const (
+	poisonByte = 0xDD
+	guardByte  = 0xA5
+)
 
 func (p *BufferPool) debugAlloc(id BufferID) {
 	if p.dbg.held(id) {
@@ -171,6 +219,13 @@ func (p *BufferPool) debugFree(id BufferID) {
 		panic("BufferPool: free of a buffer that is not in flight (double-free or foreign id)")
 	}
 	p.dbg.clear(id)
+	p.checkPacket(id, "free")
+	if p.dbg.guard {
+		p.checkGuard(id)
+		if id > 0 {
+			p.checkGuard(id - 1)
+		}
+	}
 	b := p.Data(id)
 	for i := range b {
 		b[i] = poisonByte
@@ -178,9 +233,24 @@ func (p *BufferPool) debugFree(id BufferID) {
 }
 
 // NewBufferPool makes a pool of nBuffers that hold capacity bytes each, end to end.
+//
+// TERAPLANE_POOL_GAP=64 is for tests and slow: it puts as many bytes between them, with the
+// checks of EnableDebug. It is read here and not when the program starts, because of go
+// test: that shows an earlier result again unless a variable has changed that the tests
+// read while they ran. What is read before the first test does not count.
 func NewBufferPool(nBuffers, capacity int) *BufferPool {
-	return newOwnPool(nBuffers, capacity, capacity)
+	if envknob.Get("POOL_GAP") != "64" || checkCapacity(capacity) != nil { // newOwnPool says why
+		return newOwnPool(nBuffers, capacity, capacity)
+	}
+	sayPoolGap()
+	p := newOwnPool(nBuffers, capacity, capacity+64)
+	p.EnableDebug()
+	return p
 }
+
+var sayPoolGap = sync.OnceFunc(func() {
+	slog.Warn("TERAPLANE_POOL_GAP is set: packet buffers are spaced and checked for testing, which is slow")
+})
 
 // newOwnPool is NewBufferPool with buffers that lie stride bytes apart. It panics
 // where NewExternalPool returns an error: the numbers are the program's own.
@@ -189,7 +259,11 @@ func newOwnPool(nBuffers, capacity, stride int) *BufferPool {
 	if err != nil {
 		panic("BufferPool: " + err.Error())
 	}
-	p := newPool(make([]byte, need), nBuffers, capacity, stride)
+	// All of them have what lies behind a buffer, the last one too (guard).
+	if need > math.MaxInt-(stride-capacity) {
+		panic(fmt.Sprintf("BufferPool: %d buffers, %d apart, are more memory than there can be", nBuffers, stride))
+	}
+	p := newPool(make([]byte, need+(stride-capacity)), nBuffers, capacity, stride)
 	p.free = p.free[:nBuffers]
 	for i := range p.free {
 		// LIFO: hand out low IDs first so recently-freed (cache-warm) buffers
@@ -373,6 +447,10 @@ func (p *BufferPool) Data(id BufferID) []byte {
 
 // Bytes returns the live packet bytes for a buffer. The slice ends with them, as that
 // of Data does with the buffer: what is behind a packet is not the packet's.
+//
+// It does not check that they end inside the buffer. That is up to whoever writes DataOff
+// and Length: an arrival that does not fit is refused, and whatever changes a header moves
+// the start of a packet and not its end. checkPacket looks at it in tests.
 func (p *BufferPool) Bytes(id BufferID, m *PacketBuffer) []byte {
 	off := int(id)*p.stride + int(m.DataOff)
 	end := off + int(m.Length)

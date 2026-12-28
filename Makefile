@@ -104,6 +104,11 @@ build-full:
 
 test: vet-tags
 	$(GO) test -timeout 30m ./...
+	TERAPLANE_POOL_GAP=64 $(GO) test -timeout 30m $(GAPPED)
+
+# GAPPED: the packages whose tests make a pool of packet buffers. make test runs them once more with the buffers
+# further apart than they are long, and with guards in between (internal/dataplane/buffer.go).
+GAPPED := $(addprefix ./internal/,dataplane pktio memif memio vhostuser afpacket tundev afxdp runner engine server)
 
 # vet-tags: the tagged driver files (mlx5_linux.go, dpdk_linux.go) compile
 # in no untagged build and the e2e harness builds untagged, so nothing else
@@ -119,9 +124,11 @@ vet-tags:
 
 # test-dpdk: the runner and adapter packages with the dpdk backend compiled
 # in. Opening a device needs root (hugepages, vfio, raw sockets for a
-# net_af_packet vdev), so this is run as root and not part of `make test`.
+# net_af_packet vdev), so this is run as root and not part of `make test`. The
+# second run is that of GAPPED.
 test-dpdk:
 	sudo CGO_ENABLED=1 $(GO) test -tags dpdk ./internal/pktio/... ./internal/runner/...
+	sudo CGO_ENABLED=1 TERAPLANE_POOL_GAP=64 $(GO) test -tags dpdk ./internal/pktio/... ./internal/runner/...
 
 # The dataplane suite alone takes about ten minutes under the race detector,
 # more on a busy machine: past go test's default limit.

@@ -40,7 +40,9 @@ func inject(t *testing.T, dp *Dataplane, port uint16, pkt []byte) (out []byte, m
 	if !ok {
 		t.Fatal("pool exhausted")
 	}
-	copy(dp.Pool.Data(id)[Headroom:], pkt)
+	if copy(dp.Pool.Data(id)[Headroom:], pkt) != len(pkt) {
+		t.Fatalf("a packet of %d bytes does not fit into a buffer of %d", len(pkt), dp.Pool.Capacity())
+	}
 	dp.Pool.Meta(id).Reset(Headroom, uint16(len(pkt)), port)
 	dp.TxHook = func(_ BufferID, m *PacketBuffer, b []byte) {
 		out = append([]byte(nil), b...)

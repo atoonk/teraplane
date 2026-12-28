@@ -127,8 +127,9 @@ func TestReceiveIntoMatchesReceive(t *testing.T) {
 		ports, buffers := 1+r.Intn(6), []int{4, 40, 300, 1200, 1200}[r.Intn(5)]
 		got, in := newIntoRig(ports, buffers, 2048)
 		want := newLoopRig(ports, buffers, 2048)
+		check := func() {}
 		if seed%3 != 0 { // nothing of it shows
-			got.dp.Pool = spacedPool(t, buffers, []int{2112, 4160}[seed%3-1])
+			got.dp.Pool, check = spacedPool(t, buffers, []int{2112, 4160}[seed%3-1])
 		}
 		for i := range got.rx {
 			r.Read(got.rx[i].reg.mem[:40*loopStride])
@@ -195,6 +196,7 @@ func TestReceiveIntoMatchesReceive(t *testing.T) {
 				want.dp.Pool.FreeN(f[1].Buffers[:f[1].N])
 			}
 		}
+		check()
 	}
 	for _, name := range []string{"too few buffers", "many packets after a light turn", "only packets that are too long", "64"} {
 		if seen[name] < 50 {
@@ -420,8 +422,9 @@ func TestTransmitFromMatchesSendFunc(t *testing.T) {
 		r := rand.New(rand.NewSource(seed))
 		maxFrame := []int{0, 1000, 2048, 1 << 16}[r.Intn(4)]
 		got, want := newLoopRig(1, 700, maxFrame), newLoopRig(1, 700, maxFrame)
+		check := func() {}
 		if seed%3 != 0 { // nothing of it shows
-			got.dp.Pool = spacedPool(t, 700, []int{2112, 4160}[seed%3-1])
+			got.dp.Pool, check = spacedPool(t, 700, []int{2112, 4160}[seed%3-1])
 		}
 		out := &fromTx{loopTx: got.tx[0]}
 		got.ports[0] = NewPort("from", &intoDevice{got.ports[0].dev.(*loopDevice), &intoRx{loopRx: got.rx[0]}, out})
@@ -482,6 +485,7 @@ func TestTransmitFromMatchesSendFunc(t *testing.T) {
 				seen[name]++
 			}
 		}
+		check()
 	}
 	for _, name := range []string{"more than one call", "more than a vector", "sent", "too long", "errors", "dropped", "ring full", "batches from memory"} {
 		if seen[name] < 50 {

@@ -500,6 +500,9 @@ func Arc(index uint8, node string) ArcDef { return ArcDef{Index: index, Node: no
 // dense 0..n-1 set — a gap or duplicate is a wiring bug and panics immediately,
 // at registration, rather than misrouting packets at runtime. Destination names
 // resolve in Build.
+//
+// A node that makes a packet's header longer or shorter needs a case in borderCases
+// (buffer_border_test.go): nothing else notices that it is missing there.
 func (dp *Dataplane) AddNode(name string, fn NodeFn, arcs ...ArcDef) NodeID {
 	if dp.byName == nil {
 		dp.byName = make(map[string]NodeID)
@@ -632,6 +635,11 @@ func (dp *Dataplane) RunPending() {
 		n.Vectors += uint64(p.frame.N)
 		if dp.tracing {
 			dp.traceFrame(n.Name, p.frame)
+		}
+		if dp.Pool.dbg != nil {
+			for _, id := range p.frame.Buffers[:p.frame.N] {
+				dp.Pool.checkPacket(id, n.Name)
+			}
 		}
 		if dp.profiling {
 			t0 := cyclesNow()

@@ -121,7 +121,7 @@ func TestInPlaceFindsItsFrames(t *testing.T) {
 	}
 
 	// Send: one packet begins behind its buffer, one just fits, and the ring takes four.
-	pool.Meta(ids[1]).DataOff = capacity
+	pool.Meta(ids[1]).Reset(capacity, 0, 0)
 	pool.Meta(ids[2]).DataOff = capacity - 100
 	tx.room = 4
 	p.writeIDs(dp, ids)

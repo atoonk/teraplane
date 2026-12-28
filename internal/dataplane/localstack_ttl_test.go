@@ -84,7 +84,7 @@ func TestLocalMarkClearedAcrossLoopback(t *testing.T) {
 // An id that leaves the pool's control (LoanOut) or comes back via Park must
 // not carry a stale mark into its next life.
 func TestLocalMarkClearedOnLoanOutAndPark(t *testing.T) {
-	p := NewBufferPool(4, 2048)
+	p := newOwnPool(4, 2048, 2048) // never checked: Park is not for a held buffer
 	for name, f := range map[string]func(BufferID){"LoanOut": p.LoanOut, "Park": p.Park} {
 		id, _ := p.Alloc()
 		p.MarkLocal(id)

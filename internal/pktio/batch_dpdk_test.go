@@ -64,7 +64,9 @@ func TestEveryCountWithDPDK(t *testing.T) {
 		t.Fatal("the queues do not copy by themselves")
 	}
 	dp := dataplane.NewForwarder(dataplane.Config{Routes: 1, Outputs: 1})
-	dp.Pool = spacedPool(t, 1000, 4160)
+	pool, check := spacedPool(t, 1000, 4160)
+	defer check()
+	dp.Pool = pool
 	dp.Pool.EnableDebug()
 	next := 0
 	for turn, want := range asks {
@@ -166,7 +168,9 @@ func TestReadBatchTakesTurnsWithDPDK(t *testing.T) {
 	count := &intoTurns{BatchReceiver: p.into}
 	p.into = count
 	dp := dataplane.NewForwarder(dataplane.Config{Routes: 1, Outputs: 1})
-	dp.Pool = spacedPool(t, 1000, 4160)
+	pool, check := spacedPool(t, 1000, 4160)
+	defer check()
+	dp.Pool = pool
 	dp.Pool.EnableDebug()
 
 	packet := func(number int, b []byte) int {

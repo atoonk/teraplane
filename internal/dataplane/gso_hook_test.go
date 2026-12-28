@@ -498,7 +498,8 @@ func TestGSOChainRetagKeepsDescriptor(t *testing.T) {
 	m.InputIf = 0
 	m.GSOType = gsoTypeTCPv4
 	dp.Pool.SetGSO(id, 0, 1000, hdrLen, csumStart, 16)
-	dp.TxHook = func(bid BufferID, mm *PacketBuffer, _ []byte) { gotID, gotMeta = bid, *mm }
+	var head []byte
+	dp.TxHook = func(bid BufferID, mm *PacketBuffer, b []byte) { gotID, gotMeta, head = bid, *mm, bytes.Clone(b) }
 	f := dp.GetFrame()
 	f.Buffers[0] = id
 	f.N = 1
@@ -509,7 +510,6 @@ func TestGSOChainRetagKeepsDescriptor(t *testing.T) {
 	if gotMeta.GSOType == 0 {
 		t.Fatalf("chain not passed intact to the capable tagged member (drops %v)", dp.Drops)
 	}
-	head := dp.Pool.Bytes(gotID, &gotMeta)
 	if binary.BigEndian.Uint16(head[12:14]) != 0x8100 || binary.BigEndian.Uint16(head[14:16]) != 100 {
 		t.Fatalf("egress frame not tagged: %x", head[12:18])
 	}

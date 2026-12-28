@@ -390,6 +390,9 @@ func nodesCompare(t *testing.T, seed int64, vectors int, switches ...int) (sent 
 	rigs := []*nodesRig{newNodesRig(&clock), newNodesRig(&clock)}
 	pool := rigs[0].dp.Pool
 	rigs[0].dp.Pool = newOwnPool(pool.Cap(), pool.Capacity(), pool.Capacity()+[]int{0, 64, 2112}[seed%3])
+	if pool.dbg != nil {
+		rigs[0].dp.Pool.EnableDebug() // as the other one
+	}
 	name := ""
 	for _, r := range rigs {
 		name = ""
@@ -649,7 +652,7 @@ func TestEnqueueByNextRuns(t *testing.T) {
 			}
 		}
 		for v := range got {
-			dp := NewForwarder(Config{Routes: -1, Outputs: 1, PoolSize: 8})
+			dp := NewForwarder(Config{Routes: -1, Outputs: 1, PoolSize: MaxFrame, BufSize: 2 * Headroom})
 			var arcs []ArcDef
 			for a := range got[v] {
 				name := fmt.Sprint("to", a)

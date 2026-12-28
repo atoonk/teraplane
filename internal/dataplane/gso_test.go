@@ -371,7 +371,7 @@ func TestSegmentChainSegCap(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			dp := newGSOTestDPSized(128, c.bufSize)
+			dp := &Dataplane{Pool: newOwnPool(128, c.bufSize, c.bufSize+4160)} // no room is gained by the distance
 			frame, hdrLen, csumStart := gsoBuildTCP4(6000, 1, 0)
 			id := gsoChainFixture(t, dp, frame, gsoTypeTCPv4, c.mss, hdrLen, csumStart)
 			m := dp.Pool.Meta(id)
