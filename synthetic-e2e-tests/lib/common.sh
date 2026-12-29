@@ -401,7 +401,7 @@ capture() {
 	local pfx
 	if [ "$ns" = root ]; then pfx=(); else pfx=(ip netns exec "$ns"); fi
 	local err="$out.stderr"; : >"$err"
-	"${pfx[@]}" tcpdump -i "$iface" -n -e --immediate-mode -B 8192 -w "$out" $bpf >/dev/null 2>"$err" &
+	"${pfx[@]}" tcpdump -i "$iface" -n -e --immediate-mode -B 8192 ${CAPTURE_OPTS:-} -w "$out" $bpf >/dev/null 2>"$err" &
 	_CAP_PID=$!
 	_PIDS+=("$_CAP_PID")
 	# tcpdump prints "listening on <iface>, link-type ..." on stderr once the
@@ -416,6 +416,60 @@ capture() {
 	fi
 }
 stop_capture() { kill "$_CAP_PID" 2>/dev/null; wait "$_CAP_PID" 2>/dev/null; }
+
+# Counting a burst. A capture that counts packets sent in one burst (192 UDP
+# packets by udp_flows, say) must not lose one of its own, or the count reads as
+# the router's loss. Two things lost them:
+#   - In immediate mode the 8 MiB buffer is a ring of frames as large as the snap
+#     length, and with tcpdump's default of 262144 bytes that is 128 frames. A burst
+#     of 192 while tcpdump is not on a CPU overflows it: "128 packets captured,
+#     192 packets received by filter, 64 packets dropped by kernel".
+#   - Stopping the capture a fixed 0.5 s after the send, read or not.
+# capture_burst <ns> <iface> <bpf> <outfile> : capture with a snap length of 256
+# bytes (the ring then holds thousands of frames) and written a packet at a time,
+# so that the file can be counted while the capture runs. For counting and for
+# reading headers, not for payloads.
+capture_burst() { CAPTURE_OPTS="-s 256 -U" capture "$@"; }
+# capture_count <pcap> : the packets in it so far.
+capture_count() { tcpdump -n -r "$1" 2>/dev/null | wc -l; }
+# capture_settle <want> <pcap>... : wait until each capture is finished: it has
+# <want> packets, or nothing new has come for half a second (a capture that is to
+# stay empty, or to get a part of the burst). Four seconds at most (CAPTURE_SETTLE).
+# It does not decide anything: the caller counts afterwards.
+capture_settle() {
+	local want="$1"; shift
+	local f n i all last=() quiet=() t=0 max=$(( ${CAPTURE_SETTLE:-4} * 10 ))
+	for f in "$@"; do last+=(-1); quiet+=(0); done
+	while [ "$t" -lt "$max" ]; do
+		all=1; i=0
+		for f in "$@"; do
+			n=$(capture_count "$f")
+			if [ "$n" = "${last[i]}" ]; then quiet[i]=$((quiet[i] + 1)); else quiet[i]=0; last[i]=$n; fi
+			[ "$n" -ge "$want" ] || [ "${quiet[i]}" -ge 5 ] || all=0
+			i=$((i + 1))
+		done
+		[ "$all" = 1 ] && break
+		sleep 0.1; t=$((t + 1))
+	done
+	sleep 0.2 # one packet too many is seen as well
+}
+# capture_end <pid>... : stop captures with SIGINT and wait until they have
+# exited, so that each has written its file and its totals. SIGTERM for one that
+# has not gone after two seconds.
+capture_end() {
+	local p i
+	kill -INT "$@" 2>/dev/null
+	for p in "$@"; do
+		for i in $(seq 1 20); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
+		kill -TERM "$p" 2>/dev/null
+		wait "$p" 2>/dev/null
+	done
+	return 0
+}
+# capture_totals <pcap> : tcpdump's own totals for that capture (captured,
+# received by filter, dropped by kernel) on one line. Print it when a count is
+# wrong: it tells a packet that never arrived from one the capture lost.
+capture_totals() { grep -E "packets? (captured|received by filter|dropped by kernel)" "$1.stderr" 2>/dev/null | tr '\n' ',' | sed 's/,$//'; }
 # pcap_has / pcap_lacks "<desc>" <pcap> <tcpdump-filter-or-grep-pattern>
 # NOTE: read the whole decode into a variable and grep the herestring — never
 # `tcpdump | grep -q` here. Under `set -o pipefail`, grep -q exits on the first

@@ -197,19 +197,19 @@ PY
 # by filter, dropped by kernel): print them when a count is wrong, to tell a
 # packet that never arrived from one the capture did not write down.
 spread() {
-	local gns="$1" src="$2" dst="$3" pns="$4" m pids=() i=0 tag=""; shift 4
+	local gns="$1" src="$2" dst="$3" pns="$4" m pids=() files=() i=0 tag=""; shift 4
 	[ -n "${SPREAD_VLAN:-}" ] && tag="vlan $SPREAD_VLAN and "
 	for m in "$@"; do
 		rm -f "$RUNDIR/spread.$m.pcap"   # a capture that fails to start must count nothing, not the last run's packets
-		capture "$pns" "$m" "${tag}udp and dst host $dst and dst port 9000" "$RUNDIR/spread.$m.pcap"; pids+=("$_CAP_PID")
+		capture_burst "$pns" "$m" "${tag}udp and dst host $dst and dst port 9000" "$RUNDIR/spread.$m.pcap"; pids+=("$_CAP_PID"); files+=("$RUNDIR/spread.$m.pcap")
 	done
 	udp_flows "$gns" "$src" "$dst"
-	sleep 0.5
-	kill "${pids[@]}" 2>/dev/null; wait "${pids[@]}" 2>/dev/null
+	capture_settle 192 "${files[@]}"
+	capture_end "${pids[@]}"
 	SPREAD=(); SPREAD_SUM=0; SPREAD_STATS=()
 	for m in "$@"; do
-		SPREAD[i]=$(tcpdump -n -r "$RUNDIR/spread.$m.pcap" 2>/dev/null | wc -l)
-		SPREAD_STATS[i]="$m: $(grep -E "packets? (captured|received by filter|dropped by kernel)" "$RUNDIR/spread.$m.pcap.stderr" 2>/dev/null | tr '\n' ',')"
+		SPREAD[i]=$(capture_count "$RUNDIR/spread.$m.pcap")
+		SPREAD_STATS[i]="$m: $(capture_totals "$RUNDIR/spread.$m.pcap")"
 		SPREAD_SUM=$((SPREAD_SUM + SPREAD[i])); i=$((i + 1))
 	done
 }

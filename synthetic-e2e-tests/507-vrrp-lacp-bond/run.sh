@@ -191,7 +191,9 @@ gaps() {
 # a tagged frame from a packet socket the kernel's queue hash does not reach
 # the ports, so with one length they would all reach one worker.
 # raw_to_srv <member> <dst mac> <port> : send them, print how many of the 192
-# reached the server.
+# reached the server. The capture is one that counts a burst (capture_burst in
+# lib/common.sh): it waits for all 192, or until nothing more comes.
+# srv_totals : that capture's own totals, for a count that is wrong.
 raw() {
 	innns $T-sw python3 - "$1" "$HMAC" "$2" $HOST4 $SRV4 100 "$3" <<'PY'
 import socket, struct, sys
@@ -217,12 +219,13 @@ PY
 }
 raw_to_srv() {
 	rm -f "$RUNDIR/srv.pcap"
-	capture $T-s eth0 "udp and dst port 9000 and src host $HOST4" "$RUNDIR/srv.pcap" >/dev/null; local c=$_CAP_PID
+	capture_burst $T-s eth0 "udp and dst port 9000 and src host $HOST4" "$RUNDIR/srv.pcap" >/dev/null; local c=$_CAP_PID
 	raw "$@"
-	sleep 0.5
-	kill "$c" 2>/dev/null; wait "$c" 2>/dev/null
-	tcpdump -n -r "$RUNDIR/srv.pcap" 2>/dev/null | wc -l
+	capture_settle 192 "$RUNDIR/srv.pcap"
+	capture_end "$c"
+	capture_count "$RUNDIR/srv.pcap"
 }
+srv_totals() { echo "the capture at the server: $(capture_totals "$RUNDIR/srv.pcap")"; }
 # fdb <mac> : the switch port lan0 has learned that MAC on
 fdb() { bridge -n $T-sw fdb show br lan0 2>/dev/null | awk -v m="$1" '$1 == m && !/self/ { print $3; exit }'; }
 
@@ -305,30 +308,30 @@ SPREAD_VLAN=100 spread $T-s $SRV4 $HOST4 $T-sw a0 a1
 both_workers "server -> host" "$W0" "$(wrx "$S1")"
 W0=$(wrx "$S1")
 rm -f "$RUNDIR/srv.pcap"
-capture $T-s eth0 "udp and dst port 9000 and src host $HOST4" "$RUNDIR/srv.pcap"; C=$_CAP_PID
-for m in a0 a1; do capture $T-sw $m "-Q out vlan 100 and udp and dst port 9000" "$RUNDIR/out.$m.pcap"; eval "C_$m=$_CAP_PID"; done
+capture_burst $T-s eth0 "udp and dst port 9000 and src host $HOST4" "$RUNDIR/srv.pcap"; C=$_CAP_PID
+for m in a0 a1; do capture_burst $T-sw $m "-Q out vlan 100 and udp and dst port 9000" "$RUNDIR/out.$m.pcap"; eval "C_$m=$_CAP_PID"; done
 udp_flows $T-h $HOST4 $SRV4 21000
-sleep 0.5
-kill $C $C_a0 $C_a1 2>/dev/null; wait $C $C_a0 $C_a1 2>/dev/null
-n=$(tcpdump -n -r "$RUNDIR/srv.pcap" 2>/dev/null | wc -l)
-[ "$n" -eq 192 ] && pass "host -> server: all 192 packets, sent to the virtual MAC, arrived" || fail "host -> server: $n of 192 arrived"
+capture_settle 192 "$RUNDIR/srv.pcap" "$RUNDIR/out.a0.pcap" "$RUNDIR/out.a1.pcap"
+capture_end $C $C_a0 $C_a1
+n=$(capture_count "$RUNDIR/srv.pcap")
+[ "$n" -eq 192 ] && pass "host -> server: all 192 packets, sent to the virtual MAC, arrived" || fail "host -> server: $n of 192 arrived ($(srv_totals))"
 both_workers "host -> server (frames for the virtual MAC)" "$W0" "$(wrx "$S1")"
 info "the switch's bond sent them $(tcpdump -n -r "$RUNDIR/out.a0.pcap" 2>/dev/null | wc -l) on a0 and $(tcpdump -n -r "$RUNDIR/out.a1.pcap" 2>/dev/null | wc -l) on a1"
 
 section "the Backup: both workers refuse frames for the virtual MAC, on either member"
 D0=$(vr_drops "$S2"); W0=$(wrx "$S2")
 n=$(raw_to_srv b0 $VMAC4 22000)
-[ "$n" -eq 0 ] && pass "none of 192 frames for $VMAC4 put on ${T}b0 reached the server" || fail "$n of 192 frames for the virtual MAC on ${T}b0 were forwarded by the Backup"
+[ "$n" -eq 0 ] && pass "none of 192 frames for $VMAC4 put on ${T}b0 reached the server" || fail "$n of 192 frames for the virtual MAC on ${T}b0 were forwarded by the Backup ($(srv_totals))"
 n=$(raw_to_srv b1 $VMAC4 23000)
-[ "$n" -eq 0 ] && pass "none of 192 put on ${T}b1" || fail "$n of 192 frames for the virtual MAC on ${T}b1 were forwarded by the Backup"
+[ "$n" -eq 0 ] && pass "none of 192 put on ${T}b1" || fail "$n of 192 frames for the virtual MAC on ${T}b1 were forwarded by the Backup ($(srv_totals))"
 both_workers "those frames" "$W0" "$(wrx "$S2")"
 D1=$(vr_drops "$S2")
 [ $((D1 - D0)) -ge 384 ] && [ $((D1 - D0)) -le 400 ] && pass "they were counted: vrrp-not-active +$((D1 - D0)) for 384 frames" || fail "vrrp-not-active +$((D1 - D0)), want 384"
 expect_ping "server -> r2's own address (so r2 has the server's MAC before the next frames)" $T-s 198.51.100.3
 n=$(raw_to_srv b1 "$B2" 24000)
-[ "$n" -eq 192 ] && pass "the same frames to the bond's own MAC: 192 of 192 forwarded (the lab can fail)" || fail "$n of 192 frames to r2's own MAC reached the server"
+[ "$n" -eq 192 ] && pass "the same frames to the bond's own MAC: 192 of 192 forwarded (the lab can fail)" || fail "$n of 192 frames to r2's own MAC reached the server ($(srv_totals))"
 n=$(raw_to_srv a1 $VMAC4 25000)
-[ "$n" -eq 192 ] && pass "and for $VMAC4 on the Active Router's ${T}a1: 192 of 192 forwarded" || fail "$n of 192 frames for the virtual MAC on ${T}a1 reached the server"
+[ "$n" -eq 192 ] && pass "and for $VMAC4 on the Active Router's ${T}a1: 192 of 192 forwarded" || fail "$n of 192 frames for the virtual MAC on ${T}a1 reached the server ($(srv_totals))"
 
 section "one member of the Active Router's bond fails: the virtual router does not move"
 watch 6 member $SRV4 $SRV6
@@ -339,7 +342,7 @@ sleep 2
 all "$S1" a active && pass "r1 is still Active in all four" || fail "r1: $(rc "$S1" show vrrp 2>&1 | head -6)"
 all "$S2" b backup && pass "r2 is still Backup in all four" || fail "r2: $(rc "$S2" show vrrp 2>&1 | head -6)"
 SPREAD_VLAN=100 spread $T-s $SRV4 $HOST4 $T-sw a1
-[ "${SPREAD[0]}" -eq 192 ] && pass "server -> host: all 192 packets on the member that is left" || fail "server -> host with a0 down: ${SPREAD[0]} of 192 on ${T}a1"
+[ "${SPREAD[0]}" -eq 192 ] && pass "server -> host: all 192 packets on the member that is left" || fail "server -> host with a0 down: ${SPREAD[0]} of 192 on ${T}a1 (${SPREAD_STATS[*]})"
 ip -n $T-sw link set a0 up
 expect_eventually "the link is back: both members in the bundle" 20 bundled "$S1" a
 loss "over the failure and the return (host -> server)" 0 25
@@ -449,7 +452,7 @@ expect_ping6 "host -> server through r2, IPv6" $T-h $SRV6
 W0=$(wrx "$S2")
 SPREAD_VLAN=100 spread $T-s $SRV4 $HOST4 $T-sw b0 b1
 [ "$SPREAD_SUM" -eq 192 ] && [ "${SPREAD[0]}" -gt 0 ] && [ "${SPREAD[1]}" -gt 0 ] &&
-	pass "server -> host through r2: 192 packets over both members of its bond (${SPREAD[0]} + ${SPREAD[1]})" || fail "server -> host through r2: ${SPREAD[*]}"
+	pass "server -> host through r2: 192 packets over both members of its bond (${SPREAD[0]} + ${SPREAD[1]})" || fail "server -> host through r2: ${SPREAD[*]} (${SPREAD_STATS[*]})"
 both_workers "server -> host through r2" "$W0" "$(wrx "$S2")"
 
 section "r1 starts again: it waits for its bundle, is Backup, then preempts"
