@@ -24,6 +24,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
@@ -2190,11 +2191,7 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 			}
 			fmt.Fprintln(tw, "CHECK\tSESSION\tDETAIL")
 			for _, v := range res.Violations {
-				idx := "-"
-				if v.Index != 0 {
-					idx = strconv.FormatUint(uint64(v.Index), 10)
-				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\n", v.Check, idx, v.Detail)
+				fmt.Fprintf(tw, "%s\t%s\t%s\n", v.Check, natViolationIndex(v), v.Detail)
 			}
 			tw.Flush()
 			if !natDamaged(res) {
@@ -4706,6 +4703,15 @@ func printRibStats(st api.RibStats) {
 	if st.VerifyOK+st.VerifyMismatch > 0 {
 		fmt.Printf("verify               %d checked, %d MISMATCH\n", st.VerifyOK+st.VerifyMismatch, st.VerifyMismatch)
 	}
+}
+
+// natViolationIndex is the SESSION column. A finding about the whole store has the highest
+// number, and 0 is a session like any other.
+func natViolationIndex(v api.NATViolation) string {
+	if v.Index == math.MaxUint32 {
+		return "store"
+	}
+	return strconv.FormatUint(uint64(v.Index), 10)
 }
 
 // natDamaged reports whether the check found damage, and not only parts that it left out.

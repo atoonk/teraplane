@@ -38,3 +38,12 @@ func TestNATConsistencyText(t *testing.T) {
 		}
 	}
 }
+
+// A finding about the whole store has no session, and session 0 is one.
+func TestNATViolationIndex(t *testing.T) {
+	for index, want := range map[uint32]string{0: "0", 7: "7", 4294967295: "store"} {
+		if got := natViolationIndex(api.NATViolation{Index: index}); got != want {
+			t.Errorf("%d is shown as %q, want %q", index, got, want)
+		}
+	}
+}
