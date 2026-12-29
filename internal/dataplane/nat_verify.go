@@ -180,7 +180,7 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 	}
 
 	// Freeze the whole store. Ascending shard order, then the slab mutexes, which are
-	// leaves, and the subscriber stripes, whose holders wait for no session shard.
+	// leaves.
 	for i := range st.index.shards {
 		st.index.shards[i].mu.Lock()
 	}
