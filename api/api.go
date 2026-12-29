@@ -770,8 +770,8 @@ type ExportCollectorEvent struct {
 	LastError string `json:"lastError,omitempty"`
 }
 
-// NATPoolEvent fires when PAT starts dropping for want of ports and when
-// it stops.
+// NATPoolEvent fires when PAT starts dropping because no port can be had, and when
+// it stops. See NATState.OutOfPorts for what that can mean.
 type NATPoolEvent struct {
 	Exhausted  bool   `json:"exhausted"`
 	OutOfPorts uint64 `json:"outOfPorts"`
@@ -1760,9 +1760,13 @@ type NATState struct {
 	// sessions in the old store are in neither.
 	SessCleared uint64 `json:"sessCleared,omitempty"`
 	SessActive  int    `json:"sessActive,omitempty"` // live PAT sessions
-	OutOfPorts  uint64 `json:"outOfPorts,omitempty"` // PAT drops (pool exhausted)
-	Exhausted   bool   `json:"exhausted,omitempty"`  // OutOfPorts grew within the last second (the sampler's reading)
-	FragDrops   uint64 `json:"fragDrops,omitempty"`  // non-first fragments dropped: unknown subscriber
+	// OutOfPorts is PAT drops because no port could be had: the pool is out of ports, or
+	// the subscriber's own ports are (its deterministic block, its port blocks, the address
+	// it keeps), or there is no room for another port block on its external address. Other
+	// addresses can still have free ports.
+	OutOfPorts uint64 `json:"outOfPorts,omitempty"`
+	Exhausted  bool   `json:"exhausted,omitempty"` // OutOfPorts grew within the last second (the sampler's reading)
+	FragDrops  uint64 `json:"fragDrops,omitempty"` // non-first fragments dropped: unknown subscriber
 	// StaleReturns is packets refused because the inside host they would reach
 	// is covered by no rule any more (its range was taken out of a rule). The
 	// sessions themselves end when the commit that removed the range succeeds.

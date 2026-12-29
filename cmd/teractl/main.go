@@ -4677,7 +4677,7 @@ func eventSummary(ev api.Event) string {
 	case api.EventNATPool:
 		var e api.NATPoolEvent
 		if json.Unmarshal(ev.Data, &e) == nil {
-			return fmt.Sprintf("  %s (%d out-of-port drops)", onOff(e.Exhausted, "pool exhausted", "recovered"), e.OutOfPorts)
+			return fmt.Sprintf("  %s (%d out-of-port drops)", onOff(e.Exhausted, "no port could be had, see show nat errors", "recovered"), e.OutOfPorts)
 		}
 	default:
 		var ce api.CommitEvent
