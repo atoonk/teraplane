@@ -436,8 +436,8 @@ func TestCGStoreConcurrent(t *testing.T) {
 			}
 		}()
 	}
-	// A sweeper running concurrently, as a real worker would. It runs until the
-	// others are done, so it is waited for separately.
+	// The sweeper running concurrently. It runs until the others are done, so it
+	// is waited for separately.
 	stop := make(chan struct{})
 	swept := make(chan struct{})
 	go func() {
@@ -448,7 +448,7 @@ func TestCGStoreConcurrent(t *testing.T) {
 				return
 			default:
 			}
-			st.sweepBudget(now)
+			st.sweepSessions(cgLastTick(now), 1)
 		}
 	}()
 
@@ -550,8 +550,23 @@ func TestCGStorePairedPooling(t *testing.T) {
 	}
 }
 
+// sweepASecond is the ticks of one second of the store's own clock: SweepSessions as
+// often as its owner calls it in a second. A test that moves the clock on by a second
+// and sweeps calls this, not SweepSessions once, which is an eighth of it.
+func (h *CGStoreHandle) sweepASecond() {
+	for range cgSweepHz {
+		h.SweepSessions()
+	}
+}
+
+// sweepSlot is one hold of the expiry sweep over one wheel slot: up to cgSweepChunk
+// sessions. It does not count what it takes as expired.
+func (st *cgStore) sweepSlot(shard, slot, nowSec uint32) int {
+	return st.sweepSlotN(shard, slot, nowSec, cgSweepChunk, cgClearSpec{})
+}
+
 // sweepAll drives every wheel slot at the given time, ignoring the clock-based
-// pacing that the real datapath uses. Test-only.
+// pacing that the real sweep uses. Test-only.
 func sweepAll(st *cgStore, nowSec uint32) int {
 	n := 0
 	for shard := uint32(0); shard < cgIndexShards; shard++ {
@@ -652,16 +667,16 @@ func BenchmarkCGStoreLookupParallel(b *testing.B) {
 	})
 }
 
-// BenchmarkCGStoreSweepBudget prices one worker's per-frame expiry work — the
-// number that replaces the NAT-4 store's full-table scan.
-func BenchmarkCGStoreSweepBudget(b *testing.B) {
+// BenchmarkCGStoreSweepTick prices one tick of the control plane's expiry sweep, the
+// work that replaces the NAT-4 store's full-table scan.
+func BenchmarkCGStoreSweepTick(b *testing.B) {
 	for _, n := range scaleRungs() {
 		b.Run(fmt.Sprintf("sessions-%d", n), func(b *testing.B) {
 			st, _ := fillCGStore(b, n)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				st.sweepBudget(uint32(i % 8))
+				st.sweepSessions(uint64(i), cgSweepHz)
 			}
 		})
 	}
@@ -719,8 +734,8 @@ func TestCGStoreMemoryFootprint(t *testing.T) {
 	}
 }
 
-// TestCGStoreSweepLatency measures the per-call expiry cost — the number that
-// replaces the NAT-4 store's full-table scan (69 ms at 500k sessions).
+// TestCGStoreSweepLatency measures the cost of one tick of the expiry sweep, the
+// number that replaces the NAT-4 store's full-table scan (69 ms at 500k sessions).
 func TestCGStoreSweepLatency(t *testing.T) {
 	if testing.Short() {
 		t.Skip("allocates a few hundred MB")
@@ -732,14 +747,14 @@ func TestCGStoreSweepLatency(t *testing.T) {
 		const calls = 2000
 		for i := 0; i < calls; i++ {
 			start := time.Now()
-			st.sweepBudget(uint32(i))
+			st.sweepSessions(uint64(i), cgSweepHz)
 			d := time.Since(start)
 			total += d
 			if d > worst {
 				worst = d
 			}
 		}
-		t.Logf("%d sessions: worst sweepBudget call %v, mean %v over %d calls (bounded by budget, not table size)",
+		t.Logf("%d sessions: worst tick of the sweep %v, mean %v over %d ticks (bounded by budget, not table size)",
 			n, worst, total/calls, calls)
 	}
 }
@@ -781,7 +796,7 @@ func TestCGStoreSweepBudgetOverflow(t *testing.T) {
 	// Sessions spread across the shards by key hash, so overflowing ONE
 	// shard's slot takes budget x shards sessions, all created in the same
 	// second so they share a deadline.
-	const n = cgSweepSessionBudget * cgIndexShards * 2
+	const n = cgSweepChunk * cgIndexShards * 2
 	st := newTestStore(t, n+1024, natExt, natExt+1)
 	st.SetTimeouts(NATTimeoutSet{UDP: 30})
 
@@ -805,11 +820,11 @@ func TestCGStoreSweepBudgetOverflow(t *testing.T) {
 			}
 		}
 	}
-	if deepest <= cgSweepSessionBudget {
+	if deepest <= cgSweepChunk {
 		t.Fatalf("setup does not overflow a sweep budget: deepest slot holds %d, budget is %d",
-			deepest, cgSweepSessionBudget)
+			deepest, cgSweepChunk)
 	}
-	t.Logf("deepest wheel slot holds %d sessions (budget %d)", deepest, cgSweepSessionBudget)
+	t.Logf("deepest wheel slot holds %d sessions (budget %d)", deepest, cgSweepChunk)
 	if st.Active() != n {
 		t.Fatalf("expected %d sessions, got %d", n, st.Active())
 	}

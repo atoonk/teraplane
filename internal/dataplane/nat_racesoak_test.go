@@ -8,12 +8,12 @@ package dataplane
 // failure this feature cannot have: a corrupted mapping misdelivers return
 // traffic, and a corrupted subscriber record bills it to the wrong customer.
 //
-// The surface under test is the one this round changed. The sweep now carries
-// continuation state -- cgWheel.pending, marked and cleared under the shard lock,
-// walked by sweepBacklog from the control plane while the datapath sweeps the
-// same wheels from its own cursor. Two cursors over shared slots with a bitmap
-// between them is the shape that hides a race, so it is driven as hard as the
-// iteration budget allows.
+// The surface under test is the sweep's continuation state -- cgWheel.pending,
+// marked and cleared under the shard lock, walked by sweepPending from the control
+// plane a chunk at a time, with the lock free in between, while the forwarders
+// create sessions in the same wheels and an operator clears them. Shared slots
+// with a bitmap between the visits is the shape that hides a race, so it is driven
+// as hard as the iteration budget allows.
 //
 // The concurrency model is production's, not a convenient one: N forwarders,
 // each single-threaded exactly as a worker is, all sharing ONE store. That is
@@ -126,7 +126,7 @@ func TestCGNATRaceSoak(t *testing.T) {
 	// code this round changed, would never run at all. Driving it from a clock
 	// that runs ahead means sessions expire continuously while the datapath is
 	// still creating them, which is the contention this test exists to find:
-	// sweepSlotsFrom and sweepBacklog walking the wheels and the pending bitmap
+	// sweepSessions and sweepPending walking the wheels and the pending bitmap
 	// while four forwarders insert into the same slots.
 	simBase := uint32(time.Now().Unix())
 	actor(func() {

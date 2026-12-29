@@ -15,15 +15,14 @@ import (
 
 // wheelSnapshot is the state of the timer wheel at one instant.
 type wheelSnapshot struct {
-	cursor, cpCursor uint64
-	cursorSlot       uint32 // slot the datapath cursor is currently on
-	cpCursorSlot     uint32
-	total            int         // sessions found on the wheel
-	expired          int         // of those, past their deadline
-	bySlotTotal      map[int]int // slot -> sessions
-	bySlotExpired    map[int]int // slot -> expired sessions
+	cursor        uint64
+	cursorSlot    uint32      // slot the sweep's cursor is currently on
+	total         int         // sessions found on the wheel
+	expired       int         // of those, past their deadline
+	bySlotTotal   map[int]int // slot -> sessions
+	bySlotExpired map[int]int // slot -> expired sessions
 	// distance is expired-session count keyed by how many slots AHEAD of the
-	// control-plane cursor the session sits, modulo the wheel. A large count at
+	// cursor the session sits, modulo the wheel. A large count at
 	// a large distance means the cursor has already passed it and will not
 	// return for the rest of a revolution.
 	distance map[int]int
@@ -38,9 +37,7 @@ func takeWheelSnapshot(st *cgStore, nowSec uint32) wheelSnapshot {
 		distance:      map[int]int{},
 	}
 	s.cursor = st.sched.cursor.Load()
-	s.cpCursor = st.sched.cpCursor.Load()
 	s.cursorSlot = uint32(s.cursor % (cgIndexShards * cgWheelSlots) / cgIndexShards)
-	s.cpCursorSlot = uint32(s.cpCursor % (cgIndexShards * cgWheelSlots) / cgIndexShards)
 
 	for shard := 0; shard < cgIndexShards; shard++ {
 		sh := &st.index.shards[shard]
@@ -54,7 +51,7 @@ func takeWheelSnapshot(st *cgStore, nowSec uint32) wheelSnapshot {
 					nowSec-se.lastSeen.Load() >= st.timeouts.forState(se.state.Load()) {
 					s.expired++
 					s.bySlotExpired[slot]++
-					d := (slot - int(s.cpCursorSlot) + cgWheelSlots) % cgWheelSlots
+					d := (slot - int(s.cursorSlot) + cgWheelSlots) % cgWheelSlots
 					s.distance[d]++
 				}
 				idx = se.wheelNext
@@ -67,8 +64,8 @@ func takeWheelSnapshot(st *cgStore, nowSec uint32) wheelSnapshot {
 
 func (s wheelSnapshot) report(t *testing.T, label string) {
 	t.Helper()
-	t.Logf("%s: cursor slot %d, cp cursor slot %d, %d sessions on the wheel, %d expired",
-		label, s.cursorSlot, s.cpCursorSlot, s.total, s.expired)
+	t.Logf("%s: cursor slot %d, %d sessions on the wheel, %d expired",
+		label, s.cursorSlot, s.total, s.expired)
 	if s.expired == 0 {
 		return
 	}
@@ -139,17 +136,13 @@ func TestDrainStrandsSessionsBehindTheCursor(t *testing.T) {
 				wanHost, uint16(1024+(id/40000)%40000), sec))
 			id++
 		}
-		for i := 0; i < 2000; i++ { // the datapath, sweeping every frame
-			st.sweepBudget(sec)
-		}
 		h.SweepSessionsAt(sec)
 		h.SweepBlocksAt(sec)
 	}
 	built := h.Active()
 	takeWheelSnapshot(st, sec).report(t, "at the moment traffic stops")
 
-	// Traffic stops: no more creates, and no more datapath sweeps either,
-	// because there are no frames. Only the control-plane tick runs.
+	// Traffic stops: no more creates. The control-plane tick goes on.
 	var flatAt, flatVal int
 	prev, same := -1, 0
 	for i := 0; i < 900; i++ {
@@ -267,20 +260,20 @@ func TestBurstStrandsTheRemainderInOneSlot(t *testing.T) {
 	t.Logf("burst: %d sessions created in one second (~%d per shard/slot, budget %d)",
 		built, built/cgIndexShards, cgCPSweepSessionBudget)
 
-	// Quiesce: no more creates, no datapath sweeps, only the control-plane tick.
+	// Quiesce: no more creates, only the control-plane tick.
 	// Run far longer than the documented bound (timeout + sweep phase) but far
 	// SHORTER than a wheel revolution, so anything left is provably waiting on
 	// the revolution rather than merely being slow.
-	// The BOUND is the point, not eventual success. Backlog draining does
-	// cgBacklogPositions x cgCPSweepSessionBudget entries per tick, so a burst of
-	// N clears in about N/(positions x budget) seconds after the timeout — and
+	// The BOUND is the point, not eventual success. The sweep looks at
+	// cgPendingBudget sessions a second in positions that owe work, so a burst of
+	// N clears in about N/cgPendingBudget seconds after the timeout, and
 	// crucially that expression contains no wheel revolution.
 	// timeout + backlog drain + the scheduled sweep's own phase, with real slack
 	// so the assertion is about the PROPERTY rather than about hitting a number
 	// exactly. The property is that reclaim scales with outstanding work: the
 	// expression has no wheel revolution in it, and the second assertion below
 	// pins that directly.
-	wantBound := timeout + built/(cgBacklogPositions*cgCPSweepSessionBudget) + 90
+	wantBound := timeout + built/cgPendingBudget + 90
 	const idleFor = 600
 	drainedAt := -1
 	for sec := uint32(2); sec <= idleFor; sec++ {

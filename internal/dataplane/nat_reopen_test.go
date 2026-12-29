@@ -279,7 +279,7 @@ func reopenMasq() NATMasqRule {
 func (r *reopenRig) pass(sec int) {
 	for range sec {
 		r.h.st.epoch -= int64(time.Second)
-		r.h.SweepSessions()
+		r.h.sweepASecond()
 	}
 }
 
@@ -608,7 +608,7 @@ func TestReopenHairpin(t *testing.T) {
 	}
 	for range 120 {
 		h.st.epoch -= int64(time.Second)
-		h.SweepSessions()
+		h.sweepASecond()
 	}
 	if created, _, _, _ := h.Counters(); created != 1 || h.Active() != 1 {
 		t.Fatalf("%d sessions created, %d there", created, h.Active())

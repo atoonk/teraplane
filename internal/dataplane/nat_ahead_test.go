@@ -1057,7 +1057,7 @@ func TestNATShortSoak(t *testing.T) {
 			h.st.epoch -= int64(time.Hour)
 			for i := 0; i < 5000 && h.Active() > 0; i++ {
 				h.st.epoch -= int64(time.Second)
-				h.SweepSessions()
+				h.sweepASecond()
 			}
 			if used, _ := h.st.index.stats(); h.Active() != 0 || used != 0 {
 				t.Errorf("%d sessions and %d index entries are left", h.Active(), used)

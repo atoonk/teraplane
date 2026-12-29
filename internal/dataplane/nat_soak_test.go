@@ -331,10 +331,10 @@ func TestSessionsExpireOnTheirTimeoutNotTheirShard(t *testing.T) {
 // TestSessionExpiryDoesNotDependOnPacketRate: with the sweep on the control
 // plane, a table that stops receiving traffic still drains.
 //
-// wheelSched.claim demands cgIndexShards/cgTickSec = 32 slot visits a second and
-// one datapath call supplies at most cgSweepSlotBudget = 2, so below roughly 16
-// vectors a second the packet path cannot satisfy the clock however hard it
-// tries. A quiet box stopped expiring sessions, so ports were never returned, so
+// When the packet path swept, the schedule demanded cgIndexShards/cgTickSec = 32
+// slot visits a second and one datapath call supplied at most two, so below
+// roughly 16 vectors a second the packet path could not satisfy the clock however
+// hard it tried. A quiet box stopped expiring sessions, so ports were never returned, so
 // subscribers never looked drained, so the port-block hold-down had nothing it
 // was allowed to release however promptly it ran.
 func TestSessionExpiryDoesNotDependOnPacketRate(t *testing.T) {
@@ -375,13 +375,11 @@ func TestSessionExpiryDoesNotDependOnPacketRate(t *testing.T) {
 // and 848,638 of 1,032,192 grid slots consumed because no subscriber ever
 // drained. A box at that rate fills its session table and stops serving anyone.
 //
-// The ceiling is structural rather than incidental. wheelSched.claim grants
-// cgIndexShards/cgTickSec = 32 slot visits a second box-wide, and sweepSlot
-// reclaims at most cgSweepSessionBudget sessions per visit, so expiry cannot
-// exceed 32 x 128 = 4,096 sessions a second however many cores are running or
-// however far behind it falls. The constant's comment calls it "generous by
-// three orders of magnitude", which is true of the SLOT budget and false of the
-// session budget it sits next to.
+// The ceiling was structural rather than incidental. The schedule granted
+// cgIndexShards/cgTickSec = 32 slot visits a second box-wide, and a visit
+// reclaimed at most 128 sessions, so expiry could not exceed 32 x 128 = 4,096
+// sessions a second however many cores were running or however far behind it
+// fell.
 //
 // The second half is worse: whatever a visit does not reach stays in its slot,
 // and the cursor only returns after a full revolution — cgWheelSlots x
@@ -407,15 +405,8 @@ func TestSessionExpiryKeepsUpWithCreation(t *testing.T) {
 				wanHost, uint16(1024+(id/40000)%40000), sec))
 			id++
 		}
-		// The datapath sweeps too, constantly: sweepBudget runs once per frame
-		// on every worker. It shares wheelSched with the control plane, so at
-		// any real packet rate it consumes the visits the clock owes long before
-		// the one-second tick arrives — and it consumes them with the SMALL
-		// per-slot budget. A control-plane budget that can only be spent when
-		// the datapath is idle is not a fix for a box under load.
-		for i := 0; i < 2000; i++ {
-			st.sweepBudget(sec)
-		}
+		// The control plane's sweep is all the expiry there is: the datapath
+		// does none.
 		h.SweepSessionsAt(sec)
 		if n := h.Active(); n > peak {
 			peak = n
@@ -424,18 +415,18 @@ func TestSessionExpiryKeepsUpWithCreation(t *testing.T) {
 	final = h.Active()
 
 	// Steady state is creation rate x timeout, plus slack for the sweep's own
-	// phase. Anything far above that is a table growing without bound.
+	// phase. Anything far above that is a table growing without bound. (How
+	// long a session lives is not judged here: see nat_lifetime_test.go, and
+	// TestSweepKeepsUpWithCreation for the numbers of a steady load.)
 	want := perSec * timeout
 	bound := want * 2
 	t.Logf("after %ds at %d/s with a %ds timeout: %d active (peak %d), steady state should be ~%d",
 		duration, perSec, timeout, final, peak, want)
 	if final > bound {
 		t.Fatalf("%d sessions still live after %ds at %d/s with a %ds timeout. "+
-			"Steady state is ~%d; the table is growing without bound because "+
-			"expiry is capped at cgIndexShards/cgTickSec x cgSweepSessionBudget "+
-			"= %d sessions/s box-wide, whatever the load",
-			final, duration, perSec, timeout, want,
-			(cgIndexShards/cgTickSec)*cgSweepSessionBudget)
+			"Steady state is ~%d; the table is growing without bound: the sweep "+
+			"does not keep up with creation",
+			final, duration, perSec, timeout, want)
 	}
 }
 
@@ -465,9 +456,6 @@ func TestTableDrainsToZeroAfterTrafficStops(t *testing.T) {
 				wanHost, uint16(1024+(id/40000)%40000), sec))
 			id++
 		}
-		for i := 0; i < 2000; i++ {
-			st.sweepBudget(sec)
-		}
 		h.SweepSessionsAt(sec)
 	}
 	built := h.Active()
@@ -475,9 +463,8 @@ func TestTableDrainsToZeroAfterTrafficStops(t *testing.T) {
 		t.Fatal("setup: no sessions")
 	}
 
-	// Traffic stops. The datapath stops sweeping with it — no frames, no
-	// sweepBudget — so only the control-plane tick runs, which is exactly the
-	// drain phase on the rig.
+	// Traffic stops. The control-plane tick goes on, which is exactly the drain
+	// phase on the rig.
 	drained, at := false, 0
 	for i := 0; i < 1200 && !drained; i++ {
 		sec++
