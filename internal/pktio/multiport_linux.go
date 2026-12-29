@@ -193,6 +193,9 @@ func (mp *MultiPort) sweep(dp *dataplane.Dataplane, f *dataplane.Frame, max int)
 		if p == nil {
 			continue
 		}
+		if i == np-1 && np > moreCallPorts {
+			p.ReadLast()
+		}
 		if !holding || p.hold.waiter == nil {
 			total += p.readBatch(dp, f, max-total)
 			continue

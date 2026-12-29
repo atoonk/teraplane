@@ -172,9 +172,19 @@ type Port struct {
 	// descriptor out of the rest of that wait; see pollwait_linux.go.
 	RxSocketErrors uint64
 
+	// into is set when the driver copies packets into the graph's buffers itself,
+	// see batch_linux.go. light: the next turn is an ordinary one, because the
+	// last brought little, or the port has to see how its driver receives.
+	into      packetio.BatchReceiver
+	intoDescs [rxVector]packetio.Desc
+	light     bool
+	intoLeft  int // turns with into until the port has to look again
+	trust     int // how many the last look was good for
+
 	hold rxHold
 	// oneCall: the worker reads so many ports that each gets one call a turn.
 	oneCall bool
+	last    bool // no other port is read after this one in this sweep; see ReadLast
 	// sockEv answers for what poll reports on fd besides readable data; nil
 	// when the backend has no such method.
 	sockEv socketEventer
@@ -253,6 +263,10 @@ func newPort(ifName string, dev Device, q int, owns bool) *Port {
 				"offer offload in both directions; multi-buffer receive is off",
 				"interface", ifName, "backend", p.caps.Backend)
 		}
+	}
+	if !p.gso {
+		p.into, _ = p.rxq.(packetio.BatchReceiver)
+		p.light = true
 	}
 	return p
 }
@@ -421,26 +435,53 @@ const moreCallPorts = 4
 // Called where such a set is built or changed; a port on its own needs no call.
 func (p *Port) SharesWorker(ports int) { p.oneCall = ports > moreCallPorts }
 
+// ReadLast tells the port, before its turn, that the worker reads no other after it in this
+// sweep. Only one of more than moreCallPorts ports has a use for it.
+func (p *Port) ReadLast() { p.last = true }
+
 // readBatch copies up to max ready frames into pool buffers. No blocking.
 func (p *Port) readBatch(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
 	if p.gso {
 		return p.readBatchOffload(dp, f, max)
 	}
 	p.Sweeps++
+	last := p.last
+	p.last = false // it was said for this turn
 	if p.rxq == nil {
 		return 0
 	}
+	if p.into != nil && !p.light {
+		return p.readInto(dp, f, max)
+	}
+	return p.readOrdinary(dp, f, max, last)
+}
+
+// readOrdinary is readBatch with Receive. last: see ReadLast.
+func (p *Port) readOrdinary(dp *dataplane.Dataplane, f *dataplane.Frame, max int, last bool) int {
+	asked, more := min(max, dataplane.MaxFrame-f.N), 0
 	n, taken := p.readBurst(dp, f, max)
 	// The graph costs less a packet with a larger vector, so ask once more
-	// after a full burst. After exactly 32 packets, more may be waiting. Only
-	// when the pool has buffers for all that this vector can still take, or the
-	// frames would cost the next port its own. A port with a receive hold may
-	// have been left alone until a batch had gathered: it is read once.
-	if taken == driverBurst && !p.oneCall && p.hold.waiter == nil && dp.Pool.NumFree() >= dataplane.MaxFrame-f.N {
-		more, _ := p.readBurst(dp, f, min(max, rxVector)-driverBurst)
-		n += more
+	// after a full burst. After exactly 32 packets, more may be waiting.
+	// One of many ports asks only when it has to see how its driver receives, and when
+	// no port behind it in this sweep needs the room.
+	looks := last && p.into != nil && p.intoLeft == 0 && asked >= seesMore
+	if taken == driverBurst && (looks || !p.oneCall) && p.mayTakeMore(dp, f) {
+		var k int
+		k, more = p.readBurst(dp, f, min(max, rxVector)-driverBurst)
+		n += k
+	}
+	if p.into != nil {
+		p.watch(asked, taken, more)
 	}
 	return n
+}
+
+// mayTakeMore reports whether a port may take more than one burst in its turn. Only
+// when the pool has buffers for all that this vector can still take, or the frames
+// would cost the next port its own. A port with a receive hold may have been left
+// alone until a batch had gathered: it is read once.
+func (p *Port) mayTakeMore(dp *dataplane.Dataplane, f *dataplane.Frame) bool {
+	return p.hold.waiter == nil && dp.Pool.NumFree() >= dataplane.MaxFrame-f.N
 }
 
 // readBurst is one Receive of up to max frames: n are now in the vector, of
