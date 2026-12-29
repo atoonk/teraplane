@@ -1842,6 +1842,9 @@ func validateBGP(c *Config, addf, addBoot func(string, ...any)) {
 			addf("bgp: redistribute %q is not supported (use static or connected)", k)
 		}
 	}
+	validateBGPGroups(bg, addf)
+	bg = bg.Expanded() // from here on a neighbor has what its group gives it
+	validateBGPServers(bg, addf)
 	validateBGPSession(bg, addf)
 	// aspathRegexpMagic is what gobgp substitutes for `_` before compiling an
 	// as-path regex (internal/pkg/table/policy.go, ASPATH_REGEXP_MAGIC): the
@@ -1880,6 +1883,9 @@ func validateBGP(c *Config, addf, addBoot func(string, ...any)) {
 			if r.LargeCommunity != "" && !validBGPLargeCommunity(r.LargeCommunity) {
 				addf("bgp filter %s: bad large-community %q", name, r.LargeCommunity)
 			}
+			if r.RPKI != "" && !validBGPValidity(r.RPKI) {
+				addf("bgp filter %s: bad rpki %q", name, r.RPKI)
+			}
 			switch r.NextHop {
 			case "", BGPNextHopSelf, BGPNextHopUnchanged, BGPNextHopPeer:
 			default:
@@ -1912,7 +1918,7 @@ func validateBGP(c *Config, addf, addBoot func(string, ...any)) {
 						name, r.AsPath, err)
 				}
 			}
-			if !r.Prefix.IsValid() && (r.AsPath != "" || r.Community != "" || r.LargeCommunity != "") {
+			if !r.Prefix.IsValid() && (r.AsPath != "" || r.Community != "" || r.LargeCommunity != "" || r.RPKI != "") {
 				continue // the other conditions stand without a prefix
 			}
 			if !r.Prefix.IsValid() {
@@ -2006,6 +2012,10 @@ func validateBGP(c *Config, addf, addBoot func(string, ...any)) {
 			if bg.Filters[ref] == nil {
 				addf("bgp neighbor %s: filter %q is not defined", ip, ref)
 			}
+		}
+		validateBGPFamilies(ip, n, bg, addf)
+		if slices.ContainsFunc(chainRules(bg, n.Export), func(r BGPFilterRule) bool { return r.RPKI != "" }) {
+			addf("bgp neighbor %s: rpki is a condition for import filters", ip)
 		}
 		// The next hops that mean something in one direction only.
 		for _, r := range chainRules(bg, n.Import) {
@@ -3161,7 +3171,7 @@ func warnShadowedRules(name string, rules []BGPFilterRule, addf func(string, ...
 // errors (each is a legitimate thing to configure deliberately), so each is a
 // warning that names the consequence rather than a refusal.
 func warnBGPFilters(c *Config, addf func(string, ...any)) {
-	bg := c.Routing.BGP
+	bg := c.Routing.BGP.Expanded()
 	if bg == nil {
 		return
 	}
@@ -3192,6 +3202,10 @@ func warnBGPFilters(c *Config, addf func(string, ...any)) {
 			}
 		}
 		warnShadowedRules(name, f.Rules, addf)
+		if len(bg.RPKICaches) == 0 && slices.ContainsFunc(f.Rules, func(r BGPFilterRule) bool { return r.RPKI != "" }) {
+			addf("bgp filter %s matches the rpki state, and there is no rpki-cache: "+
+				"every route is not-found", name)
+		}
 	}
 	neighbors := make([]netip.Addr, 0, len(bg.Neighbors))
 	for ip := range bg.Neighbors {

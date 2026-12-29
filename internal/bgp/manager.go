@@ -41,6 +41,7 @@ type Manager struct {
 	// peer IP -> the filter names attached, for `show bgp neighbor <ip>`.
 	neighborImport map[netip.Addr][]string
 	neighborExport map[netip.Addr][]string
+	neighborRPKI   []netip.Addr // those whose import filters ask for the rpki state
 	// neighbors is the configured neighbors (Start, Reconcile), and
 	// peerSource the address each one in the speaker was added with. held
 	// and limitOut are the configured neighbors kept out of the speaker
@@ -87,6 +88,8 @@ type Manager struct {
 	// multipath installs every equal-best path for a prefix rather than one
 	// (`routing { bgp { multipath; } }`). Read-only after Start.
 	multipath bool
+	// maxPaths limits how many of them; 0 = all. Under mu.
+	maxPaths int
 
 	// Filter generations. `assigned` is the one the speaker is enforcing;
 	// `retired` holds generations whose cleanup did not fully succeed, retried
@@ -289,6 +292,8 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 		prefixLimits:      prefixLimitsOf(cfg.Neighbors),
 		prefixLimitWarned: map[netip.Addr]limitLevel{},
 		multipath:         cfg.Multipath,
+		maxPaths:          int(cfg.MaxPaths),
+		neighborRPKI:      rpkiPeersOf(cfg),
 		clusterID:         cfg.RouterID,
 	}
 	if cfg.ClusterID.IsValid() {
@@ -334,6 +339,10 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 			}
 		}
 	}
+	if err := m.syncServers(nil, cfg); err != nil {
+		log.Warn("bgp: caches and stations", "err", err)
+	}
+	go m.watchROAs(roaPollInterval)
 	go m.pushes.run(ctx)
 	// SYNCHRONOUS, and with an initial dump. WatchEvent registers the watcher
 	// and returns, leaving its own goroutine to deliver — so starting it with
@@ -383,7 +392,7 @@ func (m *Manager) addPeer(ip netip.Addr, n *config.BGPNeighbor) error {
 		Timers: &api.Timers{Config: &api.TimersConfig{ // 0 = the speaker's defaults
 			HoldTime: uint64(n.HoldTime), ConnectRetry: uint64(n.ConnectRetry)}},
 		Transport: &api.Transport{LocalAddress: src, PassiveMode: n.Passive},
-		AfiSafis:  []*api.AfiSafi{afiSafiFor(ip, n)},
+		AfiSafis:  afiSafisFor(ip, n),
 	}
 	if n.RouteReflectorClient {
 		peer.RouteReflector = &api.RouteReflector{RouteReflectorClient: true,
@@ -421,7 +430,22 @@ func (m *Manager) sourceFor(ip netip.Addr, n *config.BGPNeighbor) string {
 	return m.listenFor(ip)
 }
 
-// afiSafiFor builds the peer's single address family, carrying its prefix limit.
+// afiSafisFor builds the peer's address families: the one of its address, unless
+// `family` says otherwise.
+func afiSafisFor(ip netip.Addr, n *config.BGPNeighbor) []*api.AfiSafi {
+	var out []*api.AfiSafi
+	v4, v6 := n.Families(ip)
+	if v4 {
+		out = append(out, afiSafiFor(netip.IPv4Unspecified(), n))
+	}
+	if v6 {
+		out = append(out, afiSafiFor(netip.IPv6Unspecified(), n))
+	}
+	return out
+}
+
+// afiSafiFor builds one address family of a peer, that of ip, carrying its
+// prefix limit: with two families, each may have that many.
 //
 // The LIMIT is handed to gobgp, which counts the peer's adj-rib-in and, when it
 // is exceeded, sends a Cease NOTIFICATION with "maximum number of prefixes
@@ -686,6 +710,9 @@ func (m *Manager) Reconcile(old, new *config.BGPConfig) error {
 	m.neighborTable = neighborTableOf(new.Neighbors)
 	m.neighborIBGP = neighborIBGPOf(new)
 	m.neighborImport, m.neighborExport = neighborFiltersOf(new.Neighbors)
+	m.neighborRPKI = rpkiPeersOf(new)
+	repush := m.maxPaths != int(new.MaxPaths)
+	m.maxPaths = int(new.MaxPaths)
 	m.prefixLimits = prefixLimitsOf(new.Neighbors)
 	// The latch follows the limits. A neighbor that is removed and re-added is a
 	// new peer as far as reporting goes, and one that inherited a stale
@@ -698,6 +725,12 @@ func (m *Manager) Reconcile(old, new *config.BGPConfig) error {
 	}
 	m.mu.Unlock()
 
+	if repush {
+		m.Resync() // the routes are the same, the next hops they get are not
+	}
+	if err := m.syncServers(old, new); err != nil {
+		errs = append(errs, err)
+	}
 	policyErr := m.syncPolicies(old, new) // the new generation, swapped in atomically
 	if policyErr != nil {
 		errs = append(errs, policyErr)
@@ -834,6 +867,7 @@ func (m *Manager) isIBGP(ip netip.Addr) bool {
 
 // Stop tears down the speaker.
 func (m *Manager) Stop() {
+	m.stopServers()
 	m.cancel()
 	m.s.Stop()
 }

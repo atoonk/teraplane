@@ -209,7 +209,8 @@ func chainChanged(old, cfg *config.BGPConfig, ip netip.Addr) (in, out bool) {
 		return true, true // added (or re-added): treat as changed
 	}
 	in = !slices.Equal(filterRules(old, oldN.Import), filterRules(cfg, newN.Import))
-	out = !slices.Equal(filterRules(old, oldN.Export), filterRules(cfg, newN.Export))
+	out = !slices.Equal(filterRules(old, oldN.Export), filterRules(cfg, newN.Export)) ||
+		oldN.OtherNextHop != newN.OtherNextHop
 	return in, out
 }
 
@@ -486,6 +487,7 @@ func (m *Manager) buildDirection(g *generation, cfg *config.BGPConfig,
 				g.sets = append(g.sets, ds)
 				conds.LargeCommunitySet = &api.MatchSet{Name: ds.Name, Type: api.MatchSet_ANY}
 			}
+			conds.RpkiResult = rpkiResult(r.RPKI)
 			if r.Prefix.IsValid() {
 				psName := "ps-" + id
 				lo, hi := r.LenBounds()
@@ -514,7 +516,14 @@ func (m *Manager) buildDirection(g *generation, cfg *config.BGPConfig,
 			actions.Community = communityAction(r.SetCommunity)
 			actions.LargeCommunity = communityAction(r.SetLargeCommunity)
 			actions.Nexthop = nextHopAction(r.NextHop)
-			stmts = append(stmts, &api.Statement{Name: "st-" + id, Conditions: conds, Actions: actions})
+			st := &api.Statement{Name: "st-" + id, Conditions: conds, Actions: actions}
+			if dir == api.PolicyDirection_EXPORT {
+				n := cfg.Neighbors[ip]
+				if o := otherFamilyStatement(st, r, ip, n, cfg.IsIBGP(n)); o != nil {
+					stmts = append(stmts, o)
+				}
+			}
+			stmts = append(stmts, st)
 		}
 
 		// Trailing default-deny for this neighbor.
@@ -764,6 +773,23 @@ func installedRule(st *api.Statement, sets map[string]*api.DefinedSet) Installed
 		} else {
 			r.and(c.kw + "-set " + c.ms.Name + " (MISSING)")
 		}
+	}
+	if v := st.Conditions.RpkiResult; v != 0 {
+		for _, state := range []string{"valid", "invalid", "not-found"} {
+			if rpkiResult(state) == v {
+				r.and("rpki " + state)
+			}
+		}
+	}
+	for _, f := range st.Conditions.AfiSafiIn {
+		if f.Afi == api.Family_AFI_IP6 {
+			r.and("family ipv6")
+		} else {
+			r.and("family ipv4")
+		}
+	}
+	if st.Conditions.RouteType == api.Conditions_ROUTE_TYPE_LOCAL {
+		r.and("originated here")
 	}
 	if r.Match == "" {
 		r.Match = "any" // the trailing per-neighbor deny: neighbor-set only

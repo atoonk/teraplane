@@ -2896,6 +2896,7 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 		}
 		fmt.Printf("local-as %d  router-id %s  sources %s\n", bs.LocalAS, bs.RouterID, bs.Sources)
 		printBGPFilterHealth(bs)
+		printBGPServers(bs)
 		if len(bs.Neighbors) == 0 {
 			fmt.Println("no neighbors configured")
 			return nil
@@ -3649,6 +3650,23 @@ func printBGPFilterHealth(bs api.BGPState) {
 	}
 }
 
+// printBGPServers lists the RPKI caches and BMP stations, a line each.
+func printBGPServers(bs api.BGPState) {
+	up := func(b bool) string {
+		if b {
+			return "up"
+		}
+		return "DOWN"
+	}
+	for _, c := range bs.RPKICaches {
+		fmt.Printf("rpki-cache %s (table %s): %s, serial %d, %d IPv4 and %d IPv6 records\n",
+			c.Address, c.Table, up(c.Up), c.Serial, c.RecordsV4, c.RecordsV6)
+	}
+	for _, s := range bs.Stations {
+		fmt.Printf("bmp-station %s (table %s): %s\n", s.Address, s.Table, up(s.Up))
+	}
+}
+
 // bgpNeighborDetail renders the full per-neighbor view for `show bgp neighbor <ip>`.
 func bgpNeighborDetail(tw *tabwriter.Writer, bs api.BGPState, n api.BGPNeighborInfo) {
 	kind := "eBGP"
@@ -3669,6 +3687,12 @@ func bgpNeighborDetail(tw *tabwriter.Writer, bs api.BGPState, n api.BGPNeighborI
 	}
 	fmt.Fprintf(tw, "local:\tAS %d  router-id %s\n", localAS, bs.RouterID)
 	fmt.Fprintf(tw, "table:\t%s\n", table)
+	if n.Group != "" {
+		fmt.Fprintf(tw, "group:\t%s\n", n.Group)
+	}
+	if len(n.Families) > 0 {
+		fmt.Fprintf(tw, "families:\t%s\n", strings.Join(n.Families, ", "))
+	}
 	if n.Source != "" {
 		fmt.Fprintf(tw, "source:\t%s\n", n.Source)
 	}

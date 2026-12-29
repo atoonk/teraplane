@@ -47,6 +47,11 @@ func validBGPCommunity(c string) bool {
 // numbers (RFC 8092).
 func validBGPLargeCommunity(c string) bool { return colonNumbers(c, 3, 32) }
 
+// validBGPValidity reports whether s is a route origin validation state.
+func validBGPValidity(s string) bool {
+	return s == "valid" || s == "invalid" || s == "not-found"
+}
+
 // colonNumbers reports whether s is n plain decimal numbers of the given size,
 // joined by colons. One spelling per value: a leading zero is refused, because
 // the speaker matches communities as text.
@@ -100,7 +105,7 @@ func (r BGPFilterRule) MatchOnly() BGPFilterRule {
 
 // PrefixOnly reports whether the prefix is the rule's only condition.
 func (r BGPFilterRule) PrefixOnly() bool {
-	return r.Prefix.IsValid() && r.AsPath == "" && r.Community == "" && r.LargeCommunity == ""
+	return r.Prefix.IsValid() && r.AsPath == "" && r.Community == "" && r.LargeCommunity == "" && r.RPKI == ""
 }
 
 // parseLen reads the optional length keyword behind a prefix and returns the
@@ -142,7 +147,7 @@ func (r *BGPFilterRule) parseLen(w []string) ([]string, error) {
 }
 
 // parseMatch reads the conditions other than the prefix: `as-path "<re>"`,
-// `community <c>`, `large-community <c>`, each at most once. All of a rule's
+// `community <c>`, `large-community <c>`, `rpki <state>`, each at most once. All of a rule's
 // conditions must hold. It stops at the first word it does not know and
 // returns the rest.
 func (r *BGPFilterRule) parseMatch(w []string) ([]string, error) {
@@ -156,6 +161,8 @@ func (r *BGPFilterRule) parseMatch(w []string) ([]string, error) {
 			dst, ok = &r.Community, validBGPCommunity
 		case "large-community":
 			dst, ok = &r.LargeCommunity, validBGPLargeCommunity
+		case "rpki":
+			dst, ok = &r.RPKI, validBGPValidity
 		default:
 			return w, nil
 		}
@@ -288,6 +295,9 @@ func (r BGPFilterRule) matchStr() string {
 	}
 	if r.LargeCommunity != "" {
 		m = append(m, "large-community "+r.LargeCommunity)
+	}
+	if r.RPKI != "" {
+		m = append(m, "rpki "+r.RPKI)
 	}
 	return strings.Join(m, " ")
 }

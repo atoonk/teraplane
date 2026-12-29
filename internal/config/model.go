@@ -1286,6 +1286,16 @@ type BGPConfig struct {
 	// router that was relying on best-path picking exactly one should not have
 	// that change under it on upgrade.
 	Multipath bool `json:"multipath,omitempty"`
+	// MaxPaths limits how many of them; 0 = all.
+	MaxPaths uint8 `json:"maxPaths,omitempty"`
+	// Groups are settings neighbors share (`group` in a neighbor). What applies
+	// to a neighbor is in Expanded, not in Neighbors.
+	Groups map[string]*BGPNeighbor `json:"groups,omitempty"`
+	// RPKICaches are the caches the origin of received routes is validated with
+	// (RFC 6811, 8210), Stations the BMP stations the speaker reports to. Both
+	// are reached through Linux, not through the dataplane. Sorted.
+	RPKICaches []netip.AddrPort `json:"rpkiCaches,omitempty"`
+	Stations   []BGPStation     `json:"stations,omitempty"`
 	// ClusterID is what this router puts in CLUSTER_LIST for the routes it
 	// reflects (RFC 4456); invalid = the router-id.
 	ClusterID     netip.Addr        `json:"clusterId,omitempty"`
@@ -1352,6 +1362,15 @@ type BGPNeighbor struct {
 	MaxPrefixWarnOnly bool `json:"maxPrefixWarnOnly,omitempty"`
 	// Description is free text for the operator.
 	Description string `json:"description,omitempty"`
+	// Group is the group this neighbor takes its other settings from.
+	Group string `json:"group,omitempty"`
+	// Family is what the session exchanges: "ipv4", "ipv6" or "both"; "" = the
+	// family of the peer's address.
+	Family string `json:"family,omitempty"`
+	// OtherNextHop is the next hop of what is sent in the family the session is
+	// not of. Not configured: the engine's plan fills it in from the interface
+	// the session is sourced from.
+	OtherNextHop netip.Addr `json:"-"`
 	// Shutdown keeps the session down; ShutdownMessage is sent to the peer when
 	// it goes down (RFC 9003).
 	Shutdown        bool   `json:"shutdown,omitempty"`
@@ -1408,6 +1427,9 @@ type BGPFilterRule struct {
 	// has must hold; a rule may have conditions and no prefix.
 	Community      string `json:"community,omitempty"`
 	LargeCommunity string `json:"largeCommunity,omitempty"`
+	// RPKI matches the validity of the route's origin: "valid", "invalid" or
+	// "not-found" (import only).
+	RPKI string `json:"rpki,omitempty"`
 	// Set actions (permit rules only): applied to a matched route. LocalPref sets
 	// local-preference (import: higher wins, influences best-path); PrependN>0
 	// prepends PrependAS to the AS-path PrependN times (export: traffic engineering).
@@ -1986,13 +2008,23 @@ func (c *Config) Clone() *Config {
 		if cf := nb.Confederation; cf != nil {
 			nb.Confederation = &BGPConfederation{Identifier: cf.Identifier, Members: slices.Clone(cf.Members)}
 		}
-		nb.Neighbors = map[netip.Addr]*BGPNeighbor{}
-		for ip, n := range c.Routing.BGP.Neighbors {
+		nb.RPKICaches, nb.Stations = slices.Clone(nb.RPKICaches), slices.Clone(nb.Stations)
+		cloneNeighbor := func(n *BGPNeighbor) *BGPNeighbor {
 			nn := *n
 			nn.Import = append([]string(nil), n.Import...)
 			nn.Export = append([]string(nil), n.Export...)
 			nn.BFD = cloneBFD(n.BFD)
-			nb.Neighbors[ip] = &nn
+			return &nn
+		}
+		nb.Neighbors = map[netip.Addr]*BGPNeighbor{}
+		for ip, n := range c.Routing.BGP.Neighbors {
+			nb.Neighbors[ip] = cloneNeighbor(n)
+		}
+		if nb.Groups != nil {
+			nb.Groups = map[string]*BGPNeighbor{}
+			for name, g := range c.Routing.BGP.Groups {
+				nb.Groups[name] = cloneNeighbor(g)
+			}
 		}
 		if c.Routing.BGP.Filters != nil {
 			nb.Filters = map[string]*BGPFilter{}

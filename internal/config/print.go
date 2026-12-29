@@ -208,7 +208,10 @@ func Print(c *Config) string {
 		b.WriteString("    bgp {\n")
 		fmt.Fprintf(&b, "        local-as %d;\n", bg.LocalAS)
 		fmt.Fprintf(&b, "        router-id %s;\n", bg.RouterID)
-		if bg.Multipath {
+		switch {
+		case bg.MaxPaths > 0:
+			fmt.Fprintf(&b, "        multipath %d;\n", bg.MaxPaths)
+		case bg.Multipath:
 			b.WriteString("        multipath;\n")
 		}
 		for _, l := range bgpGlobalLines(bg) {
@@ -225,46 +228,11 @@ func Print(c *Config) string {
 			}
 			b.WriteString("        }\n")
 		}
+		for _, name := range sortedKeys(bg.Groups) {
+			printBGPNeighbor(&b, "group "+name, bg.Groups[name])
+		}
 		for _, ip := range sortedBGPNeighbors(bg.Neighbors) {
-			n := bg.Neighbors[ip]
-			hasTable := n.Table != "" && n.Table != "main"
-			lines := bgpNeighborLines(n)
-			if len(lines) == 0 && n.BFD == nil && !hasTable && n.Name == "" && !n.LocalAddress.IsValid() && n.RemovePrivateAS == "" &&
-				n.MaxPrefix == 0 && len(n.Import) == 0 && len(n.Export) == 0 {
-				fmt.Fprintf(&b, "        neighbor %s { peer-as %d; }\n", ip, n.PeerAS)
-				continue
-			}
-			fmt.Fprintf(&b, "        neighbor %s {\n", ip)
-			if n.Name != "" {
-				fmt.Fprintf(&b, "            name %s;\n", n.Name)
-			}
-			fmt.Fprintf(&b, "            peer-as %d;\n", n.PeerAS)
-			if hasTable {
-				fmt.Fprintf(&b, "            table %s;\n", n.Table)
-			}
-			if n.LocalAddress.IsValid() {
-				fmt.Fprintf(&b, "            local-address %s;\n", n.LocalAddress)
-			}
-			printBGPFilterRef(&b, "import", n.Import)
-			printBGPFilterRef(&b, "export", n.Export)
-			if n.RemovePrivateAS != "" {
-				fmt.Fprintf(&b, "            remove-private-as %s;\n", n.RemovePrivateAS)
-			}
-			if n.MaxPrefix > 0 {
-				line := fmt.Sprintf("            max-prefix %d", n.MaxPrefix)
-				if n.MaxPrefixThreshold > 0 {
-					line += fmt.Sprintf(" threshold %d", n.MaxPrefixThreshold)
-				}
-				if n.MaxPrefixWarnOnly {
-					line += " warn-only"
-				}
-				fmt.Fprintf(&b, "%s;\n", line)
-			}
-			for _, l := range lines {
-				fmt.Fprintf(&b, "            %s\n", l)
-			}
-			printBFD(&b, "            ", n.BFD)
-			b.WriteString("        }\n")
+			printBGPNeighbor(&b, "neighbor "+ip.String(), bg.Neighbors[ip])
 		}
 		b.WriteString("    }\n")
 	}
@@ -770,6 +738,51 @@ func printASNList(b *strings.Builder, kw string, vals []uint32) {
 		return
 	}
 	fmt.Fprintf(b, "            %s [ %s ];\n", kw, strings.Join(strs, " "))
+}
+
+// printBGPNeighbor renders a neighbor or a group; head is its first line up to
+// the brace.
+func printBGPNeighbor(b *strings.Builder, head string, n *BGPNeighbor) {
+	hasTable := n.Table != "" && n.Table != "main"
+	lines := bgpNeighborLines(n)
+	if n.PeerAS != 0 && len(lines) == 0 && n.BFD == nil && !hasTable && n.Name == "" && !n.LocalAddress.IsValid() && n.RemovePrivateAS == "" &&
+		n.MaxPrefix == 0 && len(n.Import) == 0 && len(n.Export) == 0 {
+		fmt.Fprintf(b, "        %s { peer-as %d; }\n", head, n.PeerAS)
+		return
+	}
+	fmt.Fprintf(b, "        %s {\n", head)
+	if n.Name != "" {
+		fmt.Fprintf(b, "            name %s;\n", n.Name)
+	}
+	if n.PeerAS != 0 {
+		fmt.Fprintf(b, "            peer-as %d;\n", n.PeerAS)
+	}
+	if hasTable {
+		fmt.Fprintf(b, "            table %s;\n", n.Table)
+	}
+	if n.LocalAddress.IsValid() {
+		fmt.Fprintf(b, "            local-address %s;\n", n.LocalAddress)
+	}
+	printBGPFilterRef(b, "import", n.Import)
+	printBGPFilterRef(b, "export", n.Export)
+	if n.RemovePrivateAS != "" {
+		fmt.Fprintf(b, "            remove-private-as %s;\n", n.RemovePrivateAS)
+	}
+	if n.MaxPrefix > 0 {
+		line := fmt.Sprintf("            max-prefix %d", n.MaxPrefix)
+		if n.MaxPrefixThreshold > 0 {
+			line += fmt.Sprintf(" threshold %d", n.MaxPrefixThreshold)
+		}
+		if n.MaxPrefixWarnOnly {
+			line += " warn-only"
+		}
+		fmt.Fprintf(b, "%s;\n", line)
+	}
+	for _, l := range lines {
+		fmt.Fprintf(b, "            %s\n", l)
+	}
+	printBFD(b, "            ", n.BFD)
+	b.WriteString("        }\n")
 }
 
 // printBGPFilterRef renders a neighbor's import/export filter references

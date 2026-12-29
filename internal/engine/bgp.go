@@ -104,7 +104,7 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 	if full == nil {
 		return nil
 	}
-	bg := full.Routing.BGP
+	bg := full.Routing.BGP.Expanded()
 	if bg == nil || len(bg.Neighbors) == 0 {
 		return nil
 	}
@@ -183,13 +183,35 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 		// multipath first shipped configured-but-inert.
 		cfg := *bg
 		cfg.Neighbors = a.neighbors
-		out[t] = bgpInstance{
-			cfg:        &cfg,
-			listenNets: nets,
-			sources:    plannedSources(a.neighbors, a.own, nets),
+		sources := plannedSources(a.neighbors, a.own, nets)
+		for ip, n := range a.neighbors {
+			if n.OtherFamily(ip) {
+				nn := *n // the configuration's own is not written
+				nn.OtherNextHop = otherFamilyAddr(units, t, sources[ip])
+				a.neighbors[ip] = &nn
+			}
 		}
+		out[t] = bgpInstance{cfg: &cfg, listenNets: nets, sources: sources}
 	}
 	return out
+}
+
+// otherFamilyAddr is the address of the other family on the interface of table
+// that has src: what a peer of a session from src can be told as the next hop of
+// that family's routes. None when the interface has none, link-local ones not
+// counted.
+func otherFamilyAddr(units []unitAddrs, table string, src netip.Addr) netip.Addr {
+	for _, u := range units {
+		if u.table != table || !slices.ContainsFunc(u.addrs, func(p netip.Prefix) bool { return p.Addr() == src }) {
+			continue
+		}
+		for _, p := range u.addrs {
+			if a := p.Addr(); a.Is4() != src.Is4() && !a.IsLinkLocalUnicast() {
+				return a
+			}
+		}
+	}
+	return netip.Addr{}
 }
 
 // plannedSources is the address each neighbor's session is sourced from when
@@ -718,6 +740,18 @@ func redistributeRoutes(full *config.Config, table string, listenNets, held []ne
 			v6 = l.Addr()
 		}
 	}
+	// A neighbor can exchange the family its session is not of.
+	for ip, n := range bg.Expanded().Neighbors {
+		if tableKey(n.Table) == table {
+			f4, f6 := n.Families(ip)
+			if f4 && !v4.IsValid() {
+				v4 = netip.IPv4Unspecified()
+			}
+			if f6 && !v6.IsValid() {
+				v6 = netip.IPv6Unspecified()
+			}
+		}
+	}
 	kinds := map[string]bool{}
 	for _, k := range bg.Redistribute {
 		kinds[k] = true
@@ -1064,6 +1098,23 @@ func (e *Engine) BGPListens() []netip.Addr {
 	}
 	slices.SortFunc(out, netip.Addr.Compare)
 	return slices.Compact(out)
+}
+
+// BGPServers is what a table's speaker talks to besides its peers.
+type BGPServers struct {
+	Caches   []bgp.CacheState
+	Stations []bgp.StationState
+}
+
+// BGPServers lists each speaker's RPKI caches and BMP stations, for `show bgp`.
+func (e *Engine) BGPServers() map[string]BGPServers {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := map[string]BGPServers{}
+	for t, m := range e.bgpMgrs {
+		out[t] = BGPServers{Caches: m.Caches(), Stations: m.Stations()}
+	}
+	return out
 }
 
 // BGPEnabled reports whether any BGP speaker is running, or should be: a

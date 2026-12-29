@@ -40,7 +40,17 @@ func (s *Server) gatherBGP() api.BGPState {
 		}
 		out.Filters = append(out.Filters, fh)
 	}
-	bg := s.engine.ActiveConfig().Effective.Routing.BGP
+	servers := s.engine.BGPServers()
+	for _, t := range slices.Sorted(maps.Keys(servers)) {
+		for _, c := range servers[t].Caches {
+			out.RPKICaches = append(out.RPKICaches, api.BGPCache{Table: t, Address: c.Address, Up: c.Up,
+				Serial: c.Serial, RecordsV4: c.RecordsV4, RecordsV6: c.RecordsV6})
+		}
+		for _, st := range servers[t].Stations {
+			out.Stations = append(out.Stations, api.BGPStation{Table: t, Address: st.Address, Up: st.Up})
+		}
+	}
+	bg := s.engine.ActiveConfig().Effective.Routing.BGP.Expanded()
 	for _, n := range s.engine.BGPNeighbors() {
 		var heldSince string
 		var heldSecs int64
@@ -84,6 +94,16 @@ func (s *Server) gatherBGP() api.BGPState {
 		}
 		if bg != nil && conf.PeerAS != 0 {
 			info.LocalAS, info.IBGP = bg.EffectiveLocalAS(&conf), bg.IsIBGP(&conf)
+			info.Group = conf.Group
+			if a, err := netip.ParseAddr(n.Address); err == nil {
+				v4, v6 := conf.Families(a)
+				if v4 {
+					info.Families = append(info.Families, "ipv4")
+				}
+				if v6 {
+					info.Families = append(info.Families, "ipv6")
+				}
+			}
 		}
 		out.Neighbors = append(out.Neighbors, info)
 	}
@@ -166,7 +186,7 @@ func (s *Server) stateBGPNeighborFilters(w http.ResponseWriter, r *http.Request)
 	}
 	out := api.BGPNeighborFilters{Neighbor: ip}
 	if addr, perr := netip.ParseAddr(ip); perr == nil {
-		if cfg := s.engine.ActiveConfig().Effective.Routing.BGP; cfg != nil {
+		if cfg := s.engine.ActiveConfig().Effective.Routing.BGP.Expanded(); cfg != nil {
 			if n := cfg.Neighbors[addr]; n != nil {
 				out.Configured = api.BGPConfiguredFilters{Import: n.Import, Export: n.Export}
 			}

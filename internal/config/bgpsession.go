@@ -31,10 +31,11 @@ type bgpNeighborSetting struct {
 	set   func(n *BGPNeighbor, args []string) error
 	clear func(n *BGPNeighbor)
 	print func(n *BGPNeighbor) string // the arguments; "" = not set, " " = no arguments
+	copy  func(dst, src *BGPNeighbor) // what set writes, from src
 }
 
 // bgpNeighborOrder is the order the settings print in.
-var bgpNeighborOrder = []string{"description", "local-as", "allow-own-as", "as-override",
+var bgpNeighborOrder = []string{"description", "group", "family", "local-as", "allow-own-as", "as-override",
 	"route-reflector-client", "passive", "hold-time", "connect-retry", "graceful-restart",
 	"add-path", "shutdown"}
 
@@ -54,6 +55,7 @@ func bgpFlag(field func(*BGPNeighbor) *bool) bgpNeighborSetting {
 			}
 			return ""
 		},
+		copy: func(dst, src *BGPNeighbor) { *field(dst) = *field(src) },
 	}
 }
 
@@ -78,6 +80,24 @@ func bgpNumber[T uint8 | uint16 | uint32](what string, min, max uint64, field fu
 			}
 			return fmt.Sprintf("%d", *field(n))
 		},
+		copy: func(dst, src *BGPNeighbor) { *field(dst) = *field(src) },
+	}
+}
+
+// bgpWord is a setting whose value is one word.
+func bgpWord(usage string, field func(*BGPNeighbor) *string, valid func(string) bool) bgpNeighborSetting {
+	return bgpNeighborSetting{
+		usage: usage,
+		set: func(n *BGPNeighbor, args []string) error {
+			if len(args) != 1 || !valid(args[0]) {
+				return errBGPUsage
+			}
+			*field(n) = args[0]
+			return nil
+		},
+		clear: func(n *BGPNeighbor) { *field(n) = "" },
+		print: func(n *BGPNeighbor) string { return *field(n) },
+		copy:  func(dst, src *BGPNeighbor) { *field(dst) = *field(src) },
 	}
 }
 
@@ -101,6 +121,7 @@ var bgpNeighborSettings = map[string]bgpNeighborSetting{
 			}
 			return quoted(n.Description)
 		},
+		copy: func(dst, src *BGPNeighbor) { dst.Description = src.Description },
 	},
 	"shutdown": {
 		usage: `["<message to the peer>"]`,
@@ -124,7 +145,14 @@ var bgpNeighborSettings = map[string]bgpNeighborSetting{
 			}
 			return quoted(n.ShutdownMessage)
 		},
+		copy: func(dst, src *BGPNeighbor) {
+			dst.Shutdown, dst.ShutdownMessage = src.Shutdown, src.ShutdownMessage
+		},
 	},
+	"group": bgpWord("name", func(n *BGPNeighbor) *string { return &n.Group }, func(string) bool { return true }),
+	"family": bgpWord("ipv4|ipv6|both", func(n *BGPNeighbor) *string { return &n.Family }, func(s string) bool {
+		return s == BGPFamilyIPv4 || s == BGPFamilyIPv6 || s == BGPFamilyBoth
+	}),
 	"passive":                bgpFlag(func(n *BGPNeighbor) *bool { return &n.Passive }),
 	"as-override":            bgpFlag(func(n *BGPNeighbor) *bool { return &n.ASOverride }),
 	"route-reflector-client": bgpFlag(func(n *BGPNeighbor) *bool { return &n.RouteReflectorClient }),
@@ -154,6 +182,9 @@ var bgpNeighborSettings = map[string]bgpNeighborSetting{
 				return " "
 			}
 			return ""
+		},
+		copy: func(dst, src *BGPNeighbor) {
+			dst.GracefulRestart, dst.LongLivedGR = src.GracefulRestart, src.LongLivedGR
 		},
 	},
 	"add-path": {
@@ -190,6 +221,9 @@ var bgpNeighborSettings = map[string]bgpNeighborSetting{
 				s = append(s, fmt.Sprintf("send %d", n.AddPathSend))
 			}
 			return strings.Join(s, " ")
+		},
+		copy: func(dst, src *BGPNeighbor) {
+			dst.AddPathReceive, dst.AddPathSend = src.AddPathReceive, src.AddPathSend
 		},
 	},
 }
@@ -229,11 +263,15 @@ func bgpNeighborLines(n *BGPNeighbor) []string {
 	return out
 }
 
-// setBGPGlobal applies `cluster-id <ipv4>` or `confederation <identifier>
+// setBGPGlobal applies `rpki-cache`, `bmp-station`, `cluster-id <ipv4>` or `confederation <identifier>
 // [members <as> ...]` to the speaker's settings, or clears it (w has the
 // keyword alone then).
 func setBGPGlobal(c *BGPConfig, w []string, clear bool) (known bool, err error) {
 	switch w[0] {
+	case "rpki-cache":
+		return true, setBGPCache(c, w, clear)
+	case "bmp-station":
+		return true, setBGPStation(c, w, clear)
 	case "cluster-id":
 		if clear {
 			c.ClusterID = netip.Addr{}
@@ -291,7 +329,7 @@ func bgpGlobalLines(c *BGPConfig) []string {
 		}
 		out = append(out, s+";")
 	}
-	return out
+	return append(out, bgpServerLines(c)...)
 }
 
 // EffectiveLocalAS is the AS a session to n is opened with, which decides
@@ -369,7 +407,8 @@ func validateBGPSession(bg *BGPConfig, addf func(string, ...any)) {
 // it is named here.
 func bgpSessionPart(n *BGPNeighbor) BGPNeighbor {
 	c := *n
-	c.Name, c.Description, c.Table = "", "", ""
+	c.Name, c.Description, c.Table, c.Group = "", "", "", ""
+	c.OtherNextHop = netip.Addr{} // the filters set it
 	c.Import, c.Export, c.BFD = nil, nil, nil
 	c.Shutdown, c.ShutdownMessage = false, ""
 	return c

@@ -981,7 +981,7 @@ func (e *Engine) bgpHoldSay(bg *config.BGPConfig, k peerKey, what string, ifs []
 	if len(ifs) > 0 {
 		ev.Interfaces = strings.Split(lifNames(ifs), ", ")
 	}
-	if bg != nil && bg.Neighbors[k.Peer] != nil {
+	if bg = bg.Expanded(); bg != nil && bg.Neighbors[k.Peer] != nil {
 		ev.PeerAS = bg.Neighbors[k.Peer].PeerAS
 	}
 	e.events.publish(api.EventBGPNeighbor, ev)

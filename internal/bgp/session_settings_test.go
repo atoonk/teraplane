@@ -50,13 +50,17 @@ func (l *lab) config(local, body string) *config.BGPConfig {
 	if err != nil {
 		l.t.Fatal(err)
 	}
-	return c.Routing.BGP
+	return c.Routing.BGP.Expanded()
 }
 
 func (l *lab) start(local, body string) *Manager {
 	l.t.Helper()
-	m, err := Start(l.config(local, body), []netip.Prefix{netip.MustParsePrefix(local + "/24")},
-		l.stk, slog.Default(), func([]Route) {})
+	return l.run(local, l.config(local, body), func([]Route) {})
+}
+
+func (l *lab) run(local string, cfg *config.BGPConfig, onBest func([]Route)) *Manager {
+	l.t.Helper()
+	m, err := Start(cfg, []netip.Prefix{netip.MustParsePrefix(local + "/24")}, l.stk, slog.Default(), onBest)
 	if err != nil {
 		l.t.Fatal(err)
 	}
@@ -76,7 +80,11 @@ func (l *lab) wait(what string, f func() bool) {
 
 func (l *lab) announce(m *Manager, pfx string) {
 	l.t.Helper()
-	if err := m.Announce(netip.MustParsePrefix(pfx), netip.IPv4Unspecified()); err != nil {
+	p, nh := netip.MustParsePrefix(pfx), netip.IPv4Unspecified()
+	if p.Addr().Is6() {
+		nh = netip.IPv6Unspecified()
+	}
+	if err := m.Announce(p, nh); err != nil {
 		l.t.Fatal(err)
 	}
 }
@@ -86,7 +94,7 @@ func (l *lab) announce(m *Manager, pfx string) {
 func (l *lab) paths(m *Manager, pfx string) []string {
 	var out []string
 	_ = m.s.ListPath(m.ctx, &api.ListPathRequest{TableType: api.TableType_GLOBAL,
-		Family:   &api.Family{Afi: api.Family_AFI_IP, Safi: api.Family_SAFI_UNICAST},
+		Family:   familyOf(netip.MustParsePrefix(pfx).Addr()),
 		Prefixes: []*api.TableLookupPrefix{{Prefix: pfx}}}, func(d *api.Destination) {
 		for _, p := range d.Paths {
 			nh, as, lp := pathAttrs(p)

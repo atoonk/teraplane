@@ -785,6 +785,29 @@ func BGPSpeakerRestart(old, new *BGPConfig) bool {
 // bgpChanged names the parts of the bgp block that differ, in a fixed order.
 func bgpChanged(o, n *BGPConfig) []string {
 	var what []string
+	for _, name := range sortedKeys(o.Groups) {
+		switch g := n.Groups[name]; {
+		case g == nil:
+			what = append(what, "group "+name+" removed")
+		case !reflect.DeepEqual(o.Groups[name], g):
+			what = append(what, "group "+name)
+		}
+	}
+	for _, name := range sortedKeys(n.Groups) {
+		if o.Groups[name] == nil {
+			what = append(what, "group "+name+" added")
+		}
+	}
+	o, n = o.Expanded(), n.Expanded() // what a group changes shows in its neighbors
+	if !reflect.DeepEqual(o.RPKICaches, n.RPKICaches) {
+		what = append(what, "rpki-cache")
+	}
+	if !reflect.DeepEqual(o.Stations, n.Stations) {
+		what = append(what, "bmp-station")
+	}
+	if o.Multipath && n.Multipath && o.MaxPaths != n.MaxPaths {
+		what = append(what, "multipath limit")
+	}
 	if o.LocalAS != n.LocalAS {
 		what = append(what, "local-as")
 	}

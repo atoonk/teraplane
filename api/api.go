@@ -1299,6 +1299,27 @@ type BGPState struct {
 	// is otherwise invisible -- a filter that did not install looks exactly
 	// like a peer that sent nothing.
 	Filters []BGPFilterHealth `json:"filters,omitempty"`
+	// RPKICaches and Stations are the RPKI caches and BMP stations of each
+	// table's speaker: every speaker connects to them itself.
+	RPKICaches []BGPCache   `json:"rpkiCaches,omitempty"`
+	Stations   []BGPStation `json:"stations,omitempty"`
+}
+
+// BGPCache is one speaker's connection to an RPKI cache.
+type BGPCache struct {
+	Table     string `json:"table"`
+	Address   string `json:"address"` // <ip>:<port>
+	Up        bool   `json:"up"`
+	Serial    uint32 `json:"serial"`
+	RecordsV4 uint32 `json:"recordsV4"`
+	RecordsV6 uint32 `json:"recordsV6"`
+}
+
+// BGPStation is one speaker's connection to a BMP station.
+type BGPStation struct {
+	Table   string `json:"table"`
+	Address string `json:"address"` // <ip>:<port>
+	Up      bool   `json:"up"`
 }
 
 // BGPFilterState is what a speaker's filtering is doing. It mirrors
@@ -1539,6 +1560,10 @@ type BGPRoute struct {
 type BGPNeighborInfo struct {
 	// Description is the operator's text for the neighbor.
 	Description string `json:"description,omitempty"`
+	// Group is the group the neighbor takes settings from, Families what the
+	// session is configured to exchange ("ipv4", "ipv6").
+	Group    string   `json:"group,omitempty"`
+	Families []string `json:"families,omitempty"`
 	// LocalAS is the AS our side of this session has, IBGP whether that makes
 	// it an internal one: a neighbor can have a local-as of its own.
 	LocalAS uint32 `json:"localAS,omitempty"`

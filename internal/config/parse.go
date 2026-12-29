@@ -1471,11 +1471,14 @@ func (b *binder) bgp(cfg *Config, sec *stmt) error {
 			}
 			bc.LocalAS = uint32(n)
 		case "multipath":
-			// `multipath;` — install every equal-best path, not just one.
-			if s.block || len(s.words) != 1 {
-				return b.errf(s, "multipath takes no value")
+			// `multipath [<n>];` — install every equal-best path, or n of them,
+			// not just one.
+			if s.block {
+				return b.errf(s, "expected: multipath [<paths>]")
 			}
-			bc.Multipath = true
+			if err := setBGPMultipath(bc, s.words[1:]); err != nil {
+				return b.errf(s, "%v", err)
+			}
 		case "router-id":
 			v, err := b.leafValue(s)
 			if err != nil {
@@ -1497,119 +1500,26 @@ func (b *binder) bgp(cfg *Config, sec *stmt) error {
 			if _, dup := bc.Neighbors[ip]; dup {
 				return b.errf(s, "duplicate bgp neighbor %s", ip)
 			}
-			nb := &BGPNeighbor{}
-			for _, c := range s.children {
-				switch c.words[0] {
-				case "name":
-					v, err := b.leafValue(c)
-					if err != nil {
-						return err
-					}
-					if _, err := netip.ParseAddr(v); err == nil {
-						// A reference is read as an address first, so a name
-						// shaped like one could never be resolved.
-						return b.errf(c, "neighbor name %q is an IP address; names must not "+
-							"look like addresses", v)
-					}
-					nb.Name = v
-				case "peer-as":
-					v, err := b.leafValue(c)
-					if err != nil {
-						return err
-					}
-					n, err := strconv.ParseUint(v, 10, 32)
-					if err != nil || n == 0 {
-						return b.errf(c, "bad peer-as %q", v)
-					}
-					nb.PeerAS = uint32(n)
-				case "table":
-					// The VRF this peer's learned routes land in (and whose FIB
-					// resolves the session's egress). "" = main.
-					v, err := b.leafValue(c)
-					if err != nil {
-						return err
-					}
-					nb.Table = v
-				case "local-address":
-					// The source address for this session (optional; auto-derived from
-					// the connected interface for a directly-connected peer).
-					v, err := b.leafValue(c)
-					if err != nil {
-						return err
-					}
-					la, err := netip.ParseAddr(v)
-					if err != nil {
-						return b.errf(c, "bad local-address %q", v)
-					}
-					nb.LocalAddress = la
-				case "remove-private-as":
-					// Strip private ASNs from the AS-path on export to this peer.
-					// `remove-private-as;` / `remove-private-as all;` removes them;
-					// `remove-private-as replace;` substitutes our own AS.
-					mode := "all"
-					if len(c.words) > 1 {
-						mode = c.words[1]
-					}
-					if mode != "all" && mode != "replace" {
-						return b.errf(c, "remove-private-as: want `all` or `replace`, got %q", mode)
-					}
-					nb.RemovePrivateAS = mode
-				case "max-prefix":
-					// max-prefix <N> [threshold <pct>] [warn-only]
-					if len(c.words) < 2 {
-						return b.errf(c, "expected: max-prefix <count> [threshold <pct>] [warn-only]")
-					}
-					n, err := strconv.ParseUint(c.words[1], 10, 32)
-					if err != nil || n == 0 {
-						return b.errf(c, "bad max-prefix %q (want a count of 1 or more)", c.words[1])
-					}
-					nb.MaxPrefix = uint32(n)
-					for rest := c.words[2:]; len(rest) > 0; {
-						switch rest[0] {
-						case "threshold":
-							if len(rest) < 2 {
-								return b.errf(c, "expected: threshold <percent>")
-							}
-							pct, err := strconv.ParseUint(rest[1], 10, 8)
-							if err != nil {
-								return b.errf(c, "bad threshold %q", rest[1])
-							}
-							nb.MaxPrefixThreshold, rest = uint8(pct), rest[2:]
-						case "warn-only":
-							nb.MaxPrefixWarnOnly, rest = true, rest[1:]
-						default:
-							return b.errf(c, "unknown max-prefix option %q (want threshold or warn-only)", rest[0])
-						}
-					}
-				case "import", "export":
-					// A list of named filters: `import f;` or `import [ f1 f2 ];`.
-					if c.block || len(c.words) < 2 {
-						return b.errf(c, "expected: %s <filter> [<filter> ...];", c.words[0])
-					}
-					names := append([]string(nil), c.words[1:]...)
-					if c.words[0] == "import" {
-						nb.Import = names
-					} else {
-						nb.Export = names
-					}
-				case "bfd":
-					if err := b.bfd(c, &nb.BFD); err != nil {
-						return err
-					}
-				default:
-					known, err := false, error(nil)
-					if !c.block {
-						known, err = setBGPNeighbor(nb, c.words)
-					}
-					if err != nil {
-						return b.errf(c, "%v", err)
-					}
-					if !known {
-						return b.errf(c, "unknown bgp neighbor statement %q", c.words[0])
-					}
-				}
+			nb, err := b.bgpNeighbor(s)
+			if err != nil {
+				return err
 			}
 			bc.Neighbors[ip] = nb
+		case "group":
+			if !s.block || len(s.words) != 2 {
+				return b.errf(s, "expected: group <name> { <neighbor settings> }")
+			}
+			if bc.Groups[s.words[1]] != nil {
+				return b.errf(s, "duplicate bgp group %s", s.words[1])
+			}
+			g, err := b.bgpNeighbor(s)
+			if err != nil {
+				return err
+			}
+			if bc.Groups == nil {
+				bc.Groups = map[string]*BGPNeighbor{}
+			}
+			bc.Groups[s.words[1]] = g
 		case "filter":
 			if !s.block || len(s.words) != 2 {
 				return b.errf(s, "expected: filter <name> { permit|deny <prefix>; ... }")
@@ -1648,6 +1558,124 @@ func (b *binder) bgp(cfg *Config, sec *stmt) error {
 	sort.Strings(bc.Redistribute)
 	cfg.Routing.BGP = bc
 	return nil
+}
+
+// bgpNeighbor parses the statements of a `neighbor <ip> { ... }` or a
+// `group <name> { ... }` block.
+func (b *binder) bgpNeighbor(s *stmt) (*BGPNeighbor, error) {
+	nb := &BGPNeighbor{}
+	for _, c := range s.children {
+		switch c.words[0] {
+		case "name":
+			v, err := b.leafValue(c)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := netip.ParseAddr(v); err == nil {
+				// A reference is read as an address first, so a name
+				// shaped like one could never be resolved.
+				return nil, b.errf(c, "neighbor name %q is an IP address; names must not "+
+					"look like addresses", v)
+			}
+			nb.Name = v
+		case "peer-as":
+			v, err := b.leafValue(c)
+			if err != nil {
+				return nil, err
+			}
+			n, err := strconv.ParseUint(v, 10, 32)
+			if err != nil || n == 0 {
+				return nil, b.errf(c, "bad peer-as %q", v)
+			}
+			nb.PeerAS = uint32(n)
+		case "table":
+			// The VRF this peer's learned routes land in (and whose FIB
+			// resolves the session's egress). "" = main.
+			v, err := b.leafValue(c)
+			if err != nil {
+				return nil, err
+			}
+			nb.Table = v
+		case "local-address":
+			// The source address for this session (optional; auto-derived from
+			// the connected interface for a directly-connected peer).
+			v, err := b.leafValue(c)
+			if err != nil {
+				return nil, err
+			}
+			la, err := netip.ParseAddr(v)
+			if err != nil {
+				return nil, b.errf(c, "bad local-address %q", v)
+			}
+			nb.LocalAddress = la
+		case "remove-private-as":
+			// Strip private ASNs from the AS-path on export to this peer.
+			// `remove-private-as;` / `remove-private-as all;` removes them;
+			// `remove-private-as replace;` substitutes our own AS.
+			mode := "all"
+			if len(c.words) > 1 {
+				mode = c.words[1]
+			}
+			if mode != "all" && mode != "replace" {
+				return nil, b.errf(c, "remove-private-as: want `all` or `replace`, got %q", mode)
+			}
+			nb.RemovePrivateAS = mode
+		case "max-prefix":
+			// max-prefix <N> [threshold <pct>] [warn-only]
+			if len(c.words) < 2 {
+				return nil, b.errf(c, "expected: max-prefix <count> [threshold <pct>] [warn-only]")
+			}
+			n, err := strconv.ParseUint(c.words[1], 10, 32)
+			if err != nil || n == 0 {
+				return nil, b.errf(c, "bad max-prefix %q (want a count of 1 or more)", c.words[1])
+			}
+			nb.MaxPrefix = uint32(n)
+			for rest := c.words[2:]; len(rest) > 0; {
+				switch rest[0] {
+				case "threshold":
+					if len(rest) < 2 {
+						return nil, b.errf(c, "expected: threshold <percent>")
+					}
+					pct, err := strconv.ParseUint(rest[1], 10, 8)
+					if err != nil {
+						return nil, b.errf(c, "bad threshold %q", rest[1])
+					}
+					nb.MaxPrefixThreshold, rest = uint8(pct), rest[2:]
+				case "warn-only":
+					nb.MaxPrefixWarnOnly, rest = true, rest[1:]
+				default:
+					return nil, b.errf(c, "unknown max-prefix option %q (want threshold or warn-only)", rest[0])
+				}
+			}
+		case "import", "export":
+			// A list of named filters: `import f;` or `import [ f1 f2 ];`.
+			if c.block || len(c.words) < 2 {
+				return nil, b.errf(c, "expected: %s <filter> [<filter> ...];", c.words[0])
+			}
+			names := append([]string(nil), c.words[1:]...)
+			if c.words[0] == "import" {
+				nb.Import = names
+			} else {
+				nb.Export = names
+			}
+		case "bfd":
+			if err := b.bfd(c, &nb.BFD); err != nil {
+				return nil, err
+			}
+		default:
+			known, err := false, error(nil)
+			if !c.block {
+				known, err = setBGPNeighbor(nb, c.words)
+			}
+			if err != nil {
+				return nil, b.errf(c, "%v", err)
+			}
+			if !known {
+				return nil, b.errf(c, "unknown bgp neighbor statement %q", c.words[0])
+			}
+		}
+	}
+	return nb, nil
 }
 
 // bgpFilter parses a filter's rules: an ordered list of

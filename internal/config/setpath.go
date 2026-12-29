@@ -1307,11 +1307,12 @@ func pathBGP(cfg *Config, p []string, o op) error {
 	case "multipath":
 		// Installing every equal-best path rather than one; `delete` turns it
 		// back off, which is the default.
-		if len(p) != 1 {
-			return fmt.Errorf("usage: set routing bgp multipath")
+		if o == opDelete {
+			b := ensure()
+			b.Multipath, b.MaxPaths = false, 0
+			return nil
 		}
-		ensure().Multipath = o == opSet
-		return nil
+		return setBGPMultipath(ensure(), p[1:])
 	case "router-id":
 		if o == opDelete {
 			return fmt.Errorf("cannot delete router-id; `delete routing bgp` removes the whole block")
@@ -1355,144 +1356,39 @@ func pathBGP(cfg *Config, p []string, o op) error {
 			}
 			return fmt.Errorf("usage: set routing bgp neighbor %s {peer-as <n>|table <name>}", ip)
 		}
-		switch p[2] {
-		case "name":
-			if o == opDelete {
-				n.Name = ""
-				return nil
+		return pathBGPNeighbor(n, "neighbor "+ip.String(), p, o)
+	case "group":
+		if len(p) < 2 {
+			return fmt.Errorf("usage: set routing bgp group <name> <neighbor setting>")
+		}
+		b := ensure()
+		g := b.Groups[p[1]]
+		if o == opDelete {
+			if g == nil {
+				return fmt.Errorf("no bgp group %s", p[1])
 			}
-			if len(p) != 4 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s name <name>", ip)
-			}
-			if _, err := netip.ParseAddr(p[3]); err == nil {
-				return fmt.Errorf("neighbor name %q is an IP address; names must not look "+
-					"like addresses", p[3])
-			}
-			n.Name = p[3]
-			return nil
-		case "peer-as":
-			if o == opDelete {
-				return fmt.Errorf("cannot delete peer-as; `delete routing bgp neighbor %s` removes the neighbor", ip)
-			}
-			if len(p) != 4 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s peer-as <n>", ip)
-			}
-			as, err := strconv.ParseUint(p[3], 10, 32)
-			if err != nil || as == 0 {
-				return fmt.Errorf("bad peer-as %q", p[3])
-			}
-			n.PeerAS = uint32(as)
-			return nil
-		case "table":
-			if o == opDelete {
-				n.Table = "" // back to main
-				return nil
-			}
-			if len(p) != 4 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s table <name>", ip)
-			}
-			n.Table = p[3]
-			return nil
-		case "local-address":
-			if o == opDelete {
-				n.LocalAddress = netip.Addr{} // back to auto-source
-				return nil
-			}
-			if len(p) != 4 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s local-address <ip>", ip)
-			}
-			la, err := netip.ParseAddr(p[3])
-			if err != nil {
-				return fmt.Errorf("bad local-address %q", p[3])
-			}
-			n.LocalAddress = la
-			return nil
-		case "max-prefix":
-			// set routing bgp neighbor <ip> max-prefix <count> [threshold <pct>] [warn-only]
-			if o == opDelete {
-				n.MaxPrefix, n.MaxPrefixThreshold, n.MaxPrefixWarnOnly = 0, 0, false
-				return nil
-			}
-			if len(p) < 4 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s max-prefix <count> "+
-					"[threshold <pct>] [warn-only]", ip)
-			}
-			cnt, err := strconv.ParseUint(p[3], 10, 32)
-			if err != nil || cnt == 0 {
-				return fmt.Errorf("bad max-prefix %q (want a count of 1 or more)", p[3])
-			}
-			n.MaxPrefix, n.MaxPrefixThreshold, n.MaxPrefixWarnOnly = uint32(cnt), 0, false
-			for rest := p[4:]; len(rest) > 0; {
-				switch rest[0] {
-				case "threshold":
-					if len(rest) < 2 {
-						return fmt.Errorf("usage: ... max-prefix <count> threshold <pct>")
-					}
-					pct, err := strconv.ParseUint(rest[1], 10, 8)
-					if err != nil {
-						return fmt.Errorf("bad threshold %q", rest[1])
-					}
-					n.MaxPrefixThreshold, rest = uint8(pct), rest[2:]
-				case "warn-only":
-					n.MaxPrefixWarnOnly, rest = true, rest[1:]
-				default:
-					return fmt.Errorf("unknown max-prefix option %q (want threshold or warn-only)", rest[0])
-				}
-			}
-			return nil
-		case "remove-private-as":
-			if o == opDelete {
-				n.RemovePrivateAS = ""
-				return nil
-			}
-			mode := "all"
-			if len(p) == 4 {
-				mode = p[3]
-			} else if len(p) != 3 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s remove-private-as [all|replace]", ip)
-			}
-			if mode != "all" && mode != "replace" {
-				return fmt.Errorf("remove-private-as: want `all` or `replace`, got %q", mode)
-			}
-			n.RemovePrivateAS = mode
-			return nil
-		case "bfd":
-			return pathBFD(&n.BFD, p[2:], o)
-		case "import", "export":
-			if o == opDelete {
-				if p[2] == "import" {
-					n.Import = nil
-				} else {
-					n.Export = nil
+			if len(p) == 2 {
+				delete(b.Groups, p[1])
+				if len(b.Groups) == 0 {
+					b.Groups = nil
 				}
 				return nil
 			}
-			if len(p) < 4 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s %s <filter> [<filter> ...]", ip, p[2])
-			}
-			names := append([]string(nil), p[3:]...)
-			if p[2] == "import" {
-				n.Import = names
-			} else {
-				n.Export = names
-			}
-			return nil
-		default:
-			if o == opDelete {
-				if !clearBGPNeighbor(n, p[2]) {
-					return fmt.Errorf("unknown bgp neighbor statement %q", p[2])
-				}
+			if p[2] == "peer-as" { // a neighbor needs one, a group does not
+				g.PeerAS = 0
 				return nil
 			}
-			known, err := setBGPNeighbor(n, p[2:])
-			if err != nil {
-				return fmt.Errorf("bgp neighbor %s: %w", ip, err)
+		} else if g == nil {
+			if b.Groups == nil {
+				b.Groups = map[string]*BGPNeighbor{}
 			}
-			if !known {
-				return fmt.Errorf("unknown bgp neighbor statement %q", p[2])
-			}
+			g = &BGPNeighbor{}
+			b.Groups[p[1]] = g
+		}
+		if len(p) == 2 {
 			return nil
 		}
+		return pathBGPNeighbor(g, "group "+p[1], p, o)
 	case "redistribute":
 		if len(p) != 2 {
 			return fmt.Errorf("usage: set routing bgp redistribute static|connected")
@@ -1586,6 +1482,149 @@ func pathBGP(cfg *Config, p []string, o op) error {
 		}
 		if !known {
 			return fmt.Errorf("unknown bgp statement %q", p[0])
+		}
+		return nil
+	}
+}
+
+// pathBGPNeighbor handles one setting (p[2] on) of a neighbor or a group; what
+// names it in errors.
+func pathBGPNeighbor(n *BGPNeighbor, what string, p []string, o op) error {
+	switch p[2] {
+	case "name":
+		if o == opDelete {
+			n.Name = ""
+			return nil
+		}
+		if len(p) != 4 {
+			return fmt.Errorf("usage: set routing bgp %s name <name>", what)
+		}
+		if _, err := netip.ParseAddr(p[3]); err == nil {
+			return fmt.Errorf("neighbor name %q is an IP address; names must not look "+
+				"like addresses", p[3])
+		}
+		n.Name = p[3]
+		return nil
+	case "peer-as":
+		if o == opDelete {
+			return fmt.Errorf("cannot delete peer-as; `delete routing bgp %s` removes it", what)
+		}
+		if len(p) != 4 {
+			return fmt.Errorf("usage: set routing bgp %s peer-as <n>", what)
+		}
+		as, err := strconv.ParseUint(p[3], 10, 32)
+		if err != nil || as == 0 {
+			return fmt.Errorf("bad peer-as %q", p[3])
+		}
+		n.PeerAS = uint32(as)
+		return nil
+	case "table":
+		if o == opDelete {
+			n.Table = "" // back to main
+			return nil
+		}
+		if len(p) != 4 {
+			return fmt.Errorf("usage: set routing bgp %s table <name>", what)
+		}
+		n.Table = p[3]
+		return nil
+	case "local-address":
+		if o == opDelete {
+			n.LocalAddress = netip.Addr{} // back to auto-source
+			return nil
+		}
+		if len(p) != 4 {
+			return fmt.Errorf("usage: set routing bgp %s local-address <ip>", what)
+		}
+		la, err := netip.ParseAddr(p[3])
+		if err != nil {
+			return fmt.Errorf("bad local-address %q", p[3])
+		}
+		n.LocalAddress = la
+		return nil
+	case "max-prefix":
+		// set routing bgp neighbor <ip> max-prefix <count> [threshold <pct>] [warn-only]
+		if o == opDelete {
+			n.MaxPrefix, n.MaxPrefixThreshold, n.MaxPrefixWarnOnly = 0, 0, false
+			return nil
+		}
+		if len(p) < 4 {
+			return fmt.Errorf("usage: set routing bgp %s max-prefix <count> "+
+				"[threshold <pct>] [warn-only]", what)
+		}
+		cnt, err := strconv.ParseUint(p[3], 10, 32)
+		if err != nil || cnt == 0 {
+			return fmt.Errorf("bad max-prefix %q (want a count of 1 or more)", p[3])
+		}
+		n.MaxPrefix, n.MaxPrefixThreshold, n.MaxPrefixWarnOnly = uint32(cnt), 0, false
+		for rest := p[4:]; len(rest) > 0; {
+			switch rest[0] {
+			case "threshold":
+				if len(rest) < 2 {
+					return fmt.Errorf("usage: ... max-prefix <count> threshold <pct>")
+				}
+				pct, err := strconv.ParseUint(rest[1], 10, 8)
+				if err != nil {
+					return fmt.Errorf("bad threshold %q", rest[1])
+				}
+				n.MaxPrefixThreshold, rest = uint8(pct), rest[2:]
+			case "warn-only":
+				n.MaxPrefixWarnOnly, rest = true, rest[1:]
+			default:
+				return fmt.Errorf("unknown max-prefix option %q (want threshold or warn-only)", rest[0])
+			}
+		}
+		return nil
+	case "remove-private-as":
+		if o == opDelete {
+			n.RemovePrivateAS = ""
+			return nil
+		}
+		mode := "all"
+		if len(p) == 4 {
+			mode = p[3]
+		} else if len(p) != 3 {
+			return fmt.Errorf("usage: set routing bgp %s remove-private-as [all|replace]", what)
+		}
+		if mode != "all" && mode != "replace" {
+			return fmt.Errorf("remove-private-as: want `all` or `replace`, got %q", mode)
+		}
+		n.RemovePrivateAS = mode
+		return nil
+	case "bfd":
+		return pathBFD(&n.BFD, p[2:], o)
+	case "import", "export":
+		if o == opDelete {
+			if p[2] == "import" {
+				n.Import = nil
+			} else {
+				n.Export = nil
+			}
+			return nil
+		}
+		if len(p) < 4 {
+			return fmt.Errorf("usage: set routing bgp %s %s <filter> [<filter> ...]", what, p[2])
+		}
+		names := append([]string(nil), p[3:]...)
+		if p[2] == "import" {
+			n.Import = names
+		} else {
+			n.Export = names
+		}
+		return nil
+	default:
+		if o == opDelete {
+			if !clearBGPNeighbor(n, p[2]) {
+				return fmt.Errorf("unknown bgp neighbor statement %q", p[2])
+			}
+			return nil
+		}
+		known, err := setBGPNeighbor(n, p[2:])
+		if err != nil {
+			return fmt.Errorf("bgp %s: %w", what, err)
+		}
+		if !known {
+			return fmt.Errorf("unknown bgp neighbor statement %q", p[2])
 		}
 		return nil
 	}
