@@ -31,7 +31,7 @@ import (
 //	        members' readings here and from LACP. Not read: given to the
 //	        machine each time it is worked out (bondFeed).
 //
-// A dpdk virtual device with no kernel netdev under it (net_null, net_ring)
+// A dpdk virtual device with no kernel netdev under it (net_null)
 // has no link to read: its machine is unsupportedDriver, eligible by policy.
 //
 // The polled sources are read by two goroutines of their own (pollLinks),
