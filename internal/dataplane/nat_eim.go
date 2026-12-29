@@ -381,8 +381,8 @@ func (ix *cgMapIndex) remove(h, idx uint32) bool {
 // allocating its external port) if this is the socket's first conversation.
 // It reports the mapping index, whether it CREATED a new mapping (vs reused an
 // existing one), and what the caller is to say if there is none (cgNil): cgSessRefused,
-// also when the mapping table is full, or cgSessTaken for a fault. With a mapping, new
-// or not, that is cgSessNew.
+// also when the mapping table is full, cgSessCollide, or cgSessTaken for a fault. With a
+// mapping, new or not, that is cgSessNew.
 //
 // The lock is per inside socket rather than global: two workers opening
 // different sockets never meet, and two workers opening the SAME socket at the
@@ -462,7 +462,7 @@ func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool,
 		// record is left either, it is still the other host that is in the way.
 		if _, taken := st.mapLookup(st.mapRev, mapRevKey(proto, extAddr, extPort), cgRev); taken {
 			st.collide.Add(1)
-			return cgNil, false, cgSessRefused
+			return cgNil, false, cgSessCollide
 		}
 	}
 	idx := st.mappings.alloc()
@@ -501,6 +501,7 @@ func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool,
 			// for GRE/ESP subscribers can see it. A same-host second flow never
 			// reaches here: its forward key hit the reuse path above.
 			st.collide.Add(1)
+			why = cgSessCollide
 		}
 		st.mappings.free(idx)
 		if giveBack {

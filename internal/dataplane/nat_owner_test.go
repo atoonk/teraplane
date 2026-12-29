@@ -145,19 +145,45 @@ func TestPortlessSameHostInTwoTables(t *testing.T) {
 	}
 }
 
+// The second host's packets are refused for the address's sake. There are free ports, so
+// they are not counted as out of ports: the server raises an alarm for an empty pool then.
+func TestPortlessRefusalIsNoEmptyPool(t *testing.T) {
+	dp, h := cgRig(t, 64)
+	if out, _ := natInject(t, dp, 0, mkGRE(lanHost, wanHost)); out == nil {
+		t.Fatal("setup: the first host's packet was dropped")
+	}
+	for n := uint64(1); n <= 2; n++ {
+		if out, _ := natInject(t, dp, 0, mkGRE(lanHost+1, wanHost)); out != nil {
+			t.Error("the second host's packet left")
+		}
+		if r := h.Refusals(); r != (CGRefusals{PortlessCollision: n}) || dp.Nat.OutOfPorts != 0 || dp.Nat.TableFull != 0 {
+			t.Errorf("packet %d: counted %+v, %d out of ports, %d table full", n, r, dp.Nat.OutOfPorts, dp.Nat.TableFull)
+		}
+	}
+	// Nor is it one that a moment later is none, which a lease would be told.
+	if _, got := h.PinMapping(CGPinReq{Proto: protoGRE, InAddr: lanHost + 1, ExtAddr: natExt}); got != CGPinNoResources {
+		t.Error("a lease for the second host:", got)
+	}
+	ownerSound(t, h, 1)
+}
+
 // Two hosts want the one external address for GRE at the same moment.
 func TestPortlessTwoHostsAtOnce(t *testing.T) {
 	deadline(t)
 	h := NewCGStore(64, wholeRange(natExt), nil)
 	st := h.st
+	cfg := NATConfig{Roles: map[uint16]uint8{0: natInside, 1: natOutside},
+		Masquerade: []NATMasqRule{{Name: "m", Prefix: lanHost &^ 0xff, Mask: 0xffffff00, ExtAddr: natExt}}}
+	cfg.SetCGStore(h)
+	dps := []*Dataplane{natRig(t, cfg), natRig(t, cfg)}
 	// Nobody gets a mapping record while this is held. That is where the two meet, after
 	// each has chosen its address and before either has published it.
 	st.mappings.freeMu.Lock()
-	got := make(chan *cgSession)
-	for i := range uint32(2) {
+	got := make(chan []byte)
+	for i, dp := range dps {
 		go func() {
-			se, _ := st.create(mkReq(protoGRE, lanHost+i, 0, wanHost+i, 0, 100))
-			got <- se
+			out, _ := natInject(t, dp, 0, mkGRE(lanHost+uint32(i), wanHost+uint32(i)))
+			got <- out
 		}()
 	}
 	met := waitForStacks("(*mapSlab).alloc(", 2)
@@ -168,6 +194,11 @@ func TestPortlessTwoHostsAtOnce(t *testing.T) {
 	}
 	if (a == nil) == (b == nil) {
 		t.Error("not one of the two hosts has got the address:", a != nil, b != nil)
+	}
+	for _, dp := range dps {
+		if n := h.Refusals(); n != (CGRefusals{PortlessCollision: 1}) || dp.Nat.OutOfPorts != 0 || dp.Nat.TableFull != 0 {
+			t.Errorf("counted %+v, %d out of ports, %d table full", n, dp.Nat.OutOfPorts, dp.Nat.TableFull)
+		}
 	}
 	ownerSound(t, h, 1)
 	h.Clear(0, nil)

@@ -125,7 +125,7 @@ func (h *CGStoreHandle) PinMapping(req CGPinReq) (CGPinResult, CGPinStatus) {
 	}
 	want.ExtAddr = st.pairedAddr(sub, req.ExtAddr)
 	charged := st.full.Load() + st.noPort.Load() + st.gridFull.Load() +
-		st.ports.detRefused.Load() + st.collide.Load()
+		st.ports.detRefused.Load()
 	mapIdx, created, why := st.mappingFor(want, sub)
 	if mapIdx == cgNil {
 		if reserved && sub != nil {
@@ -133,7 +133,7 @@ func (h *CGStoreHandle) PinMapping(req CGPinReq) (CGPinResult, CGPinStatus) {
 		}
 		st.giveUp(subIdx)
 		if why == cgSessRefused && st.full.Load()+st.noPort.Load()+st.gridFull.Load()+
-			st.ports.detRefused.Load()+st.collide.Load() == charged {
+			st.ports.detRefused.Load() == charged {
 			// Nothing was counted: the one silent refusal mappingFor has is
 			// "still indexed, still dying", which a moment later is not.
 			return CGPinResult{}, CGPinRetry

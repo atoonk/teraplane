@@ -462,6 +462,7 @@ const (
 	cgSessTwin                // another worker has made a session of this conversation
 	cgSessTaken               // another conversation's session has one of the keys
 	cgSessFull                // no record or no slot is left
+	cgSessCollide             // another host has the address for a protocol without ports
 	cgSessRefused             // nothing was made: a limit, no port, no record, or a mapping about to go
 )
 

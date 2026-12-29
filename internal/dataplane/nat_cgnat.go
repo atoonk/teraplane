@@ -94,6 +94,8 @@ func (dp *Dataplane) natPATcg(data []byte, l3, ihl int, proto uint8, src uint32,
 				case got == cgSessNew || got == cgSessTwin || got == cgSessTaken:
 					// Counted already as a fault (session-key-taken), or there was a
 					// session and it has gone again before the look: that is no refusal.
+				case got == cgSessCollide:
+					// Counted already too (portless-collision). The pool has free ports.
 				case st.full.Load() > fullBefore:
 					dp.Nat.TableFull++
 				default:
