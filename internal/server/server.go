@@ -942,7 +942,8 @@ func (s *Server) natFailures() []api.NATFailure {
 func natFailureTable(r dataplane.CGRefusals) []api.NATFailure {
 	return []api.NATFailure{
 		{Reason: "subscriber-session-limit", Count: r.SessionLimit,
-			Note: "a subscriber hit max-sessions-per-subscriber"},
+			Note: "a subscriber hit max-sessions-per-subscriber. This counts refused sessions: a packet " +
+				"can still have passed, with a session that another worker had just made for it"},
 		{Reason: "subscriber-port-limit", Count: r.PortLimit,
 			Note: "a subscriber hit max-ports-per-subscriber"},
 		{Reason: "pool-exhausted", Count: r.PoolExhausted,

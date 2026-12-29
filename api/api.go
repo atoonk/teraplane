@@ -2458,9 +2458,11 @@ type NATLogTestResult struct {
 }
 
 // NATConsistency is GET /v1/state/nat/consistency -- the CGNAT store's
-// invariant walk. Checked is false when NAT is not configured, so a caller can
+// invariant walk: over the session index, the expiry wheel and the free list of the sessions,
+// and how the counts of mappings, subscribers and protocols agree with them. The indexes of
+// the mappings and of the subscribers are not looked at. Checked is false when NAT is not configured, so a caller can
 // tell "nothing is wrong" apart from "nothing was checked". CountsSkipped says
-// that the store was too busy to compare its counts; the rest was checked. A script that
+// that the store was too busy to compare the counts; the rest was checked. A script that
 // wants a full check has to look at it, not only at Count. CountsOpen is set as well if
 // what kept the store busy did not move during the check.
 type NATConsistency struct {

@@ -2183,22 +2183,9 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 				fmt.Println("NOT CHECKED: NAT is not configured on this router")
 				return nil
 			}
-			skipped := "The counts were NOT CHECKED: the store was busy. Try again when fewer sessions come and go."
-			if res.CountsOpen {
-				skipped = "The counts were NOT CHECKED: work on a session is open, and did not move during the check. " +
-					"A worker that waits for the CPU can be the reason. If an idle router says this again, please report it."
-			}
-			if res.Count == 0 && res.CountsSkipped {
-				fmt.Println("The indexes, the expiry wheel and the free list are sound. " + skipped)
-				return nil
-			}
+			fmt.Println(natConsistencyText(res))
 			if res.Count == 0 {
-				fmt.Println("ok: the NAT session store agrees with itself")
 				return nil
-			}
-			fmt.Printf("%d INVARIANT VIOLATION(S)\n\n", res.Count)
-			if res.CountsSkipped {
-				fmt.Println(skipped)
 			}
 			fmt.Fprintln(tw, "CHECK\tSESSION\tDETAIL")
 			for _, v := range res.Violations {
@@ -4715,4 +4702,26 @@ func printRibStats(st api.RibStats) {
 	if st.VerifyOK+st.VerifyMismatch > 0 {
 		fmt.Printf("verify               %d checked, %d MISMATCH\n", st.VerifyOK+st.VerifyMismatch, st.VerifyMismatch)
 	}
+}
+
+// natConsistencyText is the first lines of `show nat consistency`, above the violations if
+// there are any. It says no more than what was checked: the indexes of the mappings and of
+// the subscribers are not.
+func natConsistencyText(res api.NATConsistency) string {
+	const parts = "the session index, the expiry wheel and the list of free sessions"
+	skipped := ""
+	switch {
+	case res.CountsOpen:
+		skipped = "The counts were NOT CHECKED: work on a session is open, and did not move during the check. " +
+			"A worker that waits for the CPU can be the reason. If an idle router says this again, please report it."
+	case res.CountsSkipped:
+		skipped = "The counts were NOT CHECKED: the store was busy. Try again when fewer sessions come and go."
+	}
+	switch {
+	case res.Count != 0:
+		return fmt.Sprintf("%d INVARIANT VIOLATION(S)\n\n%s", res.Count, skipped)
+	case skipped != "":
+		return "No violation in " + parts + ". " + skipped
+	}
+	return "ok: " + parts + " are sound, and the counts of mappings, subscribers and protocols agree with them"
 }
