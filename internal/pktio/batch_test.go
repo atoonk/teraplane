@@ -502,6 +502,125 @@ func TestEachDirectionByItself(t *testing.T) {
 	}
 }
 
+// TestAFailedQueueIsLeftAlone: once a queue says that it has failed for good the port does
+// not call it again, and does not wait for it. What would go out of it is dropped and
+// counted. The other direction goes on.
+func TestAFailedQueueIsLeftAlone(t *testing.T) {
+	failed := fmt.Errorf("%w: a count that cannot be", packetio.ErrQueueFailed)
+	for _, copies := range []bool{true, false} { // by the driver, or by the port
+		const buffers = 100
+		g, in := newIntoRig(1, buffers, 2048)
+		out := &fromTx{loopTx: g.tx[0]}
+		p := NewPort("both", &intoDevice{g.ports[0].dev.(*intoDevice).loopDevice, in[0], out})
+		if !copies {
+			p.into, p.from = nil, nil
+		}
+		p.light = false
+		g.dp.Pool.EnableDebug()
+		f := &dataplane.Frame{}
+		arrive := func() {
+			for i := range 20 {
+				in[0].next = append(in[0].next, packetio.Desc{Addr: uint64(i*loopStride + 128), Len: uint32(60 + i)})
+			}
+		}
+		arrive()
+		in[0].burst = 32
+
+		// It took 8 of 20 before it failed, and says so together with the error.
+		if n := p.readBatch(g.dp, f, 256); n != 20 {
+			t.Fatalf("received %d", n)
+		}
+		out.take, out.fail, out.why, out.busy = []int{8}, 1, failed, 50
+		p.writeIDs(g.dp, f.Buffers[:f.N])
+		if want := uint64(8*60 + 28); p.TxPackets != 8 || p.TxBytes != want || p.TxDropped != 12 || p.TxErrors != 1 {
+			t.Errorf("%d packets and %d bytes sent, %d dropped, %d errors; want 8, %d, 12 and 1", p.TxPackets, p.TxBytes, p.TxDropped, p.TxErrors, want)
+		}
+		arrive()
+		f = &dataplane.Frame{}
+		if n := p.readBatch(g.dp, f, 256); n != 20 {
+			t.Fatalf("received %d after the transmit queue failed", n)
+		}
+		p.writeIDs(g.dp, f.Buffers[:f.N])
+		if out.calls != 1 || p.TxDropped != 32 || p.TxPackets != 8 || p.TxErrors != 1 || p.TxRetry.Waits != 0 {
+			t.Errorf("%d calls, %d dropped, %d sent, %d errors, %d waits; want 1, 32, 8, 1 and 0", out.calls, p.TxDropped, p.TxPackets, p.TxErrors, p.TxRetry.Waits)
+		}
+
+		in[0].err, in[0].fakeRx.dead = failed, failed
+		for range askTurns {
+			p.readBatch(g.dp, &dataplane.Frame{}, 256) // finds out
+		}
+		calls := in[0].calls
+		arrive()
+		for range 3 {
+			if n := p.readBatch(g.dp, &dataplane.Frame{}, 256); n != 0 {
+				t.Errorf("%d packets from a queue that failed", n)
+			}
+		}
+		in[0].filled = 1 // Poll says that something waits
+		if in[0].calls != calls || p.Pending() || in[0].polls != 0 {
+			t.Errorf("a queue that failed was called %d times and polled %d times", in[0].calls-calls, in[0].polls)
+		}
+		if n := g.dp.Pool.NumFree(); n != buffers {
+			t.Errorf("%d buffers are free, want all %d", n, buffers)
+		}
+	}
+}
+
+// askedRx counts how often it is asked whether it has failed.
+type askedRx struct {
+	*intoRx
+	asked int
+}
+
+func (q *askedRx) Err() error { q.asked++; return q.intoRx.Err() }
+
+// TestHowAPortHearsOfAFailure: the call that ends a receive queue says so, and the port
+// does not call it again. A closed queue has not failed. A quiet port asks now and then,
+// because with DPDK the question takes a lock.
+func TestHowAPortHearsOfAFailure(t *testing.T) {
+	for _, c := range []struct {
+		err    error
+		failed bool
+	}{
+		{fmt.Errorf("%w: a count that cannot be", packetio.ErrQueueFailed), true},
+		{packetio.ErrClosed, false},
+	} {
+		g, in := newIntoRig(1, 100, 2048)
+		p := g.ports[0]
+		p.light, in[0].err = false, c.err
+		p.readBatch(g.dp, &dataplane.Frame{}, 256)
+		if len(in[0].offers) != 1 || p.rxFailed != c.failed {
+			t.Errorf("%v: after %d calls the port says failed %v, want %v", c.err, len(in[0].offers), p.rxFailed, c.failed)
+		}
+	}
+
+	g, in := newIntoRig(1, 100, 2048)
+	p, q := g.ports[0], &askedRx{intoRx: in[0]}
+	p.rxq, p.into = q, nil
+	for range 3 * askTurns {
+		p.readBatch(g.dp, &dataplane.Frame{}, 256)
+	}
+	if q.asked != 3 {
+		t.Errorf("asked %d times in %d turns, want 3", q.asked, 3*askTurns)
+	}
+}
+
+// TestAFailedQueueFreesWholeChains: all buffers of a super-frame go back to the pool.
+func TestAFailedQueueFreesWholeChains(t *testing.T) {
+	g, _ := newIntoRig(1, 100, 2048)
+	p, pool := g.ports[0], g.dp.Pool
+	p.txFailed = true
+	id, ok := pool.AllocChainFrom(make([]byte, 5000))
+	if !ok {
+		t.Fatal("no buffers")
+	}
+	pool.Meta(id).GSOType = 1
+	p.writeIDs(g.dp, []dataplane.BufferID{id})
+	if n := pool.NumFree(); n != 100 || p.TxDropped != 1 {
+		t.Errorf("%d buffers are free and %d packets dropped, want 100 and 1", n, p.TxDropped)
+	}
+}
+
 type fromDevice struct {
 	*loopDevice
 	out *fromTx

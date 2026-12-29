@@ -212,6 +212,7 @@ type loopTx struct {
 	reg   *loopRegion
 	take  []int
 	fail  int // the call that returns an error, counted from 1
+	why   error
 	calls int
 	busy  int // frames that the ring still holds
 	keep  bool
@@ -229,7 +230,9 @@ func (q *loopTx) SendFunc(count int, build func(int, []byte) int) (int, error) {
 	q.calls++
 	var err error
 	if q.calls == q.fail {
-		err = errors.New("the queue is closed")
+		if err = q.why; err == nil {
+			err = errors.New("the queue is closed")
+		}
 	}
 	for i := 0; i < n; i++ {
 		frame := q.reg.mem[i*q.reg.stride:][:q.room]

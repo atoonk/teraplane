@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -183,6 +184,10 @@ type Port struct {
 	// from is set when the driver copies packets out of them, too.
 	from      packetio.BatchTransmitter
 	fromDescs [dataplane.MaxFrame]packetio.Desc
+	// rxFailed and txFailed: the worker has noticed that this queue has failed for good
+	// (see QueueErr), and does not use it again. Only the drivers that go the ordinary
+	// way have such queues, so the segmentation offload path does not look.
+	rxFailed, txFailed bool
 
 	hold rxHold
 	// oneCall: the worker reads so many ports that each gets one call a turn.
@@ -352,7 +357,7 @@ func (p *Port) WaitFDs(dst []int32) []int32 {
 // Pending reports whether the receive queue has work, without taking any.
 // It is what a worker spins on for a backend with no descriptor to sleep on.
 func (p *Port) Pending() bool {
-	if p.rxq == nil {
+	if p.rxq == nil || p.rxFailed {
 		return false
 	}
 	n, _ := p.rxq.Poll(0)
@@ -395,9 +400,9 @@ func (p *Port) BackendCounter(name string) (uint64, bool) {
 }
 
 // QueueErr says how many of this port's queues have failed for good, and why.
-// To the worker such a queue looks idle (receive) or full (transmit). Only
-// opening the port again helps. A queue that was closed has not failed. Any
-// goroutine may ask.
+// Only opening the port again brings it back. The worker leaves it alone once it has
+// noticed, which with Receive can take askTurns turns; until then the queue gives nothing.
+// A queue that was closed has not failed. Any goroutine may ask.
 func (p *Port) QueueErr() (failed int, why error) {
 	var rx, tx error
 	if p.rxq != nil {
@@ -407,15 +412,36 @@ func (p *Port) QueueErr() (failed int, why error) {
 		tx = p.txq.Err()
 	}
 	if errors.Is(rx, packetio.ErrQueueFailed) {
-		failed, why = 1, fmt.Errorf("receive queue %d: %w", p.queue, rx)
+		failed, why = 1, fmt.Errorf("receive queue %d: %w", p.queue, forOperator{rx})
 	}
 	if errors.Is(tx, packetio.ErrQueueFailed) {
 		failed++
 		if why == nil {
-			why = fmt.Errorf("transmit queue %d: %w", p.queue, tx)
+			why = fmt.Errorf("transmit queue %d: %w", p.queue, forOperator{tx})
 		}
 	}
 	return failed, why
+}
+
+// packetioAdvice ends packetio's error for a failed dpdk queue. It is for programs. The one
+// for a driver that delivers packets in other memory does not have it, because opening the
+// device again would not help.
+const (
+	packetioAdvice    = ". Close the device and open it again"
+	packetioElsewhere = "other memory than the buffer it was given"
+)
+
+// forOperator is a failed queue's error without packetio's advice. What to do is in
+// api.FailedQueueAdvice, and here only when that does not help.
+type forOperator struct{ error }
+
+func (e forOperator) Unwrap() error { return e.error }
+func (e forOperator) Error() string {
+	s := strings.TrimSuffix(e.error.Error(), packetioAdvice)
+	if strings.Contains(s, packetioElsewhere) {
+		s += ". A restart does not help: the driver would do the same again. Look at the devargs of the interface"
+	}
+	return s
 }
 
 // driverBurst is the most that ixgbe's vector receive returns in a call, however
@@ -435,6 +461,10 @@ const rxVector = 64
 // little traffic beside busy ones waited four times as long.
 const moreCallPorts = 4
 
+// askTurns is how many turns apart a port with nothing to receive asks whether its queue
+// has failed. It is a power of two.
+const askTurns = 1024
+
 // SharesWorker tells the port how many ports its worker reads, itself included.
 // Called where such a set is built or changed; a port on its own needs no call.
 func (p *Port) SharesWorker(ports int) { p.oneCall = ports > moreCallPorts }
@@ -451,7 +481,7 @@ func (p *Port) readBatch(dp *dataplane.Dataplane, f *dataplane.Frame, max int) i
 	p.Sweeps++
 	last := p.last
 	p.last = false // it was said for this turn
-	if p.rxq == nil {
+	if p.rxq == nil || p.rxFailed {
 		return 0
 	}
 	if p.into != nil && !p.light {
@@ -506,6 +536,11 @@ func (p *Port) readBurst(dp *dataplane.Dataplane, f *dataplane.Frame, max int) (
 		// again, forever. AF_PACKET hides this -- the kernel owns that ring
 		// and fills it itself -- which is why it took a NIC to find it.
 		p.fillRx()
+		// A failed queue looks like a quiet one. An idle port comes here at every
+		// turn, and with DPDK the question takes a lock, so it is asked now and then.
+		if p.Sweeps%askTurns == 0 {
+			p.rxFailed = errors.Is(p.rxq.Err(), packetio.ErrQueueFailed)
+		}
 		return 0, 0
 	}
 	// One buffer for each frame, taken in one go. The pool may have fewer. ids
@@ -606,6 +641,11 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 		return
 	}
 	pool := dp.Pool
+	if p.txFailed {
+		p.TxDropped += uint64(len(ids))
+		pool.FreeChainN(ids)
+		return
+	}
 	// A GSO super-frame chain cannot go out of a port that has no offload
 	// path: drop it whole rather than put half a packet on the wire. The
 	// graph software-segments at any chain-incapable egress, so this is a
@@ -693,6 +733,7 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 			// port is distinguishable from ordinary congestion; the packets
 			// themselves are in TxDropped below.
 			p.TxErrors++
+			p.txFailed = errors.Is(err, packetio.ErrQueueFailed)
 		}
 		if n < len(rem) {
 			p.TxRingFull += uint64(len(rem) - n)

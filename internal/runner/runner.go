@@ -27,6 +27,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/atoonk/teraplane/api"
 	"github.com/atoonk/teraplane/internal/afpacket"
 	"github.com/atoonk/teraplane/internal/afxdp"
 	"github.com/atoonk/teraplane/internal/config"
@@ -1222,7 +1223,7 @@ func (r *Runner) FailedQueues() map[uint16]FailedQueues {
 			f.Count += n
 			out[port] = f
 			if !p.FailedSaid.Swap(true) {
-				slog.Error("a queue of the network card has failed: its traffic is lost until the port is opened again, by a commit that restarts the ports or a restart of Teraplane; other queues and ports go on",
+				slog.Error("a queue of the network card has failed. "+api.FailedQueueAdvice,
 					"interface", p.Name(), "why", why)
 			}
 		}

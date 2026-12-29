@@ -1,7 +1,13 @@
 package pktio
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -269,6 +275,11 @@ func TestQueueErr(t *testing.T) {
 		{"receive closed, transmit failed", packetio.ErrClosed, failed("stuck"), 1, "transmit queue 1: packetio: queue failed: stuck"},
 		{"receive failed, transmit closed", failed("lost"), packetio.ErrClosed, 1, "receive queue 1: packetio: queue failed: lost"},
 		{"both failed", failed("lost"), failed("stuck"), 2, "receive queue 1: packetio: queue failed: lost"},
+		{"packetio's advice", failed("lost. Close the device and open it again"), nil, 1, "receive queue 1: packetio: queue failed: lost"},
+		{"packetio's advice, transmit", nil, failed("stuck. Close the device and open it again"), 1, "transmit queue 1: packetio: queue failed: stuck"},
+		{"other memory", failed("the driver delivered a packet in other memory than the buffer it was given (x), which is not supported"), nil, 1,
+			"receive queue 1: packetio: queue failed: the driver delivered a packet in other memory than the buffer it was given (x), which is not supported. " +
+				"A restart does not help: the driver would do the same again. Look at the devargs of the interface"},
 	} {
 		dev := newFakeDevice(2, packetio.Capabilities{Backend: "fake", MaxFrameSize: 128})
 		dev.rx[1].dead, dev.tx[1].dead = c.rx, c.tx
@@ -277,8 +288,28 @@ func TestQueueErr(t *testing.T) {
 		if err != nil {
 			why = err.Error()
 		}
+		if n != 0 && !errors.Is(err, packetio.ErrQueueFailed) {
+			t.Errorf("%s: %v is no ErrQueueFailed", c.name, err)
+		}
 		if n != c.n || why != c.why {
 			t.Errorf("%s: QueueErr() = %d, %q; want %d, %q", c.name, n, why, c.n, c.why)
+		}
+	}
+}
+
+// TestPacketioStillSaysSo: Port.QueueErr looks for these words in packetio's errors.
+func TestPacketioStillSaysSo(t *testing.T) {
+	dir, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/atoonk/packetio").Output()
+	if err != nil {
+		t.Skipf("no go command: %v", err)
+	}
+	src, err := os.ReadFile(filepath.Join(strings.TrimSpace(string(dir)), "dpdk/internal/queue/queue.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{`"` + packetioAdvice + `"`, `"` + packetioElsewhere} {
+		if !bytes.Contains(src, []byte(s)) {
+			t.Errorf("packetio does not say %s any more", s)
 		}
 	}
 }

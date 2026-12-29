@@ -1,6 +1,8 @@
 package pktio
 
 import (
+	"errors"
+
 	"github.com/atoonk/packetio"
 
 	"github.com/atoonk/teraplane/internal/dataplane"
@@ -80,7 +82,10 @@ func (p *Port) readInto(dp *dataplane.Dataplane, f *dataplane.Frame, max int) in
 	describe(into, ids, pool.BufSize())
 	// An error is what the queue's Err says, for as long as the port is open; what
 	// came with it is good.
-	n, tooLong, _ := p.into.ReceiveInto(pool.Arena(), into)
+	n, tooLong, err := p.into.ReceiveInto(pool.Arena(), into)
+	if err != nil {
+		p.rxFailed = errors.Is(err, packetio.ErrQueueFailed)
+	}
 	p.intoLeft--
 	p.light = p.intoLeft == 0 || n+tooLong < lightTurn
 	bytes := arrived(pool.Metas(), ids[:n], into, p.Port)

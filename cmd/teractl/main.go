@@ -187,8 +187,7 @@ func queuesFailed(ifs []api.Interface) string {
 			continue
 		}
 		if b.Len() == 0 {
-			b.WriteString("Failed queues, receive and transmit counted separately. Their traffic is lost until the port is opened again,\n" +
-				"by a commit that restarts the ports or a restart of Teraplane; other queues and ports go on:\n")
+			b.WriteString("Failed queues, receive and transmit counted separately. " + api.FailedQueueAdvice + "\n")
 		}
 		fmt.Fprintf(&b, "  %-10s %d failed; %s\n", i.Name, i.FailedQueues, i.QueueError)
 	}
