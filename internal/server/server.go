@@ -760,7 +760,11 @@ func (s *Server) natClearSessions(w http.ResponseWriter, r *http.Request) {
 // than after a counter wrapped past four billion, so it is reachable from an
 // operator's terminal and from a soak harness, not only from a unit test.
 func (s *Server) stateNATConsistency(w http.ResponseWriter, r *http.Request) {
-	v, counts, checked := s.engine.Runner().NATConsistency()
+	respond(w, 200, natConsistency(s.engine.Runner().NATConsistency()))
+}
+
+// natConsistency is the answer for what the walk found.
+func natConsistency(v []dataplane.CGViolation, counts dataplane.CGCounts, checked bool) api.NATConsistency {
 	out := api.NATConsistency{Checked: checked, Violations: []api.NATViolation{},
 		CountsSkipped: checked && counts != dataplane.CGCountsCompared,
 		CountsOpen:    checked && counts == dataplane.CGCountsOpen}
@@ -769,7 +773,7 @@ func (s *Server) stateNATConsistency(w http.ResponseWriter, r *http.Request) {
 			Check: x.Check, Index: x.Index, Detail: x.Detail})
 	}
 	out.Count = len(out.Violations)
-	respond(w, 200, out)
+	return out
 }
 
 // stateNATSubscribers lists subscribers, busiest first.

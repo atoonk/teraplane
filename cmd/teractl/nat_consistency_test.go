@@ -1,10 +1,16 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/atoonk/teraplane/api"
+	"github.com/atoonk/teraplane/client"
 )
 
 // Only a full check without a finding says ok (labs look for that word), and what it
@@ -45,5 +51,38 @@ func TestNATViolationIndex(t *testing.T) {
 		if got := natViolationIndex(api.NATViolation{Index: index}); got != want {
 			t.Errorf("%d is shown as %q, want %q", index, got, want)
 		}
+	}
+}
+
+// The command fails if there is damage, and only then: not for a part that was not checked.
+func TestNATConsistencyExitStatus(t *testing.T) {
+	left := api.NATViolation{Check: api.NATNotChecked, Index: 1<<32 - 1}
+	damage := api.NATViolation{Check: "wheel-cycle", Index: 7}
+	for _, tc := range []struct {
+		name string
+		res  api.NATConsistency
+		fail bool
+	}{
+		{"nothing", api.NATConsistency{Checked: true}, false},
+		{"counts not compared", api.NATConsistency{Checked: true, CountsSkipped: true, CountsOpen: true}, false},
+		{"a part not checked", api.NATConsistency{Checked: true, Count: 1, Violations: []api.NATViolation{left}}, false},
+		{"damage", api.NATConsistency{Checked: true, Count: 1, Violations: []api.NATViolation{damage}}, true},
+		{"damage after a part not checked", api.NATConsistency{Checked: true, Count: 2, Violations: []api.NATViolation{left, damage}}, true},
+		{"damage before a part not checked", api.NATConsistency{Checked: true, Count: 2, Violations: []api.NATViolation{damage, left}}, true},
+		{"no NAT", api.NATConsistency{}, false},
+	} {
+		sock := filepath.Join(t.TempDir(), "s")
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			json.NewEncoder(w).Encode(map[string]any{"result": tc.res})
+		})}
+		go srv.Serve(ln)
+		if err := show(context.Background(), client.New(sock), "nat", []string{"consistency"}, false); (err != nil) != tc.fail {
+			t.Errorf("%s: %v, want an error: %v", tc.name, err, tc.fail)
+		}
+		srv.Close()
 	}
 }
