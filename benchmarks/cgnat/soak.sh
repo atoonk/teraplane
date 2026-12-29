@@ -612,6 +612,9 @@ sys.exit(0 if (a == b == 0) or (a and b and 0.5 <= a/b <= 2.0) else 1)" "${sess:
                 NO-COUNTS|COUNTS-OPEN)
                     VERIFY_OK=$(( VERIFY_OK + 1 )); VERIFY_NOCOUNTS=$(( VERIFY_NOCOUNTS + 1 ))
                     [ "$vn" = COUNTS-OPEN ] && ev "consistency at T+${elapsed}s: work on a session was open and did not move" ;;
+                INDEX-NOT-CHECKED)
+                    VERIFY_BAD=$(( VERIFY_BAD + 1 ))
+                    ev "consistency at T+${elapsed}s: a part of the session index was not checked; no violation in the rest" ;;
                 NOT-CHECKED|READ-FAILED|"")
                     VERIFY_BAD=$(( VERIFY_BAD + 1 ))
                     ev "consistency NOT MEASURED at T+${elapsed}s ($vn)" ;;
@@ -629,11 +632,8 @@ sys.exit(0 if (a == b == 0) or (a and b and 0.5 <= a/b <= 2.0) else 1)" "${sess:
                     rc -json show nat consistency 2>/dev/null \
                         > "${RESULTS_DIR:-/tmp}/violations-T${elapsed}-recheck.json"
                     local again
-                    again=$(python3 -c "
-import json,sys
-try: print(json.load(open('${RESULTS_DIR:-/tmp}/violations-T${elapsed}-recheck.json')).get('count',-1))
-except Exception: print(-1)" 2>/dev/null)
-                    ev "recheck one second later: ${again} violations"
+                    again=$(consistency_verdict < "${RESULTS_DIR:-/tmp}/violations-T${elapsed}-recheck.json")
+                    ev "recheck one second later: ${again}"
                     if [ "${again:-0}" = 0 ]; then
                         warn "the recheck is clean: the ${vn} findings were TRANSIENT, not damage"
                     fi ;;

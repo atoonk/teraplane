@@ -408,6 +408,11 @@ BUSY='{"checked":true,"countsSkipped":true,"violations":[],"count":0}'
 OPEN='{"checked":true,"countsSkipped":true,"countsOpen":true,"violations":[],"count":0}'
 WRONG='{"checked":true,"countsSkipped":true,"violations":[{"check":"index-missing","detail":"x"}],"count":1}'
 NONAT='{"checked":false,"violations":[],"count":0}'
+PART='{"checked":true,"violations":[{"check":"index-not-checked","index":4294967295,"detail":"x"}],"count":1}'
+MIXED='{"checked":true,"violations":[{"check":"index-not-checked","index":4294967295,"detail":"x"},{"check":"index-missing","detail":"x"}],"count":2}'
+NOCOUNT='{"checked":true,"violations":[{"check":"index-not-checked","detail":"x"}]}'
+OTHERCOUNT='{"checked":true,"violations":[],"count":3}'
+NOLIST='{"checked":true,"count":0}'
 while read -r name want rest; do
     v=$(gate "${!name}" verify_gate)
     [ "$v" = "$want" ] && ok "$name -> $want" || bad "$name -> $v, expected $want"
@@ -419,9 +424,29 @@ BUSY NO-COUNTS bad
 OPEN COUNTS-OPEN bad
 WRONG 1 bad
 NONAT NOT-CHECKED bad
+PART INDEX-NOT-CHECKED bad
+MIXED 1 bad
+NOCOUNT READ-FAILED bad
+OTHERCOUNT READ-FAILED bad
+NOLIST READ-FAILED bad
 CASES
+v=$(gate "$PART" 'verify_or_fail x')
+case "$v" in *INCONSISTENT*) bad "an index that was not checked is called damage: $v";;
+    *) ok "an index that was not checked is not called damage";; esac
 v=$(gate 'connection refused' verify_gate)
 [ "$v" = READ-FAILED ] && ok "no JSON -> READ-FAILED" || bad "no JSON -> $v"
+
+# --------------------------------------------------------------------------
+sect "session-key-taken is a fault, however few"
+while read -r what want nat; do
+    v=$(gate "$nat" 'no_key_taken x' | cut -d' ' -f1)
+    [ "$v" = "$want" ] && ok "$what -> $want" || bad "$what -> $v, expected $want"
+done <<'CASES'
+none ok {"enabled":true,"failures":[{"reason":"pool-exhausted","count":100000},{"reason":"session-key-taken","count":0}]}
+one bad {"enabled":true,"failures":[{"reason":"pool-exhausted","count":100000},{"reason":"session-key-taken","count":1}]}
+unnamed bad {"enabled":true,"failures":[{"reason":"pool-exhausted","count":100000}]}
+unreadable bad refused
+CASES
 
 # --------------------------------------------------------------------------
 sect "the suite itself"

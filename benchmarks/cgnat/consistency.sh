@@ -4,19 +4,23 @@
 
 # consistency_verdict reads the JSON from stdin and prints one of:
 #   <n>          the store checked itself and found n violations; only 0 is a clean result
+#   INDEX-NOT-CHECKED  it found none, but left out a part of the session index
 #   NO-COUNTS    it found none, but was too busy to compare its counts
 #   COUNTS-OPEN  the same, and what kept it busy did not move during the check
 #   NOT-CHECKED  NAT is not configured, so nothing was examined
-#   READ-FAILED  that was no answer
+#   READ-FAILED  that was no answer, or not a whole one
 # A check that did not run must never render as clean.
 consistency_verdict() {
     python3 -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
-    n = int(d.get("count", 0))
-    if not d.get("checked"): print("NOT-CHECKED")
-    elif n: print(n)
+    n, found = d["count"], d["violations"]
+    if type(n) is not int or n != len(found): raise ValueError
+    damage = [v for v in found if v["check"] != "index-not-checked"]
+    if not d["checked"]: print("NOT-CHECKED")
+    elif damage: print(len(damage))
+    elif found: print("INDEX-NOT-CHECKED")
     elif d.get("countsOpen"): print("COUNTS-OPEN")
     elif d.get("countsSkipped"): print("NO-COUNTS")
     else: print(0)

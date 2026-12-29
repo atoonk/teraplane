@@ -444,6 +444,7 @@ case_end() {
 run_case() {
     "case_$1"
     stop_traffic >/dev/null 2>&1
+    no_key_taken "case $1"
     case_end
 }
 

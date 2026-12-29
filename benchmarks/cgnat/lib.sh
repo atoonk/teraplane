@@ -684,6 +684,21 @@ verify_gate() {
     printf '%s' "$out" | consistency_verdict
 }
 
+# no_key_taken fails if the router has counted a session-key-taken since it started. That is
+# a fault of the router and no wall, so unlike the other reasons one is too many.
+no_key_taken() { # <label>
+    local n
+    n=$(rc -json show nat 2>/dev/null | python3 -c '
+import json, sys
+print(next(f["count"] for f in json.load(sys.stdin)["failures"] if f["reason"] == "session-key-taken"))' 2>/dev/null)
+    case "$n" in
+        0)  ok "$1: no session-key-taken"; return 0 ;;
+        "") bad "$1: session-key-taken COULD NOT BE READ" ;;
+        *)  bad "$1: session-key-taken is $n, and has to be 0: that is a fault of the router" ;;
+    esac
+    return 1
+}
+
 # verify_at_rest is verify_gate for a DUT without traffic: its counts have to be compared.
 verify_at_rest() {
     consistency_at_rest "${VERIFY_JSON:-/tmp/cgnat-verify-last.json}" rc -json show nat consistency
@@ -697,6 +712,9 @@ verify_or_fail() { # <label>
         0) ok "$1: the session store agrees with itself"; return 0 ;;
         NO-COUNTS|COUNTS-OPEN)
             bad "$1: the traffic has stopped, and the store has not compared its counts ($n)"
+            return 1 ;;
+        INDEX-NOT-CHECKED)
+            bad "$1: no violation found, but a part of the session index was not checked ($n)"
             return 1 ;;
         NOT-CHECKED|READ-FAILED|"")
             bad "$1: CONSISTENCY NOT MEASURED ($n) -- this is not a clean result"

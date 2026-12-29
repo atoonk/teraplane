@@ -413,6 +413,9 @@ sample() {
             NO-COUNTS|COUNTS-OPEN) VERIFY_OK=$(( VERIFY_OK + 1 )); VERIFY_NOCOUNTS=$(( VERIFY_NOCOUNTS + 1 )) ;;
             "") VERIFY_BAD=$(( VERIFY_BAD + 1 ))
                 printf 'T+%ds consistency check could not be read\n' "$t" >> "$VIOL" ;;
+            INDEX-NOT-CHECKED)
+                VERIFY_BAD=$(( VERIFY_BAD + 1 ))
+                printf 'T+%ds a part of the session index was not checked; no violation in the rest\n' "$t" >> "$VIOL" ;;
             NOT-CHECKED|READ-FAILED)
                 VERIFY_BAD=$(( VERIFY_BAD + 1 ))
                 printf 'T+%ds consistency check did not run (%s)\n' "$t" "$vn" >> "$VIOL" ;;
