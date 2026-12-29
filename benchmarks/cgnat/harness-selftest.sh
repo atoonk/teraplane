@@ -447,6 +447,16 @@ one bad {"enabled":true,"failures":[{"reason":"pool-exhausted","count":100000},{
 unnamed bad {"enabled":true,"failures":[{"reason":"pool-exhausted","count":100000}]}
 unreadable bad refused
 CASES
+# loadtest.sh has it in its samples: a sample without it is no sample.
+eval "$(sed -n "/^NATPY='/,/^'/p" "$HERE/loadtest.sh")"
+while read -r what want nat; do
+    v=$(printf '%s' "$nat" | python3 -c "$NATPY" 2>/dev/null)
+    [ "$v" = "$want" ] && ok "a loadtest sample, $what -> $want" || bad "a loadtest sample, $what -> $v, expected $want"
+done <<'CASES'
+none 0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,0 {"enabled":true,"failures":[{"reason":"pool-exhausted","count":3},{"reason":"session-key-taken","count":0}]}
+one 0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,1 {"enabled":true,"failures":[{"reason":"pool-exhausted","count":3},{"reason":"session-key-taken","count":1}]}
+unnamed INVALID {"enabled":true,"failures":[{"reason":"pool-exhausted","count":3}]}
+CASES
 
 # --------------------------------------------------------------------------
 sect "the suite itself"

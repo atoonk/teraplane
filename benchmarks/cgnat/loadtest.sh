@@ -98,6 +98,9 @@ bc=sum(int(p.get("blocksCap",0)) for p in pools)
 # one, so an omitted counter genuinely is zero rather than merely absent.
 if "enabled" not in d:
     print("INVALID"); raise SystemExit
+# A router that does not say whether it had this fault has not said that it had none.
+if "session-key-taken" not in by:
+    print("INVALID"); raise SystemExit
 cols=[d.get("sessActive",0),d.get("sessCreated",0),d.get("sessExpired",0),
       s.get("tcp",0),s.get("udp",0),s.get("icmp",0),s.get("other",0),
       d.get("mappings",0),d.get("subscribers",0),bu,bc]
@@ -344,7 +347,7 @@ sample() {
         # different facts and a result file must not conflate them.
         printf '%d,%d,%d%s,0\n' "$t" "$rx" "$dpps" \
             "$(printf ',%.0s' $(seq 1 18))" >> "$CSV"
-        printf 'T+%ds INVALID SAMPLE: show nat did not parse\n' "$t" >> "$VIOL"
+        printf 'T+%ds INVALID SAMPLE: show nat did not parse, or has no session-key-taken\n' "$t" >> "$VIOL"
         return
     fi
     printf '%d,%d,%d,%s,1\n' "$t" "$rx" "$dpps" "$row" >> "$CSV"
@@ -526,7 +529,7 @@ else
     bad "SPAN GATE: the series ends at T+${LAST_T}s of ${DURATION}s; $(( (DURATION - LAST_T) / 60 )) minute(s) were never sampled"
 fi
 if [ "$INVALID" -eq 0 ]; then ok "every sample parsed"
-else bad "$INVALID samples did not parse and were recorded as invalid, not as zero"; fi
+else bad "$INVALID samples did not parse, or had no session-key-taken, and were recorded as invalid, not as zero"; fi
 
 sect "does the store agree with itself?"
 if [ "$VERIFY_EVERY" -le 0 ]; then
