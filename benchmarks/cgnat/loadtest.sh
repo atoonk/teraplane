@@ -91,7 +91,7 @@ s=d.get("sessions") or {}
 f=d.get("failures") or []
 if isinstance(f,dict): f=[{"reason":k,"count":v} for k,v in f.items()]
 by={e.get("reason"):int(e.get("count",0)) for e in f if isinstance(e,dict)}
-pools=(d.get("pools") or [])
+pools=(s.get("pools") or [])
 bu=sum(int(p.get("blocksUsed",0)) for p in pools)
 bc=sum(int(p.get("blocksCap",0)) for p in pools)
 # `enabled` is not omitempty: present means the document parsed and is the right
@@ -105,11 +105,14 @@ cols=[d.get("sessActive",0),d.get("sessCreated",0),d.get("sessExpired",0),
       s.get("tcp",0),s.get("udp",0),s.get("icmp",0),s.get("other",0),
       d.get("mappings",0),d.get("subscribers",0),bu,bc]
 for r in ("pool-exhausted","block-grid-full","subscriber-session-limit",
-          "subscriber-port-limit","session-table-full","portless-collision","session-key-taken"):
+          "subscriber-port-limit","session-table-full","portless-collision","session-key-taken",
+          "deterministic-ground","transient"):
     cols.append(by.get(r,0))
 print(",".join(str(int(c)) for c in cols))
 '
 natrow() { rc -json show nat 2>/dev/null | python3 -c "$NATPY" 2>/dev/null; }
+# The port blocks in use, for the drain. INVALID, and so not 0, if there is no answer.
+natblocks() { natrow | cut -d, -f10; }
 natf() {
     rc -json show nat 2>/dev/null | python3 -c "
 import json,sys
@@ -135,7 +138,7 @@ teardown() {
 
 # ---------------------------------------------------------------- preflight
 sect "preflight"
-for fn in ok bad hf note sect rc natrow natf teardown; do
+for fn in ok bad hf note sect rc natrow natblocks natf teardown; do
     declare -F "$fn" >/dev/null || { printf 'HARNESS FAIL: %s undefined\n' "$fn" >&2; exit 97; }
 done
 for c in wireblast iperf3 curl ping python3 ip sudo tcpdump; do
@@ -325,7 +328,7 @@ JOBS+=("$!"); JOBNAME+=("ping-canary")
 # ---------------------------------------------------------------- the sampler
 # Runs in the foreground loop below rather than a background process, so the
 # controller cannot walk on while the instrument has quietly died.
-printf 't,rx_pkts,rx_pps,sessActive,sessCreated,sessExpired,tcp,udp,icmp,other,mappings,subscribers,blocksUsed,blocksCap,pool-exhausted,block-grid-full,subscriber-session-limit,subscriber-port-limit,session-table-full,portless-collision,session-key-taken,valid\n' > "$CSV"
+printf 't,rx_pkts,rx_pps,sessActive,sessCreated,sessExpired,tcp,udp,icmp,other,mappings,subscribers,blocksUsed,blocksCap,pool-exhausted,block-grid-full,subscriber-session-limit,subscriber-port-limit,session-table-full,portless-collision,session-key-taken,deterministic-ground,transient,valid\n' > "$CSV"
 
 rxpkts() { cat /sys/class/net/mx-in/statistics/rx_packets 2>/dev/null || echo 0; }
 PREV_RX=$(rxpkts); PREV_T=$T0
@@ -346,7 +349,7 @@ sample() {
         # Blank, never zero. An absent reading and a reading of zero are
         # different facts and a result file must not conflate them.
         printf '%d,%d,%d%s,0\n' "$t" "$rx" "$dpps" \
-            "$(printf ',%.0s' $(seq 1 18))" >> "$CSV"
+            "$(printf ',%.0s' $(seq 1 20))" >> "$CSV"
         printf 'T+%ds INVALID SAMPLE: show nat did not parse, or has no session-key-taken\n' "$t" >> "$VIOL"
         return
     fi
@@ -391,12 +394,12 @@ sample() {
     # near any wall, so a refusal of ANY kind is a finding, not a wall reached. (It is
     # a session that was refused. The packet can have gone with another worker's.)
     local i=0
-    for f in 12 13 14 15 16 17 18; do
+    for f in 12 13 14 15 16 17 18 19 20; do
         i=$(( i + 1 ))
         v=$(echo "$row" | cut -d, -f$f)
         [ "${v:-0}" -eq 0 ] 2>/dev/null || \
             printf 'T+%ds refusals (%s): %s, and none are expected at this load\n' \
-                "$t" "$(echo pool-exhausted block-grid-full subscriber-session-limit subscriber-port-limit session-table-full portless-collision session-key-taken | cut -d' ' -f$i)" "$v" >> "$VIOL"
+                "$t" "$(echo pool-exhausted block-grid-full subscriber-session-limit subscriber-port-limit session-table-full portless-collision session-key-taken deterministic-ground transient | cut -d' ' -f$i)" "$v" >> "$VIOL"
     done
     # The invariant walk, DURING traffic. A counter that has not wrapped yet is
     # not evidence of a healthy store; this is. Timed, because it takes every
@@ -600,10 +603,7 @@ sudo pkill -f iperf3 2>/dev/null; sudo pkill -f wireblast 2>/dev/null
 s=1; m=1; sub=1; b=1; drained=0
 for i in $(seq 1 24); do
     s=$(natf sessActive); m=$(natf mappings); sub=$(natf subscribers)
-    b=$(rc -json show nat 2>/dev/null | python3 -c "
-import json,sys
-try: print(sum(int(p.get('blocksUsed',0)) for p in (json.load(sys.stdin).get('pools') or [])))
-except Exception: print(-1)" 2>/dev/null)
+    b=$(natblocks)
     # An unreadable router is not a drained one. Empty fields here once meant
     # teraplane had been killed out from under the run, and the line printed was
     # "did not drain" -- a dataplane verdict on an instrument failure.

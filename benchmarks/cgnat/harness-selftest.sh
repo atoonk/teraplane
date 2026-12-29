@@ -453,10 +453,24 @@ while read -r what want nat; do
     v=$(printf '%s' "$nat" | python3 -c "$NATPY" 2>/dev/null)
     [ "$v" = "$want" ] && ok "a loadtest sample, $what -> $want" || bad "a loadtest sample, $what -> $v, expected $want"
 done <<'CASES'
-none 0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,0 {"enabled":true,"failures":[{"reason":"pool-exhausted","count":3},{"reason":"session-key-taken","count":0}]}
-one 0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,1 {"enabled":true,"failures":[{"reason":"pool-exhausted","count":3},{"reason":"session-key-taken","count":1}]}
+none 0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,0 {"enabled":true,"failures":[{"reason":"pool-exhausted","count":3},{"reason":"session-key-taken","count":0}]}
+one 0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,1,0,0 {"enabled":true,"failures":[{"reason":"pool-exhausted","count":3},{"reason":"session-key-taken","count":1}]}
+others 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5,6 {"enabled":true,"failures":[{"reason":"session-key-taken","count":0},{"reason":"deterministic-ground","count":5},{"reason":"transient","count":6}]}
+blocks 0,0,0,0,0,0,0,0,0,100,12,0,0,0,0,0,0,0,0,0 {"enabled":true,"sessions":{"pools":[{"address":"a","blocksUsed":99,"blocksCap":4},{"address":"b","blocksUsed":1,"blocksCap":8}]},"failures":[{"reason":"session-key-taken","count":0}]}
 unnamed INVALID {"enabled":true,"failures":[{"reason":"pool-exhausted","count":3}]}
 CASES
+# Its drain check reads the port blocks from the same answer: 0 only if the router says so.
+eval "$(grep -E '^nat(row|blocks)\(\)' "$HERE/loadtest.sh")"
+rc() { printf '%s' "$NAT_ANSWER"; }
+while read -r what want NAT_ANSWER; do
+    v=$(natblocks)
+    [ "$v" = "$want" ] && ok "the drain check, $what -> $want" || bad "the drain check, $what -> $v, expected $want"
+done <<'CASES'
+used 7 {"enabled":true,"sessions":{"pools":[{"address":"a","blocksUsed":4,"blocksCap":8},{"address":"b","blocksUsed":3,"blocksCap":8}]},"failures":[{"reason":"session-key-taken","count":0}]}
+drained 0 {"enabled":true,"sessions":{"pools":[{"address":"a","blocksCap":8}]},"failures":[{"reason":"session-key-taken","count":0}]}
+unreadable INVALID refused
+CASES
+grep -q '^ *b=$(natblocks)$' "$HERE/loadtest.sh" && ok "the drain loop uses it" || bad "the drain loop does not use it"
 
 # --------------------------------------------------------------------------
 sect "the suite itself"
