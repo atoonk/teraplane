@@ -770,26 +770,16 @@ func diffBGP(old, new *Config) *Change {
 }
 
 // BGPSpeakerRestart reports whether a change from old to new touches a setting
-// a running speaker cannot take: the local AS, the router-id, or multipath
+// a running speaker cannot take: the local AS, the router-id, the cluster-id,
+// the confederation, or multipath
 // (which decides whether the speaker keeps equal-best paths at all). Such a
 // commit stops and starts the speaker, so every session resets. Everything
 // else is reconciled live. The engine asks the same function (through
 // bgp.NeedsRestart), so the plan line and the commit cannot disagree.
 func BGPSpeakerRestart(old, new *BGPConfig) bool {
 	return old.LocalAS != new.LocalAS || old.RouterID != new.RouterID ||
-		old.Multipath != new.Multipath
-}
-
-// BGPNeighborResets reports whether a change to one neighbor cannot be made
-// in place, so its session is dropped and re-established: the peer AS,
-// remove-private-as, the source address, or the prefix limit. Any change to
-// the limit counts, switching warn-only on or off included, because that
-// decides whether the speaker is given the limit at all.
-func BGPNeighborResets(o, n *BGPNeighbor) bool {
-	return o.PeerAS != n.PeerAS || o.RemovePrivateAS != n.RemovePrivateAS ||
-		o.LocalAddress != n.LocalAddress ||
-		o.MaxPrefix != n.MaxPrefix || o.MaxPrefixThreshold != n.MaxPrefixThreshold ||
-		o.MaxPrefixWarnOnly != n.MaxPrefixWarnOnly
+		old.Multipath != new.Multipath || old.ClusterID != new.ClusterID ||
+		!reflect.DeepEqual(old.Confederation, new.Confederation)
 }
 
 // bgpChanged names the parts of the bgp block that differ, in a fixed order.
@@ -807,6 +797,12 @@ func bgpChanged(o, n *BGPConfig) []string {
 		} else {
 			what = append(what, "multipath off")
 		}
+	}
+	if o.ClusterID != n.ClusterID {
+		what = append(what, "cluster-id")
+	}
+	if !reflect.DeepEqual(o.Confederation, n.Confederation) {
+		what = append(what, "confederation")
 	}
 	if !reflect.DeepEqual(o.Redistribute, n.Redistribute) {
 		what = append(what, "redistribute")

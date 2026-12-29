@@ -178,18 +178,13 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 		for i, l := range a.listens {
 			nets[i] = listenPfx(t, l)
 		}
+		// The whole block with this table's neighbors. It was copied field by
+		// field, and a global setting left out was silently lost: that is how
+		// multipath first shipped configured-but-inert.
+		cfg := *bg
+		cfg.Neighbors = a.neighbors
 		out[t] = bgpInstance{
-			cfg: &config.BGPConfig{
-				LocalAS:      bg.LocalAS,
-				RouterID:     bg.RouterID,
-				Redistribute: bg.Redistribute,
-				Filters:      bg.Filters,
-				// A per-table speaker is built field by field here, so
-				// anything global that is NOT copied is silently lost: that is
-				// how multipath first shipped configured-but-inert.
-				Multipath: bg.Multipath,
-				Neighbors: a.neighbors,
-			},
+			cfg:        &cfg,
 			listenNets: nets,
 			sources:    plannedSources(a.neighbors, a.own, nets),
 		}

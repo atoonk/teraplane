@@ -1286,6 +1286,10 @@ type BGPConfig struct {
 	// router that was relying on best-path picking exactly one should not have
 	// that change under it on upgrade.
 	Multipath bool `json:"multipath,omitempty"`
+	// ClusterID is what this router puts in CLUSTER_LIST for the routes it
+	// reflects (RFC 4456); invalid = the router-id.
+	ClusterID     netip.Addr        `json:"clusterId,omitempty"`
+	Confederation *BGPConfederation `json:"confederation,omitempty"`
 }
 
 // BGPFilter is a named, ordered list of rules. First match wins; a route
@@ -1346,6 +1350,37 @@ type BGPNeighbor struct {
 	// session down. What operators use to size a limit on a live peer before
 	// enforcing it, and the reason the limit is not simply a number.
 	MaxPrefixWarnOnly bool `json:"maxPrefixWarnOnly,omitempty"`
+	// Description is free text for the operator.
+	Description string `json:"description,omitempty"`
+	// Shutdown keeps the session down; ShutdownMessage is sent to the peer when
+	// it goes down (RFC 9003).
+	Shutdown        bool   `json:"shutdown,omitempty"`
+	ShutdownMessage string `json:"shutdownMessage,omitempty"`
+	// LocalAS is the AS this session is opened with in place of the block's
+	// (0 = the block's), for a peer that still expects a former AS.
+	LocalAS uint32 `json:"localAs,omitempty"`
+	// AllowOwnAS accepts routes with our AS up to this many times in the path;
+	// 0 = none, the loop check. ASOverride replaces the peer's AS with ours in
+	// the paths sent to it, for the peer that cannot use AllowOwnAS.
+	AllowOwnAS uint8 `json:"allowOwnAs,omitempty"`
+	ASOverride bool  `json:"asOverride,omitempty"`
+	// RouteReflectorClient makes this router a reflector for the iBGP peer.
+	RouteReflectorClient bool `json:"routeReflectorClient,omitempty"`
+	// Passive waits for the peer to connect. HoldTime and ConnectRetry are
+	// seconds, 0 = the speaker's default.
+	Passive      bool   `json:"passive,omitempty"`
+	HoldTime     uint16 `json:"holdTime,omitempty"`
+	ConnectRetry uint16 `json:"connectRetry,omitempty"`
+	// GracefulRestart keeps the routes of a peer that restarts, as the helper
+	// (RFC 4724): this router does not claim to keep forwarding over its own
+	// restart. LongLivedGR keeps them, depreferenced, for the peer's long-lived
+	// stale time after that (RFC 9494).
+	GracefulRestart bool `json:"gracefulRestart,omitempty"`
+	LongLivedGR     bool `json:"longLivedGr,omitempty"`
+	// ADD-PATH (RFC 7911): take more than one path per prefix from the peer,
+	// and send it up to AddPathSend (0 = the best only).
+	AddPathReceive bool  `json:"addPathReceive,omitempty"`
+	AddPathSend    uint8 `json:"addPathSend,omitempty"`
 	// BFD watches the peer with a BFD session (bfd.go); nil = no bfd. Never a
 	// reason to reset the session.
 	BFD *BFDConfig `json:"bfd,omitempty"`
@@ -1368,6 +1403,11 @@ type BGPFilterRule struct {
 	// AsPath, when set, makes this an AS-path match rule (a gobgp as-path regex,
 	// e.g. "_174_" to match AS 174 anywhere) instead of a prefix rule.
 	AsPath string `json:"asPath,omitempty"`
+	// Community and LargeCommunity match a route that carries the community
+	// ("65001:100" or a well-known name; "65001:1:2"). Every condition a rule
+	// has must hold; a rule may have conditions and no prefix.
+	Community      string `json:"community,omitempty"`
+	LargeCommunity string `json:"largeCommunity,omitempty"`
 	// Set actions (permit rules only): applied to a matched route. LocalPref sets
 	// local-preference (import: higher wins, influences best-path); PrependN>0
 	// prepends PrependAS to the AS-path PrependN times (export: traffic engineering).
@@ -1375,6 +1415,16 @@ type BGPFilterRule struct {
 	HasLocalPref bool   `json:"hasLocalPref,omitempty"`
 	PrependAS    uint32 `json:"prependAs,omitempty"`
 	PrependN     uint8  `json:"prependN,omitempty"`
+	// MED replaces the route's multi-exit discriminator.
+	MED    uint32 `json:"med,omitempty"`
+	HasMED bool   `json:"hasMed,omitempty"`
+	// SetCommunity and SetLargeCommunity edit the route's communities:
+	// "add|set|delete <c> [<c> ...]" (ParseBGPCommunityEdit). Text, not a
+	// slice, so that rules stay comparable.
+	SetCommunity      string `json:"setCommunity,omitempty"`
+	SetLargeCommunity string `json:"setLargeCommunity,omitempty"`
+	// NextHop is an address, "self", "unchanged" or "peer-address".
+	NextHop string `json:"nextHop,omitempty"`
 }
 
 // LenBounds returns the [min,max] mask-length range this rule matches, resolving
@@ -1933,6 +1983,9 @@ func (c *Config) Clone() *Config {
 	if c.Routing.BGP != nil {
 		nb := *c.Routing.BGP
 		nb.Redistribute = append([]string(nil), c.Routing.BGP.Redistribute...)
+		if cf := nb.Confederation; cf != nil {
+			nb.Confederation = &BGPConfederation{Identifier: cf.Identifier, Members: slices.Clone(cf.Members)}
+		}
 		nb.Neighbors = map[netip.Addr]*BGPNeighbor{}
 		for ip, n := range c.Routing.BGP.Neighbors {
 			nn := *n

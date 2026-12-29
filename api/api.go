@@ -1537,6 +1537,12 @@ type BGPRoute struct {
 
 // BGPNeighborInfo is one peer and its live session state + counters.
 type BGPNeighborInfo struct {
+	// Description is the operator's text for the neighbor.
+	Description string `json:"description,omitempty"`
+	// LocalAS is the AS our side of this session has, IBGP whether that makes
+	// it an internal one: a neighbor can have a local-as of its own.
+	LocalAS uint32 `json:"localAS,omitempty"`
+	IBGP    bool   `json:"ibgp,omitempty"`
 	// Import/Export are the filter names the configuration attaches to this
 	// neighbor. Empty means default-deny applies with nothing to permit, i.e.
 	// the peer exchanges nothing in that direction.

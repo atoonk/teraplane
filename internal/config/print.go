@@ -211,6 +211,9 @@ func Print(c *Config) string {
 		if bg.Multipath {
 			b.WriteString("        multipath;\n")
 		}
+		for _, l := range bgpGlobalLines(bg) {
+			fmt.Fprintf(&b, "        %s\n", l)
+		}
 		for _, k := range bg.Redistribute {
 			fmt.Fprintf(&b, "        redistribute %s;\n", k)
 		}
@@ -225,7 +228,8 @@ func Print(c *Config) string {
 		for _, ip := range sortedBGPNeighbors(bg.Neighbors) {
 			n := bg.Neighbors[ip]
 			hasTable := n.Table != "" && n.Table != "main"
-			if n.BFD == nil && !hasTable && n.Name == "" && !n.LocalAddress.IsValid() && n.RemovePrivateAS == "" &&
+			lines := bgpNeighborLines(n)
+			if len(lines) == 0 && n.BFD == nil && !hasTable && n.Name == "" && !n.LocalAddress.IsValid() && n.RemovePrivateAS == "" &&
 				n.MaxPrefix == 0 && len(n.Import) == 0 && len(n.Export) == 0 {
 				fmt.Fprintf(&b, "        neighbor %s { peer-as %d; }\n", ip, n.PeerAS)
 				continue
@@ -255,6 +259,9 @@ func Print(c *Config) string {
 					line += " warn-only"
 				}
 				fmt.Fprintf(&b, "%s;\n", line)
+			}
+			for _, l := range lines {
+				fmt.Fprintf(&b, "            %s\n", l)
 			}
 			printBFD(&b, "            ", n.BFD)
 			b.WriteString("        }\n")
@@ -712,33 +719,18 @@ func printACLMatch(b *strings.Builder, indent string, m ACLMatch) {
 
 // printACLAttach renders ingress-acl / egress-acl attachment lists (a filter
 // list rendered `[ a b ]`, matching the cores list style).
-// bgpLenMatchStr renders a rule's length-match keyword with a leading space, or
-// "" for exact (the default, printed without a keyword).
-// bgpRuleStr renders a filter rule (without the trailing ";"): the match
-// (prefix+length or as-path) and an optional `then { ... }` set-action block.
+// bgpRuleStr renders a filter rule: its conditions and an optional
+// `then { ... }` set-action block.
 func bgpRuleStr(r BGPFilterRule) string {
-	match := r.Prefix.String() + bgpLenMatchStr(r)
-	if r.AsPath != "" {
-		match = fmt.Sprintf("as-path %s", quoted(r.AsPath))
-	}
-	s := r.Action + " " + match
-	var sets []string
-	if r.HasLocalPref {
-		sets = append(sets, fmt.Sprintf("local-pref %d;", r.LocalPref))
-	}
-	if r.PrependN > 0 {
-		asns := make([]string, r.PrependN)
-		for i := range asns {
-			asns[i] = fmt.Sprintf("%d", r.PrependAS)
-		}
-		sets = append(sets, "as-prepend "+strings.Join(asns, " ")+";")
-	}
-	if len(sets) > 0 {
-		return s + " then { " + strings.Join(sets, " ") + " }" // a block terminates the statement; no ";"
+	s := r.Action + " " + r.matchStr()
+	if sets := r.setStrs(); len(sets) > 0 {
+		return s + " then { " + strings.Join(sets, "; ") + "; }" // a block terminates the statement; no ";"
 	}
 	return s + ";"
 }
 
+// bgpLenMatchStr renders a rule's length-match keyword with a leading space, or
+// "" for exact (the default, printed without a keyword).
 func bgpLenMatchStr(r BGPFilterRule) string {
 	switch r.Match {
 	case "orlonger":

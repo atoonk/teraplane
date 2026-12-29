@@ -37,6 +37,7 @@ type Manager struct {
 	mu            sync.RWMutex          // guards neighborTable + neighborIBGP
 	neighborTable map[netip.Addr]string // peer IP -> its configured routing table ("" = main)
 	neighborIBGP  map[netip.Addr]bool   // peer IP -> is iBGP (peer-as == local-as)
+	clusterID     netip.Addr            // the CLUSTER_LIST entry of routes we reflect; set once
 	// peer IP -> the filter names attached, for `show bgp neighbor <ip>`.
 	neighborImport map[netip.Addr][]string
 	neighborExport map[netip.Addr][]string
@@ -253,7 +254,7 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 	s := gobgpsrv.NewBgpServer()
 	go s.Serve()
 	ctx, cancel := context.WithCancel(context.Background())
-	err = s.StartBgp(ctx, &api.StartBgpRequest{Global: &api.Global{
+	global := &api.Global{
 		Asn:             cfg.LocalAS,
 		RouterId:        cfg.RouterID.String(),
 		ListenPort:      179,
@@ -261,7 +262,12 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 		// gobgp needs this to keep equal-best paths in its own table at all;
 		// which of them we install is decided in pushBest.
 		UseMultiplePaths: cfg.Multipath,
-	}})
+	}
+	if cf := cfg.Confederation; cf != nil {
+		global.Confederation = &api.Confederation{Enabled: true,
+			Identifier: cf.Identifier, MemberAsList: cf.Members}
+	}
+	err = s.StartBgp(ctx, &api.StartBgpRequest{Global: global})
 	done()
 	if err != nil {
 		cancel()
@@ -283,6 +289,10 @@ func Start(cfg *config.BGPConfig, listenNets []netip.Prefix, stack *hoststack.St
 		prefixLimits:      prefixLimitsOf(cfg.Neighbors),
 		prefixLimitWarned: map[netip.Addr]limitLevel{},
 		multipath:         cfg.Multipath,
+		clusterID:         cfg.RouterID,
+	}
+	if cfg.ClusterID.IsValid() {
+		m.clusterID = cfg.ClusterID
 	}
 	m.peerUp = map[string]bool{}
 	m.peerGone = map[string]peerTomb{}
@@ -360,15 +370,34 @@ func (m *Manager) addPeer(ip netip.Addr, n *config.BGPNeighbor) error {
 	}
 	m.readdPeer(ip.String()) // before AddPeer: its IDLE may reach the watch first
 	src := m.sourceFor(ip, n)
-	err := m.s.AddPeer(m.ctx, &api.AddPeerRequest{Peer: &api.Peer{
+	peer := &api.Peer{
 		Conf: &api.PeerConf{
 			NeighborAddress: ip.String(),
 			PeerAsn:         n.PeerAS,
+			LocalAsn:        n.LocalAS,                        // 0 = the speaker's
 			RemovePrivate:   removePrivate(n.RemovePrivateAS), // eBGP export only (gobgp guards it)
+			AllowOwnAsn:     uint32(n.AllowOwnAS),
+			ReplacePeerAsn:  n.ASOverride,
+			AdminDown:       n.Shutdown,
 		},
-		Transport: &api.Transport{LocalAddress: src},
+		Timers: &api.Timers{Config: &api.TimersConfig{ // 0 = the speaker's defaults
+			HoldTime: uint64(n.HoldTime), ConnectRetry: uint64(n.ConnectRetry)}},
+		Transport: &api.Transport{LocalAddress: src, PassiveMode: n.Passive},
 		AfiSafis:  []*api.AfiSafi{afiSafiFor(ip, n)},
-	}})
+	}
+	if n.RouteReflectorClient {
+		peer.RouteReflector = &api.RouteReflector{RouteReflectorClient: true,
+			RouteReflectorClusterId: m.clusterID.String()}
+	}
+	if n.GracefulRestart {
+		// The helper's half only. No family is announced as one whose
+		// forwarding we keep over a restart of our own (MpGracefulRestart is
+		// left off), so the peer drops our routes when we go away. Not gobgp's
+		// HelperOnly, which leaves out the long-lived families as well: those
+		// tell the peer that its routes are kept.
+		peer.GracefulRestart = &api.GracefulRestart{Enabled: true, LonglivedEnabled: n.LongLivedGR}
+	}
+	err := m.s.AddPeer(m.ctx, &api.AddPeerRequest{Peer: peer})
 	if err == nil {
 		a, _ := netip.ParseAddr(src) // "" (no listen of its family) is no address
 		m.mu.Lock()
@@ -411,6 +440,16 @@ func afiSafiFor(ip netip.Addr, n *config.BGPNeighbor) *api.AfiSafi {
 			MaxPrefixes:          n.MaxPrefix,
 			ShutdownThresholdPct: uint32(n.MaxPrefixThreshold),
 		}
+	}
+	if n.AddPathReceive || n.AddPathSend > 0 {
+		as.AddPaths = &api.AddPaths{Config: &api.AddPathsConfig{
+			Receive: n.AddPathReceive, SendMax: uint32(n.AddPathSend)}}
+	}
+	if n.LongLivedGR {
+		// Restart time 0: we ask nobody to keep our routes; the peer's own time
+		// is what its routes are kept for.
+		as.LongLivedGracefulRestart = &api.LongLivedGracefulRestart{
+			Config: &api.LongLivedGracefulRestartConfig{Enabled: true}}
 	}
 	return as
 }
@@ -514,12 +553,22 @@ func neighborFiltersOf(neighbors map[netip.Addr]*config.BGPNeighbor) (imp, exp m
 	return imp, exp
 }
 
+// setShutdown closes the session of a neighbor the speaker has, or lets it open
+// again.
+func (m *Manager) setShutdown(ip netip.Addr, n *config.BGPNeighbor) error {
+	if n.Shutdown {
+		return m.s.DisablePeer(m.ctx, &api.DisablePeerRequest{
+			Address: ip.String(), Communication: n.ShutdownMessage})
+	}
+	return m.s.EnablePeer(m.ctx, &api.EnablePeerRequest{Address: ip.String()})
+}
+
 // neighborIBGPOf builds the peer-IP -> iBGP map: a peer is iBGP when its AS equals
-// our own (an internal peer), so its routes take the higher iBGP distance.
+// the one our side of the session has, so its routes take the higher iBGP distance.
 func neighborIBGPOf(cfg *config.BGPConfig) map[netip.Addr]bool {
 	m := make(map[netip.Addr]bool, len(cfg.Neighbors))
 	for ip, n := range cfg.Neighbors {
-		m[ip] = n.PeerAS == cfg.LocalAS
+		m[ip] = cfg.IsIBGP(n)
 	}
 	return m
 }
@@ -617,6 +666,11 @@ func (m *Manager) Reconcile(old, new *config.BGPConfig) error {
 				errs = append(errs, fmt.Errorf("readd(del) %s: %w", ip, err))
 			}
 			toAdd = append(toAdd, ip)
+		case o.Shutdown != n.Shutdown:
+			// In place, so that the peer is sent the message.
+			if err := m.setShutdown(ip, n); err != nil {
+				errs = append(errs, fmt.Errorf("shutdown of %s: %w", ip, err))
+			}
 		}
 	}
 	for ip := range old.Neighbors {

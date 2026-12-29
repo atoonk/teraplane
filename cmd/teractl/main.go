@@ -3652,7 +3652,11 @@ func printBGPFilterHealth(bs api.BGPState) {
 // bgpNeighborDetail renders the full per-neighbor view for `show bgp neighbor <ip>`.
 func bgpNeighborDetail(tw *tabwriter.Writer, bs api.BGPState, n api.BGPNeighborInfo) {
 	kind := "eBGP"
-	if n.PeerAS == bs.LocalAS {
+	localAS := n.LocalAS
+	if localAS == 0 { // a daemon older than this client
+		localAS = bs.LocalAS
+	}
+	if n.PeerAS == localAS {
 		kind = "iBGP"
 	}
 	table := n.Table
@@ -3660,7 +3664,10 @@ func bgpNeighborDetail(tw *tabwriter.Writer, bs api.BGPState, n api.BGPNeighborI
 		table = "main"
 	}
 	fmt.Fprintf(tw, "peer:\t%s  (AS %d, %s)\n", n.Address, n.PeerAS, kind)
-	fmt.Fprintf(tw, "local:\tAS %d  router-id %s\n", bs.LocalAS, bs.RouterID)
+	if n.Description != "" {
+		fmt.Fprintf(tw, "description:\t%s\n", n.Description)
+	}
+	fmt.Fprintf(tw, "local:\tAS %d  router-id %s\n", localAS, bs.RouterID)
 	fmt.Fprintf(tw, "table:\t%s\n", table)
 	if n.Source != "" {
 		fmt.Fprintf(tw, "source:\t%s\n", n.Source)

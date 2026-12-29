@@ -1,0 +1,385 @@
+package config
+
+import (
+	"fmt"
+	"net/netip"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+)
+
+// The BGP settings that are written the same way in the config file and on a
+// `set` line. Each is one entry of a table that reads it, clears it and prints
+// it, so none can be known to one of the three only.
+
+// bgpMaxShutdownMessage is the longest shutdown message every peer can read:
+// RFC 8203's 128 octets (RFC 9003 raised it to 255 for those that know it).
+const bgpMaxShutdownMessage = 128
+
+// BGPConfederation is this router's place in a confederation (RFC 5065): the
+// block's local-as is the member AS.
+type BGPConfederation struct {
+	Identifier uint32   `json:"identifier"`        // the AS the outside sees
+	Members    []uint32 `json:"members,omitempty"` // the other member ASes; sorted
+}
+
+// bgpNeighborSetting is one statement of a neighbor block.
+type bgpNeighborSetting struct {
+	usage string
+	set   func(n *BGPNeighbor, args []string) error
+	clear func(n *BGPNeighbor)
+	print func(n *BGPNeighbor) string // the arguments; "" = not set, " " = no arguments
+}
+
+// bgpNeighborOrder is the order the settings print in.
+var bgpNeighborOrder = []string{"description", "local-as", "allow-own-as", "as-override",
+	"route-reflector-client", "passive", "hold-time", "connect-retry", "graceful-restart",
+	"add-path", "shutdown"}
+
+func bgpFlag(field func(*BGPNeighbor) *bool) bgpNeighborSetting {
+	return bgpNeighborSetting{
+		set: func(n *BGPNeighbor, args []string) error {
+			if len(args) != 0 {
+				return errBGPUsage
+			}
+			*field(n) = true
+			return nil
+		},
+		clear: func(n *BGPNeighbor) { *field(n) = false },
+		print: func(n *BGPNeighbor) string {
+			if *field(n) {
+				return " "
+			}
+			return ""
+		},
+	}
+}
+
+func bgpNumber[T uint8 | uint16 | uint32](what string, min, max uint64, field func(*BGPNeighbor) *T) bgpNeighborSetting {
+	return bgpNeighborSetting{
+		usage: "<" + what + ">",
+		set: func(n *BGPNeighbor, args []string) error {
+			if len(args) != 1 {
+				return errBGPUsage
+			}
+			v, err := strconv.ParseUint(args[0], 10, 32)
+			if err != nil || v < min || v > max {
+				return fmt.Errorf("bad %s %q (want %d-%d)", what, args[0], min, max)
+			}
+			*field(n) = T(v)
+			return nil
+		},
+		clear: func(n *BGPNeighbor) { *field(n) = 0 },
+		print: func(n *BGPNeighbor) string {
+			if *field(n) == 0 {
+				return ""
+			}
+			return fmt.Sprintf("%d", *field(n))
+		},
+	}
+}
+
+// errBGPUsage makes the caller answer with the setting's usage line.
+var errBGPUsage = fmt.Errorf("usage")
+
+var bgpNeighborSettings = map[string]bgpNeighborSetting{
+	"description": {
+		usage: `"<text>"`,
+		set: func(n *BGPNeighbor, args []string) error {
+			if len(args) != 1 || args[0] == "" {
+				return errBGPUsage
+			}
+			n.Description = args[0]
+			return nil
+		},
+		clear: func(n *BGPNeighbor) { n.Description = "" },
+		print: func(n *BGPNeighbor) string {
+			if n.Description == "" {
+				return ""
+			}
+			return quoted(n.Description)
+		},
+	},
+	"shutdown": {
+		usage: `["<message to the peer>"]`,
+		set: func(n *BGPNeighbor, args []string) error {
+			if len(args) > 1 {
+				return errBGPUsage
+			}
+			n.Shutdown, n.ShutdownMessage = true, ""
+			if len(args) == 1 {
+				n.ShutdownMessage = args[0]
+			}
+			return nil
+		},
+		clear: func(n *BGPNeighbor) { n.Shutdown, n.ShutdownMessage = false, "" },
+		print: func(n *BGPNeighbor) string {
+			switch {
+			case !n.Shutdown:
+				return ""
+			case n.ShutdownMessage == "":
+				return " "
+			}
+			return quoted(n.ShutdownMessage)
+		},
+	},
+	"passive":                bgpFlag(func(n *BGPNeighbor) *bool { return &n.Passive }),
+	"as-override":            bgpFlag(func(n *BGPNeighbor) *bool { return &n.ASOverride }),
+	"route-reflector-client": bgpFlag(func(n *BGPNeighbor) *bool { return &n.RouteReflectorClient }),
+	"local-as":               bgpNumber("as", 1, 1<<32-1, func(n *BGPNeighbor) *uint32 { return &n.LocalAS }),
+	"allow-own-as":           bgpNumber("count", 1, 10, func(n *BGPNeighbor) *uint8 { return &n.AllowOwnAS }),
+	"hold-time":              bgpNumber("seconds", 3, 65535, func(n *BGPNeighbor) *uint16 { return &n.HoldTime }),
+	"connect-retry":          bgpNumber("seconds", 1, 65535, func(n *BGPNeighbor) *uint16 { return &n.ConnectRetry }),
+	"graceful-restart": {
+		usage: "[long-lived]",
+		set: func(n *BGPNeighbor, args []string) error {
+			switch {
+			case len(args) == 0:
+				n.GracefulRestart, n.LongLivedGR = true, false
+			case len(args) == 1 && args[0] == "long-lived":
+				n.GracefulRestart, n.LongLivedGR = true, true
+			default:
+				return errBGPUsage
+			}
+			return nil
+		},
+		clear: func(n *BGPNeighbor) { n.GracefulRestart, n.LongLivedGR = false, false },
+		print: func(n *BGPNeighbor) string {
+			switch {
+			case n.LongLivedGR:
+				return "long-lived"
+			case n.GracefulRestart:
+				return " "
+			}
+			return ""
+		},
+	},
+	"add-path": {
+		usage: "[receive] [send <paths>]",
+		set: func(n *BGPNeighbor, args []string) error {
+			if len(args) == 0 {
+				return errBGPUsage
+			}
+			recv, send := false, uint8(0)
+			for len(args) > 0 {
+				switch {
+				case args[0] == "receive":
+					recv, args = true, args[1:]
+				case args[0] == "send" && len(args) > 1:
+					v, err := strconv.ParseUint(args[1], 10, 8)
+					if err != nil || v < 2 || v > 64 {
+						return fmt.Errorf("bad add-path send %q (want 2-64)", args[1])
+					}
+					send, args = uint8(v), args[2:]
+				default:
+					return errBGPUsage
+				}
+			}
+			n.AddPathReceive, n.AddPathSend = recv, send
+			return nil
+		},
+		clear: func(n *BGPNeighbor) { n.AddPathReceive, n.AddPathSend = false, 0 },
+		print: func(n *BGPNeighbor) string {
+			var s []string
+			if n.AddPathReceive {
+				s = append(s, "receive")
+			}
+			if n.AddPathSend > 0 {
+				s = append(s, fmt.Sprintf("send %d", n.AddPathSend))
+			}
+			return strings.Join(s, " ")
+		},
+	},
+}
+
+// setBGPNeighbor applies one statement of the table to n. known is false when
+// the table has no such statement.
+func setBGPNeighbor(n *BGPNeighbor, w []string) (known bool, err error) {
+	s, ok := bgpNeighborSettings[w[0]]
+	if !ok {
+		return false, nil
+	}
+	if err := s.set(n, w[1:]); err == errBGPUsage {
+		return true, fmt.Errorf("expected: %s", strings.TrimSpace(w[0]+" "+s.usage))
+	} else if err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// clearBGPNeighbor takes one statement of the table back to its default.
+func clearBGPNeighbor(n *BGPNeighbor, kw string) (known bool) {
+	s, ok := bgpNeighborSettings[kw]
+	if ok {
+		s.clear(n)
+	}
+	return ok
+}
+
+// bgpNeighborLines is the statements of the table n has, as they are written.
+func bgpNeighborLines(n *BGPNeighbor) []string {
+	var out []string
+	for _, kw := range bgpNeighborOrder {
+		if a := bgpNeighborSettings[kw].print(n); a != "" {
+			out = append(out, strings.TrimSpace(kw+" "+a)+";")
+		}
+	}
+	return out
+}
+
+// setBGPGlobal applies `cluster-id <ipv4>` or `confederation <identifier>
+// [members <as> ...]` to the speaker's settings, or clears it (w has the
+// keyword alone then).
+func setBGPGlobal(c *BGPConfig, w []string, clear bool) (known bool, err error) {
+	switch w[0] {
+	case "cluster-id":
+		if clear {
+			c.ClusterID = netip.Addr{}
+			return true, nil
+		}
+		if len(w) != 2 {
+			return true, fmt.Errorf("expected: cluster-id <ipv4>")
+		}
+		id, err := netip.ParseAddr(w[1])
+		if err != nil || !id.Is4() || id.IsUnspecified() {
+			return true, fmt.Errorf("bad cluster-id %q (want an IPv4 address)", w[1])
+		}
+		c.ClusterID = id
+		return true, nil
+	case "confederation":
+		if clear {
+			c.Confederation = nil
+			return true, nil
+		}
+		if len(w) < 2 || len(w) == 3 || len(w) > 3 && w[2] != "members" {
+			return true, fmt.Errorf("expected: confederation <identifier> [members <as> ...]")
+		}
+		cf := &BGPConfederation{}
+		for i, s := range append([]string{w[1]}, w[min(3, len(w)):]...) {
+			as, err := strconv.ParseUint(s, 10, 32)
+			if err != nil || as == 0 {
+				return true, fmt.Errorf("confederation: bad AS %q", s)
+			}
+			if i == 0 {
+				cf.Identifier = uint32(as)
+			} else {
+				cf.Members = append(cf.Members, uint32(as))
+			}
+		}
+		sort.Slice(cf.Members, func(i, j int) bool { return cf.Members[i] < cf.Members[j] })
+		c.Confederation = cf
+		return true, nil
+	}
+	return false, nil
+}
+
+// bgpGlobalLines is what setBGPGlobal reads, as it is written.
+func bgpGlobalLines(c *BGPConfig) []string {
+	var out []string
+	if c.ClusterID.IsValid() {
+		out = append(out, fmt.Sprintf("cluster-id %s;", c.ClusterID))
+	}
+	if cf := c.Confederation; cf != nil {
+		s := fmt.Sprintf("confederation %d", cf.Identifier)
+		if len(cf.Members) > 0 {
+			s += " members"
+			for _, m := range cf.Members {
+				s += fmt.Sprintf(" %d", m)
+			}
+		}
+		out = append(out, s+";")
+	}
+	return out
+}
+
+// EffectiveLocalAS is the AS a session to n is opened with, which decides
+// whether it is internal: the neighbor's own local-as, or the block's. In a
+// confederation a peer outside of it sees the identifier.
+func (c *BGPConfig) EffectiveLocalAS(n *BGPNeighbor) uint32 {
+	if n.LocalAS != 0 {
+		return n.LocalAS
+	}
+	if cf := c.Confederation; cf != nil && n.PeerAS != c.LocalAS && !c.confederationPeer(n) {
+		return cf.Identifier
+	}
+	return c.LocalAS
+}
+
+// IsIBGP reports whether the session to n is internal.
+func (c *BGPConfig) IsIBGP(n *BGPNeighbor) bool { return n.PeerAS == c.EffectiveLocalAS(n) }
+
+// confederationPeer reports whether n is in another member AS of ours.
+func (c *BGPConfig) confederationPeer(n *BGPNeighbor) bool {
+	if c.Confederation != nil {
+		for _, m := range c.Confederation.Members {
+			if m == n.PeerAS {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// validateBGPSession checks the settings of this file.
+func validateBGPSession(bg *BGPConfig, addf func(string, ...any)) {
+	if cf := bg.Confederation; cf != nil {
+		if cf.Identifier == 0 {
+			addf("bgp: confederation needs an identifier")
+		}
+		if cf.Identifier == bg.LocalAS {
+			addf("bgp: confederation identifier %d is also the local-as; local-as is the member AS", cf.Identifier)
+		}
+		for i, m := range cf.Members {
+			if m == bg.LocalAS || m == cf.Identifier || i > 0 && m == cf.Members[i-1] {
+				addf("bgp: confederation member %d is listed twice, or is the local-as or the identifier", m)
+			}
+		}
+	}
+	for ip, n := range bg.Neighbors {
+		ibgp := bg.IsIBGP(n)
+		if n.RouteReflectorClient && !ibgp {
+			addf("bgp neighbor %s: route-reflector-client is for iBGP peers", ip)
+		}
+		if ibgp && n.ASOverride {
+			addf("bgp neighbor %s: as-override is for eBGP peers", ip)
+		}
+		if ibgp && n.RemovePrivateAS != "" && n.LocalAS != 0 {
+			// Without a local-as this is what earlier releases accepted.
+			addf("bgp neighbor %s: remove-private-as is for eBGP peers", ip)
+		}
+		if n.HoldTime != 0 && n.HoldTime < 3 {
+			addf("bgp neighbor %s: hold-time %d is too short (3 or more)", ip, n.HoldTime)
+		}
+		if n.LongLivedGR && !n.GracefulRestart {
+			addf("bgp neighbor %s: long-lived stale routes need graceful-restart", ip)
+		}
+		if !n.Shutdown && n.ShutdownMessage != "" {
+			addf("bgp neighbor %s: a shutdown message without shutdown", ip)
+		}
+		if len(n.ShutdownMessage) > bgpMaxShutdownMessage || !utf8.ValidString(n.ShutdownMessage) {
+			addf("bgp neighbor %s: the shutdown message is UTF-8 text of at most %d bytes", ip, bgpMaxShutdownMessage)
+		}
+	}
+}
+
+// bgpSessionPart is the part of a neighbor the speaker cannot change in place.
+// What it leaves out is applied live: a new setting resets the session unless
+// it is named here.
+func bgpSessionPart(n *BGPNeighbor) BGPNeighbor {
+	c := *n
+	c.Name, c.Description, c.Table = "", "", ""
+	c.Import, c.Export, c.BFD = nil, nil, nil
+	c.Shutdown, c.ShutdownMessage = false, ""
+	return c
+}
+
+// BGPNeighborResets reports whether a change to one neighbor cannot be made
+// in place, so its session is dropped and re-established: the peer AS, the
+// source address, the prefix limit, the capabilities, the timers. Any change
+// to the limit counts, switching warn-only on or off included, because that
+// decides whether the speaker is given the limit at all.
+func BGPNeighborResets(o, n *BGPNeighbor) bool {
+	return !reflect.DeepEqual(bgpSessionPart(o), bgpSessionPart(n))
+}

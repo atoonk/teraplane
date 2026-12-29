@@ -457,7 +457,8 @@ func (m *Manager) buildDirection(g *generation, cfg *config.BGPConfig,
 		for i, r := range filterRules(cfg, namesOf(cfg.Neighbors[ip])) {
 			id := fmt.Sprintf("g%d-%s-%s-%d", gen, dirTag(dir), g.covered[ip], i)
 			conds := &api.Conditions{NeighborSet: &api.MatchSet{Name: nsName, Type: api.MatchSet_ANY}}
-			// Match: either an AS-path regex set or a prefix set.
+			// Match: a prefix set, an AS-path regex set, community sets, and
+			// any combination of them (all must hold).
 			if r.AsPath != "" {
 				asName := "as-" + id
 				ds := &api.DefinedSet{DefinedType: api.DefinedType_AS_PATH, Name: asName, List: []string{r.AsPath}}
@@ -466,7 +467,26 @@ func (m *Manager) buildDirection(g *generation, cfg *config.BGPConfig,
 				}
 				g.sets = append(g.sets, ds)
 				conds.AsPathSet = &api.MatchSet{Name: asName, Type: api.MatchSet_ANY}
-			} else {
+			}
+			if r.Community != "" {
+				ds := &api.DefinedSet{DefinedType: api.DefinedType_COMMUNITY, Name: "co-" + id,
+					List: []string{"^" + config.BGPCommunityValue(r.Community) + "$"}}
+				if err := m.addSet(ds); err != nil {
+					return "", fmt.Errorf("community %s for %s: %w", r.Community, ip, err)
+				}
+				g.sets = append(g.sets, ds)
+				conds.CommunitySet = &api.MatchSet{Name: ds.Name, Type: api.MatchSet_ANY}
+			}
+			if r.LargeCommunity != "" {
+				ds := &api.DefinedSet{DefinedType: api.DefinedType_LARGE_COMMUNITY, Name: "lc-" + id,
+					List: []string{"^" + r.LargeCommunity + "$"}}
+				if err := m.addSet(ds); err != nil {
+					return "", fmt.Errorf("large-community %s for %s: %w", r.LargeCommunity, ip, err)
+				}
+				g.sets = append(g.sets, ds)
+				conds.LargeCommunitySet = &api.MatchSet{Name: ds.Name, Type: api.MatchSet_ANY}
+			}
+			if r.Prefix.IsValid() {
 				psName := "ps-" + id
 				lo, hi := r.LenBounds()
 				ps := &api.DefinedSet{DefinedType: api.DefinedType_PREFIX, Name: psName,
@@ -488,6 +508,12 @@ func (m *Manager) buildDirection(g *generation, cfg *config.BGPConfig,
 			if r.PrependN > 0 {
 				actions.AsPrepend = &api.AsPrependAction{Asn: r.PrependAS, Repeat: uint32(r.PrependN)}
 			}
+			if r.HasMED {
+				actions.Med = &api.MedAction{Type: api.MedAction_REPLACE, Value: int64(r.MED)}
+			}
+			actions.Community = communityAction(r.SetCommunity)
+			actions.LargeCommunity = communityAction(r.SetLargeCommunity)
+			actions.Nexthop = nextHopAction(r.NextHop)
 			stmts = append(stmts, &api.Statement{Name: "st-" + id, Conditions: conds, Actions: actions})
 		}
 
@@ -507,6 +533,46 @@ func (m *Manager) buildDirection(g *generation, cfg *config.BGPConfig,
 		return "", fmt.Errorf("building the %s policy: %w", dirTag(dir), err)
 	}
 	return name, nil
+}
+
+// communityAction is a rule's community edit as the speaker takes it, nil for
+// none. The communities to delete are regular expressions to it.
+func communityAction(edit string) *api.CommunityAction {
+	e, ok := config.ParseBGPCommunityEdit(edit)
+	if !ok {
+		return nil
+	}
+	a := &api.CommunityAction{Type: api.CommunityAction_ADD}
+	switch e.Op {
+	case "set":
+		a.Type = api.CommunityAction_REPLACE
+	case "delete":
+		a.Type = api.CommunityAction_REMOVE
+	}
+	for _, c := range e.List {
+		c = config.BGPCommunityValue(c)
+		if e.Op == "delete" {
+			c = "^" + c + "$"
+		}
+		a.Communities = append(a.Communities, c)
+	}
+	return a
+}
+
+// nextHopAction is a rule's next-hop action as the speaker takes it, nil for
+// none.
+func nextHopAction(nh string) *api.NexthopAction {
+	switch nh {
+	case "":
+		return nil
+	case config.BGPNextHopSelf:
+		return &api.NexthopAction{Self: true}
+	case config.BGPNextHopUnchanged:
+		return &api.NexthopAction{Unchanged: true}
+	case config.BGPNextHopPeer:
+		return &api.NexthopAction{PeerAddress: true}
+	}
+	return &api.NexthopAction{Address: nh}
 }
 
 func dirTag(d api.PolicyDirection) string {
@@ -563,7 +629,8 @@ func (m *Manager) InstalledPolicies(peer netip.Addr) ([]InstalledPolicy, error) 
 	// that says it could not look.
 	var errs []error
 	sets := map[string]*api.DefinedSet{}
-	for _, dt := range []api.DefinedType{api.DefinedType_PREFIX, api.DefinedType_AS_PATH} {
+	for _, dt := range []api.DefinedType{api.DefinedType_PREFIX, api.DefinedType_AS_PATH,
+		api.DefinedType_COMMUNITY, api.DefinedType_LARGE_COMMUNITY} {
 		if err := m.s.ListDefinedSet(m.ctx, &api.ListDefinedSetRequest{DefinedType: dt},
 			func(d *api.DefinedSet) { sets[d.Name] = d }); err != nil {
 			errs = append(errs, fmt.Errorf("listing the %v sets: %w", dt, err))
@@ -635,6 +702,27 @@ func installedRule(st *api.Statement, sets map[string]*api.DefinedSet) Installed
 		if ap := st.Actions.AsPrepend; ap != nil {
 			sa = append(sa, fmt.Sprintf("as-prepend %d x%d", ap.Asn, ap.Repeat))
 		}
+		if med := st.Actions.Med; med != nil {
+			sa = append(sa, fmt.Sprintf("med %d", med.Value))
+		}
+		if s := communityActionStr("community", st.Actions.Community); s != "" {
+			sa = append(sa, s)
+		}
+		if s := communityActionStr("large-community", st.Actions.LargeCommunity); s != "" {
+			sa = append(sa, s)
+		}
+		if nh := st.Actions.Nexthop; nh != nil {
+			switch {
+			case nh.Self:
+				sa = append(sa, "next-hop self")
+			case nh.Unchanged:
+				sa = append(sa, "next-hop unchanged")
+			case nh.PeerAddress:
+				sa = append(sa, "next-hop peer-address")
+			case nh.Address != "":
+				sa = append(sa, "next-hop "+nh.Address)
+			}
+		}
 		r.SetAction = strings.Join(sa, ", ")
 	}
 	if st.Conditions == nil {
@@ -659,15 +747,50 @@ func installedRule(st *api.Statement, sets map[string]*api.DefinedSet) Installed
 	}
 	if as := st.Conditions.AsPathSet; as != nil {
 		if d := sets[as.Name]; d != nil && len(d.List) > 0 {
-			r.Match = fmt.Sprintf("as-path %q", d.List[0])
+			r.and(fmt.Sprintf("as-path %q", d.List[0]))
 		} else {
-			r.Match = "as-path-set " + as.Name + " (MISSING)"
+			r.and("as-path-set " + as.Name + " (MISSING)")
+		}
+	}
+	for _, c := range []struct {
+		kw string
+		ms *api.MatchSet
+	}{{"community", st.Conditions.CommunitySet}, {"large-community", st.Conditions.LargeCommunitySet}} {
+		if c.ms == nil {
+			continue
+		}
+		if d := sets[c.ms.Name]; d != nil && len(d.List) > 0 {
+			r.and(c.kw + " " + strings.Trim(d.List[0], "^$"))
+		} else {
+			r.and(c.kw + "-set " + c.ms.Name + " (MISSING)")
 		}
 	}
 	if r.Match == "" {
 		r.Match = "any" // the trailing per-neighbor deny: neighbor-set only
 	}
 	return r
+}
+
+// and adds a condition to the rendered match.
+func (r *InstalledRule) and(cond string) {
+	if r.Match != "" {
+		r.Match += " "
+	}
+	r.Match += cond
+}
+
+// communityActionStr renders a community action, "" for none.
+func communityActionStr(kw string, a *api.CommunityAction) string {
+	if a == nil || len(a.Communities) == 0 {
+		return ""
+	}
+	op := map[api.CommunityAction_Type]string{api.CommunityAction_ADD: "add",
+		api.CommunityAction_REPLACE: "set", api.CommunityAction_REMOVE: "delete"}[a.Type]
+	list := make([]string, len(a.Communities))
+	for i, c := range a.Communities {
+		list[i] = strings.Trim(c, "^$")
+	}
+	return op + "-" + kw + " " + strings.Join(list, " ")
 }
 
 func prefixBits(s string) int {

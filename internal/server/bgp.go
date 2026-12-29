@@ -10,6 +10,7 @@ import (
 
 	"github.com/atoonk/teraplane/api"
 	"github.com/atoonk/teraplane/internal/bgp"
+	"github.com/atoonk/teraplane/internal/config"
 )
 
 // gatherBGP returns the embedded speaker's state, or Enabled=false if BGP is off.
@@ -39,6 +40,7 @@ func (s *Server) gatherBGP() api.BGPState {
 		}
 		out.Filters = append(out.Filters, fh)
 	}
+	bg := s.engine.ActiveConfig().Effective.Routing.BGP
 	for _, n := range s.engine.BGPNeighbors() {
 		var heldSince string
 		var heldSecs int64
@@ -46,7 +48,12 @@ func (s *Server) gatherBGP() api.BGPState {
 			heldSince = n.HeldSince.UTC().Format(time.RFC3339)
 			heldSecs = int64(time.Since(n.HeldSince) / time.Second)
 		}
-		out.Neighbors = append(out.Neighbors, api.BGPNeighborInfo{
+		var conf config.BGPNeighbor
+		if a, err := netip.ParseAddr(n.Address); err == nil && bg != nil && bg.Neighbors[a] != nil {
+			conf = *bg.Neighbors[a]
+		}
+		info := api.BGPNeighborInfo{
+			Description:        conf.Description,
 			Held:               n.Held,
 			HeldInterfaces:     n.HeldIfs,
 			HeldSince:          heldSince,
@@ -74,7 +81,11 @@ func (s *Server) gatherBGP() api.BGPState {
 			HoldTime:       n.HoldTime,
 			Keepalive:      n.Keepalive,
 			NegotiatedHold: n.NegotiatedHold,
-		})
+		}
+		if bg != nil && conf.PeerAS != 0 {
+			info.LocalAS, info.IBGP = bg.EffectiveLocalAS(&conf), bg.IsIBGP(&conf)
+		}
+		out.Neighbors = append(out.Neighbors, info)
 	}
 	return out
 }
