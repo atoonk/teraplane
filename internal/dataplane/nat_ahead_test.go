@@ -866,8 +866,9 @@ func natAheadSent(t *testing.T, r *natCmpRig) []byte {
 
 // Three workers, the sweeper and an operator at once, with sessions that end all the
 // time. Each packet says which inside socket it is from, and the remote host sends
-// it back: it has to arrive at that socket, and it has to arrive. While a socket is in use
-// it keeps its external address and port. NAT_SOAK_SECONDS makes it run longer.
+// it back: it has to arrive at that socket, and of each vector as many as were sent (it is
+// not told which one is missing). While a socket is in use it keeps its external address and
+// port. NAT_SOAK_SECONDS makes it run longer.
 func TestNATShortSoak(t *testing.T) {
 	secs := 1
 	if s, err := strconv.Atoi(os.Getenv("NAT_SOAK_SECONDS")); err == nil {
