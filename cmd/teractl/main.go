@@ -297,7 +297,8 @@ const usageText = ` [-socket PATH] [-json] <command>
   show applications [-known [-match S]] applications seen | names this build can classify
   show nat sessions [-inside IP] [-external IP] [-port N] [-proto tcp|udp|icmp] [-limit N]
   show nat consistency                 walk the session store and check its invariants; this
-                                       pauses forwarding, for 0.1 to 0.2 s with a million sessions
+                                       pauses forwarding, for about 0.1 s with a million sessions,
+                                       and several times that when memory is busy
   show nat subscribers [IP] [-limit N]  per-subscriber sessions, ports, external
   show nat errors                       why session creation is being refused
   show nat lookup <proto> <src[:port]> <dst[:port]>   explain one tuple end to end
