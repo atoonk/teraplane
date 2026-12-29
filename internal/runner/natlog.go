@@ -165,7 +165,8 @@ func (r *Runner) startNATLogging(cfg *config.Config) {
 		r.stopNATLogging(false)
 		return
 	}
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return
 	}
 
@@ -193,8 +194,8 @@ func (r *Runner) startNATLogging(cfg *config.Config) {
 	// is ever found that keys on the destination alone.
 	r.stopNATLogging(false)
 
-	r.natCGStore.EnableNATLogging(plan.QueueDepth)
-	nl := newNATLogger(plan, cfg.System.Hostname, r.natCGStore.Epoch())
+	store.EnableNATLogging(plan.QueueDepth)
+	nl := newNATLogger(plan, cfg.System.Hostname, store.Epoch())
 	nl.attachEgress(r)
 	if existing != nil {
 		// Carry the interim walk's part-spent credit across the rebuild.
@@ -221,7 +222,7 @@ func (r *Runner) startNATLogging(cfg *config.Config) {
 	r.mu.Unlock()
 
 	nl.wg.Add(1)
-	go nl.run(r.natCGStore)
+	go nl.run(store)
 }
 
 // stopNATLogging tears the pipeline down, draining what is buffered first so a
@@ -239,15 +240,16 @@ func (r *Runner) stopNATLogging(retiring bool) {
 	nl := r.natLog
 	r.natLog = nil
 	r.mu.Unlock()
+	store := r.natStore()
 	if nl == nil {
-		if r.natCGStore != nil {
-			r.natCGStore.DisableNATLogging()
+		if store != nil {
+			store.DisableNATLogging()
 		}
 		return
 	}
 	close(nl.stop)
 	nl.wg.Wait()
-	if r.natCGStore != nil {
+	if store != nil {
 		if retiring {
 			// Every live block gets a release record before the store goes
 			// away. Without this a store replacement leaves an allocation
@@ -259,12 +261,12 @@ func (r *Runner) stopNATLogging(retiring bool) {
 			// and a box with tens of thousands of live blocks produces more
 			// records than the buffer holds, so a single pass would drop most
 			// of exactly the records this call exists to emit.
-			r.natCGStore.DrainForShutdown(func() { nl.drainOnce(r.natCGStore) })
+			store.DrainForShutdown(func() { nl.drainOnce(store) })
 		}
 		// One last pass: those, plus anything produced between the final tick
 		// and the stop.
-		nl.drainOnce(r.natCGStore)
-		r.natCGStore.DisableNATLogging()
+		nl.drainOnce(store)
+		store.DisableNATLogging()
 	}
 	nl.closeSinks()
 }
@@ -532,9 +534,10 @@ type NATLogCollectorState struct {
 // NATLogging reports the pipeline's state for the API and the CLI.
 func (r *Runner) NATLogging() NATLogState {
 	var st NATLogState
-	if r.natCGStore != nil {
-		st.Buffer = r.natCGStore.NATLogStats()
-		st.Blocks = r.natCGStore.NATBlockStats()
+	store := r.natStore()
+	if store != nil {
+		st.Buffer = store.NATLogStats()
+		st.Blocks = store.NATBlockStats()
 	}
 	r.mu.Lock()
 	nl := r.natLog
@@ -609,10 +612,11 @@ func sameStrings(a, b []string) bool {
 // zero-length port range, so nobody mistakes it for a real allocation while
 // still exercising every encoder and socket a real one would.
 func (r *Runner) InjectNATLogEvent() bool {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return false
 	}
-	return r.natCGStore.InjectNATLogEvent(dataplane.NATLogEvent{
+	return store.InjectNATLogEvent(dataplane.NATLogEvent{
 		Kind:    dataplane.NATLogBlockActive,
 		InAddr:  0xC0000200, // 192.0.2.0, TEST-NET-1
 		ExtAddr: 0xC6336400, // 198.51.100.0, TEST-NET-2
@@ -633,5 +637,5 @@ func (r *Runner) natLogFlush() func() {
 	if nl == nil {
 		return nil
 	}
-	return func() { nl.drainOnce(r.natCGStore) }
+	return func() { nl.drainOnce(r.natStore()) }
 }

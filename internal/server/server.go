@@ -458,6 +458,14 @@ func (s *Server) stateNAT(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, out)
 }
 
+// natStateFrom is the part of the NAT state that is counted in NATStats.
+func natStateFrom(st runner.NATStats) api.NATState {
+	return api.NATState{SNAT: st.SNAT, DNAT: st.DNAT, Passthrough: st.Passthrough,
+		SessCreated: st.SessCreated, SessExpired: st.SessExpired, SessCleared: st.SessCleared, OutOfPorts: st.OutOfPorts,
+		FragDrops: st.FragNoSession, StaleReturns: st.StaleReturn,
+		Hairpin: st.Hairpin}
+}
+
 // gatherNAT builds the NAT state shared by GET /v1/state/nat and /metrics.
 // It summarizes the session table rather than listing it: both callers are
 // scrape-frequency, and materializing a million sessions to report a handful
@@ -465,11 +473,18 @@ func (s *Server) stateNAT(w http.ResponseWriter, r *http.Request) {
 func (s *Server) gatherNAT() api.NATState {
 	run := s.engine.Runner()
 	st := run.NATStats()
-	out := api.NATState{SNAT: st.SNAT, DNAT: st.DNAT, Passthrough: st.Passthrough,
-		SessCreated: st.SessCreated, SessExpired: st.SessExpired, OutOfPorts: st.OutOfPorts,
-		FragDrops: st.FragNoSession, StaleReturns: st.StaleReturn,
-		Hairpin: st.Hairpin}
-	if ss, ok := run.NATStoreStats(); ok {
+	out := natStateFrom(st)
+	// What the session stores have counted is kept when the last rule that needs one goes.
+	// The static (1:1 and port-forward) hairpin paths count on the worker;
+	// the CGNAT path counts in the shared store. One number either way.
+	var hairpin uint64
+	out.Mappings, out.EIFAccepted, hairpin = run.NATMappings()
+	out.Hairpin += hairpin
+	ss, ok := run.NATStoreStats()
+	if refused := run.NATRefusals(); ok || refused != (dataplane.CGRefusals{}) {
+		out.Failures = natFailureTable(refused)
+	}
+	if ok {
 		out.SessActive = ss.Active
 		sum := &api.NATSessionSummary{TCP: ss.TCP, UDP: ss.UDP, ICMP: ss.ICMP, Other: ss.Other}
 		for _, a := range sortedAddrKeys(ss.Ports) {
@@ -484,16 +499,10 @@ func (s *Server) gatherNAT() api.NATState {
 			sum.Pools = append(sum.Pools, info)
 		}
 		out.Sessions = sum
-		out.Failures = s.natFailures()
-		var hairpin uint64
-		out.Mappings, out.EIFAccepted, hairpin = run.NATMappings()
 		out.Subscribers = run.NATSubscriberCount()
 		if ps, ok := run.PCPStats(); ok {
 			out.PCP = &api.NATPCPSummary{Leases: ps.Active, Requests: ps.Requests, Epoch: ps.Epoch}
 		}
-		// The static (1:1 and port-forward) hairpin paths count on the worker;
-		// the CGNAT path counts in the shared store. One number either way.
-		out.Hairpin += hairpin
 		t := run.NATTimeouts()
 		out.Timeouts = &api.NATTimeouts{
 			TCPEstablished: int(t.TCPEstablished), TCPTransitory: int(t.TCPTransitory),

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/atoonk/teraplane/api"
+	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/dataplane"
 )
 
@@ -40,10 +41,25 @@ func TestNATConsistencyAnswer(t *testing.T) {
 		}
 	}
 
-	s, _, _ := webRig(t, webPlainConfig)
-	w := httptest.NewRecorder()
-	s.stateNATConsistency(w, httptest.NewRequest("GET", "/v1/state/nat/consistency", nil))
-	if got := w.Body.String(); w.Code != 200 || !strings.Contains(got, `"checked":false`) {
-		t.Errorf("a router without NAT: %d %s", w.Code, got)
+	s, _, e := webRig(t, webPlainConfig)
+	ask := func(when, want string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.stateNATConsistency(w, httptest.NewRequest("GET", "/v1/state/nat/consistency", nil))
+		if got := w.Body.String(); w.Code != 200 || !strings.Contains(got, `"result":`+want) {
+			t.Errorf("%s: %d %s, want %s", when, w.Code, got, want)
+		}
 	}
+	ask("a router without NAT", `{"checked":false,"violations":[],"count":0}`)
+	plain, err := config.Parse("t", webPlainConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	masq, err := config.Parse("t", webPlainConfig+"nat { max-sessions 1024; masquerade out { from 10.1.0.0/24; to 203.0.113.1; } }")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Runner().SetNAT(masq)
+	defer e.Runner().SetNAT(plain)
+	ask("a router with a session store", `{"checked":true,"violations":[],"count":0}`)
 }

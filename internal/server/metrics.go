@@ -233,7 +233,7 @@ func renderWireguard(b *strings.Builder, wl api.WireguardStateList) {
 }
 
 func renderNAT(b *strings.Builder, st api.NATState) {
-	if !st.Enabled {
+	if !st.Enabled && !st.Counted() {
 		return
 	}
 	scalar(b, "teraplane_nat_translations_total", "counter",
@@ -244,6 +244,8 @@ func renderNAT(b *strings.Builder, st api.NATState) {
 		"Packets that entered NAT on a nat-role interface but matched no rule.", st.Passthrough)
 	scalar(b, "teraplane_nat_sessions_created_total", "counter", "Stateful NAT sessions created.", st.SessCreated)
 	scalar(b, "teraplane_nat_sessions_expired_total", "counter", "Stateful NAT sessions reaped by the idle sweep.", st.SessExpired)
+	scalar(b, "teraplane_nat_sessions_cleared_total", "counter",
+		"Stateful NAT sessions ended by a clear, a change of the rules or a port that becomes reserved. A session past its timeout that such a walk removes first counts here too.", st.SessCleared)
 	scalar(b, "teraplane_nat_out_of_ports_total", "counter",
 		"Packets dropped because no external port was free. Nonzero means a pool is exhausted.", st.OutOfPorts)
 	if st.FragDrops > 0 {

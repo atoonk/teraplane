@@ -1738,6 +1738,13 @@ type PingReply struct {
 	Note  string  `json:"note,omitempty"` // timeout / no route / resolving ...
 }
 
+// Counted reports whether anything has been counted. With no rule left the counts of the
+// rules before stay.
+func (s NATState) Counted() bool {
+	return s.SNAT|s.DNAT|s.Passthrough|s.SessCreated|s.OutOfPorts|s.FragDrops|
+		s.StaleReturns|s.Hairpin|s.EIFAccepted != 0 || len(s.Failures) != 0
+}
+
 // NATState is GET /v1/state/nat — rules with hit counters plus totals.
 type NATState struct {
 	Enabled     bool   `json:"enabled"`
@@ -1746,10 +1753,16 @@ type NATState struct {
 	Passthrough uint64 `json:"passthrough"`           // matched no rule
 	SessCreated uint64 `json:"sessCreated,omitempty"` // PAT sessions created
 	SessExpired uint64 `json:"sessExpired,omitempty"` // PAT sessions reaped
-	SessActive  int    `json:"sessActive,omitempty"`  // live PAT sessions
-	OutOfPorts  uint64 `json:"outOfPorts,omitempty"`  // PAT drops (pool exhausted)
-	Exhausted   bool   `json:"exhausted,omitempty"`   // OutOfPorts grew within the last second (the sampler's reading)
-	FragDrops   uint64 `json:"fragDrops,omitempty"`   // non-first fragments dropped: unknown subscriber
+	// SessCleared is PAT sessions ended by a clear command, a change of the rules, or a port
+	// that becomes reserved. A session past its timeout that such a walk removes first counts
+	// here too, and not as expired. Created less expired less cleared is SessActive, except
+	// while a commit replaces the session store: until every worker has the next one, the
+	// sessions in the old store are in neither.
+	SessCleared uint64 `json:"sessCleared,omitempty"`
+	SessActive  int    `json:"sessActive,omitempty"` // live PAT sessions
+	OutOfPorts  uint64 `json:"outOfPorts,omitempty"` // PAT drops (pool exhausted)
+	Exhausted   bool   `json:"exhausted,omitempty"`  // OutOfPorts grew within the last second (the sampler's reading)
+	FragDrops   uint64 `json:"fragDrops,omitempty"`  // non-first fragments dropped: unknown subscriber
 	// StaleReturns is packets refused because the inside host they would reach
 	// is covered by no rule any more (its range was taken out of a rule). The
 	// sessions themselves end when the commit that removed the range succeeds.

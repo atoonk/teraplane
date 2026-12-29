@@ -590,6 +590,12 @@ type Runner struct {
 	// keep the store, and its sessions, alive.
 	natCGStore  *dataplane.CGStoreHandle
 	natStoreKey string
+	// natLeaving are the stores that have been replaced while the workers can still have
+	// them, and natGone has the counts of the stores before.
+	// mapMu keeps all of this in step with natCGStore (setNATStore, retireNATStores,
+	// natTotals).
+	natLeaving []*dataplane.CGStoreHandle
+	natGone    dataplane.CGTotals
 	// natFrags is the NAT fragment table (dataplane/nat_frag.go), shared by
 	// every worker and kept across commits; built on first use.
 	natFrags     *dataplane.NATFragTable
@@ -599,7 +605,8 @@ type Runner struct {
 	// what to add before the workers get the rules and what to drop after.
 	natReserved map[uint32][]uint16
 	// lastNATConfig is the config the current NAT program came from, kept so
-	// observability can name a rule from a session's external address.
+	// observability can name a rule from a session's external address. A commit writes it,
+	// under mapMu.
 	lastNATConfig *config.Config
 	// natLog is the attribution-log pipeline (natlog.go). nil unless a
 	// `nat { logging { } }` block is configured.

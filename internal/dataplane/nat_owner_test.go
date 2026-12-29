@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"maps"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -377,6 +378,37 @@ func TestOnlyWantOfAPortIsOutOfPorts(t *testing.T) {
 			t.Errorf("counted %d out of ports, %d table full and %+v", dp.Nat.OutOfPorts, dp.Nat.TableFull, r)
 		}
 	})
+}
+
+// Every count of the store is in its totals, under its own name, and is added.
+func TestCGTotalsHaveEveryCount(t *testing.T) {
+	h := NewCGStore(64, wholeRange(natExt), nil)
+	st := h.st
+	want := CGTotals{Created: 1, Expired: 2, Cleared: 3, EIFAccepted: 4, Hairpin: 5, Refused: CGRefusals{
+		SessionLimit: 6, PortLimit: 7, PoolExhausted: 8, StoreFull: 9,
+		PortlessCollision: 10, BlockGridFull: 11, DetGround: 12, KeyTaken: 13, Transient: 14}}
+	for i, c := range []*atomic.Uint64{&st.created, &st.expired, &st.cleared, &st.eifAccept, &st.hairpin,
+		&st.subSessionLimit, &st.subPortLimit, &st.noPort, &st.full,
+		&st.collide, &st.gridFull, &st.ports.detRefused, &st.taken, &st.transient} {
+		c.Store(uint64(i + 1))
+	}
+	got := h.Totals()
+	if got != want {
+		t.Errorf("read %+v, want %+v", got, want)
+	}
+	// By reflection, so that a count that is new is not forgotten.
+	got.Add(want)
+	var fields func(v, w reflect.Value)
+	fields = func(v, w reflect.Value) {
+		for i := range v.NumField() {
+			if name := v.Type().Field(i).Name; v.Field(i).Kind() == reflect.Struct {
+				fields(v.Field(i), w.Field(i))
+			} else if one := w.Field(i).Uint(); one == 0 || v.Field(i).Uint() != 2*one {
+				t.Errorf("%s: %d and %d make %d", name, one, one, v.Field(i).Uint())
+			}
+		}
+	}
+	fields(reflect.ValueOf(got), reflect.ValueOf(want))
 }
 
 // Two workers open the first two mappings of a subscriber at once. The one that comes second

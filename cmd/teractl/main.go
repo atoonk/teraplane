@@ -296,6 +296,12 @@ const usageText = ` [-socket PATH] [-json] <command>
   clear flows <the same filters> | -all drop tracked flows; a stateful filter sees their packets as new
   show dpi                              application classification: engine, results, what got past it
   show applications [-known [-match S]] applications seen | names this build can classify
+  show nat                              counters, pools and rules. Sessions count as expired after their
+                                        idle timeout, and as cleared when a clear command, a change of
+                                        the rules, or a port that becomes reserved has ended them;
+                                        one past its timeout that such a walk removes first counts
+                                        as cleared too. Created less expired less cleared is what is
+                                        active, except while a commit replaces the session store
   show nat sessions [-inside IP] [-external IP] [-port N] [-proto tcp|udp|icmp] [-limit N]
   show nat consistency                 walk the session store and check its invariants; this
                                        pauses forwarding, for about 0.1 s with a million sessions,
@@ -2469,15 +2475,17 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 		}
 		if !ns.Enabled {
 			fmt.Println("NAT not configured")
-			return nil
+			if !ns.Counted() {
+				return nil
+			}
 		}
 		fmt.Printf("NAT: %d source-translations, %d dest-translations, %d passthrough\n",
 			ns.SNAT, ns.DNAT, ns.Passthrough)
 		if ns.SessCreated > 0 || ns.SessActive > 0 || ns.OutOfPorts > 0 {
-			fmt.Printf("PAT: %d active sessions, %d created, %d expired, %d out-of-ports\n",
-				ns.SessActive, ns.SessCreated, ns.SessExpired, ns.OutOfPorts)
+			fmt.Printf("PAT: %d active sessions, %d created, %d expired, %d cleared, %d out-of-ports\n",
+				ns.SessActive, ns.SessCreated, ns.SessExpired, ns.SessCleared, ns.OutOfPorts)
 		}
-		if ns.Mappings > 0 || ns.Hairpin > 0 {
+		if ns.Mappings > 0 || ns.Hairpin > 0 || ns.EIFAccepted > 0 {
 			fmt.Printf("     %d mappings, %d hairpinned, %d inbound accepted on a mapping\n",
 				ns.Mappings, ns.Hairpin, ns.EIFAccepted)
 		}
