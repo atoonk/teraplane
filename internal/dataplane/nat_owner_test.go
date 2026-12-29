@@ -2364,6 +2364,26 @@ func TestCGNATVerifyCatchesWrongEntries(t *testing.T) {
 			sh.slots[h&sh.mask].store(h, idx|cgSlotRevBit)
 			sh.used++
 		}},
+		{"index-foreign", func(st *cgStore, idx, _ uint32) { // two of one shard have each other's hash
+			h := st.sessions.at(idx).keyOf(cgFwd).hash()
+			sh := st.index.shardFor(h)
+			for port := uint16(5000); ; port++ {
+				h2 := cgMakeKey(protoUDP, lanHost, wanHost, 3000, port, 0).hash()
+				if st.index.shardFor(h2) != sh {
+					continue
+				}
+				_, idx2 := st.create(mkReq(protoUDP, lanHost, 3000, wanHost, port, 100))
+				for j := range sh.slots {
+					switch _, sess := sh.slots[j].load(); sess {
+					case idx:
+						sh.slots[j].store(h2, sess)
+					case idx2:
+						sh.slots[j].store(h, sess)
+					}
+				}
+				return
+			}
+		}},
 		{"index-used", func(st *cgStore, _, _ uint32) { st.index.shards[0].used++ }},
 		{"index-duplicate", func(st *cgStore, idx, other uint32) {
 			a, b := st.sessions.at(idx), st.sessions.at(other)

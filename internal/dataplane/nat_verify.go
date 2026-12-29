@@ -144,6 +144,15 @@ func (h *CGStoreHandle) VerifyCounted() ([]CGViolation, CGCounts) {
 	return v, CGCountsBusy
 }
 
+// cgEntrySum is what an index entry adds to a sum that does not depend on the order. It is
+// not linear, so that two entries which have each other's hash change the sum.
+func cgEntrySum(hash, sess uint32) uint64 {
+	x := uint64(sess)<<32 | uint64(hash)
+	x = (x ^ x>>30) * 0xbf58476d1ce4e5b9
+	x = (x ^ x>>27) * 0x94d049bb133111eb
+	return x ^ x>>31
+}
+
 // verify makes the walk. counted says whether no bookkeeping was in progress at any moment
 // of it.
 func (st *cgStore) verify() (v []CGViolation, counted bool) {
@@ -189,20 +198,18 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 	// the checks need of the records is copied once, in the order of the memory, and packed.
 	const (
 		isFree   = 1 << iota // on the free list
-		isNamed              // an index entry names it
-		isCopied             // links and hashes have its fields
+		isCopied             // links has its fields
 		isSeen               // it was found in a wheel chain
+		isNamed              // its forward entry is in the index; the next bit, its reverse one
 	)
 	is := make([]uint8, next)
 	links := make([]struct{ next, slot uint32 }, next)
-	hashes := make([][2]uint32, next) // of its two keys
 	where := make([]uint32, next)     // the wheel slot it was found in: shard*cgWheelSlots + slot
 	entries := make([][2]uint8, next) // how many forward and reverse entries it has
 	read := func(idx uint32) {
 		se := st.sessions.at(idx)
 		is[idx] |= isCopied
 		links[idx].next, links[idx].slot = se.wheelNext, se.wheelSlot
-		hashes[idx] = [2]uint32{se.keyOf(cgFwd).hash(), se.keyOf(cgRev).hash()}
 	}
 	perMapping := make([]int32, mapNext)
 	perSubSessions := make([]int32, subNext)
@@ -250,19 +257,32 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 
 	// Copy the records that the index names. The shard locks keep those as they are; the
 	// others can be a worker's or a sweeper's in the middle of its work.
+	//
+	// An entry has the hash of its session's key. To look that up for each entry is a cache
+	// miss each, so two sums are compared: over the entries, and over the keys of the
+	// sessions that they name. Only if they differ is each entry looked at, in section 3.
+	var inIndex, inRecords uint64
 	for shard := range st.index.shards {
 		sh := &st.index.shards[shard]
 		for j := range sh.slots {
-			if _, sess := sh.slots[j].load(); sess != cgNil && sess&cgSlotIdxMask < next {
-				is[sess&cgSlotIdxMask] |= isNamed
+			if hash, sess := sh.slots[j].load(); sess != cgNil && sess&cgSlotIdxMask < next {
+				is[sess&cgSlotIdxMask] |= isNamed << (sess >> 31)
+				inIndex += cgEntrySum(hash, sess)
 			}
 		}
 	}
 	for i := range next {
-		if is[i]&(isNamed|isFree) == isNamed {
-			read(i)
+		if is[i]&isFree != 0 || is[i]&(isNamed<<cgFwd|isNamed<<cgRev) == 0 {
+			continue
+		}
+		read(i)
+		for _, dir := range [2]cgDir{cgFwd, cgRev} {
+			if is[i]&(isNamed<<dir) != 0 {
+				inRecords += cgEntrySum(st.sessions.at(i).keyOf(dir).hash(), i|uint32(dir)<<31)
+			}
 		}
 	}
+	sameHashes := inIndex == inRecords
 
 	// --- 2. the wheel census ------------------------------------------------
 	//
@@ -346,7 +366,11 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 				continue
 			}
 			dir := cgDir(sess >> 31)
-			if want := hashes[si][dir]; hash != want || hash>>24 != uint32(shard) {
+			want := hash
+			if !sameHashes {
+				want = st.sessions.at(si).keyOf(dir).hash()
+			}
+			if hash != want || hash>>24 != uint32(shard) {
 				add("index-foreign", si, "%s entry in shard %d has hash %#x, the session's key has %#x",
 					cgEntryName[dir], shard, hash, want)
 				continue
@@ -403,7 +427,7 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 		se := st.sessions.at(i)
 		dying := se.state.Load()&cgStateDying != 0
 		if seen {
-			if shard, want := where[i]/cgWheelSlots, hashes[i][cgFwd]>>24; want != shard {
+			if shard, want := where[i]/cgWheelSlots, se.keyOf(cgFwd).hash()>>24; want != shard {
 				add("wheel-shard", i, "is linked in shard %d, but its forward entry belongs in "+
 					"shard %d: a sweeper would look for the entry in the wrong one", shard, want)
 			}
