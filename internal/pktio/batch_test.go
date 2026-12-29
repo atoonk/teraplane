@@ -2,6 +2,7 @@ package pktio
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -17,6 +18,7 @@ import (
 type intoRx struct {
 	*loopRx
 	offers []int // how many buffers each call had
+	err    error // what every call returns with its packets
 }
 
 func (q *intoRx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err error) {
@@ -42,13 +44,43 @@ func (q *intoRx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, 
 			break
 		}
 	}
-	return n, tooLong, nil
+	return n, tooLong, q.err
+}
+
+// fromTx is a loopTx that can copy out of the caller's memory.
+type fromTx struct {
+	*loopTx
+	batches int
+}
+
+func (q *fromTx) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
+	q.batches++
+	// What is before the first bad entry goes out. The entry is only an error once it is
+	// the next one.
+	bad := slices.IndexFunc(from, func(d packetio.Desc) bool {
+		return d.Len == 0 || d.Options != 0 || d.Addr+uint64(d.Len) > uint64(len(mem)) || int(d.Len) > q.room
+	})
+	if bad == 0 {
+		return 0, packetio.ErrBadLength
+	}
+	good := from
+	if bad > 0 {
+		good = from[:bad]
+	}
+	n, err := q.SendFunc(len(good), func(i int, b []byte) int { return copy(b, mem[good[i].Addr:][:good[i].Len]) })
+	if err == nil && n == bad {
+		err = packetio.ErrBadLength
+	}
+	return n, err
 }
 
 type intoDevice struct {
 	*loopDevice
-	in *intoRx
+	in  *intoRx
+	out packetio.TxQueue
 }
+
+func (d *intoDevice) TxQueue(int) packetio.TxQueue { return d.out }
 
 func (d *intoDevice) RxQueue(int) packetio.RxQueue { return d.in }
 
@@ -57,7 +89,7 @@ func newIntoRig(ports, buffers, maxFrame int) (*loopRig, []*intoRx) {
 	g := newLoopRig(ports, buffers, maxFrame)
 	var in []*intoRx
 	for i, p := range g.ports {
-		dev := &intoDevice{p.dev.(*loopDevice), &intoRx{loopRx: g.rx[i]}}
+		dev := &intoDevice{p.dev.(*loopDevice), &intoRx{loopRx: g.rx[i]}, g.tx[i]}
 		g.ports[i] = NewPort("into", dev)
 		g.ports[i].Port = p.Port
 		in = append(in, dev.in)
@@ -75,7 +107,7 @@ func intoState(g *loopRig, f *dataplane.Frame) string {
 		fmt.Fprintf(&b, "%d %+v %x\n", id, *m, pool.Bytes(id, m))
 	}
 	for i, p := range g.ports {
-		fmt.Fprintln(&b, i, p.Sweeps, p.RxPackets, p.RxBytes, p.RxNoBuffer, p.RxOversize, g.rx[i].next)
+		fmt.Fprintln(&b, i, counters(p), g.rx[i].next)
 	}
 	free := make([]dataplane.BufferID, pool.NumFree())
 	pool.AllocN(free)
@@ -272,12 +304,12 @@ func TestTooFewBuffersMakeAnOrdinaryTurn(t *testing.T) {
 }
 
 // TestSuperFramesAreNotCopiedByTheDriver: a port that carries segmentation offload
-// keeps its own way in.
+// keeps its own way in and out.
 func TestSuperFramesAreNotCopiedByTheDriver(t *testing.T) {
 	_, in := newIntoRig(1, 40, 2048)
 	dev := &gsoIntoDevice{newFakeDevice(1, packetio.Capabilities{Backend: "loop", MaxFrameSize: 2048, Offload: true}), in[0]}
-	if p := NewPort("gso", dev); !p.gso || p.into != nil {
-		t.Errorf("gso %v, into %v", p.gso, p.into)
+	if p := NewPort("gso", dev); !p.gso || p.into != nil || p.from != nil {
+		t.Errorf("gso %v, into %v, from %v", p.gso, p.into, p.from)
 	}
 }
 
@@ -293,7 +325,7 @@ type gsoIntoRx struct{ *intoRx }
 
 func (*gsoIntoRx) ReceiveOffload(int) ([]packetio.Desc, []packetio.Offload) { return nil, nil }
 
-type gsoIntoTx struct{ fakeTx }
+type gsoIntoTx struct{ fromTx }
 
 func (*gsoIntoTx) TransmitOffload([]packetio.Desc, []packetio.Offload) (int, error) { return 0, nil }
 
@@ -373,5 +405,146 @@ func TestRoundedRequestSaysNothingAboutTheDriver(t *testing.T) {
 		if len(in[0].offers) != c.into {
 			t.Errorf("room for %d, %d a call: %d turns by ReceiveInto, want %d", c.room, c.burst, len(in[0].offers), c.into)
 		}
+	}
+}
+
+// TestTransmitFromMatchesSendFunc gives the same packets to ports that let the driver
+// copy them out and to ports that do not: the same goes on the wire, and the same
+// counters and free buffers are left, whatever the ring takes and when it fails.
+func TestTransmitFromMatchesSendFunc(t *testing.T) {
+	seen := map[string]int{}
+	for seed := int64(0); seed < 400; seed++ {
+		r := rand.New(rand.NewSource(seed))
+		maxFrame := []int{0, 1000, 2048, 1 << 16}[r.Intn(4)]
+		got, want := newLoopRig(1, 700, maxFrame), newLoopRig(1, 700, maxFrame)
+		out := &fromTx{loopTx: got.tx[0]}
+		got.ports[0] = NewPort("from", &intoDevice{got.ports[0].dev.(*loopDevice), &intoRx{loopRx: got.rx[0]}, out})
+		want.ports[0] = NewPort("func", want.ports[0].dev)
+		rigs := []*loopRig{got, want}
+		if seed%2 == 0 {
+			got.dp.Pool.EnableDebug()
+			want.dp.Pool.EnableDebug()
+		}
+		for step := range 6 {
+			n := []int{0, 1, 5, 64, 256, 300}[r.Intn(6)]
+			var take []int
+			for k := r.Intn(4); k > 0; k-- {
+				take = append(take, r.Intn(80))
+			}
+			fail, busy, odd, change := r.Intn(5), r.Intn(2)*r.Intn(50), []int{5, 1000}[r.Intn(2)], r.Int63()
+			allLong := r.Intn(10) == 0
+			for _, g := range rigs {
+				tx, pool, c := g.tx[0], g.dp.Pool, rand.New(rand.NewSource(change))
+				tx.take, tx.fail, tx.busy, tx.calls, tx.keep, tx.wire = take, fail, busy, 0, true, nil
+				var ids []dataplane.BufferID
+				for range n {
+					if c.Intn(odd) == 0 {
+						if id, ok := pool.AllocChainFrom(make([]byte, 5000)); ok {
+							pool.Meta(id).GSOType = 1
+							ids = append(ids, id)
+							continue
+						}
+					}
+					id, ok := pool.Alloc()
+					if !ok {
+						break
+					}
+					ln := uint16(1 + c.Intn(1200))
+					if allLong {
+						ln = 1001
+					}
+					pool.Meta(id).Reset(uint16(c.Intn(dataplane.Headroom+1)), ln, 1)
+					c.Read(pool.Bytes(id, pool.Meta(id)))
+					ids = append(ids, id)
+				}
+				g.ports[0].writeIDs(g.dp, ids)
+				if tx.calls > 1 {
+					seen["more than one call"]++
+				}
+			}
+			if a, b := got.state(&dataplane.Frame{}), want.state(&dataplane.Frame{}); a != b {
+				t.Fatalf("seed %d step %d:\n%s", seed, step, firstDiff(a, b))
+			}
+			if n > 256 {
+				seen["more than a vector"]++
+			}
+		}
+		p := got.ports[0]
+		for name, n := range map[string]uint64{"sent": p.TxPackets, "too long": p.TxOversize, "errors": p.TxErrors,
+			"dropped": p.TxDropped, "ring full": p.TxRingFull, "batches from memory": uint64(out.batches)} {
+			if n != 0 {
+				seen[name]++
+			}
+		}
+	}
+	for _, name := range []string{"more than one call", "more than a vector", "sent", "too long", "errors", "dropped", "ring full", "batches from memory"} {
+		if seen[name] < 50 {
+			t.Errorf("%q happened %d times only", name, seen[name])
+		}
+	}
+}
+
+// TestEachDirectionByItself: a driver may copy in one direction and not in the other.
+func TestEachDirectionByItself(t *testing.T) {
+	g := newLoopRig(1, 40, 2048)
+	plain := g.ports[0].dev.(*loopDevice)
+	for _, c := range []struct {
+		dev        Device
+		into, from bool
+	}{
+		{plain, false, false},
+		{&intoDevice{plain, &intoRx{loopRx: g.rx[0]}, g.tx[0]}, true, false},
+		{&fromDevice{plain, &fromTx{loopTx: g.tx[0]}}, false, true},
+	} {
+		if p := NewPort("p", c.dev); (p.into != nil) != c.into || (p.from != nil) != c.from {
+			t.Errorf("into %v and from %v, want %v and %v", p.into, p.from, c.into, c.from)
+		}
+	}
+}
+
+type fromDevice struct {
+	*loopDevice
+	out *fromTx
+}
+
+func (d *fromDevice) TxQueue(int) packetio.TxQueue { return d.out }
+
+// TestGoodPacketsBesideAnError: a queue that fails says so together with the packets that
+// came before. Those are received, and those that were sent are not sent again. Every
+// buffer comes back once.
+func TestGoodPacketsBesideAnError(t *testing.T) {
+	const buffers = 100
+	g, in := newIntoRig(1, buffers, 2048)
+	out := &fromTx{loopTx: g.tx[0]}
+	p := NewPort("both", &intoDevice{g.ports[0].dev.(*intoDevice).loopDevice, in[0], out})
+	g.dp.Pool.EnableDebug()
+	for i := range 20 {
+		in[0].next = append(in[0].next, packetio.Desc{Addr: uint64(i*loopStride + 128), Len: uint32(60 + i)})
+	}
+	in[0].burst, in[0].err = 32, errors.New("the queue failed")
+	p.light = false
+	f := &dataplane.Frame{}
+	if n := p.readBatch(g.dp, f, 256); n != 20 || f.N != 20 || p.RxPackets != 20 || len(in[0].offers) != 1 {
+		t.Fatalf("received %d, and the frame has %d; want the 20 that came with the error, by ReceiveInto", n, f.N)
+	}
+	for i, id := range f.Buffers[:f.N] {
+		if m := g.dp.Pool.Meta(id); int(m.Length) != 60+i {
+			t.Errorf("packet %d has %d bytes, want %d", i, m.Length, 60+i)
+		}
+	}
+
+	g.tx[0].take, g.tx[0].fail, g.tx[0].keep = []int{7}, 1, true
+	p.writeIDs(g.dp, f.Buffers[:f.N])
+	if out.batches != 1 || len(g.tx[0].wire) != 7 || p.TxPackets != 7 || p.TxDropped != 13 || p.TxErrors != 1 {
+		t.Errorf("%d calls put %d packets on the wire; %d sent, %d dropped and %d errors counted; want 1, 7, 7, 13 and 1",
+			out.batches, len(g.tx[0].wire), p.TxPackets, p.TxDropped, p.TxErrors)
+	}
+	for i, w := range g.tx[0].wire {
+		if len(w) != 60+i {
+			t.Errorf("packet %d on the wire has %d bytes, want %d", i, len(w), 60+i)
+		}
+	}
+	if n := g.dp.Pool.NumFree(); n != buffers {
+		t.Errorf("%d buffers are free, want all %d", n, buffers)
 	}
 }

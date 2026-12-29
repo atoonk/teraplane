@@ -8,7 +8,7 @@ import (
 
 // Where a driver can copy packets between its frames and the graph's buffers itself,
 // a port gives it a batch of buffers in one call. No frame crosses over, so there is
-// none to hand back.
+// none to hand back. A driver may do this for one direction only.
 
 // lightTurn is how many packets a turn must bring for the next one to go this way.
 // Describing 64 buffers of which few are used costs more than the copy in C saves.
@@ -92,7 +92,7 @@ func (p *Port) readInto(dp *dataplane.Dataplane, f *dataplane.Frame, max int) in
 	return n
 }
 
-// describe and arrived are functions of their own, so that everything in their loops
+// describe, arrived and leaving are functions of their own, so that everything in their loops
 // stays in registers.
 
 // describe is where packets may go in free buffers: what Arrival gives for each.
@@ -118,4 +118,25 @@ func arrived(meta []dataplane.PacketBuffer, ids []dataplane.BufferID, into []pac
 		bytes += uint64(ln)
 	}
 	return bytes
+}
+
+// leaving is PlainRun, and writes where each of those packets is.
+//
+//go:noinline
+func leaving(ids []dataplane.BufferID, from []packetio.Desc, meta []dataplane.PacketBuffer, size int, maxLen uint16) (n int, bytes uint64) {
+	from = from[:len(ids)]
+	for i, id := range ids {
+		m := &meta[id]
+		if m.GSOType != 0 || m.Length > maxLen {
+			return i, bytes
+		}
+		from[i] = departure(id, m, size)
+		bytes += uint64(m.Length)
+	}
+	return len(ids), bytes
+}
+
+// departure is where a packet is in the pool's memory.
+func departure(id dataplane.BufferID, m *dataplane.PacketBuffer, size int) packetio.Desc {
+	return packetio.Desc{Addr: uint64(id)*uint64(size) + uint64(m.DataOff), Len: uint32(m.Length)}
 }

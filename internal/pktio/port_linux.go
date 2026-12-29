@@ -180,6 +180,9 @@ type Port struct {
 	light     bool
 	intoLeft  int // turns with into until the port has to look again
 	trust     int // how many the last look was good for
+	// from is set when the driver copies packets out of them, too.
+	from      packetio.BatchTransmitter
+	fromDescs [dataplane.MaxFrame]packetio.Desc
 
 	hold rxHold
 	// oneCall: the worker reads so many ports that each gets one call a turn.
@@ -267,6 +270,7 @@ func newPort(ifName string, dev Device, q int, owns bool) *Port {
 	if !p.gso {
 		p.into, _ = p.rxq.(packetio.BatchReceiver)
 		p.light = true
+		p.from, _ = p.txq.(packetio.BatchTransmitter)
 	}
 	return p
 }
@@ -422,8 +426,8 @@ const driverBurst = 32
 // an X550 (64 bytes, one worker) at a fixed 1.78 GHz, 64 saved 22 of 413 cycles
 // a packet without NAT and 31 of 795 with it. Larger turns may gain more at full
 // clock speed; that is left for later, because two busy ports would then fill a
-// whole vector. There is at most one more call: raising this alone does nothing
-// for a driver that gives 32.
+// whole vector. Receive is called at most once more, so there raising this alone
+// does nothing for a driver that gives 32; ReceiveInto is asked for this many.
 const rxVector = 64
 
 // moreCallPorts is up to how many ports a worker makes that call. With more of
@@ -617,7 +621,17 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 	if maxLen == 0 { // no limit
 		maxLen = math.MaxUint16
 	}
-	w, bytes := pool.PlainRun(ids, maxLen)
+	from := p.from
+	if len(ids) > len(p.fromDescs) {
+		from = nil // more than a vector: there are no descriptors for all of them
+	}
+	var w int
+	var bytes uint64
+	if from != nil {
+		w, bytes = leaving(ids, p.fromDescs[:], pool.Metas(), pool.BufSize(), maxLen)
+	} else {
+		w, bytes = pool.PlainRun(ids, maxLen)
+	}
 	for _, id := range ids[w:] { // nearly always none
 		m := pool.Meta(id)
 		if m.GSOType != 0 {
@@ -632,6 +646,9 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 			continue
 		}
 		ids[w] = id
+		if from != nil {
+			p.fromDescs[w] = departure(id, m, pool.BufSize())
+		}
 		w++
 		bytes += uint64(m.Length)
 	}
@@ -639,31 +656,42 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 	if len(ids) == 0 {
 		return
 	}
-	// SendFunc is the whole transmit cycle: it completes finished frames,
-	// allocates, lets us fill in place, transmits, and returns anything the
-	// ring would not take to its own pool. A short send is retried for the
+	// SendFunc is the whole transmit cycle: it completes finished frames, allocates,
+	// lets us fill in place, transmits, and returns anything the ring would not take to
+	// its own pool. TransmitFrom is the same, but does the copy itself, from where
+	// fromDescs says the packets are. A short send is retried for the
 	// remainder (internal/txretry): the ring being full on one call is not the
 	// packet's fault. What is still unsent after the last attempt is dropped
 	// and counted.
-	if p.txBuild == nil {
-		p.txBuild = p.buildFrame
+	if from == nil {
+		if p.txBuild == nil {
+			p.txBuild = p.buildFrame
+		}
+		p.txPool = pool
 	}
-	p.txPool = pool
 	sent := 0
 	for b := txretry.Begin(&p.TxRetry); b.Next(p.txq, len(ids)-sent); {
 		rem := ids[sent:]
-		p.txRem = rem
-		n, err := p.txq.SendFunc(len(rem), p.txBuild)
+		var n int
+		var err error
+		if from != nil {
+			n, err = from.TransmitFrom(pool.Arena(), p.fromDescs[sent:len(ids)])
+		} else {
+			p.txRem = rem
+			n, err = p.txq.SendFunc(len(rem), p.txBuild)
+		}
 		if n == 0 && err == nil {
 			// Not every backend's SendFunc says that its queue has failed.
 			// Waiting for such a queue would only hold up the other ports.
 			err = p.txq.Err()
 		}
 		if err != nil {
-			// The reachable error is a closed or failed queue: the build
-			// callback returns copy(), which is never a bad length. Counted so
-			// a dead port is distinguishable from ordinary congestion; the
-			// packets themselves are in TxDropped below.
+			// The reachable error is a queue that is closed or has failed: what
+			// is still in ids fits a frame. Only a packet of no bytes, which the
+			// graph does not make, ends the batch with an error here too, from
+			// TransmitFrom; SendFunc ends it without one. Counted so a dead
+			// port is distinguishable from ordinary congestion; the packets
+			// themselves are in TxDropped below.
 			p.TxErrors++
 		}
 		if n < len(rem) {
