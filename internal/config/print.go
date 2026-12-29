@@ -226,7 +226,7 @@ func Print(c *Config) string {
 			n := bg.Neighbors[ip]
 			hasTable := n.Table != "" && n.Table != "main"
 			if n.BFD == nil && !hasTable && n.Name == "" && !n.LocalAddress.IsValid() && n.RemovePrivateAS == "" &&
-				len(n.Import) == 0 && len(n.Export) == 0 {
+				n.MaxPrefix == 0 && len(n.Import) == 0 && len(n.Export) == 0 {
 				fmt.Fprintf(&b, "        neighbor %s { peer-as %d; }\n", ip, n.PeerAS)
 				continue
 			}
