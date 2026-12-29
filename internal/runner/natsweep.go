@@ -23,7 +23,9 @@ package runner
 // second's share came due at once and was done in 16 batches in a row, 2 to 4 ms
 // in which the port's queue overflowed. Now they do none. This goroutine is all
 // the scheduled expiry a store has. It starts when the runner makes the store and
-// stops when the runner replaces the store, drops it, or stops.
+// stops when the runner replaces the store, drops it, stops, or is closed after a
+// Start that failed. The store's logging pipeline and its PCP service stop there
+// too.
 //
 // A ticker owned by the store's lifecycle drives both. It is deliberately NOT
 // part of the logging pipeline: port blocks are useful without an exporter (they

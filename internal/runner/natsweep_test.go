@@ -39,6 +39,32 @@ func TestNATStoreIsSweptFromTheStart(t *testing.T) {
 	}
 }
 
+// A store's sweeper stops when a runner is closed without having been stopped, which is
+// what a Start that fails does. It used to run on, and to hold the store, for as long as
+// the process lived.
+func TestCloseStopsTheNATSweeper(t *testing.T) {
+	r := &Runner{}
+	r.buildNATStore(mustParse(t, natBase+`nat {
+    masquerade lan { from 10.0.0.0/24; to 203.0.113.1; }
+}
+`))
+	sw := r.natSweep
+	if sw == nil {
+		t.Fatal("a masquerade rule started no sweeper")
+	}
+	t.Cleanup(r.stopNATBlockSweep)
+	r.close()
+	select {
+	case <-sw.stop:
+	default:
+		t.Error("after close the sweeper has not been told to stop")
+	}
+	if r.natSweep != nil {
+		t.Error("after close the runner still has its sweeper")
+	}
+	r.close() // and again: every failure path and Stop come by here
+}
+
 // When a session pass and a block walk are both due all the time, they take turns: neither
 // waits for more than one of the other. Each of them can take longer than its tick, and is
 // then due again when it ends. A plain choice between the two picks at random, and with a
@@ -98,6 +124,62 @@ func TestSweepLoopRunsWhatIsDue(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The store's other two services stop with a close as well. buildNATStore starts the
+// logging pipeline and the PCP service together with the sweeper, early in Start, and a
+// Start that failed later left both running. Each holds the store.
+func TestCloseStopsNATLogging(t *testing.T) {
+	r := natLogRunner(t, natLogConf)
+	r.mu.Lock()
+	nl := r.natLog
+	r.mu.Unlock()
+	if nl == nil {
+		t.Fatal("a logging block started no pipeline")
+	}
+	r.close()
+	select {
+	case <-nl.stop:
+	default:
+		t.Error("after close the logging pipeline has not been told to stop")
+	}
+	r.mu.Lock()
+	left := r.natLog
+	r.mu.Unlock()
+	if left != nil || r.natSweep != nil {
+		t.Errorf("after close the runner still has its logging pipeline (%v) or its sweeper (%v)", left != nil, r.natSweep != nil)
+	}
+	r.close()
+}
+
+func TestCloseStopsPCP(t *testing.T) {
+	r := pcpRunner(t, pcpConf("203.0.113.64/29", ""))
+	svc := r.pcp.Load()
+	if svc == nil {
+		t.Fatal("a pcp block started no service")
+	}
+	// A worker that Start made and never ran, as after a failure: nothing may wait
+	// for it to answer.
+	w := &Worker{mbox: make(chan Command, 4), stop: make(chan struct{})}
+	w.wakefd.Store(-1)
+	r.Workers = []*Worker{w}
+	done := make(chan struct{})
+	go func() { defer close(done); r.close() }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("close waits for a worker that never ran")
+	}
+	select {
+	case <-svc.stop:
+	default:
+		t.Error("after close the PCP service has not been told to stop")
+	}
+	if r.pcp.Load() != nil {
+		t.Error("after close the runner still has its PCP service")
+	}
+	r.Workers = nil
+	r.close()
 }
 
 // The sweeper ticks as often as the store expects, eight times a second: each tick does an
