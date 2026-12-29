@@ -297,7 +297,7 @@ const usageText = ` [-socket PATH] [-json] <command>
   show applications [-known [-match S]] applications seen | names this build can classify
   show nat sessions [-inside IP] [-external IP] [-port N] [-proto tcp|udp|icmp] [-limit N]
   show nat consistency                 walk the session store and check its invariants; this
-                                       pauses forwarding, for about 0.1 s with a million sessions
+                                       pauses forwarding, for some tenths of a second with a million sessions
   show nat subscribers [IP] [-limit N]  per-subscriber sessions, ports, external
   show nat errors                       why session creation is being refused
   show nat lookup <proto> <src[:port]> <dst[:port]>   explain one tuple end to end
@@ -4709,13 +4709,17 @@ func printRibStats(st api.RibStats) {
 // the subscribers are not.
 func natConsistencyText(res api.NATConsistency) string {
 	const parts = "the session index, the expiry wheel and the list of free sessions"
+	const counts = "\nThese are the sessions and ports of each subscriber, the references to each mapping, " +
+		"the totals by protocol, and whether a session is lost that nothing names.\n"
 	skipped := ""
 	switch {
 	case res.CountsOpen:
-		skipped = "The counts were NOT CHECKED: work on a session is open, and did not move during the check. " +
+		skipped = "The counts were NOT CHECKED: work on a session is open, and did not move during the check." + counts +
 			"A worker that waits for the CPU can be the reason. If an idle router says this again, please report it."
 	case res.CountsSkipped:
-		skipped = "The counts were NOT CHECKED: the store was busy. Try again when fewer sessions come and go."
+		skipped = "The counts were NOT CHECKED: the store was busy." + counts +
+			"They are compared only while no session comes or goes. On a router that is always busy, " +
+			"that takes a moment with the traffic drained."
 	}
 	switch {
 	case res.Count != 0:
