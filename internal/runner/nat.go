@@ -536,7 +536,8 @@ func (r *Runner) NATStats() dataplane.NatStats {
 		agg.FragNoSession += s.FragNoSession
 		agg.StaleReturn += s.StaleReturn
 	}
-	// Expiry comes from the STORE, not from the per-worker counters.
+	// Creation and expiry come from the STORE, not from the per-worker counters: a worker
+	// does not count a session that a packet from outside has opened.
 	//
 	// dp.Nat.SessExpired only counts what the datapath's own sweep reclaimed,
 	// and since the sweep moved to a control-plane ticker most of the work on a
@@ -545,8 +546,7 @@ func (r *Runner) NATStats() dataplane.NatStats {
 	// normally, which reads exactly like a dead timer wheel. The store counts
 	// both paths and is the only source that can be right.
 	if r.natCGStore != nil {
-		_, expired, _, _ := r.natCGStore.Counters()
-		agg.SessExpired = expired
+		agg.SessCreated, agg.SessExpired, _, _ = r.natCGStore.Counters()
 	}
 	return agg
 }

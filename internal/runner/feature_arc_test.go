@@ -830,6 +830,16 @@ func TestFirstNATRuleTranslatesLive(t *testing.T) {
 	if r.natCGStore == nil {
 		t.Fatal("first masquerade rule: no session store")
 	}
+	// Another remote opens a session of its own from outside. It is counted as created too:
+	// every session that ends is counted as expired.
+	l := r.NATSessions()
+	if len(l) != 1 {
+		t.Fatalf("%d sessions, want one", len(l))
+	}
+	arcInject(t, w, 1, arcUDPFrameTo("203.0.113.77", wan.String(), 53, l[0].ExtPort))
+	if n, made := len(r.NATSessions()), r.NATStats().SessCreated; n != 2 || made != 2 {
+		t.Fatalf("%d sessions, and %d counted as created, want 2", n, made)
+	}
 
 	r.SetNAT(plain)
 	if got := out("masquerade removed"); got != inside {
