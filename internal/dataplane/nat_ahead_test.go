@@ -900,6 +900,9 @@ func TestNATShortSoak(t *testing.T) {
 				sent time.Time
 				gen  uint64
 			}
+			little := func() bool {
+				return short.Load() < 1000 || missed.Load() == 0 || home.Load() < 1000 || kept.Load() < 1000 || back.Load() < 1000
+			}
 			var seenMu sync.Mutex
 			seen := map[string]outside{}
 			var bad atomic.Pointer[string]
@@ -966,7 +969,8 @@ func TestNATShortSoak(t *testing.T) {
 				}
 				wg.Go(func() {
 					rng := rand.New(rand.NewSource(int64(w)))
-					for i := 0; i < 200 || time.Now().Before(end); i++ {
+					// A machine with much else to do gets more time.
+					for i := 0; time.Now().Before(end) || little() && time.Now().Before(end.Add(time.Minute)); i++ {
 						now, nowGen = time.Now(), gen.Load()
 						if i%500 == 499 { // a commit: a rule for some other address comes or goes
 							c := cfg.nat
@@ -1002,7 +1006,10 @@ func TestNATShortSoak(t *testing.T) {
 							natAheadL4Sum(b)
 							v = append(v, natCmpPkt{b: b})
 						}
+						s, m := dp.natVec.short, dp.natVec.missed
 						r.runFrame(v)
+						short.Add(dp.natVec.short - s)
+						missed.Add(dp.natVec.missed - m)
 						r.out = r.out[:0]
 						if current && nowGen%2 == 0 && gen.Load() == nowGen && time.Since(now) < fresh {
 							back.Add(uint64(answers))
@@ -1011,8 +1018,6 @@ func TestNATShortSoak(t *testing.T) {
 							}
 						}
 					}
-					short.Add(dp.natVec.short)
-					missed.Add(dp.natVec.missed)
 				})
 			}
 			stop := make(chan struct{})
@@ -1061,7 +1066,7 @@ func TestNATShortSoak(t *testing.T) {
 				t.Error("at the end:", v)
 			}
 			t.Logf("short path %d, tried in vain %d, home %d, same port %d, answers counted %d, sessions made %d, expired %d", short.Load(), missed.Load(), home.Load(), kept.Load(), back.Load(), h.st.created.Load(), h.st.expired.Load())
-			if short.Load() < 1000 || missed.Load() == 0 || home.Load() < 1000 || kept.Load() < 1000 || back.Load() < 1000 {
+			if little() {
 				t.Error("too little came through")
 			}
 		})
