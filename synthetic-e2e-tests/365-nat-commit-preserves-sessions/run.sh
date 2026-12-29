@@ -18,22 +18,32 @@ T=e365
 SOCK="$RUNDIR/$T.sock"
 STATE="$RUNDIR/state"; mkdir -p "$STATE"
 
-# extport prints the external port of the live 10.0.0.10 session (empty if none).
-extport() {
-    rc "$SOCK" -json show nat sessions -inside 10.0.0.10 2>/dev/null | python3 -c '
+# flow prints the inside address:identifier of the one icmp session 10.0.0.10 has
+# (empty if it has none, or more than one): the continuous ping, asked while it
+# is the only flow. extport prints the external port of THAT session (empty if
+# it is gone). It was the port of the first session listed: the one-off pings
+# of this lab open sessions of their own from the same host, with the next
+# external port, and the listing has no order, so about every second run read
+# the other session's port and called the flow disturbed.
+sessfield() { # <field wanted> [<inside to match>]
+    rc "$SOCK" -json show nat sessions -inside 10.0.0.10 -proto icmp 2>/dev/null | python3 -c '
 import json, sys
+want, inside = sys.argv[1], sys.argv[2]
 try:
     d = json.load(sys.stdin)
 except Exception:
     sys.exit()
 ss = d if isinstance(d, list) else (d.get("sessions") or [])
-for s in ss:
-    e = s.get("external", "")
-    if ":" in e:
-        print(e.split(":")[1])
-        break
-' 2>/dev/null
+if inside:
+    ss = [s for s in ss if s.get("inside") == inside]
+if len(ss) != 1:
+    sys.exit()
+v = ss[0].get(want, "")
+print(v.rsplit(":", 1)[1] if want == "external" and ":" in v else v)
+' "$1" "${2:-}" 2>/dev/null
 }
+flow() { sessfield inside; }
+extport() { [ -n "$FLOW" ] && sessfield external "$FLOW"; }
 sesscount() {
     rc "$SOCK" -json show nat 2>/dev/null | python3 -c '
 import json, sys
@@ -72,8 +82,9 @@ expect_show "icmp 30 is in effect" "$SOCK" "icmp 30" -- show nat
 section "establish a continuous masqueraded flow"
 innns $T-in ping -i0.2 -q 203.0.113.2 >/dev/null 2>&1 & PING=$!; _PIDS+=("$PING")
 sleep 1.0
+FLOW=$(flow)
 p0=$(extport)
-info "external port for 10.0.0.10 before the commit: ${p0:-none}"
+info "external port for 10.0.0.10 before the commit: ${p0:-none} (its session: ${FLOW:-none})"
 [ -n "$p0" ] && pass "a masquerade session exists for the live flow" || fail "no masquerade session was created"
 
 section "commit a change INSIDE the nat section (add an unrelated static-nat rule)"
