@@ -466,6 +466,12 @@ func natStateFrom(st runner.NATStats) api.NATState {
 		Hairpin: st.Hairpin}
 }
 
+// natSweepState puts what the store says about its expiry sweep into the state.
+func natSweepState(out *api.NATState, sw dataplane.NATSweepStats) {
+	out.SweepExamined, out.SweepPasses = sw.Examined, sw.Passes
+	out.SweepOwing, out.SweepLagSec, out.SweepWaitSec = sw.Owing, int(sw.LagSec), int(sw.WaitSec)
+}
+
 // gatherNAT builds the NAT state shared by GET /v1/state/nat and /metrics.
 // It summarizes the session table rather than listing it: both callers are
 // scrape-frequency, and materializing a million sessions to report a handful
@@ -486,6 +492,7 @@ func (s *Server) gatherNAT() api.NATState {
 	}
 	if ok {
 		out.SessActive = ss.Active
+		natSweepState(&out, ss.Sweep)
 		sum := &api.NATSessionSummary{TCP: ss.TCP, UDP: ss.UDP, ICMP: ss.ICMP, Other: ss.Other}
 		for _, a := range sortedAddrKeys(ss.Ports) {
 			p := ss.Ports[a]

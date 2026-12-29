@@ -24,6 +24,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"net/netip"
 	"net/url"
@@ -2479,12 +2480,7 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 				return nil
 			}
 		}
-		fmt.Printf("NAT: %d source-translations, %d dest-translations, %d passthrough\n",
-			ns.SNAT, ns.DNAT, ns.Passthrough)
-		if ns.SessCreated > 0 || ns.SessActive > 0 || ns.OutOfPorts > 0 {
-			fmt.Printf("PAT: %d active sessions, %d created, %d expired, %d cleared, %d out-of-ports\n",
-				ns.SessActive, ns.SessCreated, ns.SessExpired, ns.SessCleared, ns.OutOfPorts)
-		}
+		printNATTotals(os.Stdout, ns)
 		if ns.Mappings > 0 || ns.Hairpin > 0 || ns.EIFAccepted > 0 {
 			fmt.Printf("     %d mappings, %d hairpinned, %d inbound accepted on a mapping\n",
 				ns.Mappings, ns.Hairpin, ns.EIFAccepted)
@@ -4762,4 +4758,40 @@ func natConsistencyText(res api.NATConsistency) string {
 		return "No violation in " + parts + ". " + skipped
 	}
 	return "ok: " + parts + " are sound, and the counts of mappings, subscribers and protocols agree with them"
+}
+
+// natSweepBehindSec is the lag from which `show nat` says that the expiry sweep is
+// behind. The sweep comes eight times a second and makes up for a tick it missed in
+// the next, so a healthy one reads 0. It reads 1 for a moment after something held it
+// off for a second: a long clear, a stall of the process. Two whole seconds it does
+// not reach unless it cannot keep up or does not run.
+const natSweepBehindSec = 2
+
+// natSweepLine is the line of `show nat` about the expiry sweep, or "" when there is
+// nothing to say. It goes by the lag. The number of positions with work left is not a
+// warning by itself: at a high rate of new sessions a sweep that keeps up has a few
+// between two of its ticks.
+func natSweepLine(ns api.NATState) string {
+	switch {
+	case ns.SweepWaitSec > 0:
+		return fmt.Sprintf("     expiry waits %d s for the clock to catch up (the clock was set back): idle sessions may stay longer until then", ns.SweepWaitSec)
+	case ns.SweepLagSec >= natSweepBehindSec:
+		return fmt.Sprintf("     the expiry sweep is %d s behind, %d positions of its wheel have work left: sessions may end late",
+			ns.SweepLagSec, ns.SweepOwing)
+	}
+	return ""
+}
+
+// printNATTotals is the first lines of `show nat`: the translations, the sessions, and
+// what there is to say about the expiry sweep.
+func printNATTotals(w io.Writer, ns api.NATState) {
+	fmt.Fprintf(w, "NAT: %d source-translations, %d dest-translations, %d passthrough\n",
+		ns.SNAT, ns.DNAT, ns.Passthrough)
+	if ns.SessCreated > 0 || ns.SessActive > 0 || ns.OutOfPorts > 0 {
+		fmt.Fprintf(w, "PAT: %d active sessions, %d created, %d expired, %d cleared, %d out-of-ports\n",
+			ns.SessActive, ns.SessCreated, ns.SessExpired, ns.SessCleared, ns.OutOfPorts)
+	}
+	if line := natSweepLine(ns); line != "" {
+		fmt.Fprintln(w, line)
+	}
 }

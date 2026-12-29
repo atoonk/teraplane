@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/atoonk/teraplane/api"
+	"github.com/atoonk/teraplane/internal/dataplane"
 )
 
 func natMetricsFixture() metricsSnapshot {
@@ -19,6 +20,7 @@ func natMetricsFixture() metricsSnapshot {
 		nat: api.NATState{
 			Enabled: true, SNAT: 100, DNAT: 90, Passthrough: 5,
 			SessCreated: 42, SessExpired: 12, SessCleared: 7, SessActive: 23, OutOfPorts: 3,
+			SweepExamined: 57, SweepOwing: 4, SweepLagSec: 9, SweepWaitSec: 6, SweepPasses: 77,
 			Sessions: &api.NATSessionSummary{
 				TCP: 20, UDP: 8, ICMP: 2,
 				Pools: []api.NATPoolInfo{
@@ -42,6 +44,16 @@ func TestRenderNATMetrics(t *testing.T) {
 		"teraplane_nat_sessions_expired_total 12",
 		"teraplane_nat_sessions_cleared_total 7",
 		"teraplane_nat_out_of_ports_total 3",
+		"# TYPE teraplane_nat_sweep_examined_total counter",
+		"teraplane_nat_sweep_examined_total 57",
+		"# TYPE teraplane_nat_sweep_owing_positions gauge",
+		"teraplane_nat_sweep_owing_positions 4",
+		"# TYPE teraplane_nat_sweep_passes_total counter",
+		"teraplane_nat_sweep_passes_total 77",
+		"# TYPE teraplane_nat_sweep_lag_seconds gauge",
+		"teraplane_nat_sweep_lag_seconds 9",
+		"# TYPE teraplane_nat_sweep_clock_wait_seconds gauge",
+		"teraplane_nat_sweep_clock_wait_seconds 6",
 		"teraplane_nat_translations_total 100",
 		"teraplane_nat_reverse_translations_total 90",
 		"teraplane_nat_passthrough_total 5",
@@ -100,6 +112,29 @@ func TestNATMetricsCardinalityIsBounded(t *testing.T) {
 			default:
 				t.Errorf("unbounded NAT metric label %q in %q", k, line)
 			}
+		}
+	}
+}
+
+// The store's numbers about its sweep reach the state, each in its own field, and from
+// there the metrics.
+func TestNATSweepNumbersReachTheStateAndTheMetrics(t *testing.T) {
+	var st api.NATState
+	natSweepState(&st, dataplane.NATSweepStats{Examined: 11, Owing: 22, LagSec: 33, WaitSec: 44, Passes: 55})
+	if st.SweepExamined != 11 || st.SweepOwing != 22 || st.SweepLagSec != 33 || st.SweepWaitSec != 44 || st.SweepPasses != 55 {
+		t.Fatalf("the state has %+v", st)
+	}
+	st.Enabled = true
+	out := renderMetrics(metricsSnapshot{version: "test", drops: map[string]uint64{}, nat: st})
+	for _, w := range []string{
+		"teraplane_nat_sweep_examined_total 11",
+		"teraplane_nat_sweep_owing_positions 22",
+		"teraplane_nat_sweep_lag_seconds 33",
+		"teraplane_nat_sweep_clock_wait_seconds 44",
+		"teraplane_nat_sweep_passes_total 55",
+	} {
+		if !strings.Contains(out, w) {
+			t.Errorf("metrics missing %q", w)
 		}
 	}
 }
