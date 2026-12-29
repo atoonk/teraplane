@@ -1241,6 +1241,48 @@ func TestSessionListOfAFullShard(t *testing.T) {
 	ownerSound(t, h, made)
 }
 
+// Thousands of entries in one cluster are listed without a search for each, which would be
+// quadratic. If they have moved, each is searched for, but only a few under one hold of the
+// lock, for the packets wait for it.
+func TestSessionListOfACluster(t *testing.T) {
+	const shard, n = 7, 3000
+	h := NewCGStore(1<<18, wholeRange(natExt, natExt+1), nil)
+	clusterOf(t, h, shard, n)
+	sh, hooked := &h.st.index.shards[shard], 0
+	searches, inHold, most := 0, 0, 0
+	testHookSessMoved = func() { searches++; inHold++; most = max(most, inHold) }
+	defer func() { testHookSessMoved, testHookSessList = nil, nil }()
+	list := func() int {
+		seen := map[[3]uint32]bool{}
+		h.st.listSessions(func(s *cgListed) {
+			inHold = 0 // no lock is held here
+			seen[[3]uint32{s.inAddr, uint32(s.inPort), uint32(s.remPort)}] = true
+		})
+		return len(seen)
+	}
+	if got := list(); got != n || searches != 0 {
+		t.Errorf("%d of %d listed, with %d searches", got, n, searches)
+	}
+	// One of the first entries goes, and others behind it move.
+	testHookSessList = func() {
+		if hooked++; hooked != shard+1 { // after this shard's entries were noted
+			return
+		}
+		for j := range sh.slots {
+			if hash, sess := sh.slots[j].load(); sess != cgNil && sess&cgSlotRevBit == 0 {
+				h.st.remove(hash, sess, cgFwd)
+				return
+			}
+		}
+	}
+	if got := list(); got != n-1 {
+		t.Errorf("%d of %d listed", got, n-1)
+	}
+	if searches == 0 || most > cgListSearches {
+		t.Errorf("%d searches, up to %d under one hold of the lock", searches, most)
+	}
+}
+
 // The sessions are listed while they come, some twice at the same moment, expire and are
 // cleared, and their records are used again at once. Each is listed as it is.
 func TestSessionListWhileSessionsComeAndGo(t *testing.T) {
@@ -2039,18 +2081,14 @@ func TestVerifyCostOfACluster(t *testing.T) {
 	}
 }
 
-// A cluster of thousands of entries does not hold the packets up: Verify leaves the far ones
-// out, and says so. It still sees one that no lookup reaches.
-func TestVerifyBoundsTheSearchInACluster(t *testing.T) {
-	defer func() { testHookVerifySteps = nil }()
-	const shard, n = 7, 4000
-	h := NewCGStore(1<<18, wholeRange(natExt, natExt+1), nil)
-	sh := &h.st.index.shards[shard]
-	last := uint32(0)
-	for i, made := uint32(0), 0; made < n; i++ {
+// clusterOf makes n sessions whose forward entries all want one of the first slots of a
+// shard. It returns the last one.
+func clusterOf(t *testing.T, h *CGStoreHandle, shard, n uint32) (last uint32) {
+	mask := h.st.index.shards[shard].mask
+	for i, made := uint32(0), uint32(0); made < n; i++ {
 		host, port, rem := lanHost+i>>26, uint16(1024+i>>16&0x3ff), uint16(i)
 		f := cgMakeKey(protoUDP, host, wanHost, port, rem, 0).hash()
-		if f>>24 != shard || f&sh.mask >= 256 {
+		if f>>24 != shard || f&mask >= 256 {
 			continue
 		}
 		se, idx := h.st.create(mkReq(protoUDP, host, port, wanHost, rem, 100))
@@ -2060,6 +2098,17 @@ func TestVerifyBoundsTheSearchInACluster(t *testing.T) {
 		last = idx
 		made++
 	}
+	return last
+}
+
+// A cluster of thousands of entries does not hold the packets up: Verify leaves the far ones
+// out, and says so. It still sees one that no lookup reaches.
+func TestVerifyBoundsTheSearchInACluster(t *testing.T) {
+	defer func() { testHookVerifySteps = nil }()
+	const shard, n = 7, 4000
+	h := NewCGStore(1<<18, wholeRange(natExt, natExt+1), nil)
+	sh := &h.st.index.shards[shard]
+	last := clusterOf(t, h, shard, n)
 	steps := uint64(0)
 	testHookVerifySteps = func(s uint64) { steps = s }
 	began := time.Now()
@@ -2518,6 +2567,21 @@ func TestVerifyKeepsNoMoreThanItReports(t *testing.T) {
 		{"mapping-refcount", func(st *cgStore) {
 			for i := range uint32(n) {
 				st.mappings.at(i).sessions.Add(1)
+			}
+		}},
+		{"index-foreign", func(st *cgStore) {
+			for i := range uint32(n) {
+				st.sessions.at(i).remPort++
+			}
+		}},
+		{"index-missing", func(st *cgStore) {
+			for i := range uint32(n) {
+				st.remove(st.sessions.at(i).keyOf(cgRev).hash(), i, cgRev)
+			}
+		}},
+		{"wheel-slot-mismatch", func(st *cgStore) {
+			for i := range uint32(n) {
+				st.sessions.at(i).wheelSlot++
 			}
 		}},
 		{"orphan-claim", func(st *cgStore) {

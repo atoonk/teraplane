@@ -155,7 +155,9 @@ const (
 const CGNotChecked = "index-not-checked"
 
 // cgEntrySum is what an index entry adds to a sum that does not depend on the order. It is
-// not linear, so that two entries which have each other's hash change the sum.
+// not linear, so that two entries which have each other's hash change the sum. Equal sums do
+// not prove that each entry has the right hash, but wrong ones that add up to the same 64
+// bits are a matter of chance, one in 2^64.
 func cgEntrySum(hash, sess uint32) uint64 {
 	x := uint64(sess)<<32 | uint64(hash)
 	x = (x ^ x>>30) * 0xbf58476d1ce4e5b9
@@ -167,11 +169,13 @@ func cgEntrySum(hash, sess uint32) uint64 {
 // of it.
 func (st *cgStore) verify() (v []CGViolation, counted bool) {
 	truncated := false
+	// room says whether the report takes one more finding. It is asked before add, because the
+	// arguments of add are allocated before it is called, and a damaged store has many findings.
+	room := func() bool {
+		truncated = truncated || len(v) >= cgVerifyMaxViolations
+		return len(v) < cgVerifyMaxViolations
+	}
 	add := func(check string, idx uint32, format string, args ...any) {
-		if len(v) >= cgVerifyMaxViolations {
-			truncated = true
-			return
-		}
 		v = append(v, CGViolation{Check: check, Index: idx, Detail: fmt.Sprintf(format, args...)})
 	}
 
@@ -245,17 +249,23 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 	idx := st.sessions.freeHead
 	for idx != cgNil {
 		if idx >= next {
-			add("free-list-range", idx, "free-list entry is past the high water mark %d", next)
+			if room() {
+				add("free-list-range", idx, "free-list entry is past the high water mark %d", next)
+			}
 			break
 		}
 		if is[idx]&isFree != 0 {
-			add("free-list-cycle", idx, "index appears twice in the free list: it was freed twice")
+			if room() {
+				add("free-list-cycle", idx, "index appears twice in the free list: it was freed twice")
+			}
 			break
 		}
 		is[idx] |= isFree
 		freeWalked++
 		if freeWalked > next+1 {
-			add("free-list-cycle", idx, "free list is longer than the slab")
+			if room() {
+				add("free-list-cycle", idx, "free list is longer than the slab")
+			}
 			break
 		}
 		idx = st.sessions.at(idx).wheelNext
@@ -264,8 +274,10 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 	st.sessions.mu.Unlock()
 
 	if freeWalked != freeN {
-		add("free-list-count", cgNil, "free list walks %d entries but freeN says %d",
-			freeWalked, freeN)
+		if room() {
+			add("free-list-count", cgNil, "free list walks %d entries but freeN says %d",
+				freeWalked, freeN)
+		}
 	}
 
 	// Copy the records that the index names. The shard locks keep those as they are; the
@@ -337,36 +349,46 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 			idx := w.idx
 			w.idx = cgNil // the chain is not walkable past a fault
 			if idx >= next {
-				add("wheel-range", idx, "chain in shard %d slot %d points past the "+
-					"high water mark %d", w.shard, w.slot, next)
+				if room() {
+					add("wheel-range", idx, "chain in shard %d slot %d points past the "+
+						"high water mark %d", w.shard, w.slot, next)
+				}
 				continue
 			}
 			at := uint32(w.shard*cgWheelSlots + w.slot)
 			if is[idx]&isSeen != 0 {
 				if was := links[idx].at; was == at {
-					add("wheel-cycle", idx, "chain in shard %d slot %d returns to this "+
-						"index: a session is its own successor, and the sweeper will "+
-						"reclaim it once per lap", w.shard, w.slot)
+					if room() {
+						add("wheel-cycle", idx, "chain in shard %d slot %d returns to this "+
+							"index: a session is its own successor, and the sweeper will "+
+							"reclaim it once per lap", w.shard, w.slot)
+					}
 				} else {
-					add("wheel-duplicate", idx, "reachable from two chains (shard %d slot %d and "+
-						"shard %d slot %d): two sweepers can claim it, and it will be "+
-						"freed twice", was/cgWheelSlots, was%cgWheelSlots, w.shard, w.slot)
+					if room() {
+						add("wheel-duplicate", idx, "reachable from two chains (shard %d slot %d and "+
+							"shard %d slot %d): two sweepers can claim it, and it will be "+
+							"freed twice", was/cgWheelSlots, was%cgWheelSlots, w.shard, w.slot)
+					}
 				}
 				continue
 			}
 			is[idx] |= isSeen
 			links[idx].at = at
 			if is[idx]&isFree != 0 {
-				add("wheel-freed", idx, "a FREED index is linked into shard %d slot %d; "+
-					"every sweep of that slot will reclaim it again", w.shard, w.slot)
+				if room() {
+					add("wheel-freed", idx, "a FREED index is linked into shard %d slot %d; "+
+						"every sweep of that slot will reclaim it again", w.shard, w.slot)
+				}
 				continue // it can be somebody else's by now: do not read it
 			}
 			if is[idx]&isCopied == 0 {
 				read(idx) // no entry names it, but the wheel does
 			}
 			if w.n++; w.n > next+1 {
-				add("wheel-runaway", idx, "chain in shard %d slot %d is longer than the "+
-					"slab", w.shard, w.slot)
+				if room() {
+					add("wheel-runaway", idx, "chain in shard %d slot %d is longer than the "+
+						"slab", w.shard, w.slot)
+				}
 				continue
 			}
 			w.idx = links[idx].next
@@ -401,13 +423,17 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 			run++
 			si := sess & cgSlotIdxMask
 			if si >= next {
-				add("index-range", si, "index slot in shard %d points past the high water "+
-					"mark %d", shard, next)
+				if room() {
+					add("index-range", si, "index slot in shard %d points past the high water "+
+						"mark %d", shard, next)
+				}
 				continue
 			}
 			if is[si]&isFree != 0 {
-				add("index-freed", si, "index slot in shard %d resolves to a FREED session: "+
-					"a lookup would translate a packet with a recycled record", shard)
+				if room() {
+					add("index-freed", si, "index slot in shard %d resolves to a FREED session: "+
+						"a lookup would translate a packet with a recycled record", shard)
+				}
 				continue
 			}
 			dir := cgDir(sess >> 31)
@@ -416,8 +442,10 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 				want = st.sessions.at(si).keyOf(dir).hash()
 			}
 			if hash != want || hash>>24 != uint32(shard) {
-				add("index-foreign", si, "%s entry in shard %d has hash %#x, the session's key has %#x",
-					cgEntryName[dir], shard, hash, want)
+				if room() {
+					add("index-foreign", si, "%s entry in shard %d has hash %#x, the session's key has %#x",
+						cgEntryName[dir], shard, hash, want)
+				}
 				continue
 			}
 			if entriesOf(is[si], dir) < 3 {
@@ -427,8 +455,10 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 			// names another session for the same key.
 			dist := (j - hash) & sh.mask
 			if int(dist) >= run {
-				add("index-unreachable", si, "%s entry in shard %d slot %d lies behind the empty slot %d",
-					cgEntryName[dir], shard, j, (j-uint32(run))&sh.mask)
+				if room() {
+					add("index-unreachable", si, "%s entry in shard %d slot %d lies behind the empty slot %d",
+						cgEntryName[dir], shard, j, (j-uint32(run))&sh.mask)
+				}
 				continue
 			}
 			if dist > cgVerifySearch {
@@ -440,24 +470,32 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 				h2, s2 := sh.slots[i].load()
 				if o := s2 & cgSlotIdxMask; h2 == hash && cgDir(s2>>31) == dir && o < next &&
 					is[o]&isFree == 0 && st.sessions.at(o).keyOf(dir) == st.sessions.at(si).keyOf(dir) {
-					add("index-duplicate", si, "session %d has the same %s key, and its entry is found first",
-						o, cgEntryName[dir])
+					if room() {
+						add("index-duplicate", si, "session %d has the same %s key, and its entry is found first",
+							o, cgEntryName[dir])
+					}
 					break
 				}
 			}
 		}
 		if far > 0 {
-			add(CGNotChecked, cgNil, "shard %d has %d entries that a lookup finds only after more than %d "+
-				"others. That is no damage, but whether one of those has the same key was not checked",
-				shard, far, cgVerifySearch)
+			if room() {
+				add(CGNotChecked, cgNil, "shard %d has %d entries that a lookup finds only after more than %d "+
+					"others. That is no damage, but whether one of those has the same key was not checked",
+					shard, far, cgVerifySearch)
+			}
 		}
 		if used != sh.used {
-			add("index-used", cgNil, "shard %d counts %d used slots, %d are occupied",
-				uint32(shard), sh.used, used)
+			if room() {
+				add("index-used", cgNil, "shard %d counts %d used slots, %d are occupied",
+					uint32(shard), sh.used, used)
+			}
 		}
 		if used >= len(sh.slots) {
-			add("index-full", cgNil, "shard %d has no empty slot: a lookup of a key that is not there never ends",
-				shard)
+			if room() {
+				add("index-full", cgNil, "shard %d has no empty slot: a lookup of a key that is not there never ends",
+					shard)
+			}
 		}
 	}
 
@@ -486,37 +524,49 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 		if seen {
 			shard, slot := links[i].at/cgWheelSlots, links[i].at%cgWheelSlots
 			if se.wheelSlot != slot {
-				add("wheel-slot-mismatch", i, "is linked in slot %d but records slot %d; "+
-					"an unlink would go looking in the wrong chain", slot, se.wheelSlot)
+				if room() {
+					add("wheel-slot-mismatch", i, "is linked in slot %d but records slot %d; "+
+						"an unlink would go looking in the wrong chain", slot, se.wheelSlot)
+				}
 			}
 			if want := se.keyOf(cgFwd).hash() >> 24; want != shard {
-				add("wheel-shard", i, "is linked in shard %d, but its forward entry belongs in "+
-					"shard %d: a sweeper would look for the entry in the wrong one", shard, want)
+				if room() {
+					add("wheel-shard", i, "is linked in shard %d, but its forward entry belongs in "+
+						"shard %d: a sweeper would look for the entry in the wrong one", shard, want)
+				}
 			}
 			if dying {
 				// It is claimed and taken out of its chain under one lock.
-				add("wheel-claimed", i, "is claimed by a sweeper and still in the chain of slot %d: "+
-					"the next sweep drops it, and nothing will ever reclaim it", slot)
+				if room() {
+					add("wheel-claimed", i, "is claimed by a sweeper and still in the chain of slot %d: "+
+						"the next sweep drops it, and nothing will ever reclaim it", slot)
+				}
 			}
 			// Without its two entries the session's conversation goes on in another
 			// session, or an answer finds none.
 			for _, dir := range [2]cgDir{cgFwd, cgRev} {
 				if n := entriesOf(is[i], dir); n != 1 {
-					add("index-missing", i, "live session has %d %s entries, want one", n, cgEntryName[dir])
+					if room() {
+						add("index-missing", i, "live session has %d %s entries, want one", n, cgEntryName[dir])
+					}
 				}
 			}
 		} else if dying {
 			claimed = cgKeep(claimed, i)
 			// The reverse entry may still be there for a moment.
 			if entriesOf(is[i], cgFwd) != 0 {
-				add("index-claimed", i, "is claimed and still has its forward entry: that goes under the "+
-					"same lock as the claim, and the sweeper does not come back for it")
+				if room() {
+					add("index-claimed", i, "is claimed and still has its forward entry: that goes under the "+
+						"same lock as the claim, and the sweeper does not come back for it")
+				}
 			}
 		} else {
 			// Every path that takes a session out of its chain files it again under
 			// the same lock, or claims it.
-			add("wheel-orphan", i, "live session records slot %d but is in no chain at all: "+
-				"nothing will ever expire it, and its port is held forever", se.wheelSlot)
+			if room() {
+				add("wheel-orphan", i, "live session records slot %d but is in no chain at all: "+
+					"nothing will ever expire it, and its port is held forever", se.wheelSlot)
+			}
 		}
 		byProto[cgProtoOf(se.state.Load())]++
 		if m := se.mapIdx; m != cgNil && m < mapNext {
@@ -550,8 +600,10 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 	}
 
 	if got := int(next - freeN); got != liveN {
-		add("live-count", cgNil, "live() reports %d but %d indices are actually in use "+
-			"(next=%d freeN=%d): the slab counters have drifted or wrapped", got, liveN, next, freeN)
+		if room() {
+			add("live-count", cgNil, "live() reports %d but %d indices are actually in use "+
+				"(next=%d freeN=%d): the slab counters have drifted or wrapped", got, liveN, next, freeN)
+		}
 	}
 
 	// The counts that the bookkeeping changes are compared here and judged at the end.
@@ -622,14 +674,20 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 	// --- 7. the verdict on what the bookkeeping changes ---------------------
 	if counted = st.booksBegun() == done; counted {
 		for _, a := range differ {
-			add(a.check, a.idx, a.format, a.got, a.want)
+			if room() {
+				add(a.check, a.idx, a.format, a.got, a.want)
+			}
 		}
 		for _, i := range unfiled {
-			add("orphan-index", i, "index is not free, but in no wheel chain and in no index")
+			if room() {
+				add("orphan-index", i, "index is not free, but in no wheel chain and in no index")
+			}
 		}
 		for _, i := range claimed {
-			add("orphan-claim", i, "is claimed, but no sweeper is reclaiming it: it holds its "+
-				"mapping and its place in the subscriber's quota forever")
+			if room() {
+				add("orphan-claim", i, "is claimed, but no sweeper is reclaiming it: it holds its "+
+					"mapping and its place in the subscriber's quota forever")
+			}
 		}
 	}
 

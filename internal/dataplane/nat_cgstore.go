@@ -1031,25 +1031,31 @@ type cgListed struct {
 // cgListBatch is how many sessions the listing copies under one hold of a shard's lock.
 const cgListBatch = 64
 
+// cgListSearches is for how many moved entries the listing searches under one hold.
+const cgListSearches = 8
+
 // listSessions calls fn with a copy of every session in the index, shard by shard. A
 // session that is there all the while is listed once. One that comes or goes meanwhile
 // may be listed or not.
 //
 // The records cannot be walked without the index: an unlocked one can be freed and be
 // another session's at any time (find). So the slots of a shard are copied first, and then
-// the records are read, a batch at a time, each only if its entry is still there.
+// the records are read, a batch at a time, each only if its entry is still there: in the
+// slot where it was, or, if it has moved, where a search finds it. In a long cluster such a
+// search passes all the entries before it, so few of them are made under one hold.
 // That holds the shard's lock for a short time only, which matters because a creation that
 // waits for it makes the packets of the shard's sessions wait too. No lock is held during
 // fn. It gets the copy for the time of the call.
 func (st *cgStore) listSessions(fn func(s *cgListed)) {
-	type entry struct{ hash, idx uint32 }
+	type entry struct{ hash, idx, slot uint32 }
 	entries := make([]entry, len(st.index.shards[0].slots)) // all shards have as many
 	batch := make([]cgListed, 0, cgListBatch)
 	for i := range st.index.shards {
 		sh := &st.index.shards[i]
 		sh.mu.RLock()
 		for j := range entries {
-			entries[j].hash, entries[j].idx = sh.slots[j].load()
+			hash, idx := sh.slots[j].load()
+			entries[j] = entry{hash, idx, uint32(j)}
 		}
 		sh.mu.RUnlock()
 		n := 0
@@ -1063,13 +1069,20 @@ func (st *cgStore) listSessions(fn func(s *cgListed)) {
 			testHookSessList()
 		}
 		for rest := entries[:n]; len(rest) > 0; {
-			now := rest[:min(len(rest), cgListBatch)]
-			rest = rest[len(now):]
 			batch = batch[:0]
+			searches := 0
 			sh.mu.RLock()
-			for _, e := range now {
-				if !sh.has(e.hash, e.idx, cgFwd) {
-					continue
+			for len(rest) > 0 && len(batch) < cgListBatch && searches < cgListSearches {
+				e := rest[0]
+				rest = rest[1:]
+				if hash, idx := sh.slots[e.slot].load(); hash != e.hash || idx != e.idx {
+					searches++
+					if testHookSessMoved != nil {
+						testHookSessMoved()
+					}
+					if !sh.has(e.hash, e.idx, cgFwd) {
+						continue
+					}
 				}
 				se := st.sessions.at(e.idx)
 				batch = append(batch, cgListed{
@@ -1090,6 +1103,9 @@ func (st *cgStore) listSessions(fn func(s *cgListed)) {
 // testHookSessList is nil in production. A test changes the store with it after the
 // listing has noted a shard's entries and before it reads their records.
 var testHookSessList func()
+
+// testHookSessMoved is nil in production. A test counts with it the searches of the listing.
+var testHookSessMoved func()
 
 // Active is the live session count, from the slab's own accounting.
 func (st *cgStore) Active() int { return st.sessions.live() }
