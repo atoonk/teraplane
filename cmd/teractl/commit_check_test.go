@@ -209,3 +209,53 @@ func TestUnknownWordsAreRefusedBeforeAnythingChanges(t *testing.T) {
 		}
 	}
 }
+
+// A commit that waits to be confirmed is made permanent by the next commit. The check
+// says so, and it says when the candidate differs from what runs although no change is
+// planned: in parts that are inactive, or in comments. "No changes." alone hid both.
+func TestCommitCheckSaysWhatElseACommitWouldDo(t *testing.T) {
+	r := newCLIRig(t)
+	r.ok["/v1/config/validate"] = api.DiffResult{Plan: "No changes.\n", Publishes: true, ConfirmPending: 41}
+	out, _, err := r.run("commit check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"No changes.",
+		"differs from what runs only in parts that are inactive or in comments",
+		"a new generation",
+		"Generation 41 waits to be confirmed",
+		"A commit now makes it permanent",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("commit check does not say %q:\n%s", want, out)
+		}
+	}
+	r.ok["/v1/config/validate"] = api.DiffResult{Plan: "No changes.\n"}
+	if out, _, _ := r.run("commit check"); strings.Contains(out, "inactive") || strings.Contains(out, "waits to be confirmed") {
+		t.Errorf("a candidate that is what runs, nothing waiting:\n%s", out)
+	}
+	if out, _, _ := r.run("commit check"); !strings.Contains(out, "a commit makes no new generation") || strings.Contains(out, "-confirm 5m") {
+		t.Errorf("a candidate that is what runs:\n%s", out)
+	}
+}
+
+// With -json the check prints the router's answer as it is, as the show commands do.
+func TestCommitCheckAndConfigValidateInJSON(t *testing.T) {
+	r := newCLIRig(t)
+	r.ok["/v1/config/validate"] = api.DiffResult{Plan: "No changes.\n", Publishes: true, ConfirmPending: 41,
+		Warnings: []string{"w"}}
+	for _, cmd := range []string{"commit check", "config validate"} {
+		pr, pw, _ := os.Pipe()
+		stdout := os.Stdout
+		os.Stdout = pw
+		err := run(context.Background(), r.c, strings.Fields(cmd), true)
+		os.Stdout = stdout
+		pw.Close()
+		raw, _ := io.ReadAll(pr)
+		var got api.DiffResult
+		if err != nil || json.Unmarshal(raw, &got) != nil || got.ConfirmPending != 41 || !got.Publishes || len(got.Warnings) != 1 {
+			t.Errorf("%s -json: %v, printed %q", cmd, err, raw)
+		}
+	}
+}

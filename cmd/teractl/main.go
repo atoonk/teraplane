@@ -477,6 +477,9 @@ func run(ctx context.Context, c *client.Client, args []string, asJSON bool) erro
 			if err != nil {
 				return err
 			}
+			if asJSON {
+				return printJSON(res)
+			}
 			fmt.Print(res.Plan)
 			fmt.Println("configuration check succeeds")
 			printWarnings(res.Warnings)
@@ -493,7 +496,7 @@ func run(ctx context.Context, c *client.Client, args []string, asJSON bool) erro
 			if len(args) != 2 {
 				return fmt.Errorf("commit check takes nothing after it (nothing was checked or committed)\n%s", commitForm)
 			}
-			return commitCheck(ctx, c)
+			return commitCheck(ctx, c, asJSON)
 		}
 		fs := flag.NewFlagSet("commit", flag.ContinueOnError)
 		comment := fs.String("comment", "", "commit comment")
@@ -4802,7 +4805,7 @@ const commitForm = "commit [-comment C] [-confirm 5m] [-if-match N]   apply the 
 // doing it. The router checks the candidate as a commit does before it applies
 // anything and plans the changes. It does not touch the candidate, what runs, what
 // is saved, or a commit that waits to be confirmed.
-func commitCheck(ctx context.Context, c *client.Client) error {
+func commitCheck(ctx context.Context, c *client.Client, asJSON bool) error {
 	res, err := c.Validate(ctx)
 	if err != nil {
 		var ae *client.APIError
@@ -4811,29 +4814,49 @@ func commitCheck(ctx context.Context, c *client.Client) error {
 		}
 		return err
 	}
+	if asJSON {
+		return printJSON(res)
+	}
 	fmt.Print(res.Plan)
 	fmt.Println("commit check: the candidate is in order. Nothing was applied.")
-	if len(res.Changes) != 0 {
-		restarts := 0
-		for _, ch := range res.Changes {
-			if ch.PortRestart {
-				restarts++
-			}
+	restarts := 0
+	for _, ch := range res.Changes {
+		if ch.PortRestart {
+			restarts++
 		}
-		switch {
-		case restarts == 0:
-			fmt.Println("No port restarts: a commit applies this without taking a port down.")
-		case restarts == 1:
-			fmt.Printf("1 of the %d changes restarts the ports: a commit takes every port down and up again.\n", len(res.Changes))
-		default:
-			fmt.Printf("%d of the %d changes restart the ports: a commit takes every port down and up again.\n", restarts, len(res.Changes))
-		}
+	}
+	// A planned change is a commit, whatever else the answer says.
+	publishes := res.Publishes || len(res.Changes) != 0
+	switch {
+	case !publishes:
+		fmt.Println("The candidate is what runs: a commit makes no new generation.")
+	case len(res.Changes) == 0:
+		// "No changes." is not all of it: such a commit is still a commit.
+		fmt.Println("The candidate differs from what runs only in parts that are inactive or in comments:")
+		fmt.Println("a commit changes nothing that runs, and makes a new generation.")
+	case restarts == 0:
+		fmt.Println("No port restarts: a commit applies this without taking a port down.")
+	case restarts == 1:
+		fmt.Printf("1 of the %d changes restarts the ports: a commit takes every port down and up again.\n", len(res.Changes))
+	default:
+		fmt.Printf("%d of the %d changes restart the ports: a commit takes every port down and up again.\n", restarts, len(res.Changes))
+	}
+	switch {
+	case res.ConfirmPending != 0 && publishes:
+		fmt.Printf("Generation %d waits to be confirmed. A commit now makes it permanent: it is no longer\n", res.ConfirmPending)
+		fmt.Println("rolled back by itself. A commit with -confirm is checked for its own way back as well,")
+		fmt.Println("which this check does not do.")
+	case res.ConfirmPending != 0:
+		fmt.Printf("Generation %d waits to be confirmed, and goes back by itself unless it is.\n", res.ConfirmPending)
 	}
 	printWarnings(res.Warnings)
 	// What it cannot know.
 	fmt.Println()
 	fmt.Println("A check does not open a device or a socket. What only fails then shows when the")
 	fmt.Println("candidate is committed: a port that will not open, a listener's address in use.")
-	fmt.Println("`commit -confirm 5m` goes back by itself unless it is confirmed.")
+	if publishes {
+		// With nothing to publish, -confirm arms no timer.
+		fmt.Println("`commit -confirm 5m` goes back by itself unless it is confirmed.")
+	}
 	return nil
 }

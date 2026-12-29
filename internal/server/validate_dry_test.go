@@ -52,7 +52,8 @@ func TestCheckOfTheCandidateChangesNothing(t *testing.T) {
 	ok("PATCH", "/v1/config/candidate", "text/plain", "set routing table main route 10.41.0.0/24 next-hop 10.1.0.2")
 
 	// The seconds left of the confirmation go down by themselves.
-	left := regexp.MustCompile(`"confirm[A-Za-z]*(Seconds|Remaining|Left|Deadline|In)[A-Za-z]*":[^,}]*`)
+	// So does the uptime go up.
+	left := regexp.MustCompile(`"(uptimeSec|confirm[A-Za-z]*(Seconds|Remaining|Left|Deadline|In)[A-Za-z]*)":[^,}]*`)
 	snapshot := func() string {
 		t.Helper()
 		var b strings.Builder
@@ -84,6 +85,10 @@ func TestCheckOfTheCandidateChangesNothing(t *testing.T) {
 	for range 3 {
 		if plan := ok("POST", "/v1/config/validate", "", ""); !strings.Contains(plan, "10.41.0.0/24") {
 			t.Errorf("the check does not plan the staged change: %s", plan)
+		} else if !strings.Contains(plan, `"publishes":true`) || !regexp.MustCompile(`"confirmPending":[1-9]`).MatchString(plan) {
+			// What a commit would do besides: make a generation, and with it make
+			// the waiting commit permanent.
+			t.Errorf("the check does not say that a commit makes a generation and which commit waits: %s", plan)
 		}
 	}
 	if after := snapshot(); after != before {

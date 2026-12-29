@@ -96,6 +96,19 @@ type DiffResult struct {
 	// before it is committed. Never a reason the check failed: a check that
 	// fails returns an error instead.
 	Warnings []string `json:"warnings,omitempty"`
+	// Publishes and ConfirmPending are what a commit of the candidate would do
+	// besides the changes: they are set by the check of the candidate
+	// (POST /v1/config/validate), not by the diff.
+	//
+	// Publishes is true when a commit would make a new generation. It can be true
+	// with no change planned: the candidate then differs from what runs only in
+	// parts that are inactive or in comments, and a commit of it is still a
+	// commit, with a new generation and an entry in the rollback ring.
+	Publishes bool `json:"publishes,omitempty"`
+	// ConfirmPending is the generation of a commit that waits to be confirmed, or
+	// 0. A commit that makes a new generation makes that one permanent: its timer
+	// is taken away, and it is not rolled back.
+	ConfirmPending uint64 `json:"confirmPending,omitempty"`
 }
 
 // Change mirrors config.Change for the wire.
