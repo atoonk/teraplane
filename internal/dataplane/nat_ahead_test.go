@@ -866,7 +866,8 @@ func natAheadSent(t *testing.T, r *natCmpRig) []byte {
 
 // Three workers, the sweeper and an operator at once, with sessions that end all the
 // time. Each packet says which inside socket it is from, and the remote host sends
-// it back: it has to arrive at that socket. NAT_SOAK_SECONDS makes it run longer.
+// it back: it has to arrive at that socket, and it has to arrive. While a socket is in use
+// it keeps its external address and port. NAT_SOAK_SECONDS makes it run longer.
 func TestNATShortSoak(t *testing.T) {
 	secs := 1
 	if s, err := strconv.Atoi(os.Getenv("NAT_SOAK_SECONDS")); err == nil {
@@ -888,7 +889,18 @@ func TestNATShortSoak(t *testing.T) {
 			began := time.Now()
 			end := began.Add(time.Duration(secs) * time.Second)
 			var gen atomic.Uint64 // counts when a clear begins, and when it ends
-			var short, missed, home atomic.Uint64
+			var short, missed, home, kept, back atomic.Uint64
+			const fresh = 500 * time.Millisecond // nothing ends so soon after a packet
+			// What the external address and port of an inside socket were, by its protocol,
+			// address and port.
+			type outside struct {
+				addr uint32
+				port uint16
+				sent time.Time
+				gen  uint64
+			}
+			var seenMu sync.Mutex
+			seen := map[string]outside{}
 			var bad atomic.Pointer[string]
 			fail := func(what string, b []byte) {
 				s := fmt.Sprintf("%s: %x", what, b)
@@ -905,6 +917,7 @@ func TestNATShortSoak(t *testing.T) {
 				}
 				var echoes []echo
 				now, nowGen := time.Now(), uint64(0)
+				arrived := 0
 				dp.TxHook = func(_ BufferID, m *PacketBuffer, b []byte) {
 					ip := b[EthHeaderLen:]
 					if ChecksumIPv4(ip[:IPv4HeaderLen]) != 0 || !natAheadL4Valid(ip) {
@@ -913,6 +926,20 @@ func TestNATShortSoak(t *testing.T) {
 					if m.OutputIf == 1 {
 						if a := binary.BigEndian.Uint32(ip[12:]); a-natExt > 1 && a != natExt+9 {
 							fail("not translated", b)
+						}
+						who := string(ip[9:10]) + string(b[name:name+6])
+						is := outside{binary.BigEndian.Uint32(ip[12:]), binary.BigEndian.Uint16(ip[20:]), now, nowGen}
+						seenMu.Lock()
+						was, ok := seen[who]
+						if !ok || !was.sent.After(now) {
+							seen[who] = is
+						}
+						seenMu.Unlock()
+						if ok && was.gen == nowGen && nowGen%2 == 0 && gen.Load() == nowGen && time.Since(was.sent) < fresh {
+							kept.Add(1)
+							if was.addr != is.addr || was.port != is.port {
+								fail(fmt.Sprintf("another external port than %x:%d", was.addr, was.port), b)
+							}
 						}
 						flags := uint8(tcpFlagACK)
 						if ip[9] == protoTCP && ip[33]&tcpFlagSYN != 0 {
@@ -925,6 +952,7 @@ func TestNATShortSoak(t *testing.T) {
 						echoes = append(echoes, echo{e, now})
 						return
 					}
+					arrived++
 					// The echo of a packet from this vector or the one before.
 					if binary.BigEndian.Uint32(b[name:]) != binary.BigEndian.Uint32(ip[16:]) || binary.BigEndian.Uint16(b[name+4:]) != binary.BigEndian.Uint16(ip[22:]) {
 						// Unless a clear has run since: then the port may have a new owner.
@@ -948,13 +976,16 @@ func TestNATShortSoak(t *testing.T) {
 							dp.SetNAT(c)
 						}
 						var v []natCmpPkt
+						current := true // no clear has run since the packets that are answered
 						for _, e := range echoes {
 							// A late one may meet the next owner of its port.
-							if now.Sub(e.sent) < 500*time.Millisecond && rng.Intn(3) > 0 {
+							if now.Sub(e.sent) < fresh && rng.Intn(3) > 0 {
 								v = append(v, natCmpPkt{outside: 1, b: e.b})
+								current = current && binary.BigEndian.Uint64(e.b[name+8:]) == nowGen
 							}
 						}
-						echoes = echoes[:0]
+						echoes, arrived = echoes[:0], 0
+						answers := len(v)
 						// Old flows fall idle and end, new ones come.
 						base := 2000 + int(now.Sub(began).Milliseconds()/250*8)%40000
 						for range 32 {
@@ -972,6 +1003,12 @@ func TestNATShortSoak(t *testing.T) {
 						}
 						r.runFrame(v)
 						r.out = r.out[:0]
+						if current && nowGen%2 == 0 && gen.Load() == nowGen && time.Since(now) < fresh {
+							back.Add(uint64(answers))
+							if arrived != answers {
+								fail(fmt.Sprintf("%d of %d answers arrived", arrived, answers), nil)
+							}
+						}
 					}
 					short.Add(dp.natVec.short)
 					missed.Add(dp.natVec.missed)
@@ -1022,8 +1059,8 @@ func TestNATShortSoak(t *testing.T) {
 			if v := h.verifyAtRest(); len(v) != 0 {
 				t.Error("at the end:", v)
 			}
-			t.Logf("short path %d, tried in vain %d, home %d, sessions made %d, expired %d", short.Load(), missed.Load(), home.Load(), h.st.created.Load(), h.st.expired.Load())
-			if short.Load() < 1000 || missed.Load() == 0 || home.Load() < 1000 {
+			t.Logf("short path %d, tried in vain %d, home %d, same port %d, answers counted %d, sessions made %d, expired %d", short.Load(), missed.Load(), home.Load(), kept.Load(), back.Load(), h.st.created.Load(), h.st.expired.Load())
+			if short.Load() < 1000 || missed.Load() == 0 || home.Load() < 1000 || kept.Load() < 1000 || back.Load() < 1000 {
 				t.Error("too little came through")
 			}
 		})
