@@ -11,11 +11,13 @@ package server
 // renderMetrics is pure, so the exposition is asserted directly.
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/atoonk/teraplane/api"
 
+	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/dataplane"
 )
 
@@ -221,7 +223,7 @@ func TestDroppedRecordsIsSeparateFromDroppedRefusals(t *testing.T) {
 func TestRefusalNotesPointTheRightWay(t *testing.T) {
 	for _, f := range natFailureTable(dataplane.CGRefusals{
 		SessionLimit: 1, PortLimit: 2, PoolExhausted: 3, StoreFull: 4,
-		PortlessCollision: 5, BlockGridFull: 6, DetGround: 7,
+		PortlessCollision: 5, BlockGridFull: 6, DetGround: 7, KeyTaken: 8, Transient: 10,
 	}) {
 		note := strings.ToLower(f.Note)
 		if f.Reason != "block-grid-full" {
@@ -239,11 +241,54 @@ func TestRefusalNotesPointTheRightWay(t *testing.T) {
 			t.Errorf("%s does not name the metric to look at:\n%s", f.Reason, f.Note)
 		}
 	}
+	want := map[string]uint64{"pool-exhausted": 3, "transient": 10}
+	for _, f := range natFailureTable(dataplane.CGRefusals{PoolExhausted: 3, Transient: 10}) {
+		if f.Count != want[f.Reason] {
+			t.Errorf("%s: %d, want %d", f.Reason, f.Count, want[f.Reason])
+		}
+		delete(want, f.Reason)
+	}
+	if len(want) != 0 {
+		t.Errorf("not in the table: %v", want)
+	}
 	// Every reason must carry a note; a bare count during an incident is a
 	// question, not an answer.
 	for _, f := range natFailureTable(dataplane.CGRefusals{}) {
 		if f.Reason == "" || f.Note == "" {
 			t.Errorf("refusal reason %q has no remediation note", f.Reason)
+		}
+	}
+}
+
+// The note on the port limit has to lead to a configuration that is accepted: the limit is one
+// for all cgnat rules, and a commit that raises it in one of them only is refused.
+func TestPortLimitNoteFitsTheValidation(t *testing.T) {
+	valid := func(alpha, beta int) error {
+		cfg, err := config.Parse("t", fmt.Sprintf(`interfaces {
+    a { driver afpacket; address 10.1.0.1/24; nat inside; }
+    b { driver afpacket; address 203.0.113.1/24; nat outside; }
+}
+nat {
+    pool p { prefix 198.51.100.0/30; }
+    cgnat alpha { from 10.1.0.0/25; pool p; max-ports-per-subscriber %d; }
+    cgnat beta { from 10.1.0.128/25; pool p; max-ports-per-subscriber %d; }
+}`, alpha, beta))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return config.Validate(cfg)
+	}
+	for _, same := range []int{128, 256} {
+		if err := valid(same, same); err != nil {
+			t.Errorf("%d ports in both rules: %v", same, err)
+		}
+	}
+	if err := valid(256, 128); err == nil || !strings.Contains(err.Error(), "max-ports-per-subscriber") {
+		t.Errorf("raised in one rule only: %v, want a complaint about max-ports-per-subscriber", err)
+	}
+	for _, f := range natFailureTable(dataplane.CGRefusals{}) {
+		if f.Reason == "subscriber-port-limit" && !strings.Contains(f.Note, "in all of them") {
+			t.Errorf("the note does not say to raise it in every rule: %s", f.Note)
 		}
 	}
 }

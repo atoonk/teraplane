@@ -480,8 +480,8 @@ exactly_one_reason() { # <label> <want:pool|grid|subsess|subport> <before-row> <
     # A reason counts refused creations, not lost packets: a packet whose own session was
     # refused can go with one that another worker has made of the same conversation.
     #
-    # THE OTHER REASONS. session-table-full, portless-collision and
-    # session-key-taken are the ones with no column of their own, and the
+    # THE OTHER REASONS. session-table-full, portless-collision, session-key-taken,
+    # deterministic-ground and transient are the ones with no column of their own, and the
     # first version of this check tracked only four. That is a substitution
     # blind spot exactly where it matters: case 5 ran into session-table-full
     # 29.1 million times, and a check watching four counters would have said
@@ -491,7 +491,7 @@ exactly_one_reason() { # <label> <want:pool|grid|subsess|subport> <before-row> <
     b_tot=$(num "$(f refusals_total "$3")" 0); a_tot=$(num "$(f refusals_total "$4")" 0)
     local d_other=$(( (a_tot-b_tot) - (d_pool+d_grid+d_sess+d_port) ))
     [ "$d_other" -lt 0 ] && d_other=0
-    note "$label: unnamed reasons (session-table-full, portless-collision, session-key-taken) +${d_other}"
+    note "$label: other reasons (session-table-full, portless-collision, session-key-taken, deterministic-ground, transient) +${d_other}"
 
     local want_d others o1 o2 o3 wname
     case "$want" in

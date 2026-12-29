@@ -380,9 +380,9 @@ func (ix *cgMapIndex) remove(h, idx uint32) bool {
 // mappingFor returns the mapping for an inside socket, creating one (and
 // allocating its external port) if this is the socket's first conversation.
 // It reports the mapping index, whether it CREATED a new mapping (vs reused an
-// existing one), and what the caller is to say if there is none (cgNil): cgSessRefused,
-// also when the mapping table is full, cgSessCollide, or cgSessTaken for a fault. With a
-// mapping, new or not, that is cgSessNew.
+// existing one), and what the caller is to say if there is none (cgNil): cgSessNoPort,
+// cgSessNoRoom, cgSessFull when the mapping table is, cgSessCollide, cgSessTaken for a
+// fault, cgSessRetry, or cgSessRefused. With a mapping, new or not, that is cgSessNew.
 //
 // The lock is per inside socket rather than global: two workers opening
 // different sockets never meet, and two workers opening the SAME socket at the
@@ -423,7 +423,8 @@ func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool,
 		// finish, so it cannot make progress while we hold it -- creating a
 		// replacement here would collide with the entry it is about to remove.
 		// So this packet is refused, and a later one finds the lock free.
-		return cgNil, false, cgSessRefused
+		st.transient.Add(1)
+		return cgNil, false, cgSessRetry
 	}
 
 	hasPort := proto == protoTCP || proto == protoUDP || proto == protoICMP
@@ -441,21 +442,21 @@ func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool,
 	if req.PreferPort != 0 {
 		preferred = req.PreferPort // a PCP suggestion outranks source preservation
 	}
-	gridBefore, detBefore := st.gridFull.Load(), st.ports.detRefused.Load()
-	extAddr, extPort, ok := st.allocPortFrom(sub, wantExt, req.PoolAddr, inAddr, preferred, hasPort, nowSec)
-	if !ok {
-		// Charged to noPort only when neither the GRID nor deterministic ground
-		// was the reason. Counting either as a port refusal makes them report
-		// identical numbers and sends the investigation to pool utilization,
-		// which reads near zero in both cases — the same misdirection that
-		// TableFull was split out of OutOfPorts to end.
-		charged := st.gridFull.Load() != gridBefore ||
-			st.ports.detRefused.Load() != detBefore
-		if !charged {
+	extAddr, extPort, why := st.allocPortFrom(sub, wantExt, req.PoolAddr, inAddr, preferred, hasPort, nowSec)
+	if why != cgSessNew {
+		// A full GRID and deterministic ground have been counted as what they are.
+		// Counting either as a port refusal makes them report identical numbers and
+		// sends the investigation to pool utilization, which reads near zero in both
+		// cases.
+		switch why {
+		case cgSessNoPort:
 			st.noPort.Add(1)
+		case cgSessRetry:
+			st.transient.Add(1)
+			return cgNil, false, why // nothing has run out: no log record
 		}
 		st.notifyAllocFailure(sub, inAddr, wantExt, nowSec)
-		return cgNil, false, cgSessRefused
+		return cgNil, false, why
 	}
 	if !hasPort {
 		// Looked for again under the lock (mapPublish). Here it is for the count: if no
@@ -469,7 +470,7 @@ func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool,
 	if idx == cgNil {
 		st.ports.free(extAddr, extPort, hasPort)
 		st.full.Add(1)
-		return cgNil, false, cgSessRefused
+		return cgNil, false, cgSessFull
 	}
 	m := st.mappings.at(idx)
 	m.inAddr, m.vrf, m.extAddr = inAddr, vrf, extAddr
@@ -482,7 +483,7 @@ func (st *cgStore) mappingFor(req cgCreateReq, sub *cgSubscriber) (uint32, bool,
 	m.sessions.Store(1)
 
 	if got := st.mapPublish(idx); got != cgMapNew {
-		why, giveBack := cgSessRefused, true
+		why, giveBack := cgSessFull, true
 		switch {
 		case got == cgMapFull:
 			st.full.Add(1)

@@ -233,7 +233,7 @@ func renderWireguard(b *strings.Builder, wl api.WireguardStateList) {
 }
 
 func renderNAT(b *strings.Builder, st api.NATState) {
-	if !st.Enabled {
+	if !st.Enabled && !st.Counted() {
 		return
 	}
 	scalar(b, "teraplane_nat_translations_total", "counter",
@@ -244,8 +244,10 @@ func renderNAT(b *strings.Builder, st api.NATState) {
 		"Packets that entered NAT on a nat-role interface but matched no rule.", st.Passthrough)
 	scalar(b, "teraplane_nat_sessions_created_total", "counter", "Stateful NAT sessions created.", st.SessCreated)
 	scalar(b, "teraplane_nat_sessions_expired_total", "counter", "Stateful NAT sessions reaped by the idle sweep.", st.SessExpired)
+	scalar(b, "teraplane_nat_sessions_cleared_total", "counter",
+		"Stateful NAT sessions ended by a clear, a change of the rules or a port that becomes reserved. A session past its timeout that such a walk removes first counts here too.", st.SessCleared)
 	scalar(b, "teraplane_nat_out_of_ports_total", "counter",
-		"Packets dropped because no external port was free. Nonzero means a pool is exhausted.", st.OutOfPorts)
+		"Packets dropped because no port could be had: the pool is out of ports, or the subscriber's own ports are (its deterministic block, its port blocks, the address it keeps), or there is no room for another port block on its external address. Other addresses can still have free ports. See teraplane_nat_refusals_total for the reason.", st.OutOfPorts)
 	if st.FragDrops > 0 {
 		scalar(b, "teraplane_nat_fragment_drops_total", "counter",
 			"Non-first fragments dropped because their subscriber was unknown (reordered ahead of the "+
@@ -314,7 +316,7 @@ func renderNAT(b *strings.Builder, st api.NATState) {
 	// Bounded label: the reasons are a fixed, compile-time set.
 	if len(st.Failures) > 0 {
 		metricHead(b, "teraplane_nat_refusals_total", "counter",
-			"Session creations refused, by reason. block-grid-full means an address had ports free but no room for another port block; pool-exhausted means it had no free port.")
+			"Session creations and PCP mappings refused, by reason. pool-exhausted means no port could be had, in the pool or among the subscriber's own; block-grid-full means there was no room for another port block.")
 		for _, f := range st.Failures {
 			fmt.Fprintf(b, "teraplane_nat_refusals_total{reason=\"%s\"} %d\n",
 				promEsc(f.Reason), f.Count)

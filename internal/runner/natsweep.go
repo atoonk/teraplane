@@ -52,7 +52,7 @@ type natBlockSweeper struct {
 // replacing any sweeper already running.
 func (r *Runner) startNATBlockSweep() {
 	r.stopNATBlockSweep()
-	store := r.natCGStore
+	store := r.natStore()
 	if store == nil {
 		return
 	}

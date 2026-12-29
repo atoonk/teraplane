@@ -458,6 +458,14 @@ func (s *Server) stateNAT(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, out)
 }
 
+// natStateFrom is the part of the NAT state that is counted in NATStats.
+func natStateFrom(st runner.NATStats) api.NATState {
+	return api.NATState{SNAT: st.SNAT, DNAT: st.DNAT, Passthrough: st.Passthrough,
+		SessCreated: st.SessCreated, SessExpired: st.SessExpired, SessCleared: st.SessCleared, OutOfPorts: st.OutOfPorts,
+		FragDrops: st.FragNoSession, StaleReturns: st.StaleReturn,
+		Hairpin: st.Hairpin}
+}
+
 // gatherNAT builds the NAT state shared by GET /v1/state/nat and /metrics.
 // It summarizes the session table rather than listing it: both callers are
 // scrape-frequency, and materializing a million sessions to report a handful
@@ -465,11 +473,18 @@ func (s *Server) stateNAT(w http.ResponseWriter, r *http.Request) {
 func (s *Server) gatherNAT() api.NATState {
 	run := s.engine.Runner()
 	st := run.NATStats()
-	out := api.NATState{SNAT: st.SNAT, DNAT: st.DNAT, Passthrough: st.Passthrough,
-		SessCreated: st.SessCreated, SessExpired: st.SessExpired, OutOfPorts: st.OutOfPorts,
-		FragDrops: st.FragNoSession, StaleReturns: st.StaleReturn,
-		Hairpin: st.Hairpin}
-	if ss, ok := run.NATStoreStats(); ok {
+	out := natStateFrom(st)
+	// What the session stores have counted is kept when the last rule that needs one goes.
+	// The static (1:1 and port-forward) hairpin paths count on the worker;
+	// the CGNAT path counts in the shared store. One number either way.
+	var hairpin uint64
+	out.Mappings, out.EIFAccepted, hairpin = run.NATMappings()
+	out.Hairpin += hairpin
+	ss, ok := run.NATStoreStats()
+	if refused := run.NATRefusals(); ok || refused != (dataplane.CGRefusals{}) {
+		out.Failures = natFailureTable(refused)
+	}
+	if ok {
 		out.SessActive = ss.Active
 		sum := &api.NATSessionSummary{TCP: ss.TCP, UDP: ss.UDP, ICMP: ss.ICMP, Other: ss.Other}
 		for _, a := range sortedAddrKeys(ss.Ports) {
@@ -484,16 +499,10 @@ func (s *Server) gatherNAT() api.NATState {
 			sum.Pools = append(sum.Pools, info)
 		}
 		out.Sessions = sum
-		out.Failures = s.natFailures()
-		var hairpin uint64
-		out.Mappings, out.EIFAccepted, hairpin = run.NATMappings()
 		out.Subscribers = run.NATSubscriberCount()
 		if ps, ok := run.PCPStats(); ok {
 			out.PCP = &api.NATPCPSummary{Leases: ps.Active, Requests: ps.Requests, Epoch: ps.Epoch}
 		}
-		// The static (1:1 and port-forward) hairpin paths count on the worker;
-		// the CGNAT path counts in the shared store. One number either way.
-		out.Hairpin += hairpin
 		t := run.NATTimeouts()
 		out.Timeouts = &api.NATTimeouts{
 			TCPEstablished: int(t.TCPEstablished), TCPTransitory: int(t.TCPTransitory),
@@ -949,28 +958,43 @@ func natFailureTable(r dataplane.CGRefusals) []api.NATFailure {
 			Note: "a subscriber hit max-sessions-per-subscriber. This counts refused sessions: a packet " +
 				"can still have passed, with a session that another worker had just made for it"},
 		{Reason: "subscriber-port-limit", Count: r.PortLimit,
-			Note: "a subscriber hit max-ports-per-subscriber"},
+			Note: "a subscriber had as many ports as it may. One limit is in force for all subscribers " +
+				"(`show nat subscribers` shows it; 0 there is no separate limit, as in deterministic mode), " +
+				"and every cgnat rule must have the same value: if they need more, raise " +
+				"max-ports-per-subscriber in all of them in one commit"},
 		{Reason: "pool-exhausted", Count: r.PoolExhausted,
-			Note: "no external port was free: the pool needs more addresses"},
+			Note: "no port could be had. This count does not tell whether the pool is out of ports or " +
+				"only one subscriber is: a subscriber keeps one external address, and a full one refuses " +
+				"it while others are idle. Look at the ports of each address in `show nat` (\"1/31744 ports\" " +
+				"is one in use of 31744; not at the percentage, which with a port-range counts the blocks " +
+				"outside the range as used), at the " +
+				"address, ports and blocks of the subscriber (`show nat subscribers`), and at the " +
+				"limits in the config: ports-per-subscriber in deterministic mode, and otherwise " +
+				"max-ports-per-subscriber and port-block-size"},
 		{Reason: "deterministic-ground", Count: r.DetGround,
 			Note: "a masquerade or port-forward names an external that is also an " +
-				"address of a deterministic cgnat pool. Every port on a deterministic " +
-				"address is assigned to a subscriber by arithmetic, so the other rule " +
-				"cannot be given one and ALL of its traffic is dropped. Adding pool " +
+				"address of a deterministic cgnat pool. The ports of a deterministic " +
+				"address are kept for its subscribers by arithmetic, so the other rule " +
+				"cannot be given one and its new sessions are refused. Adding pool " +
 				"addresses does not help: this is a config conflict, not capacity. " +
 				"Give the masquerade or port-forward an external outside the pool " +
 				"(`show nat` lists the pool's addresses)"},
 		{Reason: "block-grid-full", Count: r.BlockGridFull,
-			Note: "an address had ports free but no room for another port block. " +
-				"Each address holds 1008 grid slots of 64 ports, so port-block-size 128 " +
-				"seats 504 subscribers on it and 512 seats 126, regardless of how idle " +
-				"they are. Check teraplane_nat_block_utilization, not pool utilization: " +
-				"that one reads near zero when this fires. To seat more subscribers, add " +
+			Note: "there was no room for another port block on the external address of the subscriber: " +
+				"the one it keeps or, for a new subscriber, the one chosen for it. Other addresses " +
+				"of the pool can still have room. " +
+				"An address with its full port range holds 1008 grid slots of 64 ports, so port-block-size 128 " +
+				"seats up to 504 subscribers on it and 512 seats 126, regardless of how idle " +
+				"they are: few of the ports of the address (\"1/31744 ports\" in `show nat`) can be in use " +
+				"when this fires. With a port-range the blocks outside the range count as used there and in " +
+				"teraplane_nat_block_utilization, so these do not show how empty a pool is. " +
+				"To seat more subscribers, add " +
 				"pool addresses or LOWER port-block-size (halving it doubles the seats, " +
 				"at the cost of more log records). Raising port-block-size makes this " +
 				"worse: it is the answer to log volume, not to capacity"},
 		{Reason: "session-table-full", Count: r.StoreFull,
-			Note: "the session table hit nat max-sessions; raise it (about 160 bytes per session)"},
+			Note: "the table of sessions, of port mappings or of subscribers was full. nat max-sessions " +
+				"sizes all three: raise it (about 160 bytes per session)"},
 		{Reason: "portless-collision", Count: r.PortlessCollision,
 			Note: "two inside hosts behind one external ran a portless protocol (GRE/ESP); " +
 				"give portless subscribers more pool addresses or a 1:1 mapping"},
@@ -978,6 +1002,9 @@ func natFailureTable(r dataplane.CGRefusals) []api.NATFailure {
 			Note: "a new session needed an address and port that another one already has. " +
 				"No limit was reached, and more addresses do not help: this is a fault " +
 				"in the router, please report it"},
+		{Reason: "transient", Count: r.Transient,
+			Note: "the port mapping or port block was changing hands at that moment. A later packet " +
+				"of the same connection usually goes through: nothing has to be done"},
 	}
 }
 

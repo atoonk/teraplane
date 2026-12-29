@@ -83,6 +83,7 @@ type cgStore struct {
 	// cgStore.exhaustDue.
 	exhaustAt  [cgExhaustSlots]atomic.Uint32
 	noPort     atomic.Uint64 // create refused: no external port free
+	transient  atomic.Uint64 // create refused, which a moment later is usually over (cgSessRetry)
 	expedited  atomic.Uint64
 	mapCreated atomic.Uint64
 	mapFreed   atomic.Uint64
@@ -247,8 +248,7 @@ type cgCreateReq struct {
 
 // newSession makes a session for an outbound packet, with an external port if its socket
 // has none yet. It returns no session (cgNil) when a limit is reached or no port is
-// free, and counts why. Only a socket whose mapping is about to go is refused without a
-// count here (mappingFor). It returns none either if another worker was faster with the
+// free, and counts why. It returns none either if another worker was faster with the
 // same conversation (cgSessTwin).
 func (st *cgStore) newSession(req cgCreateReq) (uint32, mappingSnapshot, cgPublished) {
 	// Subscriber accounting and admission. A shared pool with no per-subscriber
@@ -256,6 +256,9 @@ func (st *cgStore) newSession(req cgCreateReq) (uint32, mappingSnapshot, cgPubli
 	// anything is allocated — the refusal has to be cheaper than the grant.
 	subIdx, sub, ok := st.subscriberAcquire(req.InAddr, req.VRF, req.NowSec)
 	if !ok {
+		if sub == nil {
+			return cgNil, mappingSnapshot{}, cgSessFull
+		}
 		return cgNil, mappingSnapshot{}, cgSessRefused
 	}
 
@@ -1177,6 +1180,43 @@ func (h *CGStoreHandle) Stats() NATStoreStats {
 func (h *CGStoreHandle) Counters() (created, expired, full, noPort uint64) {
 	st := h.st
 	return st.created.Load(), st.expired.Load(), st.full.Load(), st.noPort.Load()
+}
+
+// CGTotals are the store's counters. The runner keeps them when it replaces the store.
+type CGTotals struct {
+	Created, Expired uint64
+	Cleared          uint64 // sessions ended by a clear; the others are live
+	EIFAccepted      uint64 // inbound packets that made a session on a live mapping
+	Hairpin          uint64 // packets to another inside host's mapping
+	Refused          CGRefusals
+}
+
+// Totals reads the counters, each for itself.
+func (h *CGStoreHandle) Totals() CGTotals {
+	st := h.st
+	return CGTotals{
+		Created: st.created.Load(), Expired: st.expired.Load(), Cleared: st.cleared.Load(),
+		EIFAccepted: st.eifAccept.Load(), Hairpin: st.hairpin.Load(), Refused: h.Refusals(),
+	}
+}
+
+// Add adds the counts of another store.
+func (t *CGTotals) Add(o CGTotals) {
+	t.Created += o.Created
+	t.Expired += o.Expired
+	t.Cleared += o.Cleared
+	t.EIFAccepted += o.EIFAccepted
+	t.Hairpin += o.Hairpin
+	r, a := &t.Refused, &o.Refused
+	r.SessionLimit += a.SessionLimit
+	r.PortLimit += a.PortLimit
+	r.PoolExhausted += a.PoolExhausted
+	r.StoreFull += a.StoreFull
+	r.PortlessCollision += a.PortlessCollision
+	r.BlockGridFull += a.BlockGridFull
+	r.DetGround += a.DetGround
+	r.KeyTaken += a.KeyTaken
+	r.Transient += a.Transient
 }
 
 // SnapshotFiltered lists matching sessions, bounded by f.Limit, and reports

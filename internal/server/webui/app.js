@@ -489,7 +489,8 @@ function renderNAT(n) {
     rows.push(tr);
   }
   fill(tbody('nat-table'), rows, 'no PAT pools');
-  $('nat-note').textContent = n.failures && n.failures.length ? n.failures.length + ' recent failure(s): teractl show nat errors' : '';
+  const refused = (n.failures || []).filter((f) => f.count).length; // the table has every reason
+  $('nat-note').textContent = refused ? 'sessions or PCP mappings refused for ' + refused + ' reason(s): teractl show nat errors' : '';
 }
 
 function renderExport(e) {
@@ -524,7 +525,7 @@ function describe(type, d) {
     case 'link': return [d.interface + ' (' + d.driver + ') ' + (d.up ? 'up' : 'down'), d.up ? 'good' : 'bad'];
     case 'flow-table': return [d.full ? 'flow table full: new flows refused (' + d.active + ' of ' + d.capacity + ')' : 'flow table recovered', d.full ? 'bad' : 'good'];
     case 'export-collector': return [d.address + ' (' + d.format + ') ' + (d.failing ? 'sends failing: ' + d.lastError : 'recovered'), d.failing ? 'bad' : 'good'];
-    case 'nat-pool': return [d.exhausted ? 'NAT pool out of ports (' + d.outOfPorts + ' drops)' : 'NAT pool recovered', d.exhausted ? 'bad' : 'good'];
+    case 'nat-pool': return [d.exhausted ? 'NAT out of ports, in the pool or for a subscriber (' + d.outOfPorts + ' drops)' : 'NAT out of ports: recovered', d.exhausted ? 'bad' : 'good'];
     default: return [JSON.stringify(d), ''];
   }
 }

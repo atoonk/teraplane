@@ -557,12 +557,14 @@ func newCGPortSpace(pools []CGPoolSpec, reserved map[uint32][]uint16) *cgPortSpa
 // hasPort is false for protocols with no port field (GRE, ESP): they consume
 // no port, and the reverse key is keyed on addresses alone.
 func (ps *cgPortSpace) alloc(want, inAddr uint32, preferred uint16, hasPort bool) (uint32, uint16, bool) {
-	return ps.allocFrom(want, 0, inAddr, preferred, hasPort)
+	addr, port, why := ps.allocFrom(want, 0, inAddr, preferred, hasPort)
+	return addr, port, why == cgSessNew
 }
 
 // allocFrom is alloc for a rule that draws from a pool: poolAddr is any address
-// of that pool, and confines the choice to it (see candidates).
-func (ps *cgPortSpace) allocFrom(want, poolAddr, inAddr uint32, preferred uint16, hasPort bool) (uint32, uint16, bool) {
+// of that pool, and confines the choice to it (see candidates). With no port the last
+// result says why, as that of allocPortFrom.
+func (ps *cgPortSpace) allocFrom(want, poolAddr, inAddr uint32, preferred uint16, hasPort bool) (uint32, uint16, cgPublished) {
 	// Load the plan ONCE. Reading ps.plan again further down would let a
 	// reconfiguration land between the two reads, so covers() could answer
 	// about one map and forward() about the next — a port placed in the wrong
@@ -585,10 +587,13 @@ func (ps *cgPortSpace) allocFrom(want, poolAddr, inAddr uint32, preferred uint16
 	}
 	ap := ps.pickIn(pl, want, poolAddr, inAddr, 0)
 	if ap == nil {
-		return 0, 0, false
+		if want != 0 && pl.owns(want) {
+			return 0, 0, cgSessRefused // counted by pickIn
+		}
+		return 0, 0, cgSessNoPort
 	}
 	if !hasPort {
-		return ap.addr, 0, true
+		return ap.addr, 0, cgSessNew
 	}
 	ap.mu.Lock()
 	defer ap.mu.Unlock()
@@ -597,13 +602,13 @@ func (ps *cgPortSpace) allocFrom(want, poolAddr, inAddr uint32, preferred uint16
 	// survives NAT (and protocols that carry it in-band) are much happier, and
 	// it costs one bitmap test.
 	if preferred >= cgPortMin && ap.take(preferred) {
-		return ap.addr, preferred, true
+		return ap.addr, preferred, cgSessNew
 	}
 	p, ok := ap.next()
 	if !ok {
-		return 0, 0, false
+		return 0, 0, cgSessNoPort
 	}
-	return ap.addr, p, true
+	return ap.addr, p, cgSessNew
 }
 
 // allocDet is allocation under deterministic mode: the subscriber's address and
@@ -612,28 +617,28 @@ func (ps *cgPortSpace) allocFrom(want, poolAddr, inAddr uint32, preferred uint16
 // that is the deterministic bargain, and it is refused visibly (counted as port
 // exhaustion) rather than by quietly borrowing a neighbour's ports, which would
 // make the arithmetic a lie.
-func (ps *cgPortSpace) allocDet(det *cgDetMap, inAddr uint32, preferred uint16, hasPort bool) (uint32, uint16, bool) {
+func (ps *cgPortSpace) allocDet(det *cgDetMap, inAddr uint32, preferred uint16, hasPort bool) (uint32, uint16, cgPublished) {
 	extAddr, lo, hi, ok := det.forward(inAddr)
 	if !ok {
-		return 0, 0, false // an inside address outside the configured subscriber space
+		return 0, 0, cgSessNoPort // an inside address outside the configured subscriber space
 	}
 	ap := ps.byIP[extAddr]
 	if ap == nil {
-		return 0, 0, false
+		return 0, 0, cgSessNoPort
 	}
 	if !hasPort {
-		return ap.addr, 0, true
+		return ap.addr, 0, cgSessNew
 	}
 	ap.mu.Lock()
 	defer ap.mu.Unlock()
 	if preferred >= lo && preferred <= hi && ap.take(preferred) {
-		return ap.addr, preferred, true
+		return ap.addr, preferred, cgSessNew
 	}
 	p, ok := ap.nextIn(lo, hi)
 	if !ok {
-		return 0, 0, false
+		return 0, 0, cgSessNoPort
 	}
-	return ap.addr, p, true
+	return ap.addr, p, cgSessNew
 }
 
 // pick chooses the external address for a new session, against the plan in

@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/dataplane"
@@ -848,6 +851,238 @@ func TestFirstNATRuleTranslatesLive(t *testing.T) {
 	if r.natCGStore != nil {
 		t.Fatal("masquerade removed: the session store is still held")
 	}
+}
+
+// TestNATCountersOutliveTheStore: the session store goes with the last rule that needs
+// one, and is made anew with the next rule or for another external. What was created and
+// expired is still counted: a counter that falls is read as a restart of the daemon. The
+// sessions that ended with a store count as cleared, so that none seems to be left over.
+func TestNATCountersOutliveTheStore(t *testing.T) {
+	plain := liveArcShape{}.parse(t)
+	masq := liveArcShape{nat: liveArcMasq}.parse(t)
+	moved := liveArcShape{nat: strings.ReplaceAll(liveArcMasq, "203.0.113.1", "203.0.113.2")}.parse(t)
+	r, w, _, stop := arcRig(t, plain)
+	defer stop()
+	sport := uint16(2000)
+	open := func() {
+		t.Helper()
+		sport++
+		if sent := arcInject(t, w, 0, arcUDPFrameTo("10.0.0.5", "203.0.113.9", sport, 53)); len(sent) != 1 {
+			t.Fatalf("the packet of a new session: %+v, want one frame", sent)
+		}
+	}
+	check := func(when string, created, expired, cleared uint64) {
+		t.Helper()
+		if s := r.NATStats(); s.SessCreated != created || s.SessExpired != expired || s.SessCleared != cleared {
+			t.Errorf("%s: %d created, %d expired and %d cleared, want %d, %d and %d", when,
+				s.SessCreated, s.SessExpired, s.SessCleared, created, expired, cleared)
+		}
+		if live := uint64(len(r.NATSessions())); len(r.natLeaving) == 0 && created != expired+cleared+live {
+			t.Errorf("%s: %d created, but %d expired, %d cleared and %d live", when, created, expired, cleared, live)
+		}
+	}
+	check("no rule yet", 0, 0, 0)
+	r.SetNAT(masq)
+	r.natCGStore.SetTimeouts(dataplane.NATTimeoutSet{UDP: 1})
+	open()
+	open()
+	check("first store", 2, 0, 0)
+	// SetNAT in two steps. Between them the worker still has the store that is being
+	// replaced: it makes a session there, and those before expire there.
+	old := r.natCGStore
+	r.buildNATStore(moved)
+	if r.natCGStore == nil || r.natCGStore == old {
+		t.Fatal("setup: another external has not brought another store")
+	}
+	check("store being replaced", 2, 0, 0)
+	for end := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		old.SweepSessions()
+		if _, expired, _, _ := old.Counters(); expired == 2 {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("setup: the sessions do not expire")
+		}
+	}
+	old.SetTimeouts(dataplane.NATTimeoutSet{})
+	open()
+	check("store still in use", 3, 2, 0)
+	r.SetNAT(moved)
+	check("store replaced", 3, 2, 1)
+	if len(r.natLeaving) != 0 {
+		t.Error("the replaced store is still held")
+	}
+	r.SetNAT(plain)
+	check("last rule removed", 3, 2, 1)
+	r.SetNAT(plain)
+	check("and nothing changed", 3, 2, 1)
+	r.SetNAT(masq)
+	check("a rule again", 3, 2, 1)
+	open()
+	check("another store", 4, 2, 1)
+	// The same in one step: the worker has a packet to do before the new program.
+	free := make(chan struct{})
+	w.post(func(*dataplane.Dataplane) { <-free })
+	queued := func(n int) {
+		for end := time.Now().Add(10 * time.Second); len(w.mbox) != n; time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Errorf("setup: %d commands wait for the worker, want %d", len(w.mbox), n)
+				return
+			}
+		}
+	}
+	queued(0)
+	sport++
+	var wg sync.WaitGroup
+	wg.Go(func() { arcInject(t, w, 0, arcUDPFrameTo("10.0.0.5", "203.0.113.9", sport, 53)) })
+	queued(1)
+	wg.Go(func() { r.SetNAT(moved) })
+	queued(2)
+	close(free)
+	wg.Wait()
+	check("a session made before the new program", 5, 2, 3)
+	open()
+	check("one more", 6, 2, 3)
+	r.ClearNATSessions(0)
+	check("cleared by hand", 6, 2, 4)
+	r.SetNAT(plain)
+	check("no rule at the end", 6, 2, 4)
+}
+
+// The same for what is counted on mappings: a new remote that was let in, and a packet
+// that was turned back to an inside host.
+func TestNATMappingCountersOutliveTheStore(t *testing.T) {
+	plain := liveArcShape{}.parse(t)
+	masq := liveArcShape{nat: liveArcMasq}.parse(t)
+	moved := liveArcShape{nat: strings.ReplaceAll(liveArcMasq, "203.0.113.1", "203.0.113.2")}.parse(t)
+	r, w, _, stop := arcRig(t, plain)
+	defer stop()
+	check := func(when string, mappings int, want uint64) {
+		t.Helper()
+		if live, accepted, hairpin := r.NATMappings(); live != mappings || accepted != want || hairpin != want {
+			t.Errorf("%s: %d mappings, %d accepted and %d hairpinned, want %d, %d and %d", when,
+				live, accepted, hairpin, mappings, want, want)
+		}
+	}
+	traffic := func(ext string) {
+		arcInject(t, w, 0, arcUDPFrameTo("10.0.0.5", "203.0.113.9", 2000, 53))
+		arcInject(t, w, 1, arcUDPFrameTo("203.0.113.77", ext, 53, 2000))
+		arcInject(t, w, 0, arcUDPFrameTo("10.0.0.6", ext, 3000, 2000))
+	}
+	r.SetNAT(masq)
+	check("nothing yet", 0, 0)
+	traffic("203.0.113.1")
+	check("first store", 2, 1)
+	r.SetNAT(moved)
+	check("store replaced", 0, 1)
+	traffic("203.0.113.2")
+	check("another store", 2, 2)
+	r.SetNAT(plain)
+	check("no store", 0, 2)
+}
+
+// TestNATCountersWithTrafficAndChanges: new sessions all the while, and the store replaced
+// or taken away again and again. Each packet that was translated has made one session that
+// is counted, each that was not was refused, which is counted too, and no counter ever
+// falls.
+func TestNATCountersWithTrafficAndChanges(t *testing.T) {
+	plain := liveArcShape{}.parse(t)
+	masq := liveArcShape{nat: liveArcMasq}.parse(t)
+	moved := liveArcShape{nat: strings.ReplaceAll(liveArcMasq, "203.0.113.1", "203.0.113.2")}.parse(t)
+	r, w, _, stop := arcRig(t, plain)
+	defer stop()
+	inside := netip.MustParseAddr("10.0.0.5")
+	done := make(chan struct{})
+	var translated, refused uint64
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for n := 0; ; n++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			pkt := arcUDPFrameTo("10.0.0.5", "203.0.113.9", uint16(2000+n%50000), uint16(53+n/50000))
+			if sent := arcInject(t, w, 0, pkt); len(sent) == 0 {
+				refused++
+			} else if sent[0].src != inside {
+				translated++
+			}
+		}
+	})
+	wg.Go(func() {
+		var last dataplane.CGTotals
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			s := r.natTotals()
+			if s.Created < last.Created || s.Expired < last.Expired || s.Cleared < last.Cleared ||
+				s.Refused.SessionLimit < last.Refused.SessionLimit {
+				t.Errorf("a counter fell: %+v, then %+v", last, s)
+			}
+			last = s
+		}
+	})
+	for range 50 {
+		for _, c := range []*config.Config{masq, moved, plain} {
+			r.SetNAT(c)
+			if r.natCGStore != nil {
+				r.natCGStore.SetLimits(20, 0)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	close(done)
+	wg.Wait()
+	s, limit := r.NATStats(), r.NATRefusals().SessionLimit
+	if translated == 0 || s.SessCreated != translated || s.SessCreated != s.SessExpired+s.SessCleared {
+		t.Errorf("%d packets translated, each with a new session: %d created, %d expired and %d cleared, and none is live",
+			translated, s.SessCreated, s.SessExpired, s.SessCleared)
+	}
+	if refused == 0 || limit != refused {
+		t.Errorf("%d packets refused, %d counted", refused, limit)
+	}
+}
+
+// TestShowNATBesideACommit: what the API reads of NAT, while commits put another session
+// store in place or take it away. For the race detector.
+func TestShowNATBesideACommit(t *testing.T) {
+	plain := liveArcShape{}.parse(t)
+	masq := liveArcShape{nat: liveArcMasq}.parse(t)
+	moved := liveArcShape{nat: strings.ReplaceAll(liveArcMasq, "203.0.113.1", "203.0.113.2")}.parse(t)
+	r, _, _, stop := arcRig(t, masq)
+	defer stop()
+	var done atomic.Bool
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for !done.Load() {
+			r.NATStats()
+			r.NATStoreStats()
+			r.NATMappings()
+			r.NATRefusals()
+			r.NATTimeouts()
+			r.NATSubscriberCount()
+			r.NATSubscribers(10, 0)
+			r.NATSessions()
+			r.NATDeterministic()
+			r.NATDetForward(1)
+			r.NATDetReverse(1, 1)
+			r.NATLookup(17, 1, 1, 1, 1, "")
+			r.NATConsistency()
+			r.NATLogging()
+			r.RestartCost()
+		}
+	})
+	for range 30 {
+		for _, c := range []*config.Config{moved, plain, masq} {
+			r.SetNAT(c)
+		}
+	}
+	done.Store(true)
+	wg.Wait()
 }
 
 // TestFirstVIPBalancesLive: a router started with no VIP balances its first

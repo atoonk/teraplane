@@ -18,7 +18,7 @@ func natMetricsFixture() metricsSnapshot {
 		drops:   map[string]uint64{},
 		nat: api.NATState{
 			Enabled: true, SNAT: 100, DNAT: 90, Passthrough: 5,
-			SessCreated: 42, SessExpired: 12, SessActive: 30, OutOfPorts: 3,
+			SessCreated: 42, SessExpired: 12, SessCleared: 7, SessActive: 23, OutOfPorts: 3,
 			Sessions: &api.NATSessionSummary{
 				TCP: 20, UDP: 8, ICMP: 2,
 				Pools: []api.NATPoolInfo{
@@ -37,9 +37,10 @@ func TestRenderNATMetrics(t *testing.T) {
 	out := renderMetrics(natMetricsFixture())
 	want := []string{
 		"# TYPE teraplane_nat_sessions_active gauge",
-		"teraplane_nat_sessions_active 30",
+		"teraplane_nat_sessions_active 23",
 		"teraplane_nat_sessions_created_total 42",
 		"teraplane_nat_sessions_expired_total 12",
+		"teraplane_nat_sessions_cleared_total 7",
 		"teraplane_nat_out_of_ports_total 3",
 		"teraplane_nat_translations_total 100",
 		"teraplane_nat_reverse_translations_total 90",

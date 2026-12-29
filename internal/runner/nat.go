@@ -143,7 +143,7 @@ func (r *Runner) natConfigFor(cfg *config.Config) dataplane.NATConfig {
 			nc.Masquerade = append(nc.Masquerade, mr)
 		}
 	}
-	nc.SetCGStore(r.natCGStore) // the shared CGNAT store, across all workers
+	nc.SetCGStore(r.natStore()) // the shared CGNAT store, across all workers
 	r.natFragsOnce.Do(func() { r.natFrags = dataplane.NewNATFragTable() })
 	nc.Frags = r.natFrags // and the fragment table, for the same reason
 	return nc
@@ -290,11 +290,14 @@ func natStoreShape(cfg *config.Config) (pools []dataplane.CGPoolSpec, reserved m
 // timeouts, and adding or removing a port-forward all leave established
 // sessions alone. nil when no masquerade is configured.
 func (r *Runner) buildNATStore(cfg *config.Config) {
+	r.mapMu.Lock()
 	r.lastNATConfig = cfg
+	r.mapMu.Unlock()
 	if len(cfg.NAT.Masquerade) == 0 && len(cfg.NAT.CGNAT) == 0 {
 		r.stopNATLogging(true) // the store is going away
 		r.stopNATBlockSweep()
-		r.natCGStore, r.natStoreKey, r.natReserved = nil, "", nil
+		r.setNATStore(nil)
+		r.natStoreKey, r.natReserved = "", nil
 		r.stopPCP()
 		return
 	}
@@ -306,9 +309,10 @@ func (r *Runner) buildNATStore(cfg *config.Config) {
 	// only on a store that is being kept. It only adds; the ports this config
 	// no longer reserves are given back by trimNATReservations, once the
 	// workers have stopped running the rules that owned them.
-	if r.natCGStore != nil && r.natStoreKey == key && r.natCGStore.AddReserved(reserved) {
-		r.natCGStore.SetTimeouts(timeouts) // live retune, no flush
-		r.applyCGNATPolicy(cfg)            // limits too: no flush
+	store := r.natStore()
+	if store != nil && r.natStoreKey == key && store.AddReserved(reserved) {
+		store.SetTimeouts(timeouts) // live retune, no flush
+		r.applyCGNATPolicy(cfg)     // limits too: no flush
 		r.startNATLogging(cfg)
 		r.syncPCP(cfg)
 		return
@@ -317,8 +321,9 @@ func (r *Runner) buildNATStore(cfg *config.Config) {
 	// first — retiring, so every live block gets a release record — and re-point
 	// the pipeline at the replacement.
 	r.stopNATLogging(true)
-	r.natCGStore = dataplane.NewCGStore(natMaxSessions(cfg), pools, reserved)
-	r.natCGStore.SetTimeouts(timeouts)
+	store = dataplane.NewCGStore(natMaxSessions(cfg), pools, reserved)
+	store.SetTimeouts(timeouts)
+	r.setNATStore(store)
 	r.applyCGNATPolicy(cfg)
 	r.natStoreKey = key
 	// The hold-down walk follows the store, not the logging block: port blocks
@@ -336,6 +341,59 @@ func (r *Runner) buildNATStore(cfg *config.Config) {
 	// PCP follows the store the same way: its leases pin mappings in THIS
 	// store, and a rebuild is what resets the protocol epoch.
 	r.syncPCP(cfg)
+}
+
+// natStore is the session store in use, or nil. Everything but setNATStore and natTotals
+// reads it here: `show nat` runs beside a commit that puts another in place.
+func (r *Runner) natStore() *dataplane.CGStoreHandle {
+	r.mapMu.RLock()
+	defer r.mapMu.RUnlock()
+	return r.natCGStore
+}
+
+// setNATStore puts another session store, or none, in place. The workers go on with the
+// old one until they are given the new one, so it still counts until retireNATStores.
+func (r *Runner) setNATStore(st *dataplane.CGStoreHandle) {
+	r.mapMu.Lock()
+	defer r.mapMu.Unlock()
+	if r.natCGStore != nil {
+		r.natLeaving = append(r.natLeaving, r.natCGStore)
+	}
+	r.natCGStore = st
+}
+
+// retireNATStores lets go of the stores that have been replaced. What they have counted is
+// kept: these are counters, and one that falls is read as a restart. The sessions that end
+// with a store count as cleared, so that every one that was created has expired, was
+// cleared or is live.
+//
+// The caller has given every worker the new program and has waited for them (Exec), and the
+// control plane's sweep of an old store has ended before that (buildNATStore). A worker that
+// recovers from a panic in that command, or that is just stopping, can go on with the old
+// store. What it counts there from then on is not seen.
+func (r *Runner) retireNATStores() {
+	r.mapMu.Lock()
+	defer r.mapMu.Unlock()
+	for _, st := range r.natLeaving {
+		n := st.Totals()
+		n.Cleared = n.Created - n.Expired
+		r.natGone.Add(n)
+	}
+	r.natLeaving = nil
+}
+
+// natTotals is what the session store has counted, and all those before it.
+func (r *Runner) natTotals() dataplane.CGTotals {
+	r.mapMu.RLock()
+	defer r.mapMu.RUnlock()
+	sum := r.natGone
+	for _, st := range r.natLeaving {
+		sum.Add(st.Totals())
+	}
+	if r.natCGStore != nil {
+		sum.Add(r.natCGStore.Totals())
+	}
+	return sum
 }
 
 // natMaxSessions is the session ceiling: `nat { max-sessions N; }`. Zero lets
@@ -379,6 +437,7 @@ func (r *Runner) SetNAT(cfg *config.Config) {
 		dp.SetNAT(nc)
 		dp.SetFeature("nat44", on)
 	})
+	r.retireNATStores()
 	r.trimNATReservations()
 }
 
@@ -394,10 +453,11 @@ func (r *Runner) SetNAT(cfg *config.Config) {
 // that is restored. Walks the store only when coverage shrank.
 func (r *Runner) EndUncoveredNAT(before *config.Config) int {
 	cur := r.lastNATConfig
-	if r.natCGStore == nil || before == nil || cur == nil || !natSourcesChanged(before, cur) {
+	store := r.natStore()
+	if store == nil || before == nil || cur == nil || !natSourcesChanged(before, cur) {
 		return 0
 	}
-	n := r.natCGStore.ClearUncovered(dataplane.NATCovers(r.natConfigFor(cur)), r.natLogFlush())
+	n := store.ClearUncovered(dataplane.NATCovers(r.natConfigFor(cur)), r.natLogFlush())
 	if n > 0 {
 		slog.Info("nat: ended the sessions the rules no longer translate as they were (a range removed or moved)", "sessions", n)
 	}
@@ -457,8 +517,9 @@ func natSourcesChanged(prev, cur *config.Config) bool {
 // port-forward, a mapping allocated on its port would have had its replies
 // delivered to the port-forward's target.
 func (r *Runner) trimNATReservations() {
-	if r.natCGStore != nil {
-		r.natCGStore.TrimReserved(r.natReserved)
+	store := r.natStore()
+	if store != nil {
+		store.TrimReserved(r.natReserved)
 	}
 }
 
@@ -466,7 +527,8 @@ func (r *Runner) trimNATReservations() {
 // inside address it clears everything; otherwise only that inside host's
 // sessions. Returns how many were removed.
 func (r *Runner) ClearNATSessions(inside uint32) int {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return 0
 	}
 	// Leases first: a pinned mapping survives Clear (the pin is a reference
@@ -481,7 +543,7 @@ func (r *Runner) ClearNATSessions(inside uint32) int {
 	// The blocks go back with the sessions, and their release records go out on
 	// the way — the collector must not be left holding allocations for ranges
 	// the operator has just thrown away.
-	return r.natCGStore.Clear(inside, r.natLogFlush())
+	return store.Clear(inside, r.natLogFlush())
 }
 
 // NATRules / NATStats snapshot NAT observability across workers (summed).
@@ -519,15 +581,20 @@ func (r *Runner) NATRules() []NATRuleSnap {
 	return out
 }
 
-func (r *Runner) NATStats() dataplane.NatStats {
+// NATStats is what the workers have counted, and the sessions of all stores.
+type NATStats struct {
+	dataplane.NatStats
+	SessCleared uint64 // sessions ended by a clear, or with their store
+}
+
+func (r *Runner) NATStats() NATStats {
 	per := make([]dataplane.NatStats, len(r.Workers))
 	r.ExecEach(func(i int, dp *dataplane.Dataplane) { per[i] = dp.Nat })
-	var agg dataplane.NatStats
+	var agg NATStats
 	for _, s := range per {
 		agg.SNAT += s.SNAT
 		agg.DNAT += s.DNAT
 		agg.Passthrough += s.Passthrough
-		agg.SessCreated += s.SessCreated
 		agg.OutOfPorts += s.OutOfPorts
 		agg.Hairpin += s.Hairpin
 		agg.TableFull += s.TableFull
@@ -536,7 +603,7 @@ func (r *Runner) NATStats() dataplane.NatStats {
 		agg.FragNoSession += s.FragNoSession
 		agg.StaleReturn += s.StaleReturn
 	}
-	// Creation and expiry come from the STORE, not from the per-worker counters: a worker
+	// Creation and expiry come from the STORE and those before it (natTotals), not from the per-worker counters: a worker
 	// does not count a session that a packet from outside has opened.
 	//
 	// dp.Nat.SessExpired only counts what the datapath's own sweep reclaimed,
@@ -545,9 +612,8 @@ func (r *Runner) NATStats() dataplane.NatStats {
 	// the workers left the number reading flat zero while sessions expired
 	// normally, which reads exactly like a dead timer wheel. The store counts
 	// both paths and is the only source that can be right.
-	if r.natCGStore != nil {
-		agg.SessCreated, agg.SessExpired, _, _ = r.natCGStore.Counters()
-	}
+	n := r.natTotals()
+	agg.SessCreated, agg.SessExpired, agg.SessCleared = n.Created, n.Expired, n.Cleared
 	return agg
 }
 
@@ -555,10 +621,11 @@ func (r *Runner) NATStats() dataplane.NatStats {
 // across workers and concurrent-safe, so we read it once directly — no
 // per-worker fan-out, no dedup.
 func (r *Runner) NATSessions() []dataplane.NATSessionInfo {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return nil
 	}
-	out, _ := r.natCGStore.SnapshotFiltered(dataplane.NATSessionFilter{}, r.natExtRuleNamer())
+	out, _ := store.SnapshotFiltered(dataplane.NATSessionFilter{}, r.natExtRuleNamer())
 	return out
 }
 
@@ -581,7 +648,10 @@ func (r *Runner) natExtRuleNamer() func(ext, vrf uint32) string {
 	type extVrf struct{ ext, vrf uint32 }
 	scoped := map[extVrf]string{}
 	anyVrf := map[uint32]string{}
-	if cfg := r.lastNATConfig; cfg != nil {
+	r.mapMu.RLock()
+	cfg := r.lastNATConfig
+	r.mapMu.RUnlock()
+	if cfg != nil {
 		for _, name := range sortedRuleNames(cfg.NAT.Masquerade) {
 			m := cfg.NAT.Masquerade[name]
 			ext := be32(m.To)
@@ -606,27 +676,30 @@ func (r *Runner) natExtRuleNamer() func(ext, vrf uint32) string {
 // many matched in total. This is the API's session listing: it never
 // materializes the whole table just to show a page of it.
 func (r *Runner) NATSessionsFiltered(f dataplane.NATSessionFilter) ([]dataplane.NATSessionInfo, int) {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return nil, 0
 	}
-	return r.natCGStore.SnapshotFiltered(f, r.natExtRuleNamer())
+	return store.SnapshotFiltered(f, r.natExtRuleNamer())
 }
 
 // NATStoreStats summarizes the session table (counts, port occupancy) without
 // walking it into a slice — what `show nat` and /metrics read.
 func (r *Runner) NATStoreStats() (dataplane.NATStoreStats, bool) {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return dataplane.NATStoreStats{}, false
 	}
-	return r.natCGStore.Stats(), true
+	return store.Stats(), true
 }
 
 // NATTimeouts reports the live session idle timeouts in seconds.
 func (r *Runner) NATTimeouts() dataplane.NATTimeoutSet {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return dataplane.NATTimeoutSet{}
 	}
-	return r.natCGStore.Timeouts()
+	return store.Timeouts()
 }
 
 // helpers
@@ -654,28 +727,32 @@ func sortedRuleNames[V any](m map[string]V) []string {
 // natStoreIdentity returns the active session store as an opaque pointer.
 // Tests compare it across a rebuild to assert that sessions survived.
 func (r *Runner) natStoreIdentity() any {
-	if r.natCGStore != nil {
-		return r.natCGStore
+	store := r.natStore()
+	if store != nil {
+		return store
 	}
 	return nil
 }
 
-// NATMappings reports the live endpoint-independent mapping count, how many
-// inbound packets were admitted onto a mapping by endpoint-independent
-// filtering, and how many packets were hairpinned.
 // NATSubscriberCount is the live subscriber total without enumerating them.
 func (r *Runner) NATSubscriberCount() int {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return 0
 	}
-	return r.natCGStore.SubscriberCount()
+	return store.SubscriberCount()
 }
 
-func (r *Runner) NATMappings() (int, uint64, uint64) {
-	if r.natCGStore == nil {
-		return 0, 0, 0
+// NATMappings reports the live endpoint-independent mapping count, how many inbound packets
+// were admitted onto a mapping by endpoint-independent filtering, and how many packets were
+// hairpinned.
+func (r *Runner) NATMappings() (live int, eifAccepted, hairpin uint64) {
+	store := r.natStore()
+	if store != nil {
+		live, _, _ = store.Mappings()
 	}
-	return r.natCGStore.Mappings()
+	n := r.natTotals()
+	return live, n.EIFAccepted, n.Hairpin
 }
 
 // applyCGNATPolicy pushes the per-subscriber limits and the filtering mode from
@@ -688,7 +765,8 @@ func (r *Runner) NATMappings() (int, uint64, uint64) {
 // need a per-subscriber rule binding, which is a milestone of its own and buys
 // nothing until someone runs two subscriber populations on one box.
 func (r *Runner) applyCGNATPolicy(cfg *config.Config) {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return
 	}
 	maxSessions, maxPorts := int32(0), int32(0)
@@ -710,8 +788,8 @@ func (r *Runner) applyCGNATPolicy(cfg *config.Config) {
 	}
 	// Plain masquerade has no subscriber concept and must not acquire one just
 	// because the engine underneath grew one: no cgnat rule, no limits.
-	r.natCGStore.SetLimits(maxSessions, maxPorts)
-	r.natCGStore.SetFiltering(eif)
+	store.SetLimits(maxSessions, maxPorts)
+	store.SetFiltering(eif)
 	r.applyCGNATDeterministic(cfg)
 	r.applyCGNATBlocks(cfg)
 }
@@ -724,19 +802,20 @@ func (r *Runner) applyCGNATPolicy(cfg *config.Config) {
 // change applies to blocks allocated from now on while every live subscriber
 // keeps what it holds. (Cisco flushes every translation on this edit.)
 func (r *Runner) applyCGNATBlocks(cfg *config.Config) {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return
 	}
 	for _, name := range sortedRuleNames(cfg.NAT.CGNAT) {
 		if p, ok := cfg.BlockPlanOfRule(name); ok {
-			r.natCGStore.SetPortBlocks(p.Size, p.Idle, p.MaxPorts, r.natLogFlush())
+			store.SetPortBlocks(p.Size, p.Idle, p.MaxPorts, r.natLogFlush())
 			return
 		}
 	}
 	// Turning PBA off releases every live block, and each release is a record.
 	// Without the drain they overflow the buffer and the collector keeps
 	// allocations that never close.
-	r.natCGStore.SetPortBlocks(0, 0, 0, r.natLogFlush())
+	store.SetPortBlocks(0, 0, 0, r.natLogFlush())
 }
 
 // applyCGNATDeterministic installs the deterministic port assignment when a
@@ -748,6 +827,7 @@ func (r *Runner) applyCGNATBlocks(cfg *config.Config) {
 // its own and buys nothing until someone runs two subscriber populations with
 // separate attribution requirements on one box.
 func (r *Runner) applyCGNATDeterministic(cfg *config.Config) {
+	store := r.natStore()
 	for _, name := range sortedRuleNames(cfg.NAT.CGNAT) {
 		rl := cfg.NAT.CGNAT[name]
 		if rl.Mode != "deterministic" {
@@ -775,36 +855,34 @@ func (r *Runner) applyCGNATDeterministic(cfg *config.Config) {
 		for _, a := range addrs {
 			spec.Addrs = append(spec.Addrs, be32(a))
 		}
-		if err := r.natCGStore.SetDeterministic(spec); err == nil {
+		if err := store.SetDeterministic(spec); err == nil {
 			return
 		}
 	}
-	r.natCGStore.SetDeterministic(dataplane.DetSpec{})
+	store.SetDeterministic(dataplane.DetSpec{})
 }
 
 // NATSubscribers lists subscribers (busiest first, bounded by limit) plus the
 // per-subscriber caps in force. A non-zero `only` narrows to one address.
 func (r *Runner) NATSubscribers(limit int, only uint32) ([]dataplane.SubscriberInfo, int, int, int) {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return nil, 0, 0, 0
 	}
-	maxSess, maxPorts := r.natCGStore.Limits()
+	maxSess, maxPorts := store.Limits()
 	if only != 0 {
-		if sub, ok := r.natCGStore.Subscriber(only); ok {
+		if sub, ok := store.Subscriber(only); ok {
 			return []dataplane.SubscriberInfo{sub}, 1, int(maxSess), int(maxPorts)
 		}
 		return nil, 0, int(maxSess), int(maxPorts)
 	}
-	list, total := r.natCGStore.Subscribers(limit)
+	list, total := store.Subscribers(limit)
 	return list, total, int(maxSess), int(maxPorts)
 }
 
 // NATRefusals reports session-creation refusals by reason.
 func (r *Runner) NATRefusals() dataplane.CGRefusals {
-	if r.natCGStore == nil {
-		return dataplane.CGRefusals{}
-	}
-	return r.natCGStore.Refusals()
+	return r.natTotals().Refused
 }
 
 // NATDetForward answers "where does this subscriber appear on the internet":
@@ -812,34 +890,38 @@ func (r *Runner) NATRefusals() dataplane.CGRefusals {
 // unless a deterministic cgnat rule is in force and the address is inside its
 // subscriber space.
 func (r *Runner) NATDetForward(inAddr uint32) (extAddr uint32, lo, hi uint16, ok bool) {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return 0, 0, 0, false
 	}
-	return r.natCGStore.DetForward(inAddr)
+	return store.DetForward(inAddr)
 }
 
 // NATDetReverse answers the abuse desk: which subscriber held this public
 // address and port. Arithmetic, not a log query — there is nothing to have
 // lost, and no retention window to have fallen outside of.
 func (r *Runner) NATDetReverse(extAddr uint32, port uint16) (uint32, bool) {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return 0, false
 	}
-	return r.natCGStore.DetReverse(extAddr, port)
+	return store.DetReverse(extAddr, port)
 }
 
 // NATDeterministic reports the live deterministic plan, if any.
 func (r *Runner) NATDeterministic() (subscribers uint64, addresses int, blocksPerAddr, portsPerSub uint32, ok bool) {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return 0, 0, 0, 0, false
 	}
-	return r.natCGStore.DetLive()
+	return store.DetLive()
 }
 
 // NATLookup explains what the dataplane would do with one tuple. ok is false
 // when no stateful NAT is configured at all.
 func (r *Runner) NATLookup(proto uint8, src uint32, sport uint16, dst uint32, dport uint16, table string) (dataplane.NATLookupResult, bool) {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return dataplane.NATLookupResult{}, false
 	}
 	var vrf uint32
@@ -848,7 +930,7 @@ func (r *Runner) NATLookup(proto uint8, src uint32, sport uint16, dst uint32, dp
 			vrf = uint32(id)
 		}
 	}
-	return r.natCGStore.Lookup(proto, src, sport, dst, dport, vrf), true
+	return store.Lookup(proto, src, sport, dst, dport, vrf), true
 }
 
 // NATConsistency runs the CGNAT store's invariant walk and returns every
@@ -857,9 +939,10 @@ func (r *Runner) NATLookup(proto uint8, src uint32, sport uint16, dst uint32, dp
 // checked" -- a consistency command that says "ok" when it never ran is the
 // same defect class it exists to catch. counts says whether the counts were compared.
 func (r *Runner) NATConsistency() (v []dataplane.CGViolation, counts dataplane.CGCounts, checked bool) {
-	if r.natCGStore == nil {
+	store := r.natStore()
+	if store == nil {
 		return nil, dataplane.CGCountsBusy, false
 	}
-	v, counts = r.natCGStore.VerifyCounted()
+	v, counts = store.VerifyCounted()
 	return v, counts, true
 }

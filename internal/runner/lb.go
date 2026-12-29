@@ -333,7 +333,7 @@ func (r *Runner) RestartCost() string {
 	if f := r.flows.Load(); f != nil {
 		flows = int64(f.Stats().Active)
 	}
-	if st := r.natCGStore; st != nil {
+	if st := r.natStore(); st != nil {
 		sessions = int64(st.Stats().Active)
 	}
 	return restartCost(flows, sessions)

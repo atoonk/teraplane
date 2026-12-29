@@ -111,13 +111,19 @@ func TestQueuesFailed(t *testing.T) {
 // showInterfacesText is what `show interfaces` prints when the daemon has ifs.
 func showInterfacesText(t *testing.T, ifs []api.Interface) string {
 	t.Helper()
+	return showText(t, "interfaces", ifs)
+}
+
+// showText is what `show <what>` prints when the daemon answers with res.
+func showText(t *testing.T, what string, answer any) string {
+	t.Helper()
 	sock := filepath.Join(t.TempDir(), "s")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		res, _ := json.Marshal(ifs)
+		res, _ := json.Marshal(answer)
 		json.NewEncoder(w).Encode(map[string]json.RawMessage{"result": res})
 	})}
 	go srv.Serve(ln)
@@ -128,7 +134,7 @@ func showInterfacesText(t *testing.T, ifs []api.Interface) string {
 	}
 	stdout := os.Stdout
 	os.Stdout = w
-	err = show(context.Background(), client.New(sock), "interfaces", nil, false)
+	err = show(context.Background(), client.New(sock), what, nil, false)
 	os.Stdout = stdout
 	w.Close()
 	out, _ := io.ReadAll(r)
@@ -136,6 +142,36 @@ func showInterfacesText(t *testing.T, ifs []api.Interface) string {
 		t.Fatal(err)
 	}
 	return string(out)
+}
+
+func TestShowNATSessionCounts(t *testing.T) {
+	const line = "PAT: 1 active sessions, 9 created, 3 expired, 5 cleared, 7 out-of-ports\n"
+	if got := showText(t, "nat", api.NATState{Enabled: true, SessActive: 1, SessCreated: 9, SessExpired: 3,
+		SessCleared: 5, OutOfPorts: 7}); !strings.Contains(got, line) {
+		t.Errorf("got %q, want the line %q", got, line)
+	}
+}
+
+// With no rule left the counts are shown, if there are any.
+func TestShowNATCountsWithoutARule(t *testing.T) {
+	if got, want := showText(t, "nat", api.NATState{}), "NAT not configured\n"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	got := showText(t, "nat", api.NATState{SNAT: 4, SessCreated: 9})
+	if !strings.HasPrefix(got, "NAT not configured\n") || !strings.Contains(got, " 9 created,") {
+		t.Errorf("got %q", got)
+	}
+}
+
+// Counts of session stores that are gone are shown too, each for itself.
+func TestShowNATCountsOfTheStoreBefore(t *testing.T) {
+	const line = "0 mappings, 0 hairpinned, 7 inbound accepted"
+	if got := showText(t, "nat", api.NATState{Enabled: true, EIFAccepted: 7}); !strings.Contains(got, line) {
+		t.Errorf("not shown: %q", got)
+	}
+	if got := showText(t, "nat", api.NATState{Enabled: true}); strings.Contains(got, "mappings") {
+		t.Errorf("shown with nothing to count: %q", got)
+	}
 }
 
 // TestPeerMemoryLost: only interfaces that gave up a connection are listed,

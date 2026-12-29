@@ -75,7 +75,7 @@ const pcpReplyBatch = 64
 // from buildNATStore so the boot path and the commit path share it.
 func (r *Runner) syncPCP(cfg *config.Config) {
 	pc := cfg.NAT.PCP
-	if pc == nil || r.natCGStore == nil {
+	if pc == nil || r.natStore() == nil {
 		r.stopPCP()
 		return
 	}
@@ -141,7 +141,7 @@ func (r *Runner) programPCP(dp *dataplane.Dataplane, cfg *config.Config) {
 func (svc *pcpService) refresh(cfg *config.Config) {
 	r := svc.r
 	nc := r.natConfigFor(cfg)
-	snap := pcpSnapshot{roles: nc.Roles, rules: nc.Masquerade, store: r.natCGStore,
+	snap := pcpSnapshot{roles: nc.Roles, rules: nc.Masquerade, store: r.natStore(),
 		ifTable: map[uint16]dataplane.FibID{}, logging: cfg.NAT.Logging != nil,
 		local: map[netip.Addr]struct{}{}}
 	bind := func(lif config.LogicalIf, table string, addrs []netip.Prefix) {

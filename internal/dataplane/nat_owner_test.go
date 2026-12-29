@@ -3,6 +3,8 @@ package dataplane
 import (
 	"encoding/binary"
 	"fmt"
+	"maps"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -165,6 +167,400 @@ func TestPortlessRefusalIsNoEmptyPool(t *testing.T) {
 		t.Error("a lease for the second host:", got)
 	}
 	ownerSound(t, h, 1)
+}
+
+// A refusal that is not for want of a port or a block is not out of ports, which is what
+// the server raises its alarm for an empty pool for. Each has a reason of its own.
+//
+// All that the search for a port or a block ends with is out of ports. So no real exhaustion
+// is missed, but there is a known false alarm: one subscriber that has used up its own part
+// (its block, its blocks, its address) raises it too, while the pool has free ports.
+func TestOnlyWantOfAPortIsOutOfPorts(t *testing.T) {
+	const detHost = lanHost + 1
+	ports := func(addr uint32, lo, hi uint16) []CGPoolSpec {
+		return []CGPoolSpec{{Addrs: []uint32{addr}, PortLo: lo, PortHi: hi}}
+	}
+	det := func(t *testing.T, h *CGStoreHandle) {
+		t.Helper()
+		// Two hosts with a block each, and the ports from 2176 on are nobody's.
+		if err := h.SetDeterministic(DetSpec{From: []NATExtRange{{Lo: detHost, Hi: detHost + 1}}, Addrs: []uint32{natExt},
+			PortLo: 2048, PortHi: 2180, BlocksPerAddr: 2, PortsPerSub: 64}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fill := func(t *testing.T, h *CGStoreHandle, host uint32, n int) {
+		t.Helper()
+		for i := range n {
+			if se, _ := h.st.create(mkReq(protoUDP, host, uint16(3000+i), wanHost, 80, 100)); se == nil {
+				t.Fatal("setup: no session")
+			}
+		}
+	}
+	blocks := func(maxPorts int) func(t *testing.T, h *CGStoreHandle) {
+		return func(t *testing.T, h *CGStoreHandle) { h.SetPortBlocks(64, 0, maxPorts, nil) }
+	}
+	blocksAnd := func(hosts, n int) func(t *testing.T, h *CGStoreHandle) {
+		return func(t *testing.T, h *CGStoreHandle) {
+			h.SetPortBlocks(64, 0, 64, nil)
+			for i := range hosts {
+				fill(t, h, lanHost+2+uint32(i), n)
+			}
+		}
+	}
+	two := []CGPoolSpec{{Addrs: []uint32{natExt, natExt + 1}, PortLo: 2048, PortHi: 2111}}
+	for _, tc := range []struct {
+		name  string
+		pool  []CGPoolSpec // the rule names no address if it has two
+		setup func(t *testing.T, h *CGStoreHandle)
+		host  uint32
+		open  int // sessions of the host that fit
+		ports uint64
+		table uint64
+		want  CGRefusals
+	}{
+		{"no free port", ports(natExt, 2048, 2049), nil, lanHost, 2, 1, 0, CGRefusals{PoolExhausted: 1}},
+		{"no free port on either address", two, func(t *testing.T, h *CGStoreHandle) {
+			fill(t, h, lanHost+2, 64) // a host stays on one address
+			fill(t, h, lanHost+3, 64)
+		}, lanHost, 0, 1, 0, CGRefusals{PoolExhausted: 1}},
+		{"no room for a block", ports(natExt, 2048, 2111), blocksAnd(1, 1), lanHost, 0, 1, 0, CGRefusals{BlockGridFull: 1}},
+		{"no room for a block on either address", two, blocksAnd(2, 1), lanHost, 0, 1, 0, CGRefusals{BlockGridFull: 1}},
+		{"no block on either address has a free port", two, blocksAnd(2, 64), lanHost, 0, 1, 0, CGRefusals{BlockGridFull: 1}},
+		{"deterministic blocks all used up", ports(natExt, 2040, 2180), func(t *testing.T, h *CGStoreHandle) {
+			det(t, h)
+			fill(t, h, detHost+1, 64)
+		}, detHost, 64, 1, 0, CGRefusals{PoolExhausted: 1}},
+		{"deterministic, and the other blocks are nobody's", []CGPoolSpec{{Addrs: []uint32{natExt}, PortLo: 2048, PortHi: 2239}, {Addrs: []uint32{natExt + 1}}},
+			func(t *testing.T, h *CGStoreHandle) {
+				if err := h.SetDeterministic(DetSpec{From: []NATExtRange{{Lo: detHost, Hi: detHost}}, Addrs: []uint32{natExt},
+					PortLo: 2048, PortHi: 2239, BlocksPerAddr: 3, PortsPerSub: 64}); err != nil {
+					t.Fatal(err)
+				}
+			}, detHost, 64, 1, 0, CGRefusals{PoolExhausted: 1}},
+		{"half a block is left", ports(natExt, 2048, 2239), func(t *testing.T, h *CGStoreHandle) {
+			h.SetPortBlocks(128, 0, 128, nil)
+			fill(t, h, lanHost+2, 128)
+		}, lanHost, 0, 1, 0, CGRefusals{BlockGridFull: 1}},
+		{"two halves of a block are left, not side by side", ports(natExt, 2048, 2239), func(t *testing.T, h *CGStoreHandle) {
+			h.SetPortBlocks(128, 0, 128, nil)
+			ap := h.st.ports.byIP[natExt]
+			one, oneHi, _ := ap.allocBlock(1)
+			ap.allocBlock(1)
+			three, threeHi, _ := ap.allocBlock(1)
+			ap.freeBlock(one, oneHi)
+			ap.freeBlock(three, threeHi)
+		}, lanHost, 0, 1, 0, CGRefusals{BlockGridFull: 1}},
+
+		// The known false alarm.
+		{"its address is full, the other idle", two, nil, lanHost, 64, 1, 0, CGRefusals{PoolExhausted: 1}},
+		{"deterministic block used up", ports(natExt, 2048, 2180), det, detHost, 64, 1, 0, CGRefusals{PoolExhausted: 1}},
+		{"last block used up", ports(natExt, 2048, 4095), blocks(64), lanHost, 64, 1, 0, CGRefusals{PoolExhausted: 1}},
+		{"room for its next block only on the other address", two, blocks(128), lanHost, 64, 1, 0, CGRefusals{BlockGridFull: 1}},
+
+		{"session limit", nil, func(t *testing.T, h *CGStoreHandle) { h.SetLimits(1, 0) }, lanHost, 1, 0, 0, CGRefusals{SessionLimit: 1}},
+		{"port limit", nil, func(t *testing.T, h *CGStoreHandle) { h.SetLimits(0, 1) }, lanHost, 1, 0, 0, CGRefusals{PortLimit: 1}},
+		{"address of a deterministic pool", ports(natExt, 2048, 2180), det, lanHost, 0, 0, 0, CGRefusals{DetGround: 1}},
+		{"no subscriber record", nil, func(t *testing.T, h *CGStoreHandle) { h.st.subs.limit = h.st.subs.next }, lanHost, 0, 0, 1, CGRefusals{StoreFull: 1}},
+		{"no mapping record", nil, func(t *testing.T, h *CGStoreHandle) { h.st.mappings.limit = h.st.mappings.next }, lanHost, 0, 0, 1, CGRefusals{StoreFull: 1}},
+		{"no slot for the mapping", nil, func(t *testing.T, h *CGStoreHandle) {
+			for i := range h.st.mapFwd.shards {
+				h.st.mapFwd.shards[i].used = len(h.st.mapFwd.shards[i].slots) - 1
+			}
+		}, lanHost, 0, 0, 1, CGRefusals{StoreFull: 1}},
+		{"no session record", nil, func(t *testing.T, h *CGStoreHandle) { h.st.sessions.limit = h.st.sessions.next }, lanHost, 0, 0, 1, CGRefusals{StoreFull: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.pool == nil {
+				tc.pool = wholeRange(natExt)
+			}
+			h := NewCGStore(1024, tc.pool, nil)
+			h.st.epoch -= int64(time.Minute) // no record is made in its first second
+			rule := NATMasqRule{Name: "m", Prefix: lanHost &^ 0xff, Mask: 0xffffff00, ExtAddr: natExt}
+			if len(tc.pool[0].Addrs) > 1 {
+				rule.ExtAddr = 0
+			}
+			cfg := NATConfig{Roles: map[uint16]uint8{0: natInside, 1: natOutside}, Masquerade: []NATMasqRule{rule}}
+			cfg.SetCGStore(h)
+			dp := natRig(t, cfg)
+			if tc.setup != nil {
+				tc.setup(t, h)
+			}
+			h.EnableNATLogging(1 << 12)
+			for i := range tc.open + 1 {
+				out, _ := natInject(t, dp, 0, mkUDPPol(tc.host, wanHost, uint16(5000+i), 80))
+				if (out != nil) != (i < tc.open) {
+					t.Fatalf("packet %d of %d that fit: sent %t", i+1, tc.open, out != nil)
+				}
+			}
+			if r := h.Refusals(); r != tc.want || dp.Nat.OutOfPorts != tc.ports || dp.Nat.TableFull != tc.table {
+				t.Errorf("counted %d out of ports, %d table full and %+v, want %d, %d and %+v",
+					dp.Nat.OutOfPorts, dp.Nat.TableFull, r, tc.ports, tc.table, tc.want)
+			}
+			// The log record.
+			got, want := map[NATLogKind]uint64{}, map[NATLogKind]uint64{}
+			evs := make([]NATLogEvent, 1<<12)
+			for _, e := range evs[:h.DrainNATLog(evs)] {
+				if e.Kind == NATLogPoolExhaust || e.Kind == NATLogQuota {
+					got[e.Kind]++
+				}
+			}
+			switch {
+			case tc.want.SessionLimit+tc.want.PortLimit != 0 || tc.name == "last block used up":
+				want[NATLogQuota] = 1
+			case tc.want.StoreFull == 0:
+				want[NATLogPoolExhaust] = 1
+			}
+			if !maps.Equal(got, want) {
+				t.Errorf("log records by kind: %v, want %v", got, want)
+			}
+		})
+	}
+
+	// Two rules with a pool each. What the pool of the other rule has free is no help.
+	for _, tc := range []struct {
+		name  string
+		first uint16 // ports of the pool of the first rule, from 2048 on
+		setup func(t *testing.T, h *CGStoreHandle)
+		open  int
+		want  CGRefusals
+	}{
+		{"pool of its rule full, the other idle", 2, nil, 2, CGRefusals{PoolExhausted: 1}},
+		{"no block in the pool of its rule, the other idle", 64, func(t *testing.T, h *CGStoreHandle) {
+			h.SetPortBlocks(64, 0, 64, nil)
+			h.st.ports.byIP[natExt].allocBlock(1)
+		}, 0, CGRefusals{BlockGridFull: 1}},
+		{"deterministic rule beside one with port blocks", 128, func(t *testing.T, h *CGStoreHandle) {
+			if err := h.SetDeterministic(DetSpec{From: []NATExtRange{{Lo: lanHost, Hi: lanHost + 1}}, Addrs: []uint32{natExt},
+				PortLo: 2048, PortHi: 2175, BlocksPerAddr: 2, PortsPerSub: 64}); err != nil {
+				t.Fatal(err)
+			}
+			h.SetPortBlocks(64, 0, 64, nil)
+		}, 64, CGRefusals{PoolExhausted: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const other = lanHost + 0x100
+			h := NewCGStore(1024, []CGPoolSpec{
+				{Addrs: []uint32{natExt}, PortLo: 2048, PortHi: 2047 + tc.first}, {Addrs: []uint32{natExt + 1}}}, nil)
+			cfg := NATConfig{Roles: map[uint16]uint8{0: natInside, 1: natOutside}, Masquerade: []NATMasqRule{
+				{Name: "a", Prefix: lanHost &^ 0xff, Mask: 0xffffff00, Pool: []NATExtRange{{Lo: natExt, Hi: natExt}}},
+				{Name: "b", Prefix: other &^ 0xff, Mask: 0xffffff00, Pool: []NATExtRange{{Lo: natExt + 1, Hi: natExt + 1}}}}}
+			cfg.SetCGStore(h)
+			dp := natRig(t, cfg)
+			if tc.setup != nil {
+				tc.setup(t, h)
+			}
+			for i := range tc.open + 1 {
+				out, _ := natInject(t, dp, 0, mkUDPPol(lanHost, wanHost, uint16(5000+i), 80))
+				if (out != nil) != (i < tc.open) {
+					t.Fatalf("packet %d of %d that fit: sent %t", i+1, tc.open, out != nil)
+				}
+			}
+			if out, _ := natInject(t, dp, 0, mkUDPPol(other, wanHost, 5000, 80)); out == nil {
+				t.Error("a host of the other rule was refused")
+			}
+			if r := h.Refusals(); r != tc.want || dp.Nat.OutOfPorts != 1 || dp.Nat.TableFull != 0 {
+				t.Errorf("counted %d out of ports, %d table full and %+v, want 1, 0 and %+v",
+					dp.Nat.OutOfPorts, dp.Nat.TableFull, r, tc.want)
+			}
+		})
+	}
+
+	t.Run("the mapping is about to go", func(t *testing.T) {
+		dp, h := cgRig(t, 64)
+		if out, _ := natInject(t, dp, 0, mkUDPPol(lanHost, wanHost, 5000, 80)); out == nil {
+			t.Fatal("setup: the packet was dropped")
+		}
+		h.st.mappings.at(0).sessions.Store(0)
+		if out, _ := natInject(t, dp, 0, mkUDPPol(lanHost, wanHost, 5000, 81)); out != nil {
+			t.Error("the packet left")
+		}
+		if r := h.Refusals(); r != (CGRefusals{Transient: 1}) || dp.Nat.OutOfPorts != 0 || dp.Nat.TableFull != 0 {
+			t.Errorf("counted %d out of ports, %d table full and %+v", dp.Nat.OutOfPorts, dp.Nat.TableFull, r)
+		}
+	})
+}
+
+// Every count of the store is in its totals, under its own name, and is added.
+func TestCGTotalsHaveEveryCount(t *testing.T) {
+	h := NewCGStore(64, wholeRange(natExt), nil)
+	st := h.st
+	want := CGTotals{Created: 1, Expired: 2, Cleared: 3, EIFAccepted: 4, Hairpin: 5, Refused: CGRefusals{
+		SessionLimit: 6, PortLimit: 7, PoolExhausted: 8, StoreFull: 9,
+		PortlessCollision: 10, BlockGridFull: 11, DetGround: 12, KeyTaken: 13, Transient: 14}}
+	for i, c := range []*atomic.Uint64{&st.created, &st.expired, &st.cleared, &st.eifAccept, &st.hairpin,
+		&st.subSessionLimit, &st.subPortLimit, &st.noPort, &st.full,
+		&st.collide, &st.gridFull, &st.ports.detRefused, &st.taken, &st.transient} {
+		c.Store(uint64(i + 1))
+	}
+	got := h.Totals()
+	if got != want {
+		t.Errorf("read %+v, want %+v", got, want)
+	}
+	// By reflection, so that a count that is new is not forgotten.
+	got.Add(want)
+	var fields func(v, w reflect.Value)
+	fields = func(v, w reflect.Value) {
+		for i := range v.NumField() {
+			if name := v.Type().Field(i).Name; v.Field(i).Kind() == reflect.Struct {
+				fields(v.Field(i), w.Field(i))
+			} else if one := w.Field(i).Uint(); one == 0 || v.Field(i).Uint() != 2*one {
+				t.Errorf("%s: %d and %d make %d", name, one, one, v.Field(i).Uint())
+			}
+		}
+	}
+	fields(reflect.ValueOf(got), reflect.ValueOf(want))
+}
+
+// Two workers open the first two mappings of a subscriber at once. The one that comes second
+// has chosen another address and is refused, which is not so a moment later. It never gets a port on the address of the first unasked: that can
+// be one of another rule's pool, if a commit has just moved the subscriber.
+func TestFirstBlocksAtOnce(t *testing.T) {
+	const a, b, c uint32 = natExt, natExt + 1, natExt + 2 // the rule's pool, and another rule's
+	for _, tc := range []struct {
+		name string
+		same bool // the first one's address is of the rule's pool
+	}{
+		{"another address", true},
+		{"another pool", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deadline(t)
+			h := NewCGStore(64, []CGPoolSpec{{Addrs: []uint32{a, b}, PortLo: 2048, PortHi: 2111}, {Addrs: []uint32{c}, PortLo: 2048, PortHi: 2111}}, nil)
+			h.SetPortBlocks(64, 0, 0, nil)
+			st := h.st
+			st.epoch -= int64(time.Minute) // no record is made in its first second
+			h.EnableNATLogging(1 << 12)
+			_, sub, ok := st.subscriberAcquire(lanHost, 0, 100)
+			if !ok {
+				t.Fatal("setup: no subscriber")
+			}
+			chosen := st.ports.pickIn(st.ports.plan.Load(), 0, a, lanHost, 1)
+			first := st.ports.byIP[a^b^chosen.addr]
+			if !tc.same {
+				first = st.ports.byIP[c]
+			}
+			sub.blkAcquire()
+			req := mkReq(protoUDP, lanHost, 5000, wanHost, 80, 100)
+			req.PoolAddr = a
+			type result struct {
+				idx uint32
+				got cgPublished
+			}
+			done := make(chan result)
+			go func() {
+				idx, _, got := st.newSession(req)
+				done <- result{idx, got}
+			}()
+			met := waitForStacks("(*cgStore).allocInBlocks(", 1)
+			// What the first worker does.
+			lo, hi, _ := first.allocBlock(1)
+			sub.blocks[0] = cgPortBlock{lo: lo, hi: hi}
+			sub.nblocks.Add(1)
+			sub.blkAddr.Store(first.addr)
+			st.blkLive.Add(1)
+			sub.blkRelease()
+			r := <-done
+			if !met {
+				t.Fatal("setup: the worker did not wait")
+			}
+			if n := h.Refusals(); r != (result{cgNil, cgSessRetry}) || n != (CGRefusals{Transient: 1}) {
+				t.Errorf("got %+v and counted %+v, want one transient refusal", r, n)
+			}
+			if n := h.DrainNATLog(make([]NATLogEvent, 8)); n != 0 {
+				t.Errorf("%d log records of a transient refusal", n)
+			}
+			if used := first.n + chosen.n; used != 0 {
+				t.Errorf("%d ports are in use", used)
+			}
+			if tc.same { // and a moment later
+				if se, _ := st.create(req); se == nil || se.extAddr != first.addr {
+					t.Error("the next packet did not get a port on the subscriber's address")
+				}
+			}
+		})
+	}
+}
+
+// What the block allocator says where only a change of the configuration gets it.
+func TestAllocInBlocksRareReasons(t *testing.T) {
+	h := NewCGStore(64, wholeRange(natExt), nil)
+	st, ap := h.st, h.st.ports.byIP[natExt]
+	_, sub, _ := st.subscriberAcquire(lanHost, 0, 100)
+	if _, _, got := st.allocInBlocks(sub, ap, 0); got != cgSessRetry {
+		t.Errorf("blocks have just been switched off: reason %d", got)
+	}
+	h.SetPortBlocks(64, 0, 0, nil)
+	for i := range sub.blocks {
+		lo, hi, _ := ap.allocBlock(1)
+		for p := lo; p <= hi; p++ {
+			ap.take(p)
+		}
+		sub.blocks[i] = cgPortBlock{lo: lo, hi: hi}
+	}
+	st.blocks.maxBlk.Store(cgMaxSubBlocks + 1)
+	if _, _, got := st.allocInBlocks(sub, ap, 0); got != cgSessNoPort {
+		t.Errorf("no place for another block: reason %d", got)
+	}
+}
+
+// Several workers at once are refused for different reasons, each packet for a known one.
+// What the workers have counted is what the store has, and all of it is what was sent: no
+// refusal is taken for that of another worker at the same moment. That the two are equal is
+// so for packets from inside only: a refused lease, or a new remote whose packet from
+// outside finds the table full, counts in the store alone.
+func TestRefusalsOfManyWorkersAddUp(t *testing.T) {
+	deadline(t)
+	const workers, rounds, room = 4, 20000, 64
+	const small, ground = natExt + 1, natExt + 2 // one port, and an address of a deterministic pool
+	h := NewCGStore(room, []CGPoolSpec{{Addrs: []uint32{natExt}}, {Addrs: []uint32{small}, PortLo: 2048, PortHi: 2048},
+		{Addrs: []uint32{ground}, PortLo: 2048, PortHi: 2111}}, nil)
+	if err := h.SetDeterministic(DetSpec{From: []NATExtRange{{Lo: lanHost + 100, Hi: lanHost + 100}}, Addrs: []uint32{ground},
+		PortLo: 2048, PortHi: 2111, BlocksPerAddr: 1, PortsPerSub: 64}); err != nil {
+		t.Fatal(err)
+	}
+	hosts := [3]uint32{lanHost, lanHost + 1, lanHost + 2}
+	cfg := NATConfig{Roles: map[uint16]uint8{0: natInside, 1: natOutside}, Masquerade: []NATMasqRule{
+		{Name: "a", Prefix: hosts[0], Mask: 0xffffffff, ExtAddr: natExt},
+		{Name: "b", Prefix: hosts[1], Mask: 0xffffffff, ExtAddr: small},
+		{Name: "c", Prefix: hosts[2], Mask: 0xffffffff, ExtAddr: ground}}}
+	cfg.SetCGStore(h)
+	var dps [workers]*Dataplane
+	for i := range dps {
+		dps[i] = natRig(t, cfg)
+	}
+	natInject(t, dps[0], 0, mkUDPPol(hosts[1], wanHost, 1000, 80))
+	for i := range uint16(room - 1) {
+		natInject(t, dps[0], 0, mkUDPPol(hosts[0], wanHost, 1000+i, 80))
+	}
+	if n, r := h.Active(), h.Refusals(); n != room || r != (CGRefusals{}) {
+		t.Fatalf("setup: %d sessions, want %d, and refused %+v", n, room, r)
+	}
+	var wg sync.WaitGroup
+	for i, dp := range dps {
+		wg.Go(func() {
+			for n := range rounds {
+				soakInject(dp, 0, mkUDPPol(hosts[(n+i)%3], wanHost, uint16(5000+i*rounds/2+n/2), 80+uint16(n%2)))
+			}
+		})
+	}
+	wg.Wait()
+	var sent [3]uint64
+	var ports, table uint64
+	for i, dp := range dps {
+		for n := range rounds {
+			sent[(n+i)%3]++
+		}
+		ports += dp.Nat.OutOfPorts
+		table += dp.Nat.TableFull
+	}
+	r := h.Refusals()
+	if want := (CGRefusals{StoreFull: sent[0], PoolExhausted: sent[1], DetGround: sent[2]}); r != want {
+		t.Errorf("the store has counted %+v, want %+v", r, want)
+	}
+	if ports != r.PoolExhausted || table != r.StoreFull {
+		t.Errorf("the workers have counted %d out of ports and %d table full, the store %d and %d", ports, table, r.PoolExhausted, r.StoreFull)
+	}
+	ownerSound(t, h, room)
 }
 
 // Two hosts want the one external address for GRE at the same moment.
@@ -528,6 +924,7 @@ func TestOneConversationAtOnce(t *testing.T) {
 					pin = leased3000(t, h)
 				}
 				made, _, _, _ := h.Counters()
+				limited := h.Refusals().SessionLimit
 				var before, after NatStats
 				var wg sync.WaitGroup
 				start := make(chan struct{})
@@ -578,7 +975,7 @@ func TestOneConversationAtOnce(t *testing.T) {
 						sent++
 					}
 				}
-				refused := after.OutOfPorts - before.OutOfPorts
+				limited = h.Refusals().SessionLimit - limited
 				// With a quota, one that was refused may look before the winner has
 				// published. The winner can be the packet from outside.
 				least := 2
@@ -588,8 +985,8 @@ func TestOneConversationAtOnce(t *testing.T) {
 				if tc.quota != 0 && tc.pin {
 					least = 0
 				}
-				if sent < least || int(refused) != 2-sent || after.TableFull != before.TableFull {
-					t.Fatalf("round %d: %d of 2 packets left, %d counted as refused, %d as table full", round, sent, refused, after.TableFull-before.TableFull)
+				if sent < least || int(limited) < 2-sent || after.OutOfPorts != before.OutOfPorts || after.TableFull != before.TableFull {
+					t.Fatalf("round %d: %d of 2 packets left, %d refused by the limit, %d counted as out of ports, %d as table full", round, sent, limited, after.OutOfPorts-before.OutOfPorts, after.TableFull-before.TableFull)
 				}
 				if n, _, _, _ := h.Counters(); n != made+1 || after.SessCreated-before.SessCreated > 1 {
 					t.Fatalf("round %d: created %d sessions, the workers say %d", round, n-made, after.SessCreated-before.SessCreated)
@@ -2052,6 +2449,8 @@ func TestRefusedOutboundCreationIsDone(t *testing.T) {
 	first := mkReq(protoUDP, lanHost, 3000, wanHost, 80, 100)
 	other := mkReq(protoUDP, lanHost, 3001, wanHost, 80, 100) // needs a port of its own
 	third := mkReq(protoUDP, lanHost+1, 3000, wanHost, 80, 100)
+	onDet := third
+	onDet.ExtAddr = natExt + 1
 	fullMaps := func(ix *cgMapIndex) (undo func()) {
 		var used [cgIndexShards]int
 		for i := range ix.shards {
@@ -2079,20 +2478,34 @@ func TestRefusedOutboundCreationIsDone(t *testing.T) {
 			limit := st.subs.limit
 			st.subs.limit = st.subs.next
 			return func() { st.subs.limit = limit }
-		}, cgSessRefused, CGPinNoResources},
-		{"no slot for the subscriber", nil, third, func(st *cgStore) func() { return fullMaps(st.subIndex) }, cgSessRefused, CGPinNoResources},
-		{"no free port", []CGPoolSpec{{Addrs: []uint32{natExt}, PortLo: 3000, PortHi: 3000}}, other, func(*cgStore) func() { return none }, cgSessRefused, CGPinNoResources},
+		}, cgSessFull, CGPinNoResources},
+		{"no slot for the subscriber", nil, third, func(st *cgStore) func() { return fullMaps(st.subIndex) }, cgSessFull, CGPinNoResources},
+		{"no free port", []CGPoolSpec{{Addrs: []uint32{natExt}, PortLo: 3000, PortHi: 3000}}, other, func(*cgStore) func() { return none }, cgSessNoPort, CGPinNoResources},
 		{"no mapping record", nil, other, func(st *cgStore) func() {
 			limit := st.mappings.limit
 			st.mappings.limit = st.mappings.next
 			return func() { st.mappings.limit = limit }
-		}, cgSessRefused, CGPinNoResources},
-		{"no slot for the mapping", nil, other, func(st *cgStore) func() { return fullMaps(st.mapFwd) }, cgSessRefused, CGPinNoResources},
+		}, cgSessFull, CGPinNoResources},
+		{"no slot for the mapping", nil, other, func(st *cgStore) func() { return fullMaps(st.mapFwd) }, cgSessFull, CGPinNoResources},
 		{"the mapping is about to go", nil, first, func(st *cgStore) func() {
 			m := st.mappings.at(0)
 			m.sessions.Store(0)
 			return func() { m.sessions.Store(1) }
-		}, cgSessRefused, CGPinRetry},
+		}, cgSessRetry, CGPinRetry},
+		{"no room for a block", []CGPoolSpec{{Addrs: []uint32{natExt}, PortLo: 2048, PortHi: 2111}}, third, func(st *cgStore) func() {
+			(&CGStoreHandle{st: st}).SetPortBlocks(64, 0, 0, nil)
+			if se, _ := st.create(mkReq(protoUDP, lanHost+2, 3000, wanHost, 80, 100)); se == nil {
+				t.Fatal("setup: no session")
+			}
+			return func() { st.Clear(lanHost+2, 100) }
+		}, cgSessNoRoom, CGPinNoResources},
+		{"address of a deterministic pool", []CGPoolSpec{{Addrs: []uint32{natExt, natExt + 1}}}, onDet, func(st *cgStore) func() {
+			if err := (&CGStoreHandle{st: st}).SetDeterministic(DetSpec{From: []NATExtRange{{Lo: lanHost + 2, Hi: lanHost + 2}},
+				Addrs: []uint32{natExt + 1}, PortLo: 2048, PortHi: 2111, BlocksPerAddr: 1, PortsPerSub: 64}); err != nil {
+				t.Fatal(err)
+			}
+			return none
+		}, cgSessRefused, CGPinNoResources},
 	} {
 		if tc.pool == nil {
 			tc.pool = wholeRange(natExt)
@@ -2106,7 +2519,7 @@ func TestRefusedOutboundCreationIsDone(t *testing.T) {
 		if _, _, got := st.newSession(tc.req); got != tc.got {
 			t.Errorf("%s: session: %v, want %v", tc.name, got, tc.got)
 		}
-		if _, got := h.PinMapping(CGPinReq{Proto: tc.req.Proto, InAddr: tc.req.InAddr, InPort: tc.req.InPort}); got != tc.pin {
+		if _, got := h.PinMapping(CGPinReq{Proto: tc.req.Proto, InAddr: tc.req.InAddr, InPort: tc.req.InPort, ExtAddr: tc.req.ExtAddr}); got != tc.pin {
 			t.Errorf("%s: lease: %v, want %v", tc.name, got, tc.pin)
 		}
 		undo()
