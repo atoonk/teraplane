@@ -9,6 +9,7 @@ package trafficgen
 // is closed), not that it is momentarily full. The distinction matters: 0 alone
 // means "retry", so folding a permanent failure into a 0 return turns the
 // caller's retry loop into an endless spin. Callers must stop on an error.
+// The count is good with an error too: those frames were sent.
 type TxBackend interface {
 	SendBatch(frames [][]byte) (int, error)
 	Close() error
