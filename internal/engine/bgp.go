@@ -105,7 +105,7 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 		return nil
 	}
 	bg := full.Routing.BGP.Expanded()
-	if bg == nil || len(bg.Neighbors) == 0 {
+	if bg == nil {
 		return nil
 	}
 
@@ -169,6 +169,18 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 			a.srcSeen[src] = true
 			a.listens = append(a.listens, src)
 		}
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(bg.Groups)) {
+		for _, src := range rangeListens(units, bg.Groups[name]) {
+			if a := get(tableKey("")); !a.srcSeen[src] {
+				a.srcSeen[src] = true
+				a.listens = append(a.listens, src)
+			}
+		}
+	}
+	if len(byTable) == 0 {
+		return nil
 	}
 
 	out := map[string]bgpInstance{}
@@ -318,6 +330,10 @@ func sortedUnits(full *config.Config) []unitAddrs {
 func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 	var problems []string
 	reported := map[string]bool{} // tables that already contributed a problem
+	old = bgpWithDynamic(old, e.bgpDynWas)
+	e.bgpDynamicKeepLocked(new)
+	new = e.bgpEffLocked(new)
+	e.bgpDynWas = maps.Clone(e.bgpDyn)
 	newPlan := bgpPlan(new)
 	var oldPlan map[string]bgpInstance
 	if old != nil {
@@ -565,7 +581,7 @@ func (e *Engine) bgpTakenListensLocked(table string, inst bgpInstance) (why []st
 // bgpListeningLocked says whether every table with neighbors under eff has a
 // speaker, and each listens where it should. Caller holds e.mu.
 func (e *Engine) bgpListeningLocked(eff *config.Config) bool {
-	for t, inst := range bgpPlan(eff) {
+	for t, inst := range bgpPlan(e.bgpEffLocked(eff)) {
 		if m := e.bgpMgrs[t]; m == nil || !m.ListensInSync(e.bgpListensLocked(t, inst)) {
 			return false
 		}
@@ -607,6 +623,7 @@ func (e *Engine) startInstanceLocked(table string, inst bgpInstance, full *confi
 		}
 		return fmt.Errorf("bgp table %s: the speaker did not start: %s", table, why)
 	}
+	bgp.SetUnknownPeer(e.bgpUnknownPeer)
 	m, err := bgp.Start(inst.cfg, listens, e.host, e.bgpLog, e.bgpOnBest(table, e.bgpEpoch[table]),
 		append([]bgp.StartOption{bgp.WithHeld(e.bgpHeldLocked(table)), bgp.WithSources(e.bgpSourcesLocked(table)),
 			bgp.WithEstablished(e.bgpNoteWorked(table)), bgp.WithLost(e.bgpLost)}, e.bgpStartOpts...)...)
@@ -1083,6 +1100,7 @@ func (e *Engine) buildPeerTableLocked(cfg *config.BGPConfig) {
 		}
 	}
 	e.peerTable.Store(&m)
+	e.bgpSecureLocked(cfg)
 }
 
 // BGPListens returns the addresses the speakers listen on, which are the ones
@@ -1129,7 +1147,7 @@ func (e *Engine) BGPEnabled() bool {
 // the views list them: IDLE, and held for want of their source, or not started
 // for what kept the speaker from starting. Caller holds e.mu.
 func (e *Engine) bgpWaitingLocked() (out []bgp.NeighborState) {
-	bg := e.active.Load().Effective.Routing.BGP
+	bg := e.bgpEffLocked(e.active.Load().Effective).Routing.BGP.Expanded()
 	if bg == nil {
 		return nil
 	}

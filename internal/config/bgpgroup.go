@@ -100,6 +100,9 @@ func (n *BGPNeighbor) inherit(g *BGPNeighbor) *BGPNeighbor {
 	if len(c.Export) == 0 {
 		c.Export = g.Export
 	}
+	if !c.LocalAddress.IsValid() {
+		c.LocalAddress = g.LocalAddress
+	}
 	if c.RemovePrivateAS == "" {
 		c.RemovePrivateAS = g.RemovePrivateAS
 	}
@@ -107,7 +110,7 @@ func (n *BGPNeighbor) inherit(g *BGPNeighbor) *BGPNeighbor {
 		c.MaxPrefix, c.MaxPrefixThreshold, c.MaxPrefixWarnOnly = g.MaxPrefix, g.MaxPrefixThreshold, g.MaxPrefixWarnOnly
 	}
 	for _, kw := range bgpNeighborOrder {
-		if kw == "description" || kw == "group" || bgpNeighborSettings[kw].print(&c) != "" {
+		if kw == "description" || kw == "group" || kw == "listen-range" || bgpNeighborSettings[kw].print(&c) != "" {
 			continue
 		}
 		if a := bgpNeighborSettings[kw].print(g); a != "" {
@@ -126,7 +129,7 @@ func validateBGPGroups(bg *BGPConfig, addf func(string, ...any)) {
 			set bool
 			kw  string
 		}{{g.Name != "", "name"}, {g.Description != "", "description"}, {g.Table != "", "table"},
-			{g.LocalAddress.IsValid(), "local-address"}, {g.BFD != nil, "bfd"}, {g.Group != "", "group"}} {
+			{g.BFD != nil, "bfd"}, {g.Group != "", "group"}} {
 			if x.set {
 				addf("bgp group %s: %s is a setting of a neighbor, not of a group", name, x.kw)
 			}
@@ -137,9 +140,88 @@ func validateBGPGroups(bg *BGPConfig, addf func(string, ...any)) {
 			}
 		}
 	}
+	validateBGPRanges(bg, addf)
 	for _, ip := range sortedBGPNeighbors(bg.Neighbors) {
 		if g := bg.Neighbors[ip].Group; g != "" && bg.Groups[g] == nil {
 			addf("bgp neighbor %s: group %q is not defined", ip, g)
+		}
+	}
+}
+
+// BGPDefaultListenLimit is how many neighbors a group's ranges make at most when
+// no limit is written.
+const BGPDefaultListenLimit = 100
+
+// neighborsAndGroups is every block that has a neighbor's settings.
+func (c *BGPConfig) neighborsAndGroups() []*BGPNeighbor {
+	if c == nil {
+		return nil
+	}
+	var out []*BGPNeighbor
+	for _, n := range c.Neighbors {
+		out = append(out, n)
+	}
+	for _, g := range c.Groups {
+		out = append(out, g)
+	}
+	return slices.DeleteFunc(out, func(n *BGPNeighbor) bool { return n == nil })
+}
+
+// RangeOf is the group whose listen-range has a, the most specific one, or "".
+func (c *BGPConfig) RangeOf(a netip.Addr) (group string) {
+	if c == nil {
+		return ""
+	}
+	best := -1
+	for name, g := range c.Groups {
+		for _, p := range g.ListenRanges {
+			if p.Contains(a) && p.Bits() > best {
+				group, best = name, p.Bits()
+			}
+		}
+	}
+	return group
+}
+
+// DynamicNeighbor is the neighbor a peer that connected to local from one of
+// group's ranges becomes.
+func DynamicNeighbor(group string, local netip.Addr) *BGPNeighbor {
+	return &BGPNeighbor{Group: group, LocalAddress: local, Passive: true, Dynamic: true}
+}
+
+// validateBGPRanges checks the listen ranges, and the group's settings as those
+// of a neighbor that connects from one.
+func validateBGPRanges(bg *BGPConfig, addf func(string, ...any)) {
+	in := map[netip.Prefix]string{}
+	for _, name := range sortedKeys(bg.Groups) {
+		g := bg.Groups[name]
+		if len(g.ListenRanges) == 0 {
+			continue
+		}
+		if g.PeerAS == 0 {
+			addf("bgp group %s: listen-range needs a peer-as", name)
+		}
+		for _, p := range g.ListenRanges {
+			if o, ok := in[p]; ok {
+				addf("bgp group %s: listen-range %s is also group %s's", name, p, o)
+			}
+			in[p] = name
+			if p.Addr().IsLinkLocalUnicast() || p.Addr().IsMulticast() || p.Addr().Is4In6() {
+				addf("bgp group %s: listen-range %s is not of addresses a peer can have", name, p)
+			}
+			if a := g.LocalAddress; a.IsValid() && a.Is4() != p.Addr().Is4() {
+				addf("bgp group %s: local-address %s and listen-range %s are of two families", name, a, p)
+			}
+			one := *bg
+			one.Confederation, one.ClusterID = nil, netip.Addr{} // the block's own, checked with it
+			n := DynamicNeighbor(name, netip.Addr{}).inherit(g)
+			one.Neighbors = map[netip.Addr]*BGPNeighbor{p.Addr(): n}
+			as := func(format string, args ...any) {
+				addf("%s", strings.Replace(fmt.Sprintf(format, args...),
+					"bgp neighbor "+p.Addr().String(), "bgp group "+name, 1))
+			}
+			validateBGPSession(&one, as)
+			validateBGPFamilies(p.Addr(), n, bg, as)
 		}
 	}
 }
@@ -359,4 +441,22 @@ func setBGPMultipath(c *BGPConfig, w []string) error {
 		c.MaxPaths = uint8(n)
 	}
 	return nil
+}
+
+// mainOverlaps reports whether an interface of table main has an address on p.
+func (c *Config) mainOverlaps(p netip.Prefix) bool {
+	on := func(table string, addrs []netip.Prefix) bool {
+		return tableOrMain(table) == "main" && slices.ContainsFunc(addrs, p.Overlaps)
+	}
+	for _, ifc := range c.Interfaces {
+		if on(ifc.Table, ifc.Addrs) {
+			return true
+		}
+		for _, v := range ifc.VLANs {
+			if on(v.Table, v.Addrs) {
+				return true
+			}
+		}
+	}
+	return false
 }

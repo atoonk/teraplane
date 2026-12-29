@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,14 @@ import (
 // bgpMaxShutdownMessage is the longest shutdown message every peer can read:
 // RFC 8203's 128 octets (RFC 9003 raised it to 255 for those that know it).
 const bgpMaxShutdownMessage = 128
+
+// bgpMaxPassword is the longest TCP-MD5 key other implementations take.
+const bgpMaxPassword = 80
+
+func validBGPPassword(s string) bool {
+	return bareWord(s) && len(s) <= bgpMaxPassword && !strings.ContainsAny(s, `\'`) &&
+		strings.IndexFunc(s, func(r rune) bool { return r <= ' ' || r > '~' }) < 0
+}
 
 // BGPConfederation is this router's place in a confederation (RFC 5065): the
 // block's local-as is the member AS.
@@ -37,7 +46,7 @@ type bgpNeighborSetting struct {
 // bgpNeighborOrder is the order the settings print in.
 var bgpNeighborOrder = []string{"description", "group", "family", "local-as", "allow-own-as", "as-override",
 	"route-reflector-client", "passive", "hold-time", "connect-retry", "graceful-restart",
-	"add-path", "shutdown"}
+	"add-path", "ttl-security", "password", "listen-range", "shutdown"}
 
 func bgpFlag(field func(*BGPNeighbor) *bool) bgpNeighborSetting {
 	return bgpNeighborSetting{
@@ -160,6 +169,48 @@ var bgpNeighborSettings = map[string]bgpNeighborSetting{
 	"allow-own-as":           bgpNumber("count", 1, 10, func(n *BGPNeighbor) *uint8 { return &n.AllowOwnAS }),
 	"hold-time":              bgpNumber("seconds", 3, 65535, func(n *BGPNeighbor) *uint16 { return &n.HoldTime }),
 	"connect-retry":          bgpNumber("seconds", 1, 65535, func(n *BGPNeighbor) *uint16 { return &n.ConnectRetry }),
+	"ttl-security":           bgpNumber("hops", 1, 254, func(n *BGPNeighbor) *uint8 { return &n.TTLSecurity }),
+	"password":               bgpWord("text", func(n *BGPNeighbor) *string { return &n.MD5Key }, func(string) bool { return true }),
+	"listen-range": {
+		usage: "<prefix> ... [limit <neighbors>]",
+		set: func(n *BGPNeighbor, args []string) error {
+			var ranges []netip.Prefix
+			limit := uint16(0)
+			for i, a := range args {
+				if a == "limit" && i > 0 && i == len(args)-2 {
+					v, err := strconv.ParseUint(args[i+1], 10, 16)
+					if err != nil || v == 0 {
+						return fmt.Errorf("bad limit %q (want 1-65535)", args[i+1])
+					}
+					limit = uint16(v)
+					break
+				}
+				p, err := netip.ParsePrefix(a)
+				if err != nil {
+					return errBGPUsage
+				}
+				ranges = append(ranges, p.Masked())
+			}
+			if len(ranges) == 0 {
+				return errBGPUsage
+			}
+			slices.SortFunc(ranges, netip.Prefix.Compare)
+			n.ListenRanges, n.ListenLimit = slices.Compact(ranges), limit
+			return nil
+		},
+		clear: func(n *BGPNeighbor) { n.ListenRanges, n.ListenLimit = nil, 0 },
+		print: func(n *BGPNeighbor) string {
+			var s []string
+			for _, p := range n.ListenRanges {
+				s = append(s, p.String())
+			}
+			if n.ListenLimit > 0 {
+				s = append(s, fmt.Sprintf("limit %d", n.ListenLimit))
+			}
+			return strings.Join(s, " ")
+		},
+		copy: func(dst, src *BGPNeighbor) {}, // the group's own, no neighbor's
+	},
 	"graceful-restart": {
 		usage: "[long-lived]",
 		set: func(n *BGPNeighbor, args []string) error {
@@ -393,6 +444,12 @@ func validateBGPSession(bg *BGPConfig, addf func(string, ...any)) {
 		if n.LongLivedGR && !n.GracefulRestart {
 			addf("bgp neighbor %s: long-lived stale routes need graceful-restart", ip)
 		}
+		if len(n.ListenRanges) > 0 {
+			addf("bgp neighbor %s: listen-range is a setting of a group", ip)
+		}
+		if n.MD5Key != "" && !validBGPPassword(n.MD5Key) {
+			addf("bgp neighbor %s: the password is 1-%d printable ASCII characters, without spaces, quotes or any of ; { } [ ] #", ip, bgpMaxPassword)
+		}
 		if !n.Shutdown && n.ShutdownMessage != "" {
 			addf("bgp neighbor %s: a shutdown message without shutdown", ip)
 		}
@@ -411,6 +468,7 @@ func bgpSessionPart(n *BGPNeighbor) BGPNeighbor {
 	c.OtherNextHop = netip.Addr{} // the filters set it
 	c.Import, c.Export, c.BFD = nil, nil, nil
 	c.Shutdown, c.ShutdownMessage = false, ""
+	c.TTLSecurity, c.MD5Key = 0, "" // the host stack's, and applied to the open session
 	return c
 }
 

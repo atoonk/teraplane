@@ -1843,6 +1843,18 @@ func validateBGP(c *Config, addf, addBoot func(string, ...any)) {
 		}
 	}
 	validateBGPGroups(bg, addf)
+	for _, name := range sortedKeys(bg.Groups) {
+		g := bg.Groups[name]
+		if a := g.LocalAddress; a.IsValid() && !addrIsRouterOwned(c, a) {
+			addf("bgp group %s: local-address %s is not a configured interface address", name, a)
+		} else if !a.IsValid() {
+			for _, p := range g.ListenRanges {
+				if !c.mainOverlaps(p) {
+					addf("bgp group %s: the router has no address in table main on listen-range %s; add `local-address <router IP>`", name, p)
+				}
+			}
+		}
+	}
 	bg = bg.Expanded() // from here on a neighbor has what its group gives it
 	validateBGPServers(bg, addf)
 	validateBGPSession(bg, addf)

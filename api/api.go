@@ -1303,6 +1303,17 @@ type BGPState struct {
 	// table's speaker: every speaker connects to them itself.
 	RPKICaches []BGPCache   `json:"rpkiCaches,omitempty"`
 	Stations   []BGPStation `json:"stations,omitempty"`
+	Ranges     []BGPRange   `json:"ranges,omitempty"`
+}
+
+// BGPRange is a group's listen-range: a peer that connects from it becomes a
+// neighbor of the group.
+type BGPRange struct {
+	Group     string   `json:"group"`
+	Prefixes  []string `json:"prefixes"`
+	Limit     int      `json:"limit"`
+	Neighbors int      `json:"neighbors"` // those there are now
+	Refused   uint64   `json:"refused"`   // connections refused at the limit
 }
 
 // BGPCache is one speaker's connection to an RPKI cache.
@@ -1564,6 +1575,14 @@ type BGPNeighborInfo struct {
 	// session is configured to exchange ("ipv4", "ipv6").
 	Group    string   `json:"group,omitempty"`
 	Families []string `json:"families,omitempty"`
+	// Dynamic is a neighbor its group's listen-range made. TTLSecurity is how many
+	// hops away it may be (0 = any), MD5 whether its segments are signed; the
+	// drops are what came without.
+	Dynamic     bool   `json:"dynamic,omitempty"`
+	TTLSecurity uint8  `json:"ttlSecurity,omitempty"`
+	MD5         bool   `json:"md5,omitempty"`
+	TTLDrops    uint64 `json:"ttlDrops,omitempty"`
+	MD5Drops    uint64 `json:"md5Drops,omitempty"`
 	// LocalAS is the AS our side of this session has, IBGP whether that makes
 	// it an internal one: a neighbor can have a local-as of its own.
 	LocalAS uint32 `json:"localAS,omitempty"`

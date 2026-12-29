@@ -331,14 +331,19 @@ type Engine struct {
 	// what its peer is known to accept. Written by the speakers when a session
 	// is up (bgpNoteWorked) and by nothing else, for as long as the daemon runs;
 	// not under mu.
-	bgpWorked      sync.Map      // peerKey to netip.Addr
-	bgpTurn        time.Duration // how long a source is tried when there is another; 0: bgpTurnDefault (tests set it)
-	bgpTurnTimer   *time.Timer   // looks for the neighbors whose turn is over, while a neighbor has a next one (bgpTurnArmLocked)
-	bgpHoldWait    bool
-	bgpHoldRetry   *time.Timer
-	bgpHoldRetryIn time.Duration
-	bgpHoldRefused string // the refusal last logged, once per wait
-	bgpHoldHook    func(held map[string]map[netip.Addr]string) error
+	bgpWorked    sync.Map      // peerKey to netip.Addr
+	bgpTurn      time.Duration // how long a source is tried when there is another; 0: bgpTurnDefault (tests set it)
+	bgpTurnTimer *time.Timer   // looks for the neighbors whose turn is over, while a neighbor has a next one (bgpTurnArmLocked)
+	bgpHoldWait  bool
+	// The dynamic neighbors (bgpdynamic.go): those there are, those the
+	// speakers were last given, and the connections refused by group.
+	bgpDyn, bgpDynWas map[netip.Addr]bgpDynamic
+	bgpRefused        map[string]uint64
+	bgpDynWatch       bool
+	bgpHoldRetry      *time.Timer
+	bgpHoldRetryIn    time.Duration
+	bgpHoldRefused    string // the refusal last logged, once per wait
+	bgpHoldHook       func(held map[string]map[netip.Addr]string) error
 	// bgpHoldPending: an enforcement of the holds is rung and has not run
 	// yet (bgpHoldRing).
 	bgpHoldPending atomic.Bool

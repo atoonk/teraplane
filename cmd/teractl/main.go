@@ -3665,6 +3665,10 @@ func printBGPServers(bs api.BGPState) {
 	for _, s := range bs.Stations {
 		fmt.Printf("bmp-station %s (table %s): %s\n", s.Address, s.Table, up(s.Up))
 	}
+	for _, r := range bs.Ranges {
+		fmt.Printf("listen-range %s (group %s): %d of at most %d neighbors, %d connections refused\n",
+			strings.Join(r.Prefixes, " "), r.Group, r.Neighbors, r.Limit, r.Refused)
+	}
 }
 
 // bgpNeighborDetail renders the full per-neighbor view for `show bgp neighbor <ip>`.
@@ -3688,7 +3692,17 @@ func bgpNeighborDetail(tw *tabwriter.Writer, bs api.BGPState, n api.BGPNeighborI
 	fmt.Fprintf(tw, "local:\tAS %d  router-id %s\n", localAS, bs.RouterID)
 	fmt.Fprintf(tw, "table:\t%s\n", table)
 	if n.Group != "" {
-		fmt.Fprintf(tw, "group:\t%s\n", n.Group)
+		dynamic := ""
+		if n.Dynamic {
+			dynamic = "  (dynamic neighbor)"
+		}
+		fmt.Fprintf(tw, "group:\t%s%s\n", n.Group, dynamic)
+	}
+	if n.TTLSecurity > 0 {
+		fmt.Fprintf(tw, "ttl-security:\t%d hops, %d segments dropped\n", n.TTLSecurity, n.TTLDrops)
+	}
+	if n.MD5 {
+		fmt.Fprintf(tw, "tcp-md5:\ton, %d segments dropped\n", n.MD5Drops)
 	}
 	if len(n.Families) > 0 {
 		fmt.Fprintf(tw, "families:\t%s\n", strings.Join(n.Families, ", "))

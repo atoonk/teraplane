@@ -50,7 +50,14 @@ func (s *Server) gatherBGP() api.BGPState {
 			out.Stations = append(out.Stations, api.BGPStation{Table: t, Address: st.Address, Up: st.Up})
 		}
 	}
-	bg := s.engine.ActiveConfig().Effective.Routing.BGP.Expanded()
+	for _, r := range s.engine.BGPRanges() {
+		ar := api.BGPRange{Group: r.Group, Limit: r.Limit, Neighbors: r.Neighbors, Refused: r.Refused}
+		for _, p := range r.Ranges {
+			ar.Prefixes = append(ar.Prefixes, p.String())
+		}
+		out.Ranges = append(out.Ranges, ar)
+	}
+	bg := s.engine.BGPConfig()
 	for _, n := range s.engine.BGPNeighbors() {
 		var heldSince string
 		var heldSecs int64
@@ -94,8 +101,11 @@ func (s *Server) gatherBGP() api.BGPState {
 		}
 		if bg != nil && conf.PeerAS != 0 {
 			info.LocalAS, info.IBGP = bg.EffectiveLocalAS(&conf), bg.IsIBGP(&conf)
-			info.Group = conf.Group
+			info.Group, info.Dynamic = conf.Group, conf.Dynamic
+			info.TTLSecurity, info.MD5 = conf.TTLSecurity, conf.MD5Key != ""
 			if a, err := netip.ParseAddr(n.Address); err == nil {
+				d := s.engine.BGPPeerDrops(a)
+				info.TTLDrops, info.MD5Drops = d.TTL, d.MD5
 				v4, v6 := conf.Families(a)
 				if v4 {
 					info.Families = append(info.Families, "ipv4")
@@ -186,7 +196,7 @@ func (s *Server) stateBGPNeighborFilters(w http.ResponseWriter, r *http.Request)
 	}
 	out := api.BGPNeighborFilters{Neighbor: ip}
 	if addr, perr := netip.ParseAddr(ip); perr == nil {
-		if cfg := s.engine.ActiveConfig().Effective.Routing.BGP.Expanded(); cfg != nil {
+		if cfg := s.engine.BGPConfig(); cfg != nil {
 			if n := cfg.Neighbors[addr]; n != nil {
 				out.Configured = api.BGPConfiguredFilters{Import: n.Import, Export: n.Export}
 			}

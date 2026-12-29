@@ -120,15 +120,16 @@ set routing bgp neighbor 10.0.0.4 group empty
 // Every setting a group may have reaches its neighbors. A field added to
 // BGPNeighbor and forgotten here fails.
 func TestBGPGroupInheritsEverything(t *testing.T) {
-	own := map[string]bool{"Name": true, "Description": true, "Table": true, "LocalAddress": true, "BFD": true,
-		"Group": true, "OtherNextHop": true}
-	g := &BGPNeighbor{}
+	own := map[string]bool{"Name": true, "Description": true, "Table": true, "BFD": true, "Group": true,
+		"OtherNextHop": true, "ListenRanges": true, "ListenLimit": true, "Dynamic": true}
+	g := &BGPNeighbor{LocalAddress: netip.MustParseAddr("10.0.0.1")}
 	v := reflect.ValueOf(g).Elem()
 	for i := range v.NumField() {
 		if own[v.Type().Field(i).Name] {
 			continue
 		}
 		switch f := v.Field(i); f.Kind() {
+		case reflect.Struct: // LocalAddress, set above
 		case reflect.Bool:
 			f.SetBool(true)
 		case reflect.String:
@@ -153,7 +154,6 @@ func TestBGPGroupsAndServersRefused(t *testing.T) {
 		"neighbor 10.0.0.2 { peer-as 1; group g; }":               "not defined",
 		"group g { hold-time 9; } neighbor 10.0.0.2 { group g; }": "peer-as is required",
 		"group g { table t; }":                                    "a setting of a neighbor",
-		"group g { local-address 10.0.0.1; }":                     "a setting of a neighbor",
 		"group g { import x; }":                                   "not defined",
 		"group g { peer-as 1; } group g { peer-as 1; }":           "duplicate",
 		"neighbor 10.0.0.2 { peer-as 1; family vpn; }":            "expected: family",

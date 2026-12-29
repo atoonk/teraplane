@@ -944,6 +944,13 @@ func (c *Config) BearsSecrets() bool {
 			return true
 		}
 	}
+	if bg := c.Routing.BGP; bg != nil {
+		for _, n := range bg.neighborsAndGroups() {
+			if n.MD5Key != "" {
+				return true
+			}
+		}
+	}
 	return false
 }
 
@@ -1400,6 +1407,17 @@ type BGPNeighbor struct {
 	// and send it up to AddPathSend (0 = the best only).
 	AddPathReceive bool  `json:"addPathReceive,omitempty"`
 	AddPathSend    uint8 `json:"addPathSend,omitempty"`
+	// TTLSecurity is how many hops away the peer may be (RFC 5082): what comes
+	// from further is dropped. 0 = off.
+	TTLSecurity uint8 `json:"ttlSecurity,omitempty"`
+	// MD5Key signs the session's segments (TCP-MD5, RFC 2385); "" = off.
+	MD5Key string `json:"md5Key,omitempty"`
+	// ListenRanges are a group's: a peer that connects from one of them becomes
+	// a neighbor of the group, up to ListenLimit of them (0 = the default).
+	ListenRanges []netip.Prefix `json:"listenRanges,omitempty"`
+	ListenLimit  uint16         `json:"listenLimit,omitempty"`
+	// Dynamic marks a neighbor made that way. Never configured.
+	Dynamic bool `json:"-"`
 	// BFD watches the peer with a BFD session (bfd.go); nil = no bfd. Never a
 	// reason to reset the session.
 	BFD *BFDConfig `json:"bfd,omitempty"`
@@ -2013,6 +2031,7 @@ func (c *Config) Clone() *Config {
 			nn := *n
 			nn.Import = append([]string(nil), n.Import...)
 			nn.Export = append([]string(nil), n.Export...)
+			nn.ListenRanges = slices.Clone(n.ListenRanges)
 			nn.BFD = cloneBFD(n.BFD)
 			return &nn
 		}

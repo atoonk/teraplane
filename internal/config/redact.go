@@ -27,5 +27,10 @@ func Redact(c *Config) *Config {
 			ifc.Memif.Secret = Redacted
 		}
 	}
+	for _, n := range out.Routing.BGP.neighborsAndGroups() {
+		if n.MD5Key != "" {
+			n.MD5Key = Redacted
+		}
+	}
 	return out
 }

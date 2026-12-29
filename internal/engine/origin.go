@@ -289,7 +289,7 @@ func (e *Engine) originCheckLocked(eff *config.Config) {
 	// is tried: a table refused again in this pass sets the next retry,
 	// which must not make the tables after it wait for that one.
 	due := e.originRetry == nil
-	for t, inst := range bgpPlan(eff) {
+	for t, inst := range bgpPlan(e.bgpEffLocked(eff)) {
 		m := e.bgpMgrs[t]
 		if m == nil {
 			continue

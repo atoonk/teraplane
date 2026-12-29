@@ -51,6 +51,7 @@ func TestBearsSecretsCoversEveryInlineSecret(t *testing.T) {
 	known := map[string]bool{
 		"Config.Interfaces.Wireguard.PrivateKey": true,
 		"Config.Interfaces.Memif.Secret":         true,
+		"Config.Routing.BGP.Neighbors.MD5Key":    true, // and the groups', of the same type
 	}
 	for _, f := range found {
 		if !known[f] {
