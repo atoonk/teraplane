@@ -83,6 +83,7 @@ type cgStore struct {
 	// cgStore.exhaustDue.
 	exhaustAt  [cgExhaustSlots]atomic.Uint32
 	noPort     atomic.Uint64 // create refused: no external port free
+	transient  atomic.Uint64 // create refused, which a moment later is usually over (cgSessRetry)
 	expedited  atomic.Uint64
 	mapCreated atomic.Uint64
 	mapFreed   atomic.Uint64
@@ -247,8 +248,7 @@ type cgCreateReq struct {
 
 // newSession makes a session for an outbound packet, with an external port if its socket
 // has none yet. It returns no session (cgNil) when a limit is reached or no port is
-// free, and counts why. Only a socket whose mapping is about to go is refused without a
-// count here (mappingFor). It returns none either if another worker was faster with the
+// free, and counts why. It returns none either if another worker was faster with the
 // same conversation (cgSessTwin).
 func (st *cgStore) newSession(req cgCreateReq) (uint32, mappingSnapshot, cgPublished) {
 	// Subscriber accounting and admission. A shared pool with no per-subscriber
@@ -256,6 +256,9 @@ func (st *cgStore) newSession(req cgCreateReq) (uint32, mappingSnapshot, cgPubli
 	// anything is allocated — the refusal has to be cheaper than the grant.
 	subIdx, sub, ok := st.subscriberAcquire(req.InAddr, req.VRF, req.NowSec)
 	if !ok {
+		if sub == nil {
+			return cgNil, mappingSnapshot{}, cgSessFull
+		}
 		return cgNil, mappingSnapshot{}, cgSessRefused
 	}
 

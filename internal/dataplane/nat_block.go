@@ -198,13 +198,16 @@ func (st *cgStore) teardownBatch() int {
 // whichever allocation policy is configured — deterministic arithmetic, dynamic
 // blocks, or a plain per-port bitmap — so mappingFor never has to know which.
 func (st *cgStore) allocPort(sub *cgSubscriber, want, inAddr uint32, preferred uint16, hasPort bool, nowSec uint32) (uint32, uint16, bool) {
-	return st.allocPortFrom(sub, want, 0, inAddr, preferred, hasPort, nowSec)
+	addr, port, why := st.allocPortFrom(sub, want, 0, inAddr, preferred, hasPort, nowSec)
+	return addr, port, why == cgSessNew
 }
 
 // allocPortFrom is allocPort for a rule that draws from a pool. poolAddr is any
 // address of that pool; it confines a subscriber with no address yet to the
-// rule's own pool, where the whole port space used to be the candidate list.
-func (st *cgStore) allocPortFrom(sub *cgSubscriber, want, poolAddr, inAddr uint32, preferred uint16, hasPort bool, nowSec uint32) (uint32, uint16, bool) {
+// rule's own pool, where the whole port space used to be the candidate list. With no
+// port the last result says why: cgSessNoPort, cgSessRetry, or, counted already,
+// cgSessNoRoom or cgSessRefused.
+func (st *cgStore) allocPortFrom(sub *cgSubscriber, want, poolAddr, inAddr uint32, preferred uint16, hasPort bool, nowSec uint32) (uint32, uint16, cgPublished) {
 	// Portless protocols consume no port, deterministic mode computes its own
 	// block, and with PBA off the bitmap is the policy. All three are the
 	// pre-existing path, unchanged.
@@ -240,7 +243,7 @@ func (st *cgStore) allocPortFrom(sub *cgSubscriber, want, poolAddr, inAddr uint3
 			// The subscriber is pinned to an address this port space does not
 			// have. Refuse rather than fall back to another one and allocate
 			// inside a range that belongs to someone else there.
-			return 0, 0, false
+			return 0, 0, cgSessNoPort
 		}
 	} else {
 		// Ask for an address with room for a whole block, not merely a free
@@ -255,15 +258,15 @@ func (st *cgStore) allocPortFrom(sub *cgSubscriber, want, poolAddr, inAddr uint3
 			// Every address in the pool refused a block. pick only rejects on
 			// fullness, so this is grid exhaustion pool-wide.
 			st.gridFull.Add(1)
-			return 0, 0, false
+			return 0, 0, cgSessNoRoom
 		}
 	}
 	if ap == nil {
-		return 0, 0, false
+		return 0, 0, cgSessNoPort
 	}
-	p, newBlk, ok := st.allocInBlocks(sub, ap, preferred)
-	if !ok {
-		return 0, 0, false
+	p, newBlk, why := st.allocInBlocks(sub, ap, preferred)
+	if why != cgSessNew {
+		return 0, 0, why
 	}
 	// Report a NEW block once both the subscriber and address locks are
 	// released. Every mapping on this external address serialises on ap.mu, so
@@ -273,7 +276,7 @@ func (st *cgStore) allocPortFrom(sub *cgSubscriber, want, poolAddr, inAddr uint3
 	if !newBlk.empty() {
 		st.notifyBlock(natLogBlockAlloc, sub, ap.addr, newBlk.lo, newBlk.hi, nowSec)
 	}
-	return ap.addr, p, true
+	return ap.addr, p, cgSessNew
 }
 
 // allocInBlocks is the PBA allocation path: try the subscriber's existing
@@ -283,11 +286,12 @@ func (st *cgStore) allocPortFrom(sub *cgSubscriber, want, poolAddr, inAddr uint3
 // only place both are held. Nothing takes them the other way round.
 // allocInBlocks returns the allocated port and, when it had to take a new block
 // to get it, that block — so the caller can report it after the locks are gone.
-func (st *cgStore) allocInBlocks(sub *cgSubscriber, ap *cgAddrPorts, preferred uint16) (uint16, cgPortBlock, bool) {
+// With no port the last result says why, as that of allocPortFrom.
+func (st *cgStore) allocInBlocks(sub *cgSubscriber, ap *cgAddrPorts, preferred uint16) (uint16, cgPortBlock, cgPublished) {
 	size := int(st.blocks.size.Load())
 	maxBlk := int(st.blocks.maxBlk.Load())
 	if size <= 0 || sub == nil {
-		return 0, cgPortBlock{}, false
+		return 0, cgPortBlock{}, cgSessRetry // blocks have just been switched off
 	}
 	slots := size / cgBlockGrain
 	if slots < 1 {
@@ -304,7 +308,7 @@ func (st *cgStore) allocInBlocks(sub *cgSubscriber, ap *cgAddrPorts, preferred u
 	// address is full). Continuing would allocate against one address using
 	// ranges recorded for another.
 	if a := sub.blkAddr.Load(); a != 0 && a != ap.addr {
-		return 0, none, false
+		return 0, none, cgSessRetry
 	}
 
 	// The subscriber is live again: whatever hold-down was running is void.
@@ -324,7 +328,7 @@ func (st *cgStore) allocInBlocks(sub *cgSubscriber, ap *cgAddrPorts, preferred u
 				continue
 			}
 			if ap.take(preferred) {
-				return preferred, none, true
+				return preferred, none, cgSessNew
 			}
 			break
 		}
@@ -336,13 +340,13 @@ func (st *cgStore) allocInBlocks(sub *cgSubscriber, ap *cgAddrPorts, preferred u
 			continue
 		}
 		if p, ok := ap.nextIn(b.lo, b.hi); ok {
-			return p, none, true
+			return p, none, cgSessNew
 		}
 	}
 
 	// Every block this subscriber holds is full. Take another, up to its cap.
 	if int(sub.nblocks.Load()) >= maxBlk {
-		return 0, none, false
+		return 0, none, cgSessNoPort
 	}
 	slot := -1
 	for i := 0; i < cgMaxSubBlocks; i++ {
@@ -352,7 +356,7 @@ func (st *cgStore) allocInBlocks(sub *cgSubscriber, ap *cgAddrPorts, preferred u
 		}
 	}
 	if slot < 0 {
-		return 0, none, false
+		return 0, none, cgSessNoPort
 	}
 	lo, hi, ok := ap.allocBlock(slots)
 	if !ok {
@@ -360,7 +364,7 @@ func (st *cgStore) allocInBlocks(sub *cgSubscriber, ap *cgAddrPorts, preferred u
 		// port refusal: this is the one that arrives while utilization reads
 		// near zero.
 		st.gridFull.Add(1)
-		return 0, none, false
+		return 0, none, cgSessNoRoom
 	}
 	sub.blocks[slot] = cgPortBlock{lo: lo, hi: hi}
 	sub.blkAddr.Store(ap.addr)
@@ -375,9 +379,9 @@ func (st *cgStore) allocInBlocks(sub *cgSubscriber, ap *cgAddrPorts, preferred u
 		sub.blocks[slot] = cgPortBlock{}
 		sub.nblocks.Add(-1)
 		st.blkLive.Add(-1)
-		return 0, none, false
+		return 0, none, cgSessNoPort
 	}
-	return p, cgPortBlock{lo: lo, hi: hi}, true
+	return p, cgPortBlock{lo: lo, hi: hi}, cgSessNew
 }
 
 // releaseBlocks hands a subscriber's blocks back. It is called when the

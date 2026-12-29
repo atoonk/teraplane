@@ -101,10 +101,9 @@ func (h *CGStoreHandle) PinMapping(req CGPinReq) (CGPinResult, CGPinStatus) {
 	// too, because the races it settles (a mapping freed or created by a worker
 	// between the pre-check and mappingFor) are just as real for a control-
 	// plane caller running beside 48 workers.
-	slabFull := st.full.Load()
 	subIdx, sub, ok := st.subscriberAcquire(req.InAddr, req.VRF, nowSec)
 	if !ok {
-		if st.full.Load() == slabFull && st.limits.maxSessions.Load() > 0 {
+		if sub != nil {
 			return CGPinResult{}, CGPinSessionQuota
 		}
 		// The subscriber slab is full: the box's problem, not the client's.
@@ -124,18 +123,13 @@ func (h *CGStoreHandle) PinMapping(req CGPinReq) (CGPinResult, CGPinStatus) {
 		PoolAddr: req.PoolAddr,
 	}
 	want.ExtAddr = st.pairedAddr(sub, req.ExtAddr)
-	charged := st.full.Load() + st.noPort.Load() + st.gridFull.Load() +
-		st.ports.detRefused.Load()
 	mapIdx, created, why := st.mappingFor(want, sub)
 	if mapIdx == cgNil {
 		if reserved && sub != nil {
 			sub.ports.Add(-1)
 		}
 		st.giveUp(subIdx)
-		if why == cgSessRefused && st.full.Load()+st.noPort.Load()+st.gridFull.Load()+
-			st.ports.detRefused.Load() == charged {
-			// Nothing was counted: the one silent refusal mappingFor has is
-			// "still indexed, still dying", which a moment later is not.
+		if why == cgSessRetry {
 			return CGPinResult{}, CGPinRetry
 		}
 		return CGPinResult{}, CGPinNoResources

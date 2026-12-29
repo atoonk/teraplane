@@ -461,9 +461,12 @@ const (
 	cgSessNew     cgPublished = iota
 	cgSessTwin                // another worker has made a session of this conversation
 	cgSessTaken               // another conversation's session has one of the keys
-	cgSessFull                // no record or no slot is left
+	cgSessFull                // no record or no slot is left, of the session or of what it needs
 	cgSessCollide             // another host has the address for a protocol without ports
-	cgSessRefused             // nothing was made: a limit, no port, no record, or a mapping about to go
+	cgSessNoPort              // no port was found: the address, the pool or the subscriber's own blocks are full
+	cgSessNoRoom              // no room was found for a port block
+	cgSessRetry               // the socket's mapping is about to go, or the subscriber's block has just changed: usually over a moment later
+	cgSessRefused             // nothing was made for another reason: a limit, or an address of a deterministic pool
 )
 
 // publish puts a session in the index, with both entries, and in the wheel, or does

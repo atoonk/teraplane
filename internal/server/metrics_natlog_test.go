@@ -221,7 +221,7 @@ func TestDroppedRecordsIsSeparateFromDroppedRefusals(t *testing.T) {
 func TestRefusalNotesPointTheRightWay(t *testing.T) {
 	for _, f := range natFailureTable(dataplane.CGRefusals{
 		SessionLimit: 1, PortLimit: 2, PoolExhausted: 3, StoreFull: 4,
-		PortlessCollision: 5, BlockGridFull: 6, DetGround: 7,
+		PortlessCollision: 5, BlockGridFull: 6, DetGround: 7, KeyTaken: 8, Transient: 10,
 	}) {
 		note := strings.ToLower(f.Note)
 		if f.Reason != "block-grid-full" {
@@ -238,6 +238,16 @@ func TestRefusalNotesPointTheRightWay(t *testing.T) {
 		if !strings.Contains(note, "block_utilization") {
 			t.Errorf("%s does not name the metric to look at:\n%s", f.Reason, f.Note)
 		}
+	}
+	want := map[string]uint64{"pool-exhausted": 3, "transient": 10}
+	for _, f := range natFailureTable(dataplane.CGRefusals{PoolExhausted: 3, Transient: 10}) {
+		if f.Count != want[f.Reason] {
+			t.Errorf("%s: %d, want %d", f.Reason, f.Count, want[f.Reason])
+		}
+		delete(want, f.Reason)
+	}
+	if len(want) != 0 {
+		t.Errorf("not in the table: %v", want)
 	}
 	// Every reason must carry a note; a bare count during an incident is a
 	// question, not an answer.

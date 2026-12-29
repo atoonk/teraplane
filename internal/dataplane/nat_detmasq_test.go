@@ -223,7 +223,7 @@ func TestTheRigReproducesTheLabPreconditions(t *testing.T) {
 			"the rig no longer reproduces the lab")
 	}
 	// The mechanism the pre-fix allocator applied to every flow in the store.
-	if _, _, ok := st.ports.allocDet(det, masqIn, 40000, true); ok {
+	if _, _, ok := st.ports.allocDet(det, masqIn, 40000, true); ok == cgSessNew {
 		t.Fatal("allocDet accepted an address outside the deterministic space")
 	}
 	// The pool is empty while that refusal happens — the part that made the

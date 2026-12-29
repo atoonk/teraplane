@@ -978,6 +978,9 @@ func natFailureTable(r dataplane.CGRefusals) []api.NATFailure {
 			Note: "a new session needed an address and port that another one already has. " +
 				"No limit was reached, and more addresses do not help: this is a fault " +
 				"in the router, please report it"},
+		{Reason: "transient", Count: r.Transient,
+			Note: "the port mapping or port block was changing hands at that moment. A later packet " +
+				"of the same connection usually goes through: nothing has to be done"},
 	}
 }
 

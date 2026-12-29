@@ -243,8 +243,8 @@ type cgSubLock struct {
 
 // subscriberAcquire finds or creates the subscriber for an inside address and
 // reserves one session against its quota in the same step. ok is false when
-// the subscriber is at its session limit (counted by reason) or the table is
-// genuinely out of room.
+// the subscriber, which is then returned, is at its session limit, or, with no
+// subscriber, when the table is genuinely out of room. Each is counted.
 //
 // The reservation is what makes the record safe to free. A subscriber whose
 // session count has reached zero has nothing referring to it, so reclaim can
@@ -290,7 +290,7 @@ func (st *cgStore) subscriberAcquire(inAddr, vrf, nowSec uint32) (uint32, *cgSub
 	if max := st.limits.maxSessions.Load(); max > 0 && sub.sessions.Load() >= max {
 		st.subSessionLimit.Add(1)
 		st.notifyQuota(sub, uint32(max), nowSec)
-		return cgNil, nil, false
+		return cgNil, sub, false
 	}
 	lk.begun++ // before the reservation can be seen
 	sub.sessions.Add(1)
@@ -640,6 +640,7 @@ type CGRefusals struct {
 	BlockGridFull     uint64 // ports free but no room for another port block
 	DetGround         uint64 // the external named is a deterministic pool address
 	KeyTaken          uint64 // a session or mapping of another socket had the key: a fault, not a limit
+	Transient         uint64 // a mapping or block was changing hands: usually over a moment later
 }
 
 // Refusals reports how many session creations were refused, by reason.
@@ -653,6 +654,7 @@ func (h *CGStoreHandle) Refusals() CGRefusals {
 		BlockGridFull:     h.st.gridFull.Load(),
 		DetGround:         h.st.ports.detRefused.Load(),
 		KeyTaken:          h.st.taken.Load(),
+		Transient:         h.st.transient.Load(),
 	}
 }
 

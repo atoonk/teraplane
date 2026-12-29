@@ -79,7 +79,6 @@ func (dp *Dataplane) natPATcg(data []byte, l3, ihl int, proto uint8, src uint32,
 			se, idx, sh, ok = st.find(fk, cgFwd)
 		}
 		if !ok {
-			fullBefore := st.full.Load()
 			_, mapping, got := st.newSession(cgCreateReq{
 				Proto: proto, InAddr: src, InPort: sport, RemAddr: dst, RemPort: dport,
 				VRF: scope, RetIf: m.InputIf, ExtAddr: mr.ExtAddr, PoolAddr: mr.poolAddr,
@@ -90,15 +89,13 @@ func (dp *Dataplane) natPATcg(data []byte, l3, ihl int, proto uint8, src uint32,
 			}
 			se, idx, sh, ok = st.findMade(fk, cgFwd, mapping, got)
 			if !ok {
-				switch {
-				case got == cgSessNew || got == cgSessTwin || got == cgSessTaken:
-					// Counted already as a fault (session-key-taken), or there was a
-					// session and it has gone again before the look: that is no refusal.
-				case got == cgSessCollide:
-					// Counted already too (portless-collision). The pool has free ports.
-				case st.full.Load() > fullBefore:
+				// The store counts every refusal by its reason (CGRefusals). Out of ports is
+				// what the search for a port or a block ends with. It does not say whether the
+				// pool has run out or only this subscriber's part of it.
+				switch got {
+				case cgSessFull:
 					dp.Nat.TableFull++
-				default:
+				case cgSessNoPort, cgSessNoRoom:
 					dp.Nat.OutOfPorts++
 				}
 				return natDrop
