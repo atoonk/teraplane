@@ -71,6 +71,10 @@ type cgWheel struct {
 	//
 	// One bit per slot, guarded by the owning index shard's lock like slots.
 	pending [cgWheelSlots / 64]uint64
+
+	// Parts of the bookkeeping's two counts, for they are changed under this lock (see
+	// booksBegun): one for each session claimed here, and one for each published.
+	reclaimsBegun, createsDone uint64
 }
 
 func (w *cgWheel) markPending(slot uint32)  { w.pending[slot/64] |= 1 << (slot % 64) }

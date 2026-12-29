@@ -32,7 +32,9 @@ package dataplane
 //     measurement asking for them
 //
 // Expiry (the timer wheel) is nat_wheel.go; the port/block allocator is
-// nat_pba.go. This file is storage only.
+// nat_pba.go. This file is the storage, and the one step that makes a session in it: publish
+// puts the index entries in, files the session in the wheel and counts it, all under the
+// locks of its two shards.
 
 import (
 	"sync"
@@ -45,6 +47,10 @@ import (
 //
 // Field order is chosen for size, not aesthetics: the 32-bit addresses first,
 // then the 16-bit ports, leaves only four bytes unused, between pkts and bytes.
+//
+// A new field has to be set in install, before the session is published. One that comes
+// from the mapping belongs in mappingSnapshot (and in owns, if it tells two apart), and
+// one that `show nat sessions` shows in cgListed.
 type cgSession struct {
 	inAddr  uint32 // inside (subscriber) address
 	remAddr uint32 // remote peer
@@ -90,8 +96,11 @@ const (
 	cgStateFinFwd     = 1 << 3     // FIN seen from the inside
 	cgStateFinRev     = 1 << 4     // FIN seen from the remote
 	cgStateRST        = 1 << 5     // connection reset
-	cgStateDying      = 1 << 6     // claimed by the sweeper; do not touch
+	cgStateDying      = 1 << 6     // claimed for reclaiming: not filed or revived again (see below)
 	cgStateHasPort    = 1 << 7     // a port was allocated (portless protos: no)
+	// cgStateDying: an answer can still find the session by its reverse entry until that
+	// goes, and is translated by it.
+	//
 	// cgStateHairpin: the inside host's last packet had its DESTINATION
 	// translated as well (it dialled a published address and was turned back
 	// in). The answer to such a packet needs its source translated too; the
@@ -206,8 +215,10 @@ func (s *sessSlab) alloc() uint32 {
 }
 
 // free returns an index to the free list. The caller must already have removed
-// the session's index entries. A worker can still hold the index from before that,
-// and may not read the record (natShort).
+// the session's index entries, or found them gone: until the last removal has
+// returned, the number may not be given to another session, because an entry is
+// removed by the number it holds. A worker can still hold the index from before
+// that, and may not read the record (natShort).
 func (s *sessSlab) free(idx uint32) {
 	se := s.at(idx)
 	*se = cgSession{} // clear state, counters, and the old links
@@ -215,22 +226,29 @@ func (s *sessSlab) free(idx uint32) {
 	// session is filed nowhere, and anything that reads the field has to see
 	// that rather than be pointed at slot zero.
 	se.wheelSlot = cgNil
+	s.putBack(idx)
+}
+
+// putBack puts an index on the free list whose record has no state: one that free has
+// cleared, or one of a session that was never published. The next session overwrites all
+// that is set before the publishing.
+func (s *sessSlab) putBack(idx uint32) {
 	s.freeMu.Lock()
-	se.wheelNext = s.freeHead
+	s.at(idx).wheelNext = s.freeHead
 	s.freeHead = idx
 	s.freeN++
 	s.freeMu.Unlock()
 }
 
-// live reports how many indices are handed out.
+// live reports how many indices are handed out. It reads both numbers under both locks,
+// taken in the order Verify takes them: an index handed out and put back between two
+// reads would be missing in one only, and the difference would wrap below zero.
 func (s *sessSlab) live() int {
 	s.mu.Lock()
-	next := s.next
-	s.mu.Unlock()
+	defer s.mu.Unlock()
 	s.freeMu.Lock()
-	free := s.freeN
-	s.freeMu.Unlock()
-	return int(next - free)
+	defer s.freeMu.Unlock()
+	return int(s.next - s.freeN)
 }
 
 // --- the index -------------------------------------------------------------
@@ -265,6 +283,15 @@ func (s *cgSlot) load() (hash, sess uint32) {
 }
 
 func (s *cgSlot) store(hash, sess uint32) { atomic.StoreUint64(&s.word, uint64(sess)<<32|uint64(hash)) }
+
+// cgDir says which of a record's two keys a call is about: a type of its own, so that
+// the compiler takes no other flag in its place.
+type cgDir uint8
+
+const (
+	cgFwd cgDir = iota // the inside host's key
+	cgRev              // the key of what comes back
+)
 
 const (
 	cgSlotRevBit  = uint32(1) << 31
@@ -361,109 +388,191 @@ func (ix *cgIndex) shardFor(h uint32) *cgIndexShard {
 //
 // The reverse key is unscoped because an external addr:port is globally unique
 // (the allocator guarantees it) and a return packet cannot know the origin VRF.
-func (se *cgSession) keyOf(reverse bool) cgKey {
-	proto := cgProtoOf(se.state.Load())
-	if reverse {
+func (se *cgSession) keyOf(dir cgDir) cgKey { return se.keyWith(cgProtoOf(se.state.Load()), dir) }
+
+// keyWith is keyOf for a session that has no state yet.
+func (se *cgSession) keyWith(proto uint8, dir cgDir) cgKey {
+	if dir != cgFwd {
 		return cgMakeKey(proto, se.remAddr, se.extAddr, se.remPort, se.extPort, 0)
 	}
 	return cgMakeKey(proto, se.inAddr, se.remAddr, se.inPort, se.remPort, se.vrf)
 }
 
-// lookup resolves a key to (session index, isReverse, found).
-func (st *cgStore) lookup(k cgKey) (uint32, bool, bool) {
-	h := k.hash()
-	sh := st.index.shardFor(h)
-	sh.mu.RLock()
-	idx, rev, ok := st.probe(sh, k, h)
-	sh.mu.RUnlock()
-	return idx, rev, ok
-}
-
-// probe is the open-addressing search. A slot matches when its stored hash
-// matches AND the session it points at really is indexed under this key —
-// the second check costs the load the caller was about to make anyway.
-// Caller holds at least the shard read lock.
-func (st *cgStore) probe(sh *cgIndexShard, k cgKey, h uint32) (uint32, bool, bool) {
+// probe is the open-addressing search. A slot matches when its stored hash and
+// direction match AND the session it points at has this key in this direction: the
+// second check costs the load the caller was about to make anyway. Caller holds at least
+// the shard read lock.
+//
+// The direction matters because one session's outbound key can be another's return key: a
+// host has sent to an external address and port before another host got it. Both entries
+// are in the index then.
+func (st *cgStore) probe(sh *cgIndexShard, k cgKey, h uint32, dir cgDir) (uint32, bool) {
+	bit := cgSlotDir(dir)
 	i := h & sh.mask
 	for {
 		hash, sess := sh.slots[i].load()
 		if sess == cgNil {
-			return 0, false, false // an empty slot ends the probe sequence
+			return 0, false // an empty slot ends the probe sequence
 		}
-		if hash == h {
-			idx, rev := sess&cgSlotIdxMask, sess&cgSlotRevBit != 0
-			if st.sessions.at(idx).keyOf(rev) == k {
-				return idx, rev, true
+		if hash == h && sess&cgSlotRevBit == bit {
+			if idx := sess & cgSlotIdxMask; st.sessions.at(idx).keyOf(dir) == k {
+				return idx, true
 			}
 		}
 		i = (i + 1) & sh.mask
 	}
 }
 
-// insert adds a key. Returns false if the shard is full — which cannot happen
-// below the configured session limit, but is checked rather than spun on.
-func (st *cgStore) insert(k cgKey, sessIdx uint32, reverse bool) bool {
-	h := k.hash()
+func cgSlotDir(dir cgDir) uint32 {
+	if dir != cgFwd {
+		return cgSlotRevBit
+	}
+	return 0
+}
+
+// place finds the slot for a new entry, and returns it with what it holds. That is the
+// slot that has this key in this direction, or else an empty one: the first on the way,
+// or with skip 1 the second, if another new entry takes the first. (Both entries of a
+// session can be in one shard, and their searches can end at the same empty slot: then the
+// forward one has it, and the reverse one has the next.) At least one slot of a
+// shard is empty (publish). If it is the only one, skip 1 returns it as well, and publish
+// finds that there is no room. The caller holds the shard's write lock.
+func (st *cgStore) place(sh *cgIndexShard, k cgKey, h uint32, dir cgDir, skip int) (*cgSlot, uint32) {
+	bit := cgSlotDir(dir)
+	for i := h & sh.mask; ; i = (i + 1) & sh.mask {
+		slot := &sh.slots[i]
+		hash, sess := slot.load()
+		if sess == cgNil {
+			if skip--; skip < 0 {
+				return slot, cgNil
+			}
+			continue
+		}
+		if hash == h && sess&cgSlotRevBit == bit && st.sessions.at(sess&cgSlotIdxMask).keyOf(dir) == k {
+			return slot, sess
+		}
+	}
+}
+
+// cgPublished is what became of a new session.
+type cgPublished uint8
+
+const (
+	cgSessNew     cgPublished = iota
+	cgSessTwin                // another worker has made a session of this conversation
+	cgSessTaken               // another conversation's session has one of the keys
+	cgSessFull                // no record or no slot is left
+	cgSessCollide             // another host has the address for a protocol without ports
+	cgSessRefused             // nothing was made: a limit, no port, no record, or a mapping about to go
+)
+
+// publish puts a session in the index, with both entries, and in the wheel, or does
+// nothing. Both shards are locked meanwhile, so nobody finds a session that then does
+// not come to be. Only here and in Verify are several of these locks held at once;
+// they are taken in ascending order.
+//
+// An entry belongs to the session it names. Only one whose session a sweeper has
+// claimed is replaced. The sweeper removes what is its own (remove).
+//
+// The session gets its state here, so its record has none if it is not published.
+func (st *cgStore) publish(idx, state, nowSec uint32) cgPublished {
+	se := st.sessions.at(idx)
+	fk, rk := se.keyWith(cgProtoOf(state), cgFwd), se.keyWith(cgProtoOf(state), cgRev)
+	fh, rh := fk.hash(), rk.hash()
+	fsh, rsh := st.index.shardFor(fh), st.index.shardFor(rh)
+	one, two := fsh, rsh
+	if rh>>24 < fh>>24 {
+		one, two = rsh, fsh
+	}
+	one.mu.Lock()
+	defer one.mu.Unlock()
+	if two != one {
+		two.mu.Lock()
+		defer two.mu.Unlock()
+	}
+
+	fslot, fsess := st.place(fsh, fk, fh, cgFwd, 0)
+	rslot, rsess := st.place(rsh, rk, rh, cgRev, 0)
+	if rslot == fslot { // both want the same empty one
+		rslot, rsess = st.place(rsh, rk, rh, cgRev, 1)
+	}
+	flive, rlive := st.live(fsess), st.live(rsess)
+	if flive || rlive {
+		// A forward entry is the bare number of the session; the reverse bit is masked off.
+		if flive && rlive && fsess == rsess&cgSlotIdxMask && st.sessions.at(fsess).mapIdx == se.mapIdx {
+			return cgSessTwin
+		}
+		return cgSessTaken
+	}
+	// An entry that is replaced needs no room.
+	fnew, rnew := 0, 0
+	if fsess == cgNil {
+		fnew = 1
+	}
+	if rsess == cgNil {
+		rnew = 1
+	}
+	if fsh == rsh {
+		fnew, rnew = fnew+rnew, 0
+	}
+	if fsh.used+fnew > len(fsh.slots)-1 || rsh.used+rnew > len(rsh.slots)-1 {
+		return cgSessFull
+	}
+	fsh.used += fnew
+	rsh.used += rnew
+	se.state.Store(state)
+	fslot.store(fh, idx)
+	rslot.store(rh, idx|cgSlotRevBit)
+	st.wheelInsertLocked(fh>>24, idx, nowSec)
+	st.wheels[fh>>24].createsDone++ // all that the creation reserved is the session's now
+	st.created.Add(1)
+	st.countProto(cgProtoOf(state), +1)
+	return cgSessNew
+}
+
+// live reports whether a slot holds a session that no sweeper has claimed.
+func (st *cgStore) live(sess uint32) bool {
+	return sess != cgNil && st.sessions.at(sess&cgSlotIdxMask).state.Load()&cgStateDying == 0
+}
+
+// remove takes out the entry that names session idx in this direction under the hash
+// h, and no other one: the same key may be another session's by now. See sessSlab.free
+// for why the number is enough.
+func (st *cgStore) remove(h, idx uint32, dir cgDir) bool {
 	sh := st.index.shardFor(h)
 	sh.mu.Lock()
-	ok := st.insertLocked(sh, k, h, sessIdx, reverse)
+	ok := sh.remove(h, idx, dir)
 	sh.mu.Unlock()
 	return ok
 }
 
-func (st *cgStore) insertLocked(sh *cgIndexShard, k cgKey, h, sessIdx uint32, reverse bool) bool {
-	if sh.used >= len(sh.slots)-1 {
-		return false
-	}
-	v := sessIdx
-	if reverse {
-		v |= cgSlotRevBit
-	}
-	i := h & sh.mask
-	for {
-		s := &sh.slots[i]
-		hash, sess := s.load()
-		if sess == cgNil {
-			s.store(h, v)
-			sh.used++
-			return true
+// has reports whether there is an entry that names session idx in this direction under the
+// hash h. Then the record is that session's for as long as the caller holds the shard's
+// lock, a read lock at least.
+func (sh *cgIndexShard) has(h, idx uint32, dir cgDir) bool {
+	own := idx | cgSlotDir(dir)
+	for i := h & sh.mask; ; i = (i + 1) & sh.mask {
+		hash, sess := sh.slots[i].load()
+		if sess == cgNil || hash == h && sess == own {
+			return sess != cgNil
 		}
-		if hash == h {
-			idx, rev := sess&cgSlotIdxMask, sess&cgSlotRevBit != 0
-			if st.sessions.at(idx).keyOf(rev) == k {
-				s.store(h, v) // same key, new session: replace
-				return true
-			}
-		}
-		i = (i + 1) & sh.mask
 	}
 }
 
-// remove deletes a key, closing the gap with backward-shift deletion so probe
+// remove closes the gap with backward-shift deletion so probe
 // sequences stay intact without tombstones. Tombstones would be simpler, and
 // under CGN churn they would accumulate until every lookup degraded into a
-// linear scan of the shard.
-func (st *cgStore) remove(k cgKey) bool {
-	h := k.hash()
-	sh := st.index.shardFor(h)
-	sh.mu.Lock()
-	ok := st.removeLocked(sh, k, h)
-	sh.mu.Unlock()
-	return ok
-}
-
-func (st *cgStore) removeLocked(sh *cgIndexShard, k cgKey, h uint32) bool {
+// linear scan of the shard. The caller holds the write lock.
+func (sh *cgIndexShard) remove(h, idx uint32, dir cgDir) bool {
+	own := idx | cgSlotDir(dir)
 	i := h & sh.mask
 	for {
 		hash, sess := sh.slots[i].load()
 		if sess == cgNil {
 			return false
 		}
-		if hash == h {
-			idx, rev := sess&cgSlotIdxMask, sess&cgSlotRevBit != 0
-			if st.sessions.at(idx).keyOf(rev) == k {
-				break
-			}
+		if hash == h && sess == own {
+			break
 		}
 		i = (i + 1) & sh.mask
 	}

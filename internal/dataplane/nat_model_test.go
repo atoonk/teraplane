@@ -134,7 +134,7 @@ func runOps(t *testing.T, ops []op) string {
 			h.Clear(src, nil)
 		}
 
-		if v := h.Verify(); len(v) != 0 {
+		if v := h.verifyAtRest(); len(v) != 0 {
 			var b strings.Builder
 			for j, x := range v {
 				if j == 4 {
@@ -177,7 +177,7 @@ func runOps(t *testing.T, ops []op) string {
 	if s := st.subs.live(); s != 0 {
 		return fmt.Sprintf("after draining: %d subscribers remain", s)
 	}
-	if v := h.Verify(); len(v) != 0 {
+	if v := h.verifyAtRest(); len(v) != 0 {
 		return fmt.Sprintf("after draining: Verify() reports %d violations, first: %s",
 			len(v), v[0])
 	}

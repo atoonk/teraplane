@@ -136,7 +136,7 @@ func TestSubscriberLimitAppliesToInboundSessions(t *testing.T) {
 	// Strangers pour in against that mapping.
 	admitted := 0
 	for i := 0; i < 200; i++ {
-		if _, _, ok := st.acceptInbound(protoUDP, 0xcb008000+uint32(i), 9999, extAddr, extPort, 0); ok {
+		if st.accept(protoUDP, 0xcb008000+uint32(i), 9999, extAddr, extPort, 0) != nil {
 			admitted++
 		}
 	}
@@ -197,7 +197,7 @@ func TestSubscriberPortLimitCountsSocketsNotConversations(t *testing.T) {
 	}
 	// But more remotes on an EXISTING socket cost no port and are allowed.
 	for i := 0; i < 20; i++ {
-		if se, _ := st.create(mkReq(protoUDP, lanHost, 5000, wanHost|uint32(i+1), 53, 0)); se == nil {
+		if se, _ := st.create(mkReq(protoUDP, lanHost, 5000, wanHost+uint32(i+1), 53, 0)); se == nil {
 			t.Fatalf("conversation %d on an existing socket was refused: the port limit is "+
 				"counting conversations, not sockets", i)
 		}

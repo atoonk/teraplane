@@ -464,7 +464,7 @@ func TestCGNATPortAccountedWhenMappingRacesFree(t *testing.T) {
 		}
 		fired = true
 		st := h.st
-		idx, okk := st.mapLookup(st.mapFwd, mapFwdKey(protoUDP, src, racy, 0), false)
+		idx, okk := st.mapLookup(st.mapFwd, mapFwdKey(protoUDP, src, racy, 0), cgFwd)
 		if !okk {
 			return
 		}
@@ -538,7 +538,7 @@ func TestCGNATMappingNotResurrectedOrDoubleFreed(t *testing.T) {
 		t.Fatal("injection failed")
 	}
 	st := h.st
-	idx, ok := st.mapLookup(st.mapFwd, mapFwdKey(protoUDP, src, sport, 0), false)
+	idx, ok := st.mapLookup(st.mapFwd, mapFwdKey(protoUDP, src, sport, 0), cgFwd)
 	if !ok {
 		t.Fatal("setup: no mapping was created")
 	}
@@ -573,5 +573,29 @@ func TestCGNATMappingNotResurrectedOrDoubleFreed(t *testing.T) {
 	settle(h, uint32(time.Now().Unix()), 3600)
 	if got := st.mappings.live(); got != 0 {
 		t.Errorf("mappings did not drain to zero: %d", got)
+	}
+}
+
+// Sessions that end all at once are more than a sweep may take from a position of the
+// wheel in one visit. The backlog pass reclaims the rest, and these have expired as well.
+func TestSessionsOfTheBacklogAreCountedAsExpired(t *testing.T) {
+	const n, late = 2000, 100 + 10000
+	h := NewCGStore(4096, wholeRange(natExt), nil)
+	st := h.st
+	for i := range uint32(n) {
+		if se, _ := st.create(mkReq(protoUDP, lanHost, uint16(2000+i), wanHost, 80, 100)); se == nil {
+			t.Fatal("setup")
+		}
+	}
+	st.sweepSlotsFrom(late, cgIndexShards*cgWheelSlots, 1, true) // one of each position
+	left := h.Active()
+	for range 100 {
+		st.sweepBacklog(late, cgBacklogPositions, cgCPSweepSessionBudget)
+	}
+	if left == 0 || left == n || h.Active() != 0 {
+		t.Fatalf("setup: %d of %d sessions were left for the backlog pass, and %d after it", left, n, h.Active())
+	}
+	if created, expired, _, _ := h.Counters(); created != n || expired != n {
+		t.Errorf("%d sessions counted as created and %d as expired, want %d", created, expired, n)
 	}
 }

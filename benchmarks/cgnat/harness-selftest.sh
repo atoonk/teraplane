@@ -391,6 +391,74 @@ else
 fi
 
 # --------------------------------------------------------------------------
+sect "store consistency: only a full check passes at rest"
+# In a shell of its own: lib.sh wants to be sourced, and its rc is replaced by one that
+# answers from a file. The answers are the server's.
+gate() { # <json> <expression> -> its output
+    printf '%s' "$1" > "$TMP/answer.json"
+    RIG_ROUTER=x RIG_GEN=x RIG_SINK=x RIG_PASS=x CONSISTENCY_WAIT=0 VERIFY_JSON="$TMP/verify.json" bash -c '
+        answer=$2 what=$3
+        . "$1/lib.sh" >/dev/null 2>&1
+        ok() { echo "ok $1"; }; bad() { echo "bad $1"; }
+        rc() { cat "$answer"; }
+        eval "$what"' _ "$HERE" "$TMP/answer.json" "$2" 2>/dev/null
+}
+CLEAN='{"checked":true,"violations":[],"count":0}'
+BUSY='{"checked":true,"countsSkipped":true,"violations":[],"count":0}'
+OPEN='{"checked":true,"countsSkipped":true,"countsOpen":true,"violations":[],"count":0}'
+WRONG='{"checked":true,"countsSkipped":true,"violations":[{"check":"index-missing","detail":"x"}],"count":1}'
+NONAT='{"checked":false,"violations":[],"count":0}'
+PART='{"checked":true,"violations":[{"check":"index-not-checked","index":4294967295,"detail":"x"}],"count":1}'
+MIXED='{"checked":true,"violations":[{"check":"index-not-checked","index":4294967295,"detail":"x"},{"check":"index-missing","detail":"x"}],"count":2}'
+NOCOUNT='{"checked":true,"violations":[{"check":"index-not-checked","detail":"x"}]}'
+OTHERCOUNT='{"checked":true,"violations":[],"count":3}'
+NOLIST='{"checked":true,"count":0}'
+while read -r name want rest; do
+    v=$(gate "${!name}" verify_gate)
+    [ "$v" = "$want" ] && ok "$name -> $want" || bad "$name -> $v, expected $want"
+    v=$(gate "${!name}" 'verify_or_fail x' | cut -d' ' -f1)
+    [ "$v" = "$rest" ] && ok "$name at rest -> $rest" || bad "$name at rest -> $v, expected $rest"
+done <<'CASES'
+CLEAN 0 ok
+BUSY NO-COUNTS bad
+OPEN COUNTS-OPEN bad
+WRONG 1 bad
+NONAT NOT-CHECKED bad
+PART INDEX-NOT-CHECKED bad
+MIXED 1 bad
+NOCOUNT READ-FAILED bad
+OTHERCOUNT READ-FAILED bad
+NOLIST READ-FAILED bad
+CASES
+v=$(gate "$PART" 'verify_or_fail x')
+case "$v" in *INCONSISTENT*) bad "an index that was not checked is called damage: $v";;
+    *) ok "an index that was not checked is not called damage";; esac
+v=$(gate 'connection refused' verify_gate)
+[ "$v" = READ-FAILED ] && ok "no JSON -> READ-FAILED" || bad "no JSON -> $v"
+
+# --------------------------------------------------------------------------
+sect "session-key-taken is a fault, however few"
+while read -r what want nat; do
+    v=$(gate "$nat" 'no_key_taken x' | cut -d' ' -f1)
+    [ "$v" = "$want" ] && ok "$what -> $want" || bad "$what -> $v, expected $want"
+done <<'CASES'
+none ok {"enabled":true,"failures":[{"reason":"pool-exhausted","count":100000},{"reason":"session-key-taken","count":0}]}
+one bad {"enabled":true,"failures":[{"reason":"pool-exhausted","count":100000},{"reason":"session-key-taken","count":1}]}
+unnamed bad {"enabled":true,"failures":[{"reason":"pool-exhausted","count":100000}]}
+unreadable bad refused
+CASES
+# loadtest.sh has it in its samples: a sample without it is no sample.
+eval "$(sed -n "/^NATPY='/,/^'/p" "$HERE/loadtest.sh")"
+while read -r what want nat; do
+    v=$(printf '%s' "$nat" | python3 -c "$NATPY" 2>/dev/null)
+    [ "$v" = "$want" ] && ok "a loadtest sample, $what -> $want" || bad "a loadtest sample, $what -> $v, expected $want"
+done <<'CASES'
+none 0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,0 {"enabled":true,"failures":[{"reason":"pool-exhausted","count":3},{"reason":"session-key-taken","count":0}]}
+one 0,0,0,0,0,0,0,0,0,0,0,3,0,0,0,0,0,1 {"enabled":true,"failures":[{"reason":"pool-exhausted","count":3},{"reason":"session-key-taken","count":1}]}
+unnamed INVALID {"enabled":true,"failures":[{"reason":"pool-exhausted","count":3}]}
+CASES
+
+# --------------------------------------------------------------------------
 sect "the suite itself"
 if [ "$RAN" -lt 15 ]; then
     bad "only $RAN checks ran; a self-test suite that does no work must not pass"

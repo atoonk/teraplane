@@ -42,13 +42,13 @@ func TestSecPortlessCollisionRefused(t *testing.T) {
 	}
 
 	// The first flow is untouched and still resolves in both directions.
-	if _, _, ok := st.lookup(cgMakeKey(protoGRE, hostA, wanHost, 0, 0, 0)); !ok {
+	if _, ok := st.lookup(cgMakeKey(protoGRE, hostA, wanHost, 0, 0, 0), cgFwd); !ok {
 		t.Fatal("the first GRE flow's forward entry was disturbed by the refused second")
 	}
-	gotIdx, rev, ok := st.lookup(cgMakeKey(protoGRE, wanHost, extA, 0, 0, 0))
-	if !ok || gotIdx != idxA || !rev {
-		t.Fatalf("the first GRE flow's return path was corrupted: idx=%d rev=%v ok=%v (want %d,true,true)",
-			gotIdx, rev, ok, idxA)
+	gotIdx, ok := st.lookup(cgMakeKey(protoGRE, wanHost, extA, 0, 0, 0), cgRev)
+	if !ok || gotIdx != idxA {
+		t.Fatalf("the first GRE flow's return path was corrupted: idx=%d ok=%v (want %d,true)",
+			gotIdx, ok, idxA)
 	}
 }
 

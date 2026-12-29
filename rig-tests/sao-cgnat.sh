@@ -27,6 +27,7 @@ VLAN=${VLAN:-2043}; DIP=${DIP:-192.168.43.1}; PIP=${PIP:-192.168.43.2}
 POOL=${POOL:-198.51.100.64/29}
 EV=${EV:-/tmp/qa-cgnat-$DRIVER}
 SOCK=/tmp/cg.sock; CONF=/tmp/cg.conf; LOG=/tmp/cg.log
+. "$(dirname "$0")/../benchmarks/cgnat/consistency.sh"
 pass=0; fail=0
 ok()   { echo -e "  \033[1;32mPASS\033[0m $*"; pass=$((pass+1)); }
 bad()  { echo -e "  \033[1;31mFAIL\033[0m $*"; fail=$((fail+1)); }
@@ -35,6 +36,18 @@ dut()  { $SSH "$DUT"  "$@"; }
 peer() { $SSH "$PEER" "$@"; }
 ns()   { dut "sudo ip netns exec cgn-s $*"; }
 rc()   { dut "sudo $RC -socket $SOCK $*"; }
+consistent() { # <file> <when>, with no traffic
+    local n; n=$(consistency_at_rest "$EV/$1" rc "-json show nat consistency")
+    [ "$n" = 0 ] && ok "the NAT store is consistent $2" || bad "the NAT store $2: $n, want 0 ($EV/$1)"
+}
+sound() { # <file> <when>, under load: it may be too busy to compare its counts
+    rc "-json show nat consistency" > "$EV/$1" 2>/dev/null
+    local n; n=$(consistency_verdict < "$EV/$1")
+    case "$n" in
+        0|NO-COUNTS|COUNTS-OPEN) ok "no violation in the NAT store $2 ($n)";;
+        *) bad "the NAT store $2: $n, want 0 ($EV/$1)";;
+    esac
+}
 mkdir -p "$EV"
 refuse() { case "$*" in *eno1*) echo "REFUSED (names the management interface): $*" >&2; exit 2;; esac; }
 
@@ -246,10 +259,7 @@ print(res.get('from','none'), res.get('data',res.get('err','none')))
 
     # 6. the operator surface agrees with the wire
     rc "show nat" > "$EV/show-nat.txt" 2>&1
-    rc "show nat consistency" > "$EV/consistency.txt" 2>&1
-    grep -qiE "0 violations|violations: *\[\]|no violations|agrees with itself" "$EV/consistency.txt" \
-        && ok "show nat consistency reports a clean session store" \
-        || bad "show nat consistency is not clean: $(head -3 "$EV/consistency.txt" | tr '\n' ' ')"
+    consistent consistency.json "after the mapping tests"
     lk=$(rc "show nat lookup udp 100.64.0.11:5100 $PIP:9999" 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
     echo "$lk" > "$EV/lookup.txt"
     echo "$lk" | grep -qE '198\.51\.100\.' && ok "show nat lookup explains the live mapping" \
@@ -313,9 +323,7 @@ time.sleep(2)
     r2=$(ns "ping -c3 -W1 -I 100.64.0.19 $PIP" 2>/dev/null | grep -c "bytes from")
     echo "same-pool subscriber replies: $r2/3 (0 is correct while the pool is dry)" >> "$EV/exhaust-subscriber.txt"
     rc "show nat" > "$EV/show-nat-exhaust.txt" 2>&1
-    rc "show nat consistency" > "$EV/consistency-exhaust.txt" 2>&1
-    grep -qiE "0 violations|violations: *\[\]|no violations|agrees with itself" "$EV/consistency-exhaust.txt" \
-        && ok "the store is consistent after exhaustion" || bad "store inconsistent after exhaustion"
+    consistent consistency-exhaust.json "after exhaustion"
 }
 
 phase_blocks() {
@@ -390,18 +398,15 @@ print(d.get("sessActive", d.get("sessions",{}).get("active",0)))' "$EV/load-nat.
     [ "${act:-0}" -ge 1000 ] && ok "the session table filled under load ($act active)" \
         || bad "only ${act:-0} sessions active under a 400 kpps offer"
     rc "show workers" > "$EV/load-workers.txt" 2>&1
-    rc "show nat consistency" > "$EV/load-consistency.txt" 2>&1
-    grep -qiE "0 violations|violations: *\[\]|no violations|agrees with itself" "$EV/load-consistency.txt" \
-        && ok "the store is consistent under load" || bad "store inconsistent under load"
+    sound load-consistency.json "under load"
     # clear under load
     t0=$(date +%s); rc "clear nat sessions -all" >/dev/null 2>&1; t1=$(date +%s)
     [ $((t1-t0)) -le 5 ] && ok "clear nat sessions -all returned in $((t1-t0))s under load" \
         || bad "clear nat sessions -all took $((t1-t0))s"
     sleep 5
-    rc "show nat consistency" > "$EV/load-consistency2.txt" 2>&1
-    grep -qiE "0 violations|violations: *\[\]|no violations|agrees with itself" "$EV/load-consistency2.txt" \
-        && ok "the store is still consistent after a clear under load" || bad "store inconsistent after clear"
+    sound load-consistency2.json "after a clear under load"
     dut "sudo pkill -f 'traffic gen' 2>/dev/null; true" >/dev/null 2>&1
+    consistent load-consistency3.json "after the load"
     rc "show counters" > "$EV/load-counters.txt" 2>&1
     grep -i panic "$EV/load-counters.txt" | grep -qE "[1-9]" && bad "the panic counter moved under load" \
         || ok "no panics under load"

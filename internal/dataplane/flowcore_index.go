@@ -152,9 +152,9 @@ func (ix *recIndex[T, KY, K]) presentLocked(sh *idxShard, h, recIdx uint32, rev 
 func (ix *recIndex[T, KY, K]) release(sh *idxShard) { sh.mu.RUnlock() }
 
 // insert adds an index entry for a record in one direction, REPLACING any
-// existing entry under the same key (the CGNAT semantic — its create path
-// holds external allocations that make same-key races impossible). Returns
-// false if the shard is full.
+// existing entry under the same key. (The CGNAT store has an index of its own, where an
+// entry is never replaced while its session lives: cgStore.publish.) Returns false if the
+// shard is full.
 func (ix *recIndex[T, KY, K]) insert(k KY, recIdx uint32, rev bool) bool {
 	h := k.hash()
 	sh := ix.shardFor(h)

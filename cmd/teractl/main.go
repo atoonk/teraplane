@@ -24,6 +24,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
@@ -296,7 +297,9 @@ const usageText = ` [-socket PATH] [-json] <command>
   show dpi                              application classification: engine, results, what got past it
   show applications [-known [-match S]] applications seen | names this build can classify
   show nat sessions [-inside IP] [-external IP] [-port N] [-proto tcp|udp|icmp] [-limit N]
-  show nat consistency                 walk the session store and check its invariants
+  show nat consistency                 walk the session store and check its invariants; this
+                                       pauses forwarding, for about 0.1 s with a million sessions,
+                                       and several times that when memory is busy
   show nat subscribers [IP] [-limit N]  per-subscriber sessions, ports, external
   show nat errors                       why session creation is being refused
   show nat lookup <proto> <src[:port]> <dst[:port]>   explain one tuple end to end
@@ -2182,20 +2185,18 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 				fmt.Println("NOT CHECKED: NAT is not configured on this router")
 				return nil
 			}
+			fmt.Println(natConsistencyText(res))
 			if res.Count == 0 {
-				fmt.Println("ok: the NAT session store agrees with itself")
 				return nil
 			}
-			fmt.Printf("%d INVARIANT VIOLATION(S)\n\n", res.Count)
 			fmt.Fprintln(tw, "CHECK\tSESSION\tDETAIL")
 			for _, v := range res.Violations {
-				idx := "-"
-				if v.Index != 0 {
-					idx = strconv.FormatUint(uint64(v.Index), 10)
-				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\n", v.Check, idx, v.Detail)
+				fmt.Fprintf(tw, "%s\t%s\t%s\n", v.Check, natViolationIndex(v), v.Detail)
 			}
 			tw.Flush()
+			if !natDamaged(res) {
+				return nil
+			}
 			return fmt.Errorf("the NAT session store is inconsistent")
 		}
 		if pos := positional(rest); len(pos) > 0 && pos[0] == "subscribers" {
@@ -4702,4 +4703,55 @@ func printRibStats(st api.RibStats) {
 	if st.VerifyOK+st.VerifyMismatch > 0 {
 		fmt.Printf("verify               %d checked, %d MISMATCH\n", st.VerifyOK+st.VerifyMismatch, st.VerifyMismatch)
 	}
+}
+
+// natViolationIndex is the SESSION column. A finding about the whole store has the highest
+// number, and 0 is a session like any other.
+func natViolationIndex(v api.NATViolation) string {
+	if v.Index == math.MaxUint32 {
+		return "store"
+	}
+	return strconv.FormatUint(uint64(v.Index), 10)
+}
+
+// natDamaged reports whether the check found damage, and not only parts that it left out.
+func natDamaged(res api.NATConsistency) bool {
+	return slices.ContainsFunc(res.Violations, func(v api.NATViolation) bool { return v.Check != api.NATNotChecked })
+}
+
+// natConsistencyText is the first lines of `show nat consistency`, above the violations if
+// there are any. It says no more than what was checked: the indexes of the mappings and of
+// the subscribers are not.
+func natConsistencyText(res api.NATConsistency) string {
+	const parts = "the session index, the expiry wheel and the list of free sessions"
+	const counts = "\nThese are the sessions and ports of each subscriber, the references to each mapping, " +
+		"the totals by protocol, and whether a session is lost that nothing names.\n"
+	skipped := ""
+	switch {
+	case res.CountsOpen:
+		skipped = "The counts were NOT CHECKED: work on a session is open, and did not move during the check." + counts +
+			"A worker that waits for the CPU can be the reason. If an idle router says this again, please report it."
+	case res.CountsSkipped:
+		skipped = "The counts were NOT CHECKED: the store was busy." + counts +
+			"They are compared only while no session comes or goes. On a router that is always busy, " +
+			"that takes a moment with the traffic drained."
+	}
+	damage := res.Count
+	for _, v := range res.Violations {
+		if v.Check == api.NATNotChecked {
+			damage--
+		}
+	}
+	if damage < res.Count {
+		skipped = strings.TrimSpace("PART OF THE SESSION INDEX WAS NOT CHECKED, see below. That is no damage. " + skipped)
+	}
+	switch {
+	case damage != 0:
+		return fmt.Sprintf("%d INVARIANT VIOLATION(S)\n\n%s", damage, skipped)
+	case damage < res.Count:
+		return "No violation in what was checked. " + skipped
+	case skipped != "":
+		return "No violation in " + parts + ". " + skipped
+	}
+	return "ok: " + parts + " are sound, and the counts of mappings, subscribers and protocols agree with them"
 }

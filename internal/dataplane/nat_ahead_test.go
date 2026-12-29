@@ -22,6 +22,8 @@ type natAheadRigs struct {
 	t    *testing.T
 	cfg  natCmpConf
 	a, b *natCmpRig
+	// sweep: the change has claimed sessions, and the sweeper reclaims them at the end.
+	sweep bool
 }
 
 func newNATAheadRigs(t *testing.T) *natAheadRigs { return natAheadRigsFor(t, natCmpConfs()[0]) }
@@ -66,7 +68,17 @@ func (g *natAheadRigs) run(change func(r *natCmpRig), pkts func(r *natCmpRig) []
 	if x, y := g.a.state(), g.b.state(); !slices.Equal(x, y) {
 		g.t.Fatalf("the state differs:\n%v\n%v", x, y)
 	}
-	if bad := g.b.h.Verify(); len(bad) != 0 {
+	if g.sweep {
+		st := g.b.h.st
+		st.eachSession(func(idx uint32, se *cgSession) bool {
+			if se.state.Load()&cgStateDying != 0 {
+				st.reclaim(idx)
+				st.bookDone.Add(1)
+			}
+			return true
+		})
+	}
+	if bad := g.b.h.verifyAtRest(); len(bad) != 0 {
 		g.t.Fatal(bad)
 	}
 	return v.short - s0, v.missed - m0
@@ -91,7 +103,7 @@ func (f natAheadFlow) out(flags uint8) natCmpPkt {
 // answer is a packet to the external port that the flow has at this moment.
 func (f natAheadFlow) answer(t *testing.T, r *natCmpRig, flags uint8) natCmpPkt {
 	t.Helper()
-	se, _, _, sh, ok := r.h.st.find(f.key())
+	se, _, sh, ok := r.h.st.find(f.key(), cgFwd)
 	if !ok {
 		t.Fatal("setup: no session for", f)
 	}
@@ -181,14 +193,14 @@ func TestNATShortChangedOnTheWay(t *testing.T) {
 			// third. An answer opens none, and no TCP session is established by that.
 			{"all sessions end", false, func(r *natCmpRig) { r.h.Clear(0, nil) }, map[uint8]uint64{protoUDP: 1, protoTCP: 0}[proto], 0},
 			{"a session becomes a hairpin", false, func(r *natCmpRig) {
-				se, _, _, sh, _ := r.h.st.find(two.key())
+				se, _, sh, _ := r.h.st.find(two.key(), cgFwd)
 				se.state.Or(cgStateHairpin)
 				release(sh)
 			}, 3, 3},
 			{"a sweeper has claimed a session", false, func(r *natCmpRig) {
-				se, _, _, sh, _ := r.h.st.find(two.key())
-				se.state.Or(cgStateDying)
+				_, idx, sh, _ := r.h.st.find(two.key(), cgFwd)
 				release(sh)
+				r.h.st.claim(idx)
 			}, 3, 3},
 			{"a FIN", true, func(r *natCmpRig) { send(r, two.out(tcpFlagFIN|tcpFlagACK)) }, 4, 4},
 			{"a FIN of the remote", true, func(r *natCmpRig) { send(r, two.answer(t, r, tcpFlagFIN|tcpFlagACK)) }, 4, 4},
@@ -208,7 +220,7 @@ func TestNATShortChangedOnTheWay(t *testing.T) {
 				send(r, one.out(tcpFlagSYN))
 				send(r, one.answer(t, r, tcpFlagSYN|tcpFlagACK))
 				send(r, one.answer(t, r, tcpFlagRST))
-				if se, _, _, sh, _ := r.h.st.find(one.key()); cgTCPOf(se.state.Load()) != cgTCPClosed || se.state.Load()&cgStateAnsweredFwd == 0 {
+				if se, _, sh, _ := r.h.st.find(one.key(), cgFwd); cgTCPOf(se.state.Load()) != cgTCPClosed || se.state.Load()&cgStateAnsweredFwd == 0 {
 					t.Error("setup: the session is not closed with an answered SYN")
 				} else {
 					release(sh)
@@ -221,6 +233,7 @@ func TestNATShortChangedOnTheWay(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, protocol %d", tc.name, proto), func(t *testing.T) {
 				for _, answers := range []bool{false, true} {
 					g := newNATAheadRigs(t)
+					g.sweep = tc.name == "a sweeper has claimed a session"
 					g.open(one, two, three)
 					want, pkts := tc.out, natAheadPkts(one, two, one, three)
 					if answers {
@@ -460,12 +473,12 @@ func TestNATShortReclaimedMeanwhile(t *testing.T) {
 			g := newNATAheadRigs(t)
 			one := natAheadFlow{natCmpInIP, 3000, 80, natCmpFar, proto}
 			one.open(t, g.b)
-			pkts := natAheadPkts(one)(g.b)
+			pkts, dir := natAheadPkts(one)(g.b), cgFwd
 			if answers {
-				pkts = natAheadAnswers(t, one)(g.b)
+				pkts, dir = natAheadAnswers(t, one)(g.b), cgRev
 			}
 			st, dp := g.b.h.st, g.b.dp
-			se, idx, _, sh, _ := st.find(one.key())
+			se, idx, sh, _ := st.find(one.key(), cgFwd)
 			shard, slot := (one.key().hash()>>24)&(cgIndexShards-1), se.wheelSlot
 			// The other record is made now: to allocate it takes the lock under which
 			// the old one is freed.
@@ -475,7 +488,7 @@ func TestNATShortReclaimedMeanwhile(t *testing.T) {
 			se2.inPort, se2.extPort, se2.remPort, se2.retIf = se.inPort, se.extPort, se.remPort, se.retIf
 			se2.mapIdx, se2.subIdx, se2.wheelNext, se2.wheelSlot = se.mapIdx, se.subIdx, cgNil, cgNil
 			se2.state.Store(se.state.Load())
-			key2 := se2.keyOf(answers)
+			key2 := se2.keyOf(dir)
 			release(sh)
 			var sweeper sync.WaitGroup
 			dp.natVec.vain = false
@@ -497,7 +510,7 @@ func TestNATShortReclaimedMeanwhile(t *testing.T) {
 					}
 				}
 				if again {
-					st.insert(key2, idx2, answers)
+					st.insert(key2, idx2, dir)
 					if hash, sess := x.slot.load(); hash != x.hash || sess&cgSlotIdxMask != idx2 {
 						t.Error("setup: the new entry is not in the old one's slot")
 					}
@@ -535,7 +548,7 @@ func TestNATShortReclaimedAfterwards(t *testing.T) {
 				if answers {
 					pkts = natAheadAnswers(t, one)(g.b)
 				}
-				se, _, _, sh, _ := st.find(one.key())
+				se, _, sh, _ := st.find(one.key(), cgFwd)
 				shard, slot := (one.key().hash()>>24)&(cgIndexShards-1), se.wheelSlot
 				release(sh)
 				var sweeper sync.WaitGroup
@@ -579,7 +592,7 @@ func TestNATShortWaitsForTheShard(t *testing.T) {
 		sh.mu.Lock()
 		go func() {
 			time.Sleep(20 * time.Millisecond) // for a packet that does not wait
-			st.removeLocked(sh, k, k.hash())
+			sh.remove(k.hash(), v.pkts[0].sess, cgFwd)
 			sh.mu.Unlock()
 		}()
 	}
@@ -853,7 +866,9 @@ func natAheadSent(t *testing.T, r *natCmpRig) []byte {
 
 // Three workers, the sweeper and an operator at once, with sessions that end all the
 // time. Each packet says which inside socket it is from, and the remote host sends
-// it back: it has to arrive at that socket. NAT_SOAK_SECONDS makes it run longer.
+// it back: it has to arrive at that socket, and of each vector as many as were sent (it is
+// not told which one is missing). While a socket is in use it keeps its external address and
+// port. NAT_SOAK_SECONDS makes it run longer.
 func TestNATShortSoak(t *testing.T) {
 	secs := 1
 	if s, err := strconv.Atoi(os.Getenv("NAT_SOAK_SECONDS")); err == nil {
@@ -875,7 +890,21 @@ func TestNATShortSoak(t *testing.T) {
 			began := time.Now()
 			end := began.Add(time.Duration(secs) * time.Second)
 			var gen atomic.Uint64 // counts when a clear begins, and when it ends
-			var short, missed, home atomic.Uint64
+			var short, missed, home, kept, back atomic.Uint64
+			const fresh = 500 * time.Millisecond // nothing ends so soon after a packet
+			// What the external address and port of an inside socket were, by its protocol,
+			// address and port.
+			type outside struct {
+				addr uint32
+				port uint16
+				sent time.Time
+				gen  uint64
+			}
+			little := func() bool {
+				return short.Load() < 1000 || missed.Load() == 0 || home.Load() < 1000 || kept.Load() < 1000 || back.Load() < 1000
+			}
+			var seenMu sync.Mutex
+			seen := map[string]outside{}
 			var bad atomic.Pointer[string]
 			fail := func(what string, b []byte) {
 				s := fmt.Sprintf("%s: %x", what, b)
@@ -892,6 +921,7 @@ func TestNATShortSoak(t *testing.T) {
 				}
 				var echoes []echo
 				now, nowGen := time.Now(), uint64(0)
+				arrived := 0
 				dp.TxHook = func(_ BufferID, m *PacketBuffer, b []byte) {
 					ip := b[EthHeaderLen:]
 					if ChecksumIPv4(ip[:IPv4HeaderLen]) != 0 || !natAheadL4Valid(ip) {
@@ -900,6 +930,20 @@ func TestNATShortSoak(t *testing.T) {
 					if m.OutputIf == 1 {
 						if a := binary.BigEndian.Uint32(ip[12:]); a-natExt > 1 && a != natExt+9 {
 							fail("not translated", b)
+						}
+						who := string(ip[9:10]) + string(b[name:name+6])
+						is := outside{binary.BigEndian.Uint32(ip[12:]), binary.BigEndian.Uint16(ip[20:]), now, nowGen}
+						seenMu.Lock()
+						was, ok := seen[who]
+						if !ok || !was.sent.After(now) {
+							seen[who] = is
+						}
+						seenMu.Unlock()
+						if ok && was.gen == nowGen && nowGen%2 == 0 && gen.Load() == nowGen && time.Since(was.sent) < fresh {
+							kept.Add(1)
+							if was.addr != is.addr || was.port != is.port {
+								fail(fmt.Sprintf("another external port than %x:%d", was.addr, was.port), b)
+							}
 						}
 						flags := uint8(tcpFlagACK)
 						if ip[9] == protoTCP && ip[33]&tcpFlagSYN != 0 {
@@ -912,6 +956,7 @@ func TestNATShortSoak(t *testing.T) {
 						echoes = append(echoes, echo{e, now})
 						return
 					}
+					arrived++
 					// The echo of a packet from this vector or the one before.
 					if binary.BigEndian.Uint32(b[name:]) != binary.BigEndian.Uint32(ip[16:]) || binary.BigEndian.Uint16(b[name+4:]) != binary.BigEndian.Uint16(ip[22:]) {
 						// Unless a clear has run since: then the port may have a new owner.
@@ -924,7 +969,8 @@ func TestNATShortSoak(t *testing.T) {
 				}
 				wg.Go(func() {
 					rng := rand.New(rand.NewSource(int64(w)))
-					for i := 0; i < 200 || time.Now().Before(end); i++ {
+					// A machine with much else to do gets more time.
+					for i := 0; time.Now().Before(end) || little() && time.Now().Before(end.Add(time.Minute)); i++ {
 						now, nowGen = time.Now(), gen.Load()
 						if i%500 == 499 { // a commit: a rule for some other address comes or goes
 							c := cfg.nat
@@ -935,13 +981,16 @@ func TestNATShortSoak(t *testing.T) {
 							dp.SetNAT(c)
 						}
 						var v []natCmpPkt
+						current := true // no clear has run since the packets that are answered
 						for _, e := range echoes {
 							// A late one may meet the next owner of its port.
-							if now.Sub(e.sent) < 500*time.Millisecond && rng.Intn(3) > 0 {
+							if now.Sub(e.sent) < fresh && rng.Intn(3) > 0 {
 								v = append(v, natCmpPkt{outside: 1, b: e.b})
+								current = current && binary.BigEndian.Uint64(e.b[name+8:]) == nowGen
 							}
 						}
-						echoes = echoes[:0]
+						echoes, arrived = echoes[:0], 0
+						answers := len(v)
 						// Old flows fall idle and end, new ones come.
 						base := 2000 + int(now.Sub(began).Milliseconds()/250*8)%40000
 						for range 32 {
@@ -957,11 +1006,18 @@ func TestNATShortSoak(t *testing.T) {
 							natAheadL4Sum(b)
 							v = append(v, natCmpPkt{b: b})
 						}
+						s, m := dp.natVec.short, dp.natVec.missed
 						r.runFrame(v)
+						short.Add(dp.natVec.short - s)
+						missed.Add(dp.natVec.missed - m)
 						r.out = r.out[:0]
+						if current && nowGen%2 == 0 && gen.Load() == nowGen && time.Since(now) < fresh {
+							back.Add(uint64(answers))
+							if arrived != answers {
+								fail(fmt.Sprintf("%d of %d answers arrived", arrived, answers), nil)
+							}
+						}
 					}
-					short.Add(dp.natVec.short)
-					missed.Add(dp.natVec.missed)
 				})
 			}
 			stop := make(chan struct{})
@@ -994,7 +1050,7 @@ func TestNATShortSoak(t *testing.T) {
 			if s := bad.Load(); s != nil {
 				t.Error(*s)
 			}
-			if v := h.Verify(); len(v) != 0 {
+			if v := h.verifyAtRest(); len(v) != 0 {
 				t.Error(v)
 			}
 			// Everything falls idle and ends.
@@ -1006,11 +1062,11 @@ func TestNATShortSoak(t *testing.T) {
 			if used, _ := h.st.index.stats(); h.Active() != 0 || used != 0 {
 				t.Errorf("%d sessions and %d index entries are left", h.Active(), used)
 			}
-			if v := h.Verify(); len(v) != 0 {
+			if v := h.verifyAtRest(); len(v) != 0 {
 				t.Error("at the end:", v)
 			}
-			t.Logf("short path %d, tried in vain %d, home %d, sessions made %d, expired %d", short.Load(), missed.Load(), home.Load(), h.st.created.Load(), h.st.expired.Load())
-			if short.Load() < 1000 || missed.Load() == 0 || home.Load() < 1000 {
+			t.Logf("short path %d, tried in vain %d, home %d, same port %d, answers counted %d, sessions made %d, expired %d", short.Load(), missed.Load(), home.Load(), kept.Load(), back.Load(), h.st.created.Load(), h.st.expired.Load())
+			if little() {
 				t.Error("too little came through")
 			}
 		})

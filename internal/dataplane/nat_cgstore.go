@@ -52,7 +52,7 @@ type cgStore struct {
 	// the limits that stop one of them emptying the shared pool.
 	subs     *subSlab
 	subIndex *cgMapIndex
-	subLocks [cgMapLockShards]sync.Mutex
+	subLocks [cgMapLockShards]cgSubLock
 	limits   cgLimits
 	// eif enables endpoint-independent filtering: an inbound packet to a live
 	// mapping is accepted from any remote, not just ones already talked to
@@ -64,9 +64,12 @@ type cgStore struct {
 
 	// Counters. Written by workers, read by the control plane.
 	created atomic.Uint64
-	expired atomic.Uint64
-	cleared atomic.Uint64
-	full    atomic.Uint64 // create refused: session limit reached
+	// bookBegun and bookDone are the part of the bookkeeping's two counts that no lock
+	// guards; see booksBegun.
+	bookBegun, bookDone atomic.Uint64
+	expired             atomic.Uint64
+	cleared             atomic.Uint64
+	full                atomic.Uint64 // create refused: session limit reached
 	// gridFull is a refusal that came specifically from the port-BLOCK grid
 	// rather than from ports. It is counted apart from noPort because the two
 	// have different fixes and different warning signs: ports run out at 100%
@@ -90,9 +93,14 @@ type cgStore struct {
 	subSessionLimit atomic.Uint64
 	subPortLimit    atomic.Uint64
 	pcpPinned       atomic.Int64 // mappings held by a PCP lease (nat_pcp.go)
-	// collide counts portless (GRE/ESP) flows refused because a second inside
-	// host would have shared a first's un-demuxable (proto, extAddr) reverse key.
+	// collide counts flows refused because their return packets could not be told
+	// from another inside host's: GRE and ESP have no port, so a second host would
+	// have shared a first's (proto, extAddr) reverse key.
 	collide atomic.Uint64
+	// taken counts sessions refused because a live session of another mapping has one
+	// of their keys, or another mapping the external port that the new one was given. A
+	// mapping has its external port alone, so this should stay zero.
+	taken atomic.Uint64
 
 	// byProto is a live gauge per protocol class, kept incrementally so
 	// `show nat` and /metrics never walk the table.
@@ -151,11 +159,12 @@ func newCGStore(maxSessions uint32, ports *cgPortSpace) *cgStore {
 	return st
 }
 
+// testHookMapRace and testHookSessRace are test-only seams, nil in production. See their
+// call sites.
+var testHookMapRace, testHookSessRace func()
+
 // nowSec converts a batch clock (wall nanoseconds, read once per frame) to the
 // store's second-resolution relative time.
-// testHookMapRace is a test-only seam, nil in production. See its call site.
-var testHookMapRace func()
-
 func (st *cgStore) nowSec(nowNs int64) uint32 {
 	d := nowNs - st.epoch
 	if d < 0 {
@@ -185,16 +194,16 @@ func (st *cgStore) nowSec(nowNs int64) uint32 {
 // The cost is the lock held for a rewrite and three atomic adds rather than for
 // a probe. With 256 shards and per-shard RWMutex that is not measurable next to
 // the DRAM miss the probe just paid.
-func (st *cgStore) find(k cgKey) (*cgSession, uint32, bool, *cgIndexShard, bool) {
+func (st *cgStore) find(k cgKey, dir cgDir) (*cgSession, uint32, *cgIndexShard, bool) {
 	h := k.hash()
 	sh := st.index.shardFor(h)
 	sh.mu.RLock()
-	idx, rev, ok := st.probe(sh, k, h)
+	idx, ok := st.probe(sh, k, h, dir)
 	if !ok {
 		sh.mu.RUnlock()
-		return nil, 0, false, nil, false
+		return nil, 0, nil, false
 	}
-	return st.sessions.at(idx), idx, rev, sh, true
+	return st.sessions.at(idx), idx, sh, true
 }
 
 // release drops the read lock find() returned with.
@@ -236,18 +245,18 @@ type cgCreateReq struct {
 	PreferPort uint16
 }
 
-// create allocates an external port and installs a session with both index
-// entries. Returns nil when the session limit is reached or no port is free;
-// both cases are counted, never silent.
-func (st *cgStore) create(req cgCreateReq) (*cgSession, uint32) {
-	hasPort := req.Proto == protoTCP || req.Proto == protoUDP || req.Proto == protoICMP
-
+// newSession makes a session for an outbound packet, with an external port if its socket
+// has none yet. It returns no session (cgNil) when a limit is reached or no port is
+// free, and counts why. Only a socket whose mapping is about to go is refused without a
+// count here (mappingFor). It returns none either if another worker was faster with the
+// same conversation (cgSessTwin).
+func (st *cgStore) newSession(req cgCreateReq) (uint32, mappingSnapshot, cgPublished) {
 	// Subscriber accounting and admission. A shared pool with no per-subscriber
 	// cap is a pool one broken host empties, so the limits are checked before
 	// anything is allocated — the refusal has to be cheaper than the grant.
 	subIdx, sub, ok := st.subscriberAcquire(req.InAddr, req.VRF, req.NowSec)
 	if !ok {
-		return nil, cgNil
+		return cgNil, mappingSnapshot{}, cgSessRefused
 	}
 
 	// The external port comes from the inside socket's mapping, so every
@@ -261,10 +270,10 @@ func (st *cgStore) create(req cgCreateReq) (*cgSession, uint32) {
 	// worker created it in the race window, so no new port was actually consumed
 	// — the reservation is handed straight back.
 	reserved := false
-	if _, exists := st.mapLookup(st.mapFwd, mapFwdKey(req.Proto, req.InAddr, req.InPort, req.VRF), false); !exists {
+	if _, exists := st.mapLookup(st.mapFwd, mapFwdKey(req.Proto, req.InAddr, req.InPort, req.VRF), cgFwd); !exists {
 		if !st.reservePort(sub, req.NowSec) {
-			st.subscriberRelease(subIdx)
-			return nil, cgNil
+			st.giveUp(subIdx)
+			return cgNil, mappingSnapshot{}, cgSessRefused
 		}
 		reserved = true
 	}
@@ -279,13 +288,13 @@ func (st *cgStore) create(req cgCreateReq) (*cgSession, uint32) {
 	}
 	want := req
 	want.ExtAddr = st.pairedAddr(sub, req.ExtAddr)
-	mapIdx, created, ok := st.mappingFor(want, sub)
-	if !ok {
+	mapIdx, created, why := st.mappingFor(want, sub)
+	if mapIdx == cgNil {
 		if reserved && sub != nil {
 			sub.ports.Add(-1)
 		}
-		st.subscriberRelease(subIdx)
-		return nil, cgNil
+		st.giveUp(subIdx)
+		return cgNil, mappingSnapshot{}, why
 	}
 	if reserved && !created && sub != nil {
 		sub.ports.Add(-1) // raced: the mapping already existed, our reservation is spare
@@ -324,67 +333,160 @@ func (st *cgStore) create(req cgCreateReq) (*cgSession, uint32) {
 		// on whichever wrote last.
 		sub.pairAddr.CompareAndSwap(0, st.mappings.at(mapIdx).extAddr)
 	}
-	m := st.mappings.at(mapIdx)
-	extAddr, extPort := m.extAddr, m.extPort
 	// The reference is already held: mappingFor takes it atomically with the
 	// liveness test (tryRef), or stores it before publishing a new mapping.
 	// Incrementing here was the bug -- the lookup and the reference were two
 	// steps, so a mapping whose last session went between them was resurrected,
 	// freed twice, and its slab index put on the free list twice.
+	m := st.mappings.at(mapIdx).snapshot()
+	m.retIf = req.RetIf
+	idx, got := st.install(mapIdx, subIdx, m, req.RemAddr, req.RemPort, req.NowSec)
+	return idx, m, got
+}
 
-	idx := st.sessions.alloc()
-	if idx == cgNil {
-		if st.releaseMapping(mapIdx) && sub != nil {
-			sub.ports.Add(-1)
+// install makes a mapping's session with a remote. The caller has reserved a session
+// of the subscriber and holds a reference to the mapping. The session takes both over;
+// if there is none in the end, they are given back here, and what that means is
+// counted, except for a twin: it is no refusal, for the packet has a session.
+func (st *cgStore) install(mapIdx, subIdx uint32, m mappingSnapshot, remAddr uint32, remPort uint16, nowSec uint32) (uint32, cgPublished) {
+	idx, got := st.sessions.alloc(), cgSessFull
+	if idx != cgNil {
+		se := st.sessions.at(idx)
+		se.inAddr, se.remAddr, se.extAddr, se.vrf = m.inAddr, remAddr, m.extAddr, m.vrf
+		se.inPort, se.extPort, se.remPort, se.retIf = m.inPort, m.extPort, remPort, m.retIf
+		// The fields are set BEFORE the session is published. It becomes
+		// reclaimable the instant it is, and a sweeper that reaches it while subIdx
+		// is still unset skips the subscriber's decrement: the count only ever
+		// climbs, and the subscriber is eventually locked out by a limit it is not
+		// actually using.
+		se.mapIdx, se.subIdx = mapIdx, subIdx
+		se.wheelNext, se.wheelSlot = cgNil, cgNil // filed nowhere yet
+		se.lastSeen.Store(nowSec)
+		tcp := uint32(cgTCPNone)
+		if m.proto == protoTCP {
+			tcp = cgTCPSynSent
 		}
-		st.subscriberRelease(subIdx)
-		st.full.Add(1)
-		return nil, cgNil
-	}
-
-	se := st.sessions.at(idx)
-	se.inAddr, se.remAddr, se.extAddr, se.vrf = req.InAddr, req.RemAddr, extAddr, req.VRF
-	se.inPort, se.extPort, se.remPort, se.retIf = req.InPort, extPort, req.RemPort, req.RetIf
-	se.mapIdx = mapIdx
-	// subIdx is set BEFORE the session is published to the index and the wheel.
-	// A session becomes reclaimable the instant its forward entry is inserted,
-	// and a sweeper that reaches it while this field is still unset skips the
-	// subscriber's decrement — so the count only ever climbs, and the
-	// subscriber is eventually locked out by a limit it is not actually using.
-	se.subIdx = subIdx
-	se.wheelNext = cgNil
-	se.wheelSlot = cgNil // filed nowhere until wheelInsert puts it somewhere
-	se.lastSeen.Store(req.NowSec)
-	tcp := uint32(cgTCPNone)
-	if req.Proto == protoTCP {
-		tcp = cgTCPSynSent
-	}
-	se.state.Store(cgPackState(req.Proto, tcp, hasPort))
-
-	fk := se.keyOf(false)
-	rk := se.keyOf(true)
-	// Install the reverse entry FIRST: a return packet that arrives between
-	// the two inserts then finds its session, where the other order would let
-	// it through untranslated.
-	if !st.insert(rk, idx, true) || !st.insert(fk, idx, false) {
-		st.remove(rk)
-		st.remove(fk)
-		st.sessions.free(idx)
-		if st.releaseMapping(mapIdx) && sub != nil {
-			sub.ports.Add(-1)
+		// The state is zero until the session is published.
+		state := cgPackState(m.proto, tcp, m.proto == protoTCP || m.proto == protoUDP || m.proto == protoICMP)
+		if got = st.publish(idx, state, nowSec); got == cgSessNew {
+			return idx, got
 		}
-		st.subscriberRelease(subIdx)
-		st.full.Add(1)
-		return nil, cgNil
+		st.sessions.putBack(idx)
 	}
-	_ = hasPort
-	// The session is already counted against the subscriber: the reservation
-	// was taken by subscriberAcquire, before anything could observe the record.
-	st.wheelInsert(idx, req.NowSec)
+	switch got {
+	case cgSessFull:
+		st.full.Add(1)
+	case cgSessTaken:
+		st.taken.Add(1)
+	}
+	// The port goes with the mapping, if this was its last reference. Another worker's
+	// session or a PCP lease can still hold it.
+	if st.releaseMapping(mapIdx) {
+		st.subs.at(subIdx).ports.Add(-1)
+	}
+	st.giveUp(subIdx)
+	return cgNil, got
+}
 
-	st.created.Add(1)
-	st.countProto(req.Proto, +1)
-	return se, idx
+// findMade is the one look for a session after newSession or acceptInbound. The session
+// is the one made there or, whatever has kept this worker from it, another worker's of
+// the same moment, if that is published by now: nobody waits for one that is not. It can
+// also have gone again, and its key can have a new owner. So only a session of the
+// mapping m is taken, if the creation got as far as a mapping. If its key was another
+// conversation's (cgSessTaken), there is nothing to look for.
+//
+// A refusal that was counted stays counted if another worker's session is found here:
+// CGRefusals is about attempts to make a session, not about packets.
+func (st *cgStore) findMade(k cgKey, dir cgDir, m mappingSnapshot, got cgPublished) (*cgSession, uint32, *cgIndexShard, bool) {
+	if testHookSessRace != nil {
+		testHookSessRace()
+	}
+	if got == cgSessTaken {
+		return nil, 0, nil, false
+	}
+	se, idx, sh, ok := st.find(k, dir)
+	if ok && m != (mappingSnapshot{}) && !m.owns(se) { // m is empty if there was no mapping
+		release(sh)
+		return nil, 0, nil, false
+	}
+	return se, idx, sh, ok
+}
+
+// owns reports whether a session belongs to the mapping. It does not compare the protocol:
+// the caller has found the session by a key that has the mapping's.
+func (m *mappingSnapshot) owns(se *cgSession) bool {
+	return se.inAddr == m.inAddr && se.vrf == m.vrf && se.inPort == m.inPort &&
+		se.extAddr == m.extAddr && se.extPort == m.extPort
+}
+
+// Creating a session, reclaiming one, making a PCP lease and ending it are pieces of
+// bookkeeping: each takes or gives back references to a mapping and a subscriber, and in
+// the middle of it these do not agree with the sessions. Verify has to know whether any is
+// in progress, so all are counted when they begin and when they are done. (An inbound
+// creation is counted twice, see acceptInbound.) So every way out of one has to count
+// it as done, once: after one that does not, Verify never compares its counts again.
+//
+// The common ones are counted under a lock that they hold anyway: a creation begins in
+// subscriberAcquire and is done when its session is published, and a reclaim begins with
+// the sweeper's claim. The caller of booksDone and of booksBegun holds all index shard
+// locks, or the store is at rest.
+func (st *cgStore) booksBegun() uint64 {
+	n := st.bookBegun.Load()
+	for i := range st.subLocks {
+		lk := &st.subLocks[i]
+		lk.Lock()
+		n += lk.begun
+		lk.Unlock()
+	}
+	for i := range st.wheels {
+		n += st.wheels[i].reclaimsBegun
+	}
+	return n
+}
+
+func (st *cgStore) booksDone() uint64 {
+	n := st.bookDone.Load()
+	for i := range st.wheels {
+		n += st.wheels[i].createsDone
+	}
+	return n
+}
+
+// cgBooks is how many pieces of bookkeeping had begun, and how many of them were done.
+type cgBooks struct{ begun, done uint64 }
+
+// books reads both counts of a store at work. It holds one lock at a time, for one read, so
+// it costs the packets nothing. What is done is read first, so a piece that begins or ends
+// meanwhile can look as if it were in progress, but none in progress is missed. Two equal
+// answers mean that nothing began or ended between them.
+func (st *cgStore) books() cgBooks {
+	b := cgBooks{done: st.bookDone.Load()}
+	for i := range st.wheels {
+		mu := &st.index.shards[i].mu
+		mu.RLock()
+		b.done += st.wheels[i].createsDone
+		mu.RUnlock()
+	}
+	b.begun = st.bookBegun.Load()
+	for i := range st.wheels {
+		mu := &st.index.shards[i].mu
+		mu.RLock()
+		b.begun += st.wheels[i].reclaimsBegun
+		mu.RUnlock()
+	}
+	for i := range st.subLocks {
+		lk := &st.subLocks[i]
+		lk.Lock()
+		b.begun += lk.begun
+		lk.Unlock()
+	}
+	return b
+}
+
+// giveUp ends a creation that has made nothing: the subscriber's reservation goes back.
+func (st *cgStore) giveUp(subIdx uint32) {
+	st.subscriberRelease(subIdx)
+	st.bookDone.Add(1)
 }
 
 // pairedAddr keeps a subscriber on one external address (RFC 4787 REQ-2). The
@@ -416,19 +518,6 @@ func (st *cgStore) countProto(proto uint8, d int64) {
 
 // --- expiry -----------------------------------------------------------------
 
-// wheelInsert files a session in the wheel slot its deadline falls in. The
-// wheel lives under the forward key's shard lock, which the caller may or may
-// not hold; wheelInsert takes it.
-func (st *cgStore) wheelInsert(idx uint32, nowSec uint32) {
-	se := st.sessions.at(idx)
-	h := se.keyOf(false).hash()
-	shard := (h >> 24) & (cgIndexShards - 1)
-	sh := &st.index.shards[shard]
-	sh.mu.Lock()
-	st.wheelInsertLocked(shard, idx, nowSec)
-	sh.mu.Unlock()
-}
-
 // wheelInsertFromLocked files a session for its deadline counted from base
 // (its last use) rather than now; never in the slot the clock is in or behind
 // it, where it would wait for the wheel to come round.
@@ -445,6 +534,8 @@ func (st *cgStore) wheelInsertFromLocked(shard, idx, base, nowSec uint32) {
 	st.wheelLinkLocked(shard, slot&cgWheelMask, idx)
 }
 
+// wheelInsertLocked files a session in the wheel slot its deadline falls in. The wheel
+// lives under the forward key's shard lock.
 func (st *cgStore) wheelInsertLocked(shard, idx, nowSec uint32) {
 	se := st.sessions.at(idx)
 	timeout := st.timeouts.forState(se.state.Load())
@@ -643,8 +734,8 @@ func (st *cgStore) sweepSlotN(shard, slot, nowSec, budget uint32, clear cgClearS
 			doomed = true
 		}
 		if doomed {
-			se.state.Store(state | cgStateDying)
-			se.wheelSlot = cgNil // claimed and unlinked: filed nowhere now
+			se.state.Or(cgStateDying) // no store: a packet of the other direction may change the state
+			se.wheelSlot = cgNil      // claimed and unlinked: filed nowhere now
 			dead = append(dead, idx)
 		} else {
 			if clear.on {
@@ -698,15 +789,18 @@ func (st *cgStore) sweepSlotN(shard, slot, nowSec, budget uint32, clear cgClearS
 	// Forward entries live in this shard, so remove them while the lock is
 	// already held.
 	for _, idx := range dead {
-		fk := st.sessions.at(idx).keyOf(false)
-		st.removeLocked(sh, fk, fk.hash())
+		sh.remove(st.sessions.at(idx).keyOf(cgFwd).hash(), idx, cgFwd)
 	}
+	w0.reclaimsBegun += uint64(len(dead))
 	sh.mu.Unlock()
 
 	// Reverse entries hash to other shards: take those locks separately, never
 	// nested, so shard order can never deadlock.
 	for _, idx := range dead {
 		st.reclaim(idx)
+	}
+	if len(dead) > 0 {
+		st.bookDone.Add(uint64(len(dead)))
 	}
 	return len(dead)
 }
@@ -717,7 +811,7 @@ func (st *cgStore) reclaim(idx uint32) {
 	se := st.sessions.at(idx)
 	state := se.state.Load()
 	mapIdx := se.mapIdx
-	st.remove(se.keyOf(true))
+	st.remove(se.keyOf(cgRev).hash(), idx, cgRev)
 	st.countProto(cgProtoOf(state), -1)
 	subIdx := se.subIdx
 	st.sessions.free(idx)
@@ -763,7 +857,7 @@ func (st *cgStore) expedite(idx uint32, nowSec uint32, fwd cgKey) {
 	shard := (h >> 24) & (cgIndexShards - 1)
 	sh := &st.index.shards[shard]
 	sh.mu.Lock()
-	if at, rev, ok := st.probe(sh, fwd, h); !ok || rev || at != idx {
+	if at, ok := st.probe(sh, fwd, h, cgFwd); !ok || at != idx {
 		sh.mu.Unlock()
 		return
 	}
@@ -825,11 +919,16 @@ func (st *cgStore) expedite(idx uint32, nowSec uint32, fwd cgKey) {
 // LOCK ORDERING
 //
 //  1. index.shards[fwd].mu   -- claim: mark dying, unlink from the wheel,
-//     remove the forward index entry (removeLocked)
+//     remove the forward index entry
 //  2. released, THEN
 //  3. index.shards[rev].mu   -- taken inside reclaim, never nested inside (1),
 //     which is what makes shard order deadlock-free
 //  4. subscriber / address locks, likewise outside (1)
+//
+// A new session takes the locks of both its shards at once (publish), as Verify takes
+// all of them, in ascending order. Verify then waits for one subscriber stripe after the
+// other as well (booksBegun). So nobody who holds a subscriber stripe may wait for a
+// session shard. Nobody does, and there is no circle.
 //
 // st.mu is NOT part of this ordering and must never appear on the packet path.
 //
@@ -838,7 +937,7 @@ func (st *cgStore) expedite(idx uint32, nowSec uint32, fwd cgKey) {
 // it freed slab entries that were still linked into their wheel slots, leaving
 // the sweeper to walk chains through freed indices, and it could reclaim a
 // session the sweeper had already claimed. The race detector reported 439
-// warnings, dominated by sessSlab.free racing cgSession.keyOf and cgStore.create;
+// warnings, dominated by sessSlab.free racing cgSession.keyOf and cgStore.newSession;
 // disabling only the clear actor silenced all of them.
 //
 // The fix is not a wider lock. Clear now drives the ordinary sweep with a wider
@@ -921,27 +1020,92 @@ func (st *cgStore) clearMatching(spec cgClearSpec, nowSec uint32) int {
 	return n
 }
 
-// eachSession visits every live session. Used by Clear and by observability;
-// never by the datapath.
-func (st *cgStore) eachSession(fn func(idx uint32, se *cgSession) bool) {
-	st.sessions.mu.Lock()
-	n := st.sessions.next
-	st.sessions.mu.Unlock()
-	for idx := uint32(0); idx < n; idx++ {
-		c := st.sessions.chunks[idx>>cgChunkBits].Load()
-		if c == nil {
-			continue
+// cgListed is a copy of a session, for the listing.
+type cgListed struct {
+	inAddr, remAddr, extAddr, vrf uint32
+	inPort, extPort, remPort      uint16
+	state, lastSeen, pkts         uint32
+	bytes                         uint64
+}
+
+// cgListBatch is how many sessions the listing copies under one hold of a shard's lock.
+const cgListBatch = 64
+
+// cgListSearches is for how many moved entries the listing searches under one hold.
+const cgListSearches = 8
+
+// listSessions calls fn with a copy of every session in the index, shard by shard. A
+// session that is there all the while is listed once. One that comes or goes meanwhile
+// may be listed or not.
+//
+// The records cannot be walked without the index: an unlocked one can be freed and be
+// another session's at any time (find). So the slots of a shard are copied first, and then
+// the records are read, a batch at a time, each only if its entry is still there: in the
+// slot where it was, or, if it has moved, where a search finds it. In a long cluster such a
+// search passes all the entries before it, so few of them are made under one hold.
+// That holds the shard's lock for a short time only, which matters because a creation that
+// waits for it makes the packets of the shard's sessions wait too. No lock is held during
+// fn. It gets the copy for the time of the call.
+func (st *cgStore) listSessions(fn func(s *cgListed)) {
+	type entry struct{ hash, idx, slot uint32 }
+	entries := make([]entry, len(st.index.shards[0].slots)) // all shards have as many
+	batch := make([]cgListed, 0, cgListBatch)
+	for i := range st.index.shards {
+		sh := &st.index.shards[i]
+		sh.mu.RLock()
+		for j := range entries {
+			hash, idx := sh.slots[j].load()
+			entries[j] = entry{hash, idx, uint32(j)}
 		}
-		se := &c[idx&cgChunkMask]
-		// A freed slot is zeroed, so a zero state means "not a live session".
-		if se.state.Load() == 0 {
-			continue
+		sh.mu.RUnlock()
+		n := 0
+		for _, e := range entries {
+			if e.idx&cgSlotRevBit == 0 { // a forward entry: an empty slot has this bit too
+				entries[n] = e
+				n++
+			}
 		}
-		if !fn(idx, se) {
-			return
+		if testHookSessList != nil {
+			testHookSessList()
+		}
+		for rest := entries[:n]; len(rest) > 0; {
+			batch = batch[:0]
+			searches := 0
+			sh.mu.RLock()
+			for len(rest) > 0 && len(batch) < cgListBatch && searches < cgListSearches {
+				e := rest[0]
+				rest = rest[1:]
+				if hash, idx := sh.slots[e.slot].load(); hash != e.hash || idx != e.idx {
+					searches++
+					if testHookSessMoved != nil {
+						testHookSessMoved()
+					}
+					if !sh.has(e.hash, e.idx, cgFwd) {
+						continue
+					}
+				}
+				se := st.sessions.at(e.idx)
+				batch = append(batch, cgListed{
+					inAddr: se.inAddr, remAddr: se.remAddr, extAddr: se.extAddr, vrf: se.vrf,
+					inPort: se.inPort, extPort: se.extPort, remPort: se.remPort,
+					state: se.state.Load(), lastSeen: se.lastSeen.Load(),
+					pkts: se.pkts.Load(), bytes: se.bytes.Load(),
+				})
+			}
+			sh.mu.RUnlock()
+			for k := range batch {
+				fn(&batch[k])
+			}
 		}
 	}
 }
+
+// testHookSessList is nil in production. A test changes the store with it after the
+// listing has noted a shard's entries and before it reads their records.
+var testHookSessList func()
+
+// testHookSessMoved is nil in production. A test counts with it the searches of the listing.
+var testHookSessMoved func()
 
 // Active is the live session count, from the slab's own accounting.
 func (st *cgStore) Active() int { return st.sessions.live() }
@@ -1016,7 +1180,9 @@ func (h *CGStoreHandle) Counters() (created, expired, full, noPort uint64) {
 }
 
 // SnapshotFiltered lists matching sessions, bounded by f.Limit, and reports
-// how many matched in total.
+// how many matched in total. The order is that of the index, so it says nothing about age;
+// it is the same again as long as no session comes or goes.
+//
 // ruleName is given the session's INGRESS VRF as well as its external address.
 // Keying on the address alone is wrong whenever several rules share one
 // external IP, which is the whole point of a shared NAT gateway: the rules
@@ -1028,36 +1194,34 @@ func (h *CGStoreHandle) SnapshotFiltered(f NATSessionFilter, ruleName func(ext, 
 	nowSec := st.nowSec(time.Now().UnixNano())
 	var out []NATSessionInfo
 	matched := 0
-	st.eachSession(func(idx uint32, se *cgSession) bool {
-		state := se.state.Load()
-		proto := cgProtoOf(state)
+	st.listSessions(func(se *cgListed) {
+		proto := cgProtoOf(se.state)
 		switch {
 		case f.Inside != 0 && se.inAddr != f.Inside:
-			return true
+			return
 		case f.External != 0 && se.extAddr != f.External:
-			return true
+			return
 		case f.ExtPort != 0 && se.extPort != f.ExtPort:
-			return true
+			return
 		case f.Remote != 0 && se.remAddr != f.Remote:
-			return true
+			return
 		case f.HasProto && proto != f.Proto:
-			return true
+			return
 		}
 		matched++
 		if f.Limit > 0 && len(out) >= f.Limit {
-			return true
+			return
 		}
 		out = append(out, NATSessionInfo{
 			Proto: proto, InAddr: se.inAddr, InPort: se.inPort,
 			RemAddr: se.remAddr, RemPort: se.remPort,
 			ExtAddr: se.extAddr, ExtPort: se.extPort,
-			Pkts:  uint64(se.pkts.Load()),
-			Bytes: se.bytes.Load(),
-			AgeNs: int64(cgIdle(nowSec, se.lastSeen.Load())) * int64(time.Second),
+			Pkts:  uint64(se.pkts),
+			Bytes: se.bytes,
+			AgeNs: int64(cgIdle(nowSec, se.lastSeen)) * int64(time.Second),
 			Rule:  ruleName(se.extAddr, se.vrf),
-			State: cgTCPStateName(state),
+			State: cgTCPStateName(se.state),
 		})
-		return true
 	})
 	return out, matched
 }
@@ -1151,21 +1315,15 @@ func (h *CGStoreHandle) Lookup(proto uint8, src uint32, sport uint16, dst uint32
 	}
 
 	// Try it as an outbound tuple first, then as a return.
-	if se, _, rev, sh, ok := st.find(cgMakeKey(proto, src, dst, sport, dport, vrf)); ok {
-		if !rev {
-			fill(se, "outbound")
-			release(sh)
-			return out
-		}
+	if se, _, sh, ok := st.find(cgMakeKey(proto, src, dst, sport, dport, vrf), cgFwd); ok {
+		fill(se, "outbound")
 		release(sh)
+		return out
 	}
-	if se, _, rev, sh, ok := st.find(cgMakeKey(proto, src, dst, sport, dport, 0)); ok {
-		if rev {
-			fill(se, "inbound")
-			release(sh)
-			return out
-		}
+	if se, _, sh, ok := st.find(cgMakeKey(proto, src, dst, sport, dport, 0), cgRev); ok {
+		fill(se, "inbound")
 		release(sh)
+		return out
 	}
 
 	// No session. Say why, as specifically as the state allows.
@@ -1180,8 +1338,7 @@ func (h *CGStoreHandle) Lookup(proto uint8, src uint32, sport uint16, dst uint32
 			"endpoint-independent filtering would admit this packet and create one"
 		return out
 	}
-	if idx, ok := st.mapLookup(st.mapFwd, mapFwdKey(proto, src, sport, vrf), false); ok {
-		m := st.mappings.at(idx)
+	if m, ok := st.mappingByInside(proto, src, sport, vrf); ok {
 		out.HasMapping = true
 		out.InAddr, out.InPort = m.inAddr, m.inPort
 		out.ExtAddr, out.ExtPort = m.extAddr, m.extPort

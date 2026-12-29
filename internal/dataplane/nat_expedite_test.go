@@ -14,7 +14,7 @@ func closeSession(se *cgSession) {
 func closeAndExpedite(st *cgStore, idx, nowSec uint32) {
 	se := st.sessions.at(idx)
 	closeSession(se)
-	st.expedite(idx, nowSec, se.keyOf(false))
+	st.expedite(idx, nowSec, se.keyOf(cgFwd))
 }
 
 // sameShardPort is a port that gives host a conversation in the shard of k.
@@ -56,7 +56,7 @@ func TestExpediteLeavesTheNextOwnerAlone(t *testing.T) {
 			mk(0x0a000100+i, 5)
 		}
 		old := mk(0x0a000001, 3000)
-		key := st.sessions.at(old).keyOf(false)
+		key := st.sessions.at(old).keyOf(cgFwd)
 		if next.port == 0 {
 			next.port = sameShardPort(key, next.host)
 		}
@@ -81,7 +81,7 @@ func TestExpediteLeavesTheNextOwnerAlone(t *testing.T) {
 		if n := st.expedited.Load(); n != 0 || st.sessions.at(old).wheelSlot != slot {
 			t.Fatalf("%s: the new session was moved (%d times) to slot %d of the wheel, from %d", next.name, n, st.sessions.at(old).wheelSlot, slot)
 		}
-		if v := h.Verify(); len(v) != 0 {
+		if v := h.verifyAtRest(); len(v) != 0 {
 			t.Fatal(next.name, v)
 		}
 		// a closed session that is still there is moved
@@ -89,7 +89,7 @@ func TestExpediteLeavesTheNextOwnerAlone(t *testing.T) {
 		if st.expedited.Load() != 1 || st.sessions.at(old).wheelSlot == slot {
 			t.Fatalf("%s: a session that is there was not moved", next.name)
 		}
-		if v := h.Verify(); len(v) != 0 {
+		if v := h.verifyAtRest(); len(v) != 0 {
 			t.Fatal(next.name, v)
 		}
 	}
@@ -101,7 +101,7 @@ func TestExpediteSameConversationInAnotherRecord(t *testing.T) {
 	h, mk := expediteStore()
 	st := h.st
 	old := mk(0x0a000001, 3000)
-	key := st.sessions.at(old).keyOf(false)
+	key := st.sessions.at(old).keyOf(cgFwd)
 	slot, again := cgNil, cgNil
 	testHookExpediteWindow = func() {
 		h.Clear(0x0a000001, nil)
@@ -114,7 +114,7 @@ func TestExpediteSameConversationInAnotherRecord(t *testing.T) {
 	}
 	defer func() { testHookExpediteWindow = nil }()
 	st.expedite(old, st.nowSec(time.Now().UnixNano())+50, key)
-	if again == old || st.sessions.at(again).keyOf(false) != key {
+	if again == old || st.sessions.at(again).keyOf(cgFwd) != key {
 		t.Fatal("setup")
 	}
 	if n := st.expedited.Load(); n != 0 || st.sessions.at(old).wheelSlot != slot {
@@ -134,19 +134,19 @@ func TestExpediteReverseKeyOfTheNextOwner(t *testing.T) {
 		st := h.st
 		now := st.nowSec(time.Now().UnixNano())
 		_, old := st.create(cgCreateReq{Proto: protoTCP, InAddr: inside, InPort: port, RemAddr: natExt, RemPort: 7000, ExtAddr: natExt, NowSec: now})
-		key := st.sessions.at(old).keyOf(false)
+		key := st.sessions.at(old).keyOf(cgFwd)
 		wrong := key.hash() >> 24 & (cgIndexShards - 1)
 		slot, same := cgNil, false
 		testHookExpediteWindow = func() {
 			h.Clear(inside, nil)
 			_, idx := st.create(cgCreateReq{Proto: protoTCP, InAddr: host, InPort: 7000, RemAddr: inside, RemPort: port, ExtAddr: natExt, NowSec: now})
 			se := st.sessions.at(old)
-			if idx != old || se.keyOf(true) != key {
-				t.Errorf("setup: record %d, not %d, or reverse key %+v, not %+v", idx, old, se.keyOf(true), key)
+			if idx != old || se.keyOf(cgRev) != key {
+				t.Errorf("setup: record %d, not %d, or reverse key %+v, not %+v", idx, old, se.keyOf(cgRev), key)
 			}
 			closeSession(se)
 			slot = se.wheelSlot
-			if same = st.index.shardFor(se.keyOf(false).hash()) == st.index.shardFor(key.hash()); !same {
+			if same = st.index.shardFor(se.keyOf(cgFwd).hash()) == st.index.shardFor(key.hash()); !same {
 				// The session is never in the wheel of the old key's shard, so
 				// looking for it there finds nothing and leaves no trace. Put
 				// there on purpose, it does: it is moved.
@@ -163,7 +163,7 @@ func TestExpediteReverseKeyOfTheNextOwner(t *testing.T) {
 			t.Fatalf("moved under the lock of another shard (%d times), to slot %d of the wheel, from %d", n, st.sessions.at(old).wheelSlot, slot)
 		}
 		st.wheels[wrong].slots[slot] = cgNil
-		if v := h.Verify(); len(v) != 0 {
+		if v := h.verifyAtRest(); len(v) != 0 {
 			t.Error(v)
 		}
 	}
@@ -201,7 +201,7 @@ func TestExpediteLateRequest(t *testing.T) {
 		if n := st.expedited.Load(); n != 1 || se.wheelSlot != tc.step {
 			t.Errorf("%s: moved %d times, to slot %d of the wheel, want once, to %d", tc.name, n, se.wheelSlot, tc.step)
 		}
-		if v := h.Verify(); len(v) != 0 {
+		if v := h.verifyAtRest(); len(v) != 0 {
 			t.Error(tc.name, v)
 		}
 	}
@@ -278,7 +278,7 @@ func TestExpediteReadsNoFreedRecord(t *testing.T) {
 		if n := <-cleared; n != 1 {
 			t.Fatalf("setup: cleared %d sessions", n)
 		}
-		if v := h.Verify(); len(v) != 0 || h.Active() != 0 {
+		if v := h.verifyAtRest(); len(v) != 0 || h.Active() != 0 {
 			t.Fatal(v, h.Active())
 		}
 	}

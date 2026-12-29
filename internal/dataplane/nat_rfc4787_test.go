@@ -242,7 +242,7 @@ func TestRFC4787_PortsScaleWithSocketsNotConversations(t *testing.T) {
 	const sockets, remotesPerSocket = 100, 50
 	for s := 0; s < sockets; s++ {
 		for r := 0; r < remotesPerSocket; r++ {
-			se, _ := h.st.create(mkReq(protoUDP, lanHost, uint16(5000+s), wanHost|uint32(r), 53, 0))
+			se, _ := h.st.create(mkReq(protoUDP, lanHost, uint16(5000+s), wanHost+uint32(r), 53, 0))
 			if se == nil {
 				t.Fatalf("create failed at socket %d remote %d", s, r)
 			}

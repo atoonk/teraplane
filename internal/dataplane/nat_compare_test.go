@@ -424,7 +424,7 @@ func (r *natCmpRig) state() []string {
 		fmt.Sprintf("drops %v, later fragments %d", dp.Drops, dp.FragNoL4),
 		fmt.Sprintf("store: created %d expired %d expedited %d full %d no port %d hairpins %d by mapping %d", st.created.Load(), st.expired.Load(), st.expedited.Load(),
 			st.full.Load(), st.noPort.Load(), st.hairpin.Load(), st.eifAccept.Load()),
-		fmt.Sprintf("table: %v", r.h.Verify()),
+		fmt.Sprintf("table: %v", r.h.verifyAtRest()),
 		fmt.Sprintf("free buffers %d", len(dp.Pool.free)),
 	}, r.sessions()...)
 	if r.twin != nil {
@@ -502,9 +502,9 @@ func (g *natCmpGen) inStore(l natCmpLive) bool {
 	if g.cfg.own {
 		table = 8
 	}
-	i, rev, ok := g.st.lookup(key(l.out.b, table))
-	k, rev2, ok2 := g.st.lookup(key(l.in.b, 0))
-	return ok && ok2 && i == k && !rev && rev2
+	i, ok := g.st.lookup(key(l.out.b, table), cgFwd)
+	k, ok2 := g.st.lookup(key(l.in.b, 0), cgRev)
+	return ok && ok2 && i == k
 }
 
 // live is a packet of a session that was there a moment ago.
@@ -856,7 +856,7 @@ func TestNATCompare(t *testing.T) {
 			if v, err := natCompare(cfg, a, b, g, vectors, nil); err != nil {
 				t.Fatalf("vector %d, %v", v, err)
 			}
-			if bad := b.h.Verify(); len(bad) != 0 {
+			if bad := b.h.verifyAtRest(); len(bad) != 0 {
 				t.Fatal(bad)
 			}
 			// The comparison says nothing about what never came.

@@ -87,7 +87,7 @@ REQUIRED_FNS=(
     push_script start_remote              # verified remote deployment
     rig_up nic_prep mac_of                # rig bring-up
     router_conf router_start rc           # DUT config and control
-    verify_gate verify_or_fail           # the store's own invariant walk
+    verify_gate verify_at_rest verify_or_fail  # the store's own invariant walk
     start_traffic stop_traffic gen_procs  # the load itself
 )
 preflight() {
@@ -444,6 +444,7 @@ case_end() {
 run_case() {
     "case_$1"
     stop_traffic >/dev/null 2>&1
+    no_key_taken "case $1"
     case_end
 }
 
@@ -476,8 +477,11 @@ exactly_one_reason() { # <label> <want:pool|grid|subsess|subport> <before-row> <
     read -r a0 a1 a2 a3 _ <<<"$(refusals "$4")"
     local d_pool=$((a0-b0)) d_grid=$((a1-b1)) d_sess=$((a2-b2)) d_port=$((a3-b3))
     note "$label refusal deltas: pool-exhausted +${d_pool}, block-grid-full +${d_grid}, subscriber-session-limit +${d_sess}, subscriber-port-limit +${d_port}"
-    # THE OTHER TWO REASONS. There are six -- session-table-full and
-    # portless-collision are the ones with no column of their own -- and the
+    # A reason counts refused creations, not lost packets: a packet whose own session was
+    # refused can go with one that another worker has made of the same conversation.
+    #
+    # THE OTHER REASONS. session-table-full, portless-collision and
+    # session-key-taken are the ones with no column of their own, and the
     # first version of this check tracked only four. That is a substitution
     # blind spot exactly where it matters: case 5 ran into session-table-full
     # 29.1 million times, and a check watching four counters would have said
@@ -487,7 +491,7 @@ exactly_one_reason() { # <label> <want:pool|grid|subsess|subport> <before-row> <
     b_tot=$(num "$(f refusals_total "$3")" 0); a_tot=$(num "$(f refusals_total "$4")" 0)
     local d_other=$(( (a_tot-b_tot) - (d_pool+d_grid+d_sess+d_port) ))
     [ "$d_other" -lt 0 ] && d_other=0
-    note "$label: unnamed reasons (session-table-full, portless-collision) +${d_other}"
+    note "$label: unnamed reasons (session-table-full, portless-collision, session-key-taken) +${d_other}"
 
     local want_d others o1 o2 o3 wname
     case "$want" in

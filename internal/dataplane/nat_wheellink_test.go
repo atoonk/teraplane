@@ -125,7 +125,7 @@ func TestCGNATExpediteKeepsOneSessionInOneChain(t *testing.T) {
 	// Verify() is the general form of this test, and it has to see the same
 	// thing the hand-written census sees. If it does not, it would not catch
 	// this defect on a running box either.
-	if v := h.Verify(); len(v) != 0 {
+	if v := h.verifyAtRest(); len(v) != 0 {
 		for i, x := range v {
 			if i == 6 {
 				t.Logf("  ... and %d more", len(v)-6)

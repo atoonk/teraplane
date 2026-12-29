@@ -536,7 +536,8 @@ func (r *Runner) NATStats() dataplane.NatStats {
 		agg.FragNoSession += s.FragNoSession
 		agg.StaleReturn += s.StaleReturn
 	}
-	// Expiry comes from the STORE, not from the per-worker counters.
+	// Creation and expiry come from the STORE, not from the per-worker counters: a worker
+	// does not count a session that a packet from outside has opened.
 	//
 	// dp.Nat.SessExpired only counts what the datapath's own sweep reclaimed,
 	// and since the sweep moved to a control-plane ticker most of the work on a
@@ -545,8 +546,7 @@ func (r *Runner) NATStats() dataplane.NatStats {
 	// normally, which reads exactly like a dead timer wheel. The store counts
 	// both paths and is the only source that can be right.
 	if r.natCGStore != nil {
-		_, expired, _, _ := r.natCGStore.Counters()
-		agg.SessExpired = expired
+		agg.SessCreated, agg.SessExpired, _, _ = r.natCGStore.Counters()
 	}
 	return agg
 }
@@ -853,12 +853,13 @@ func (r *Runner) NATLookup(proto uint8, src uint32, sport uint16, dst uint32, dp
 
 // NATConsistency runs the CGNAT store's invariant walk and returns every
 // violation it found. Nil store means NAT is not configured, which is not a
-// violation, so the second return distinguishes "nothing wrong" from "nothing
+// violation, so checked distinguishes "nothing wrong" from "nothing
 // checked" -- a consistency command that says "ok" when it never ran is the
-// same defect class it exists to catch.
-func (r *Runner) NATConsistency() ([]dataplane.CGViolation, bool) {
+// same defect class it exists to catch. counts says whether the counts were compared.
+func (r *Runner) NATConsistency() (v []dataplane.CGViolation, counts dataplane.CGCounts, checked bool) {
 	if r.natCGStore == nil {
-		return nil, false
+		return nil, dataplane.CGCountsBusy, false
 	}
-	return r.natCGStore.Verify(), true
+	v, counts = r.natCGStore.VerifyCounted()
+	return v, counts, true
 }

@@ -652,7 +652,8 @@ func (h *CGStoreHandle) DrainForShutdown(flush func()) int {
 // cannot reach the store's internals, and the regression tests that matter most
 // here — that a logging reconfiguration does not release a LIVE subscriber's
 // blocks — have to observe real allocator state from outside this package.
-// Nothing in the daemon calls it.
+// Nothing in the daemon calls it. The ports belong to no mapping, and each keeps a session
+// reserved that is none, so Verify finds the subscriber's counts wrong after it.
 func (h *CGStoreHandle) AllocPortsForTest(inAddr uint32, n int) int {
 	if h == nil || h.st == nil {
 		return 0
@@ -660,17 +661,20 @@ func (h *CGStoreHandle) AllocPortsForTest(inAddr uint32, n int) int {
 	st := h.st
 	ok := 0
 	for i := 0; i < n; i++ {
-		_, sub, acquired := st.subscriberAcquire(inAddr, 0, 1)
+		idx, sub, acquired := st.subscriberAcquire(inAddr, 0, 1)
 		if !acquired {
 			break
 		}
 		if !st.reservePort(sub, 1) {
+			st.giveUp(idx)
 			break
 		}
 		if _, _, allocated := st.allocPort(sub, sub.pairAddr.Load(), inAddr, 0, true, 1); !allocated {
 			sub.ports.Add(-1)
+			st.giveUp(idx)
 			break
 		}
+		st.bookDone.Add(1) // of subscriberAcquire: the reservation is kept
 		if sub.pairAddr.Load() == 0 {
 			sub.pairAddr.CompareAndSwap(0, sub.blkAddr.Load())
 		}

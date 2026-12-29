@@ -19,6 +19,7 @@
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/consistency.sh"
 REPO=$(cd "$HERE/../.." && pwd)
 
 if [[ -f "$HERE/rig.env" ]]; then
@@ -659,12 +660,10 @@ gen_rate() { # seconds
          python3 -c \"print(round((\$B-\$A)/(float('\$T1')-float('\$T0'))/1e6, 2))\""
 }
 
-# verify_gate runs the DUT's own invariant walk and echoes one of:
-#   <n>          the store checked itself and found n violations
-#   NOT-CHECKED  NAT is not configured, so nothing was examined
-#   READ-FAILED  the command did not answer
+# verify_gate runs the DUT's own invariant walk and echoes its verdict (see
+# consistency.sh).
 #
-# Three states, never two. A check that did not run must never render as clean:
+# Several states, never two. A check that did not run must never render as clean:
 # that is the same defect class every other gate in this harness exists to
 # catch, and it is how a 60-minute certification passed on a store that was
 # freeing the same slab index every lap.
@@ -682,27 +681,46 @@ verify_gate() {
     local out
     out=$(rc -json show nat consistency 2>/dev/null)
     printf '%s' "$out" > "${VERIFY_JSON:-/tmp/cgnat-verify-last.json}"
-    printf '%s' "$out" | python3 -c "
-import json,sys
-try:
-    d=json.load(sys.stdin)
-except Exception:
-    print('READ-FAILED'); raise SystemExit
-print('NOT-CHECKED' if not d.get('checked') else d.get('count',0))
-" 2>/dev/null || printf 'READ-FAILED'
+    printf '%s' "$out" | consistency_verdict
 }
 
-# verify_or_fail runs the walk and reports through the caller's ok/bad. Returns
-# non-zero when the store is inconsistent, so a caller can stop early.
+# no_key_taken fails if the router has counted a session-key-taken since it started. That is
+# a fault of the router and no wall, so unlike the other reasons one is too many.
+no_key_taken() { # <label>
+    local n
+    n=$(rc -json show nat 2>/dev/null | python3 -c '
+import json, sys
+print(next(f["count"] for f in json.load(sys.stdin)["failures"] if f["reason"] == "session-key-taken"))' 2>/dev/null)
+    case "$n" in
+        0)  ok "$1: no session-key-taken"; return 0 ;;
+        "") bad "$1: session-key-taken COULD NOT BE READ" ;;
+        *)  bad "$1: session-key-taken is $n, and has to be 0: that is a fault of the router" ;;
+    esac
+    return 1
+}
+
+# verify_at_rest is verify_gate for a DUT without traffic: its counts have to be compared.
+verify_at_rest() {
+    consistency_at_rest "${VERIFY_JSON:-/tmp/cgnat-verify-last.json}" rc -json show nat consistency
+}
+
+# verify_or_fail runs the walk with the traffic stopped and reports through the caller's
+# ok/bad. Returns non-zero when the store is inconsistent, so a caller can stop early.
 verify_or_fail() { # <label>
-    local n; n=$(verify_gate)
+    local n; n=$(verify_at_rest)
     case "$n" in
         0) ok "$1: the session store agrees with itself"; return 0 ;;
+        NO-COUNTS|COUNTS-OPEN)
+            bad "$1: the traffic has stopped, and the store has not compared its counts ($n)"
+            return 1 ;;
+        INDEX-NOT-CHECKED)
+            bad "$1: no violation found, but a part of the session index was not checked ($n)"
+            return 1 ;;
         NOT-CHECKED|READ-FAILED|"")
             bad "$1: CONSISTENCY NOT MEASURED ($n) -- this is not a clean result"
             return 1 ;;
         *)  bad "$1: STORE INCONSISTENT -- $n invariant violations"
-            rc -json show nat consistency 2>/dev/null | head -c 4000 >> "${OUT:-/dev/null}"
+            head -c 4000 "${VERIFY_JSON:-/tmp/cgnat-verify-last.json}" >> "${OUT:-/dev/null}"
             return 1 ;;
     esac
 }

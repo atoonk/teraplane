@@ -1043,9 +1043,9 @@ func (c *Client) FlowExportTest(ctx context.Context) (api.FlowExportTestResult, 
 }
 
 // NATConsistency runs the CGNAT store's invariant walk on the router and
-// returns what it found. An empty violation list with Checked true means the
-// store agrees with itself; Checked false means NAT is not configured and
-// nothing was examined.
+// returns what it found. An empty violation list with Checked true means that what
+// api.NATConsistency names is sound, unless CountsSkipped is set: then the counts were
+// not compared. Checked false means NAT is not configured and nothing was examined.
 func (c *Client) NATConsistency(ctx context.Context) (api.NATConsistency, error) {
 	var out api.NATConsistency
 	err := c.do(ctx, "GET", "/v1/state/nat/consistency", nil, &out, nil)

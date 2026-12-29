@@ -24,7 +24,7 @@ func pinRig(t *testing.T) (*Dataplane, *CGStoreHandle) {
 
 func pinVerify(t *testing.T, h *CGStoreHandle, when string) {
 	t.Helper()
-	if v := h.Verify(); len(v) != 0 {
+	if v := h.verifyAtRest(); len(v) != 0 {
 		t.Fatalf("%s: store invariants broken: %v", when, v)
 	}
 }

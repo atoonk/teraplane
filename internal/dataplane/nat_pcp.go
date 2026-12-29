@@ -95,7 +95,7 @@ func (h *CGStoreHandle) PinMapping(req CGPinReq) (CGPinResult, CGPinStatus) {
 	st := h.st
 	nowSec := st.nowSec(time.Now().UnixNano())
 
-	// The same steps, in the same order, as cgStore.create: admission, then a
+	// The same steps, in the same order, as cgStore.newSession: admission, then a
 	// port reservation when the socket has no mapping yet, then the mapping.
 	// The reservation-versus-created reconciliation below is copied from there
 	// too, because the races it settles (a mapping freed or created by a worker
@@ -111,9 +111,9 @@ func (h *CGStoreHandle) PinMapping(req CGPinReq) (CGPinResult, CGPinStatus) {
 		return CGPinResult{}, CGPinNoResources
 	}
 	reserved := false
-	if _, exists := st.mapLookup(st.mapFwd, mapFwdKey(req.Proto, req.InAddr, req.InPort, req.VRF), false); !exists {
+	if _, exists := st.mapLookup(st.mapFwd, mapFwdKey(req.Proto, req.InAddr, req.InPort, req.VRF), cgFwd); !exists {
 		if !st.reservePort(sub, nowSec) {
-			st.subscriberRelease(subIdx)
+			st.giveUp(subIdx)
 			return CGPinResult{}, CGPinPortQuota
 		}
 		reserved = true
@@ -125,15 +125,15 @@ func (h *CGStoreHandle) PinMapping(req CGPinReq) (CGPinResult, CGPinStatus) {
 	}
 	want.ExtAddr = st.pairedAddr(sub, req.ExtAddr)
 	charged := st.full.Load() + st.noPort.Load() + st.gridFull.Load() +
-		st.ports.detRefused.Load() + st.collide.Load()
-	mapIdx, created, ok := st.mappingFor(want, sub)
-	if !ok {
+		st.ports.detRefused.Load()
+	mapIdx, created, why := st.mappingFor(want, sub)
+	if mapIdx == cgNil {
 		if reserved && sub != nil {
 			sub.ports.Add(-1)
 		}
-		st.subscriberRelease(subIdx)
-		if st.full.Load()+st.noPort.Load()+st.gridFull.Load()+
-			st.ports.detRefused.Load()+st.collide.Load() == charged {
+		st.giveUp(subIdx)
+		if why == cgSessRefused && st.full.Load()+st.noPort.Load()+st.gridFull.Load()+
+			st.ports.detRefused.Load() == charged {
 			// Nothing was counted: the one silent refusal mappingFor has is
 			// "still indexed, still dying", which a moment later is not.
 			return CGPinResult{}, CGPinRetry
@@ -144,7 +144,7 @@ func (h *CGStoreHandle) PinMapping(req CGPinReq) (CGPinResult, CGPinStatus) {
 		sub.ports.Add(-1)
 	}
 	if !reserved && created && sub != nil {
-		sub.ports.Add(1) // see cgStore.create for why this is charged, not refused
+		sub.ports.Add(1) // see cgStore.newSession for why this is charged, not refused
 	}
 	if created && sub != nil {
 		sub.pairAddr.CompareAndSwap(0, st.mappings.at(mapIdx).extAddr)
@@ -157,10 +157,11 @@ func (h *CGStoreHandle) PinMapping(req CGPinReq) (CGPinResult, CGPinStatus) {
 		if st.releaseMapping(mapIdx) && subIdx != cgNil {
 			st.subs.at(subIdx).ports.Add(-1)
 		}
-		st.subscriberRelease(subIdx)
+		st.giveUp(subIdx)
 		return CGPinResult{}, CGPinAlreadyPinned
 	}
 	st.pcpPinned.Add(1)
+	st.bookDone.Add(1) // of subscriberAcquire: the lease keeps the reservation
 	return CGPinResult{
 		ExtAddr: m.extAddr, ExtPort: m.extPort,
 		MapIdx: mapIdx, SubIdx: subIdx, Created: created,
@@ -174,11 +175,14 @@ func (h *CGStoreHandle) UnpinMapping(mapIdx, subIdx uint32) {
 		return
 	}
 	st := h.st
+	st.bookBegun.Add(1)
+	defer st.bookDone.Add(1)
 	m := st.mappings.at(mapIdx)
-	// Only the lease that set the pin may clear it: a stale (mapIdx, subIdx)
-	// from before a store rebuild would otherwise decrement whatever mapping
-	// now lives at that index. The runner discards leases on rebuild, so this
-	// is belt and braces, but a refcount is not something to be casual about.
+	// Only the lease that set the pin may clear it. This catches a stale (mapIdx,
+	// subIdx) if the mapping has no pin or another subscriber's. It cannot catch one if a
+	// new lease has got the same two indices again. So the caller must use a token
+	// once, and never one from before a store rebuild; the PCP server forgets a lease when it
+	// ends it, and all of them on a rebuild.
 	if !m.pin.CompareAndSwap(subIdx+1, 0) {
 		return
 	}
