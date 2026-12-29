@@ -807,6 +807,9 @@ func (st *cgStore) sweepBacklog(nowSec uint32, positions int, perSlot uint32) in
 			visited++
 		}
 	}
+	if reclaimed > 0 {
+		st.expired.Add(uint64(reclaimed))
+	}
 	return reclaimed
 }
 
