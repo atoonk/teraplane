@@ -1,6 +1,7 @@
 package dhcp
 
 import (
+	"github.com/atoonk/teraplane/internal/wire"
 	"net"
 	"net/netip"
 	"testing"
@@ -15,7 +16,7 @@ var (
 	t0     = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 )
 
-func newClient(vlan uint16) *Client {
+func newClient(vlan wire.VLAN) *Client {
 	return New(Options{MAC: mac, VLAN: vlan, ClientID: []byte{1, 2, 3}, Hostname: "r1", VendorClass: "teraplane",
 		Rand: func() uint32 { return 1000 }}) // xid 1000, jitter 0
 }
@@ -24,7 +25,7 @@ func newClient(vlan uint16) *Client {
 // source and destination.
 func sent(t *testing.T, f []byte) (*dhcpv4.DHCPv4, netip.Addr, netip.Addr) {
 	t.Helper()
-	if f[12] == 0x81 {
+	for tags := 0; tags < 2 && (f[12] == 0x81 || f[12] == 0x88 && f[13] == 0xa8); tags++ {
 		f = append(f[:12:12], f[16:]...)
 	}
 	ip := f[14:]
@@ -271,6 +272,44 @@ func TestVLANFrame(t *testing.T) {
 	}
 	if f[16] != 0x08 || f[17] != 0 {
 		t.Fatalf("ethertype % x", f[16:18])
+	}
+}
+
+// Behind two tags the client's frames carry both, 802.1ad then 802.1Q, and
+// the DHCP message inside is the one it would send untagged.
+func TestClientStacked(t *testing.T) {
+	t.Run("802.1ad", func(t *testing.T) {
+		clientStacked(t, wire.Stacked(100, 20), "\x88\xa8\x00\x64\x81\x00\x00\x14\x08\x00")
+	})
+	t.Run("802.1q", func(t *testing.T) {
+		clientStacked(t, wire.Stacked(100, 20).WithOuter8021Q(), "\x81\x00\x00\x64\x81\x00\x00\x14\x08\x00")
+	})
+}
+
+func clientStacked(t *testing.T, pair wire.VLAN, want string) {
+	c := newClient(pair)
+	c.Start(t0)
+	discover := c.Frames()[0]
+	if got := string(discover[12:22]); got != want {
+		t.Fatalf("DISCOVER header % x", discover[12:22])
+	}
+	if m, _, _ := sent(t, discover); m.MessageType() != dhcpv4.MessageTypeDiscover {
+		t.Fatalf("DISCOVER carries %v", m.MessageType())
+	}
+
+	c = newClient(pair)
+	bind(t, c, 3600)
+	c.Release(t0.Add(time.Minute))
+	rel := c.Broadcast(c.Unicast()[0])
+	if got := string(rel[12:22]); got != want {
+		t.Fatalf("RELEASE header % x", rel[12:22])
+	}
+	if m, _, _ := sent(t, rel); m.MessageType() != dhcpv4.MessageTypeRelease {
+		t.Fatalf("RELEASE carries %v", m.MessageType())
+	}
+	to := c.FrameTo([6]byte{2, 0, 0, 0, 0, 7}, []byte{0x45})
+	if string(to[12:22]) != want {
+		t.Fatalf("unicast header % x", to[12:22])
 	}
 }
 

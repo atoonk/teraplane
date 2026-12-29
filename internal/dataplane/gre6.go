@@ -56,6 +56,37 @@ func greAdj6(localSrc6, remoteDst6 IP6, protoType uint16, opt GREOptions) Adjace
 	return a
 }
 
+// slideForUnderlayPair makes room for the 22-byte header of an underlay pair in
+// front of a bare packet the router originates or a userspace tunnel delivers,
+// which sits Headroom bytes in with no L2 in front: the encap of GRE over IPv6
+// takes 44 of them and leaves 20, room for an Ethernet header and one tag but
+// not for two. The shortfall is at most 4 bytes, so the packet moves that far
+// toward the tail when the buffer has it (it does for anything below the MTU)
+// instead of being dropped, and DataOff goes with it. It is called before
+// anything notes where the inner header is, as the packet is not where it was.
+func (dp *Dataplane) slideForUnderlayPair(m *PacketBuffer, buf []byte, adj *Adjacency) {
+	if dp.ifs.hasStacked { // no unit behind two tags: nothing to make room for
+		dp.slideStacked(m, buf, adj) // apart so that this one inlines into the per-packet path
+	}
+}
+
+// slideStacked is the cold half of slideForUnderlayPair, kept out of line so
+// that the flag test in front of it is all that a dataplane without a pair pays.
+//
+//go:noinline
+func (dp *Dataplane) slideStacked(m *PacketBuffer, buf []byte, adj *Adjacency) {
+	l3 := int(m.DataOff) + int(m.L3Off)
+	newOff := l3 - len(adj.rw())
+	if newOff < encapReserve || newOff >= encapReserveStacked || m.L3Off != 0 {
+		return
+	}
+	shift := encapReserveStacked - newOff
+	if end := int(m.DataOff) + int(m.Length); end+shift <= len(buf) {
+		copy(buf[l3+shift:end+shift], buf[l3:end])
+		m.DataOff += uint16(shift)
+	}
+}
+
 // encapMidchainOuter6 decrements the inner TTL/hop-limit, prepends the adjacency's
 // outer-IPv6 encap, patches the outer IPv6 payload length (no checksum), and
 // prepares the packet for underlay re-lookup on the outer dst (ip6-lookup). The

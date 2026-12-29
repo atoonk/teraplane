@@ -170,7 +170,7 @@ func (e *Engine) vrrpMirrors(eff *config.Config) []rib.Entry {
 		// included, which is a unit like its others.
 		table, groups := ifc.Table, ifc.VRRP
 		if sub := ifc.VLANs[lif.VLAN]; sub != nil {
-			if sub.Inactive {
+			if ifc.UnitInactive(lif.VLAN) {
 				continue
 			}
 			table, groups = sub.Table, sub.VRRP

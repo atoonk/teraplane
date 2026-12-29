@@ -1,6 +1,9 @@
 package dataplane
 
-import "testing"
+import (
+	"github.com/atoonk/teraplane/internal/wire"
+	"testing"
+)
 
 // A port and its VLAN units share one link-local and one local /128, and the
 // /128 names one of them (show route prints it). Which one must follow from
@@ -12,7 +15,7 @@ func TestIPv6SharedLinkLocalOwnerIgnoresHistory(t *testing.T) {
 		dp.SetPortMAC(0, [6]byte{0x02, 0x0d, 0x57, 0xff, 0xff, 0x01})
 		return dp
 	}
-	unit := func(dp *Dataplane, vid uint16) uint16 {
+	unit := func(dp *Dataplane, vid wire.VLAN) uint16 {
 		id := dp.AddInterface(0, vid)
 		if _, ok := dp.SetInterfaceLinkLocal6(id); !ok {
 			t.Fatalf("vlan %d got no link-local", vid)
@@ -20,7 +23,7 @@ func TestIPv6SharedLinkLocalOwnerIgnoresHistory(t *testing.T) {
 		return id
 	}
 	// owner is the VLAN of the interface the /128 names (0: the port).
-	owner := func(dp *Dataplane) uint16 {
+	owner := func(dp *Dataplane) wire.VLAN {
 		for id := range dp.ifs.entries {
 			if ll, ok := dp.LinkLocal6(uint16(id)); ok {
 				adj := dp.ifFib6(uint16(id)).Lookup(&ll)

@@ -16,7 +16,9 @@ package config
 // same candidate/commit path as everything else.
 
 import (
+	"cmp"
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"net/netip"
 	"slices"
 	"sort"
@@ -413,7 +415,7 @@ func pathInterfaces(cfg *Config, p []string, o op) error {
 		if o != opSet {
 			return fmt.Errorf("no interface %q", dev)
 		}
-		ifc = &Interface{VLANs: map[uint16]*Subinterface{}}
+		ifc = &Interface{VLANs: map[wire.VLAN]*Subinterface{}}
 		cfg.Interfaces[dev] = ifc
 	}
 	rest := p[1:]
@@ -430,6 +432,9 @@ func pathInterfaces(cfg *Config, p []string, o op) error {
 	}
 	if rest[0] == "vlan" || rest[0] == "unit" {
 		return pathVLAN(ifc, dev, rest[0], rest[1:], o)
+	}
+	if rest[0] == "service-vlan" {
+		return pathServiceVLAN(ifc, dev, rest[1:], o)
 	}
 	// main-interface leaves (port attrs only exist here)
 	switch rest[0] {
@@ -814,19 +819,117 @@ func pathVLAN(ifc *Interface, dev, kw string, p []string, o op) error {
 	if err != nil || vid < lo || vid > hi {
 		return fmt.Errorf("bad %s id %q", kw, p[0])
 	}
-	sub := ifc.VLANs[uint16(vid)]
+	return pathUnit(ifc, dev, wire.VLAN(vid), p[1:], o)
+}
+
+// pathServiceVLAN sets, deletes or (de)activates a service-vlan, its protocol,
+// or one of its units: `service-vlan 100 vlan 20 address ...`. Setting anything
+// under it creates it. Deleting it deletes its units; deleting the last unit
+// leaves it.
+func pathServiceVLAN(ifc *Interface, dev string, p []string, o op) (err error) {
+	if len(p) == 0 {
+		return fmt.Errorf("service-vlan: missing id")
+	}
+	if dev == IRBDevice {
+		return fmt.Errorf("service-vlan is not allowed on irb")
+	}
+	sid, aerr := strconv.Atoi(p[0])
+	if aerr != nil || sid < 1 || sid > 4094 {
+		return fmt.Errorf("bad service-vlan id %q", p[0])
+	}
+	svc, rest := uint16(sid), p[1:]
+	var key wire.VLAN // the unit named, when there is one
+	if len(rest) > 0 && rest[0] == "vlan" {
+		if len(rest) < 2 {
+			return fmt.Errorf("vlan: missing id")
+		}
+		cid, aerr := strconv.Atoi(rest[1])
+		if aerr != nil || cid < 1 || cid > 4094 {
+			return fmt.Errorf("bad vlan id %q", rest[1])
+		}
+		key = wire.Stacked(svc, uint16(cid))
+	}
+	if len(rest) > 0 && rest[0] == "protocol" && o == opSet {
+		if len(rest) != 2 || rest[1] != "802.1ad" && rest[1] != ProtocolDot1Q {
+			return fmt.Errorf("protocol: expected 802.1ad or 802.1q")
+		}
+	}
+	sv := ifc.ServiceVLANs[svc]
+	if sv == nil {
+		if o != opSet {
+			return fmt.Errorf("no service-vlan %d on %s", svc, dev)
+		}
+		sv = &ServiceVLAN{}
+		if ifc.ServiceVLANs == nil {
+			ifc.ServiceVLANs = map[uint16]*ServiceVLAN{}
+		}
+		ifc.ServiceVLANs[svc] = sv
+		defer func() { // a refused statement leaves no empty container behind
+			if err != nil {
+				delete(ifc.ServiceVLANs, svc)
+			}
+		}()
+	}
+	switch {
+	case len(rest) == 0:
+		switch o {
+		case opDelete:
+			delete(ifc.ServiceVLANs, svc)
+			for k := range ifc.VLANs {
+				if k.IsStacked() && k.Outer() == svc {
+					delete(ifc.VLANs, k)
+				}
+			}
+		case opActivate:
+			sv.Inactive = false
+		case opDeactivate:
+			sv.Inactive = true
+		}
+		return nil
+	case rest[0] == "vlan":
+		had := ifc.VLANs[key] != nil
+		err := pathUnit(ifc, dev, key, rest[2:], o)
+		if err != nil && !had { // pathVLAN leaves the same orphan on a plain vlan; not touched here
+			delete(ifc.VLANs, key)
+		}
+		return err
+	case rest[0] == "protocol":
+		switch {
+		case o == opDelete && len(rest) == 1:
+			sv.Protocol = ""
+		case o == opDelete && len(rest) == 2:
+			// the value in place, as the other leaves take it: the default is 802.1ad
+			if cur := cmp.Or(sv.Protocol, "802.1ad"); rest[1] != cur {
+				return fmt.Errorf("protocol is %s, not %s", cur, rest[1])
+			}
+			sv.Protocol = ""
+		case o == opSet && rest[1] == ProtocolDot1Q:
+			sv.Protocol = ProtocolDot1Q
+		case o == opSet:
+			sv.Protocol = ""
+		default:
+			return fmt.Errorf("protocol: expected set or delete")
+		}
+		return nil
+	}
+	return fmt.Errorf("unknown service-vlan statement %q", rest[0])
+}
+
+// pathUnit sets, deletes or (de)activates one unit of ifc, or one of its
+// leaves.
+func pathUnit(ifc *Interface, dev string, key wire.VLAN, rest []string, o op) error {
+	sub := ifc.VLANs[key]
 	if sub == nil {
 		if o != opSet {
-			return fmt.Errorf("no vlan %d on %s", vid, dev)
+			return fmt.Errorf("no vlan %s on %s", key, dev)
 		}
 		sub = &Subinterface{}
-		ifc.VLANs[uint16(vid)] = sub
+		ifc.VLANs[key] = sub
 	}
-	rest := p[1:]
 	if len(rest) == 0 {
 		switch o {
 		case opDelete:
-			delete(ifc.VLANs, uint16(vid))
+			delete(ifc.VLANs, key)
 		case opActivate:
 			sub.Inactive = false
 		case opDeactivate:

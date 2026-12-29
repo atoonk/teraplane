@@ -184,12 +184,12 @@ func validateForwarding(c *Config, addf, addBoot func(string, ...any)) {
 			addf("interface %s: forwarding-policy is an L3 feature; this interface is a bridge member", name)
 		}
 		checkAttach("interface "+name, ifc.ForwardingPolicy)
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range SortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
 			if sub.ForwardingPolicy != "" && sub.Bridge != "" {
-				addf("interface %s vlan %d: forwarding-policy is an L3 feature; this unit is a bridge member", name, vid)
+				addf("interface %s vlan %s: forwarding-policy is an L3 feature; this unit is a bridge member", name, vid)
 			}
-			checkAttach(fmt.Sprintf("interface %s vlan %d", name, vid), sub.ForwardingPolicy)
+			checkAttach(fmt.Sprintf("interface %s vlan %s", name, vid), sub.ForwardingPolicy)
 		}
 	}
 }
@@ -320,8 +320,8 @@ func (c *Config) ForwardingNeedsFlows() bool {
 		if ifc.ForwardingPolicy != "" {
 			return true
 		}
-		for _, sub := range ifc.VLANs {
-			if !sub.Inactive && sub.ForwardingPolicy != "" {
+		for vid, sub := range ifc.VLANs {
+			if !ifc.UnitInactive(vid) && sub.ForwardingPolicy != "" {
 				return true
 			}
 		}

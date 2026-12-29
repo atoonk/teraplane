@@ -30,7 +30,17 @@ import (
 
 // encapReserve is the headroom the encap guard keeps free for the underlay L2
 // header that the re-lookup's normal rewrite prepends on top of the encap.
+// It covers an Ethernet header with one tag. An underlay on a double-tagged
+// unit needs 22, which a tunnel carrying locally originated traffic may not
+// have left (GRE over IPv6 leaves 20): slideForUnderlayPair makes up the 4
+// bytes before the encap, and the rewrites check their own headroom and drop
+// (ErrEncapNoRoom) what is still short, rather than raise this for every tunnel.
 const encapReserve = EthHeaderLen + VlanTagLen // 18
+
+// encapReserveStacked is the header of an underlay on a double-tagged unit.
+// Only the outer-IPv6 encap leaves less than it (44 bytes of a locally
+// originated packet's 64): slideForUnderlayPair moves such a packet to make them.
+const encapReserveStacked = EthHeaderLen + 2*VlanTagLen // 22
 
 // encapMidchain4 prepends the midchain adjacency's IPv4 encap and prepares the
 // packet for underlay re-lookup. Returns false (with m.Error set) on TTL expiry

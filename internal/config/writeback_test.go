@@ -28,7 +28,7 @@ system {
     dpdk { log-level "pmd.net.mlx5:debug"; eal-args [ "--iova-mode=va" "-a" ]; }
 }
 interfaces {
-    wan0 { driver afpacket; address 203.0.113.1/30; }
+    wan0 { driver afpacket; address 203.0.113.1/30; service-vlan 100 { vlan 20 { address 192.0.2.1/24; } } service-vlan 300 { protocol 802.1q; vlan 10 { address 192.0.4.1/24; } } }
     lan0 { driver afpacket; address 10.0.0.1/24; }
     d0 { driver dpdk; dpdk { device "0000:c1:00.1"; devargs "rxq_cqe_comp_en=0"; } address 10.5.0.1/24; }
     wg0 {

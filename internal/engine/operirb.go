@@ -115,7 +115,7 @@ func irbTopology(eff *config.Config, evpn evpnView) map[config.LogicalIf]irbDoma
 		if ifc.Bridge != "" {
 			member(ifc.Bridge, irbMember{config.LogicalIf{Device: name}, follow})
 		}
-		for _, vid := range slices.Sorted(maps.Keys(ifc.VLANs)) {
+		for _, vid := range config.SortedVIDs(ifc.VLANs) {
 			if sub := ifc.VLANs[vid]; sub != nil && sub.Bridge != "" {
 				member(sub.Bridge, irbMember{config.LogicalIf{Device: name, VLAN: vid}, follow})
 			}

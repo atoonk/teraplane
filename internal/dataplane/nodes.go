@@ -209,6 +209,9 @@ func (dp *Dataplane) ethAlike(in *Frame, i int, port uint16) (n int) {
 	if len(d) < ethKeyLen || int(ifID) >= len(dp.RxPerIf) {
 		return 0
 	}
+	if l3 > ethKeyLen { // behind two tags: the key does not reach the second one
+		return 0
+	}
 	mac, tag := macKey(d), ethTagKey(d)
 	bytes := uint64(0)
 	meta, data, size := p.meta, p.data, p.bufSize
@@ -463,8 +466,10 @@ func (dp *Dataplane) ip4RewriteRun(in *Frame, i int, readyToRewrite bool, nexts 
 		// lengths without a tunnel are copied as constants, which takes no call.
 		rw := adj.rw()
 		l2len := len(rw)
-		if l2len > l3 {
-			panic("dataplane: no headroom for the L2 header")
+		if l2len > l3 { // a 22-byte header (two tags) can outgrow what a tunnel encap left
+			m.Error = ErrEncapNoRoom
+			nexts[i] = RewriteNextDrop
+			continue
 		}
 		switch l2len {
 		case EthHeaderLen:
@@ -607,6 +612,9 @@ func (dp *Dataplane) ip4RewriteTunnel(id BufferID, m *PacketBuffer, adj *Adjacen
 	// A tunnel's inner packet leaves here: from the next node on, only
 	// the outer packet is looked at. The encapsulation writes in front
 	// of the inner header, so that is still there afterwards.
+	if adj.OuterV6 {
+		dp.slideForUnderlayPair(m, p.Data(id), adj)
+	}
 	l3, inIf := int(m.DataOff)+int(m.L3Off), m.InputIf
 	if adj.OuterV6 { // GRE over IPv6: encap in an outer IPv6, re-lookup in ip6
 		if dp.encapMidchainOuter6(m, p.Data(id), false) {

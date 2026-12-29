@@ -348,7 +348,7 @@ func (o Op) String() string {
 	if !o.Add && o.Yield {
 		ifn := o.If.Device
 		if o.If.VLAN != 0 {
-			ifn = fmt.Sprintf("%s.%d", ifn, o.If.VLAN)
+			ifn = ifn + "." + o.If.VLAN.String()
 		}
 		return fmt.Sprintf("del %s %s (yields to %s)", o.Table, o.Prefix, ifn)
 	}

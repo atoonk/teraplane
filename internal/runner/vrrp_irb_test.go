@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"github.com/atoonk/teraplane/internal/wire"
 	"net/netip"
 	"sync"
 	"testing"
@@ -589,7 +590,7 @@ func TestIRBMoveTakesItsFilters(t *testing.T) {
 // It waits for the delete, which starts it.
 func TestVRRPOnIRBWaitsForADepartingPort(t *testing.T) {
 	v := newVRRPIRBRig(t)
-	vlan := func(dev string, port, vid uint16) {
+	vlan := func(dev string, port uint16, vid wire.VLAN) {
 		ids := make([]uint16, len(v.r.Workers))
 		v.r.ExecEach(func(i int, dp *dataplane.Dataplane) { ids[i] = dp.AddInterface(port, vid) })
 		id := ids[0]

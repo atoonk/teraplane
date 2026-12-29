@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"github.com/atoonk/teraplane/internal/wire"
 	"net/netip"
 	"slices"
 	"strings"
@@ -412,7 +413,7 @@ func TestPrimePacedPerPort(t *testing.T) {
 	}
 	const units = 100
 	for v := 1; v <= units; v++ {
-		job(config.LogicalIf{Device: "trunk", VLAN: uint16(v)}, dataplane.MaxPrimedPerIf)
+		job(config.LogicalIf{Device: "trunk", VLAN: wire.VLAN(v)}, dataplane.MaxPrimedPerIf)
 	}
 	other := config.LogicalIf{Device: "b"}
 	job(other, 10)

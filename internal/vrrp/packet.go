@@ -13,6 +13,7 @@ package vrrp
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/atoonk/teraplane/internal/wire"
 	"net/netip"
 	"time"
 )
@@ -31,7 +32,6 @@ const (
 	etherIP4 = 0x0800
 	etherARP = 0x0806
 	etherIP6 = 0x86dd
-	etherTag = 0x8100
 )
 
 // The groups every advertisement is sent to, and their Ethernet addresses.
@@ -354,33 +354,25 @@ func ip6Packet(src, dst netip.Addr, next uint8, payload []byte) []byte {
 	return b
 }
 
-// Frame puts an Ethernet header, and an 802.1Q tag when vlan is not 0, in
-// front of payload and pads the frame to the 60-byte minimum.
-func Frame(dst, src [6]byte, vlan, ethertype uint16, payload []byte) []byte {
-	n := 14
-	if vlan != 0 {
-		n = 18
+// Frame puts an Ethernet header, and the VLAN's tags (one 802.1Q tag, or an
+// 802.1ad tag then an 802.1Q one for a pair) when vlan is not 0, in front of
+// payload and pads the frame to the 60-byte minimum.
+func Frame(dst, src [6]byte, vlan wire.VLAN, ethertype uint16, payload []byte) []byte {
+	f := make([]byte, 0, 14+vlan.TagLen()+len(payload))
+	f = append(append(f, dst[:]...), src[:]...)
+	f = vlan.AppendTags(f)
+	f = binary.BigEndian.AppendUint16(f, ethertype)
+	f = append(f, payload...)
+	if len(f) < 60 {
+		f = append(f, make([]byte, 60-len(f))...)
 	}
-	size := n + len(payload)
-	if size < 60 {
-		size = 60
-	}
-	f := make([]byte, size)
-	copy(f[0:], dst[:])
-	copy(f[6:], src[:])
-	if vlan != 0 {
-		binary.BigEndian.PutUint16(f[12:], etherTag)
-		binary.BigEndian.PutUint16(f[14:], vlan&0x0fff)
-	}
-	binary.BigEndian.PutUint16(f[n-2:], ethertype)
-	copy(f[n:], payload)
 	return f
 }
 
 // Frame is the advertisement on the wire: from the virtual router MAC, so
 // every switch on the segment learns where that MAC now is, to the VRRP
 // group.
-func (a Advert) Frame(src netip.Addr, vlan uint16) []byte {
+func (a Advert) Frame(src netip.Addr, vlan wire.VLAN) []byte {
 	if src.Is4() {
 		return Frame(GroupMAC4, VMAC(false, a.VRID), vlan, etherIP4, a.Packet(src))
 	}
@@ -392,7 +384,7 @@ func (a Advert) Frame(src netip.Addr, vlan uint16) []byte {
 // it at once: a gratuitous ARP for an IPv4 address, an unsolicited neighbor
 // advertisement for an IPv6 one. Both name the virtual router MAC and come
 // from it.
-func AnnounceFrame(vrid uint8, addr netip.Addr, vlan uint16) []byte {
+func AnnounceFrame(vrid uint8, addr netip.Addr, vlan wire.VLAN) []byte {
 	if addr.Is4() {
 		mac := VMAC(false, vrid)
 		return Frame(broadcast, mac, vlan, etherARP, gratuitousARP(mac, addr))

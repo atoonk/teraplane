@@ -3,6 +3,7 @@ package dhcp
 import (
 	"encoding/binary"
 	"errors"
+	"github.com/atoonk/teraplane/internal/wire"
 	"net/netip"
 
 	"github.com/atoonk/teraplane/internal/vrrp"
@@ -54,7 +55,7 @@ func ipUDP(src, dst netip.Addr, msg []byte) []byte {
 
 // ethFrame is the packet in an Ethernet frame to the broadcast MAC: the
 // client has no ARP entry for the server, and a broadcast reaches it.
-func ethFrame(src [6]byte, vlan uint16, ip []byte) []byte {
+func ethFrame(src [6]byte, vlan wire.VLAN, ip []byte) []byte {
 	return vrrp.Frame(bcastMAC, src, vlan, 0x0800, ip)
 }
 

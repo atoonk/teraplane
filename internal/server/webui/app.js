@@ -319,7 +319,7 @@ async function renderDetail() {
   }
   const pairs = [
     ['driver', i.driver], ['mac', i.mac], ['mtu', i.mtu], ['queues', i.queues], ['table', i.table],
-    ['addresses', (i.addresses || []).join(', ')], ['vlans', (i.vlans || []).join(', ')], ['bridge', i.bridge],
+    ['addresses', (i.addresses || []).join(', ')], ['vlans', (i.vlans || []).join(', ')], ['stacked vlans', (i.stackedVlans || []).join(', ')], ['bridge', i.bridge],
     ['rx packets', count(i.rxPackets)], ['rx bytes', bytes(i.rxBytes)],
     ['tx packets', count(i.txPackets)], ['tx bytes', bytes(i.txBytes)],
     ['rx nic drops', i.rxNicDrops ? count(i.rxNicDrops) : null, 'bad'],

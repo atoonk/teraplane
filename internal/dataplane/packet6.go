@@ -337,6 +337,10 @@ func (dp *Dataplane) rewriteIPv6(id BufferID, m *PacketBuffer, buf []byte) bool 
 	rw := adj.rw()
 	l2len := len(rw)
 	newOff := l3 - l2len
+	if newOff < 0 { // a 22-byte header (two tags) can outgrow what a tunnel encap left
+		m.Error = ErrEncapNoRoom
+		return false
+	}
 	copy(buf[newOff:l3], rw)
 	dp.shiftGSOForL2(id, m, int(m.L3Off), l2len)
 	m.Length = m.Length - m.L3Off + uint16(l2len)
@@ -386,6 +390,9 @@ func ip6RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 				continue
 			}
 			// As in ip4RewriteFn: the inner packet leaves here.
+			if adj.OuterV6 {
+				dp.slideForUnderlayPair(m, p.Data(id), adj)
+			}
 			l3, inIf := int(m.DataOff)+int(m.L3Off), m.InputIf
 			if adj.OuterV6 { // GRE over IPv6: v6 inner in an outer IPv6, re-lookup in ip6
 				if dp.encapMidchainOuter6(m, p.Data(id), true) {
@@ -460,6 +467,11 @@ func ip6RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 		rw := adj.rw()
 		l2len := len(rw)
 		newOff := l3 - l2len
+		if newOff < 0 {
+			m.Error = ErrEncapNoRoom
+			nexts[i] = RewriteNextDrop
+			continue
+		}
 		copy(buf[newOff:l3], rw)
 		dp.shiftGSOForL2(id, m, int(m.L3Off), l2len)
 		m.Length = m.Length - m.L3Off + uint16(l2len)

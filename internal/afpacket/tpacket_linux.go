@@ -63,13 +63,15 @@ const (
 	// flags are declared once, in virtiotx_linux.go.
 
 	// maxSuperFrame is the largest super-frame the chain path accepts: a
-	// 65535-byte IP datagram plus Ethernet and one VLAN tag. Bigger cannot be
-	// a legal packet, and sizing gsoMaxIov for it would be sizing for a bug.
-	maxSuperFrame = 65535 + 14 + 4
+	// 65535-byte IP datagram plus Ethernet and two VLAN tags (a double-tagged
+	// unit: the outer one is stripped on arrival and put back here). Bigger
+	// cannot be a legal packet, and sizing gsoMaxIov for it would be sizing for
+	// a bug.
+	maxSuperFrame = 65535 + 14 + 4 + 4
 
 	// gsoMaxIov is the iovec budget per TX message in VNET_HDR mode: one for
 	// the virtio header plus one per chain buffer. maxSuperFrame with the
-	// 2048-byte pool geometry is 33 buffers (head holds bufSize-Headroom, each
+	// 2048-byte pool geometry is still 33 buffers (head holds bufSize-Headroom, each
 	// tail a full buffer), so 34 iovecs. writeIDsGSO drops rather than
 	// truncates if a chain ever exceeds this.
 	gsoMaxIov = 34

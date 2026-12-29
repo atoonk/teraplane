@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"net/netip"
 	"os"
 	"runtime"
@@ -48,19 +49,19 @@ func TestLCPAttrSyncReadsAddressesOnce(t *testing.T) {
 	inOwnNetns(t, func() {
 		m := &lcpManager{pairs: map[uint16]*lcpPair{}}
 		cfg := &config.Config{Interfaces: map[string]*config.Interface{
-			"trunk": {VLANs: map[uint16]*config.Subinterface{}},
+			"trunk": {VLANs: map[wire.VLAN]*config.Subinterface{}},
 		}}
 		old := &config.Config{Interfaces: map[string]*config.Interface{
-			"trunk": {VLANs: map[uint16]*config.Subinterface{}},
+			"trunk": {VLANs: map[wire.VLAN]*config.Subinterface{}},
 		}}
 		addr := func(i int) netip.Prefix {
 			return netip.MustParsePrefix(fmt.Sprintf("10.%d.%d.1/24", 100+i/256, i%256))
 		}
 		stale := netip.MustParsePrefix("192.0.2.1/24")
 		late := netip.MustParsePrefix("198.51.100.1/24")
-		links := map[uint16]netlink.Link{}
+		links := map[wire.VLAN]netlink.Link{}
 		for i := 0; i < n; i++ {
-			vid := uint16(i + 2)
+			vid := wire.VLAN(i + 2)
 			name := fmt.Sprintf("tw%d", i)
 			if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, MTU: 1500}}); err != nil {
 				t.Errorf("add %s: %v", name, err)
@@ -90,7 +91,7 @@ func TestLCPAttrSyncReadsAddressesOnce(t *testing.T) {
 			}
 			cfg.Interfaces["trunk"].VLANs[vid] = &config.Subinterface{Addrs: want}
 			old.Interfaces["trunk"].VLANs[vid] = &config.Subinterface{Addrs: had}
-			m.pairs[vid] = &lcpPair{name: name, host: name, vif: l.Attrs().Index, table: "main",
+			m.pairs[uint16(vid)] = &lcpPair{name: name, host: name, vif: l.Attrs().Index, table: "main",
 				lif: config.LogicalIf{Device: "trunk", VLAN: vid}}
 		}
 
@@ -114,7 +115,7 @@ func TestLCPAttrSyncReadsAddressesOnce(t *testing.T) {
 		if dumps != 1 || perLink != 0 {
 			t.Errorf("%d twins: %d namespace dumps and %d per-twin lists, want 1 and 0", n, dumps, perLink)
 		}
-		holds := func(vid uint16) map[netip.Prefix]bool {
+		holds := func(vid wire.VLAN) map[netip.Prefix]bool {
 			out := map[netip.Prefix]bool{}
 			cur, _ := real(links[vid], netlink.FAMILY_V4)
 			for _, a := range cur {

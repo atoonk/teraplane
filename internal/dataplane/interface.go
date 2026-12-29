@@ -1,5 +1,11 @@
 package dataplane
 
+import (
+	"slices"
+
+	"github.com/atoonk/teraplane/internal/wire"
+)
+
 // Logical interfaces: L3 configuration and packet accounting attach to a
 // *logical* interface, which is either a physical port itself (untagged
 // traffic) or an 802.1Q subinterface of one. ethernet-input maps (physical
@@ -8,18 +14,20 @@ package dataplane
 // physical port a frame arrived on.
 //
 // Lookup is one load from a dense per-port [4096]uint16 table (0 = no
-// subinterface). 8 KB per physical port buys a branch-free hot path. QinQ later
-// = a second level keyed by the inner tag, only for outer tags marked as QinQ.
+// subinterface). 8 KB per physical port buys a branch-free hot path. A unit
+// behind two tags is looked up one level down, in serviceTables: by the service
+// tag, then by the customer tag, only for a frame whose outer tag is 0x88a8 or
+// one no unit of the port's own took.
 
 // vlanTable maps VID (1..4094) to logical interface id + 1 (0 = none).
 type vlanTable [4096]uint16
 
 // ifEntry describes one logical interface.
 type ifEntry struct {
-	port   uint16   // physical port
-	vlan   uint16   // 0 = untagged main interface
-	addrs  []uint32 // interface IPv4 addresses; ARP answers for each
-	addrs6 []IP6    // interface IPv6 addresses; ND answers for each
+	port   uint16    // physical port
+	vlan   wire.VLAN // 0 = untagged main interface
+	addrs  []uint32  // interface IPv4 addresses; ARP answers for each
+	addrs6 []IP6     // interface IPv6 addresses; ND answers for each
 	// ll6 is the link-local address the dataplane derived from the interface's
 	// MAC (SetInterfaceLinkLocal6); zero = none. It is also in addrs6, so ND,
 	// local delivery and the teardown drains treat it like any other address.
@@ -318,6 +326,58 @@ func eui64LinkLocal(mac [6]byte) IP6 {
 	return ip
 }
 
+// serviceTables is, for one port and one tag protocol, the units behind two
+// tags: st[S] is the vlanTable of the customer tags under service tag S, nil for
+// a service tag that has no unit. It is the shape of the port's own vlanTable
+// one level down, so the lookup is the same two loads and nothing is hashed. A
+// port with no pair has none (nil), a service tag with no pair has no table,
+// and the last pair under a tag frees it: what is held follows the units.
+//
+// The memory is the 32 KB of this index for each protocol a port uses and 8 KB
+// for each service tag that has a pair, on every port, in every worker's
+// dataplane and on every member of a bond: 40 KB for one service tag, 112 KB
+// for ten, 832 KB for a hundred, 32 MB for 4094.
+type serviceTables [4096]*vlanTable
+
+// at is the table of the customer tags under service tag s, nil for none.
+func (st *serviceTables) at(s uint16) *vlanTable { return st[s&0xfff] }
+
+// set makes the frames tagged S then C classify as the interface id + 1.
+func (st *serviceTables) set(s, c, id uint16) {
+	t := st[s&0xfff]
+	if t == nil {
+		t = &vlanTable{}
+		st[s&0xfff] = t
+	}
+	t[c&0xfff] = id
+}
+
+// clear forgets the unit behind S then C while it is still id's, and frees the
+// table under S with its last unit.
+func (st *serviceTables) clear(s, c, id uint16) {
+	t := st[s&0xfff]
+	if t == nil || t[c&0xfff] != id {
+		return
+	}
+	t[c&0xfff] = 0
+	for _, e := range t {
+		if e != 0 {
+			return
+		}
+	}
+	st[s&0xfff] = nil
+}
+
+// empty reports whether no service tag has a table.
+func (st *serviceTables) empty() bool {
+	for _, t := range st {
+		if t != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // interfaces holds the port/VLAN <-> logical-interface mappings.
 type interfaces struct {
 	entries []ifEntry
@@ -329,6 +389,15 @@ type interfaces struct {
 	l2Untagged []uint16
 	// vlans[port] = VID -> logical if + 1
 	vlans []*vlanTable
+	// svcAD[port] and svcQ[port] = the units behind two tags whose outer tag is
+	// 802.1ad (0x88a8) and 802.1Q (0x8100), nil while the port has none of
+	// that protocol: such a port behaves exactly as one that has no pair. The
+	// 802.1Q one is read only for a frame whose single tag found no unit.
+	svcAD, svcQ []*serviceTables
+	// hasStacked says some port has a unit behind two tags: set with the first,
+	// cleared with the last. What is done only for such a unit
+	// (slideForUnderlayPair) is not done without one.
+	hasStacked bool
 	// portMACs[port] = the port's own MAC (ARP replies, adjacency SrcMAC)
 	portMACs [][6]byte
 	// rxMACs[logical if] = the destination MAC a frame for the interface
@@ -343,6 +412,8 @@ func (it *interfaces) ensurePort(port uint16) {
 		it.untaggedIf = append(it.untaggedIf, 0)
 		it.l2Untagged = append(it.l2Untagged, 0)
 		it.vlans = append(it.vlans, nil)
+		it.svcAD = append(it.svcAD, nil)
+		it.svcQ = append(it.svcQ, nil)
 		it.portMACs = append(it.portMACs, [6]byte{})
 	}
 }
@@ -483,10 +554,16 @@ func (dp *Dataplane) resetIfSlot(id uint16) {
 	dp.TxBytesPerIfLog[id] = 0
 }
 
+// FreeIfIDs is how many more logical interfaces this dataplane can name. The
+// id of a removed interface is a tombstone that is not given again, so the
+// number only goes down, until the ports restart and the dataplane is built
+// anew.
+func (dp *Dataplane) FreeIfIDs() int { return maxLogicalIfs - len(dp.ifs.entries) }
+
 // AddInterface registers a logical interface for (physical port, vlan).
 // vlan 0 = the port's untagged/main interface. Returns the logical
 // interface id used in PacketBuffer.InputIf and Adjacency accounting.
-func (dp *Dataplane) AddInterface(port, vlan uint16) uint16 {
+func (dp *Dataplane) AddInterface(port uint16, vlan wire.VLAN) uint16 {
 	it := &dp.ifs
 	it.ensurePort(port)
 	id := uint16(len(it.entries))
@@ -506,22 +583,83 @@ func (dp *Dataplane) AddInterface(port, vlan uint16) uint16 {
 	if vlan == 0 {
 		it.untaggedIf[port] = id + 1
 	} else {
-		if it.vlans[port] == nil {
-			it.vlans[port] = &vlanTable{}
-		}
-		it.vlans[port][vlan&0xfff] = id + 1
+		it.setVLAN(port, vlan, id)
 	}
 	return id
 }
 
+// serviceSet is the per-port index of the protocol v's outer tag uses.
+func (it *interfaces) serviceSet(v wire.VLAN) *[]*serviceTables {
+	if v.OuterIs8021Q() {
+		return &it.svcQ
+	}
+	return &it.svcAD
+}
+
+// setVLAN makes a frame tagged v, received on port, classify as ifID.
+func (it *interfaces) setVLAN(port uint16, v wire.VLAN, ifID uint16) {
+	it.ensurePort(port)
+	if v.IsStacked() {
+		it.hasStacked = true
+		set := *it.serviceSet(v)
+		if set[port] == nil {
+			set[port] = &serviceTables{}
+		}
+		set[port].set(v.Outer(), v.Inner(), ifID+1)
+		return
+	}
+	if it.vlans[port] == nil {
+		it.vlans[port] = &vlanTable{}
+	}
+	it.vlans[port][v.Outer()&0xfff] = ifID + 1
+}
+
+// clearVLAN undoes setVLAN, only while the entry is still ifID's: a port that
+// moved to another owner in the same commit may have been written by it. The
+// last pair of a service tag frees its table and the last one of a port frees
+// the port's index, so a port with no pair is exactly a port that never had one.
+func (it *interfaces) clearVLAN(port uint16, v wire.VLAN, ifID uint16) {
+	if int(port) >= len(it.vlans) {
+		return
+	}
+	if !v.IsStacked() {
+		if it.vlans[port] != nil && it.vlans[port][v.Outer()&0xfff] == ifID+1 {
+			it.vlans[port][v.Outer()&0xfff] = 0
+		}
+		return
+	}
+	set := *it.serviceSet(v)
+	st := set[port]
+	if st == nil {
+		return
+	}
+	st.clear(v.Outer(), v.Inner(), ifID+1)
+	if st.empty() {
+		set[port] = nil
+		it.hasStacked = slices.ContainsFunc(it.svcAD, func(t *serviceTables) bool { return t != nil }) ||
+			slices.ContainsFunc(it.svcQ, func(t *serviceTables) bool { return t != nil })
+	}
+}
+
 // VLANInterface reports which logical interface a frame tagged vid on a
 // physical port is received as (show / test helper).
-func (dp *Dataplane) VLANInterface(port, vid uint16) (uint16, bool) {
+func (dp *Dataplane) VLANInterface(port uint16, vid wire.VLAN) (uint16, bool) {
 	it := &dp.ifs
-	if int(port) >= len(it.vlans) || it.vlans[port] == nil {
-		return 0, false
+	var e uint16
+	switch {
+	case vid.IsStacked():
+		set := it.svcAD
+		if vid.OuterIs8021Q() {
+			set = it.svcQ
+		}
+		if int(port) < len(set) && set[port] != nil {
+			if t := set[port].at(vid.Outer()); t != nil {
+				e = t[vid.Inner()&0xfff]
+			}
+		}
+	case int(port) < len(it.vlans) && it.vlans[port] != nil:
+		e = it.vlans[port][vid.Outer()&0xfff]
 	}
-	e := it.vlans[port][vid&0xfff]
 	return e - 1, e != 0
 }
 

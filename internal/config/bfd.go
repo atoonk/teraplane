@@ -261,16 +261,16 @@ func validateBFD(c *Config, addf func(string, ...any)) {
 		} else if ifc.LinuxCP != nil {
 			add(ifc.Table, ifc.Addrs, "interface "+name+" with linux-cp")
 		}
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range SortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
 			switch {
-			case sub.Inactive:
+			case ifc.UnitInactive(vid):
 			case name == IRBDevice:
-				add(sub.Table, sub.Addrs, fmt.Sprintf("irb unit %d", vid))
+				add(sub.Table, sub.Addrs, fmt.Sprintf("irb unit %s", vid))
 			case nonEth != "":
-				add(sub.Table, sub.Addrs, fmt.Sprintf("%s interface %s vlan %d", nonEth, name, vid))
+				add(sub.Table, sub.Addrs, fmt.Sprintf("%s interface %s vlan %s", nonEth, name, vid))
 			case sub.LinuxCP != nil:
-				add(sub.Table, sub.Addrs, fmt.Sprintf("interface %s vlan %d with linux-cp", name, vid))
+				add(sub.Table, sub.Addrs, fmt.Sprintf("interface %s vlan %s with linux-cp", name, vid))
 			}
 		}
 	}

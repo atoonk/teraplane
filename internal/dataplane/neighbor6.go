@@ -300,8 +300,9 @@ func (dp *Dataplane) SetInterfaceAddr6(ifID uint16, ip IP6) {
 // before any VLAN unit, units by VLAN id, then by interface id. VLAN before id
 // because ids follow creation order, which a live commit and a boot do not
 // share.
-func (dp *Dataplane) addr6Rank(ifID uint16) uint32 {
-	return uint32(dp.ifs.entries[ifID].vlan)<<16 | uint32(ifID)
+func (dp *Dataplane) addr6Rank(ifID uint16) uint64 {
+	v := dp.ifs.entries[ifID].vlan
+	return uint64(v.Outer())<<32 | uint64(v.Inner())<<16 | uint64(ifID)
 }
 
 // SetInterfaceLinkLocal6 gives a routed interface its link-local address,

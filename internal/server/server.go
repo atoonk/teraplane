@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"io"
 	"log/slog"
 	"net"
@@ -557,9 +558,9 @@ func (s *Server) stateACL(w http.ResponseWriter, r *http.Request) {
 	for _, name := range sortedStrs(keysOfIf(cfg.Interfaces)) {
 		ifc := cfg.Interfaces[name]
 		addAttach(name, ifc.IngressACL, ifc.EgressACL)
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range config.SortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
-			addAttach(fmt.Sprintf("%s.%d", name, vid), sub.IngressACL, sub.EgressACL)
+			addAttach(fmt.Sprintf("%s.%s", name, vid), sub.IngressACL, sub.EgressACL)
 		}
 	}
 	for _, p := range run.ACLPolicers() {
@@ -591,15 +592,6 @@ func keysOfIf(m map[string]*config.Interface) []string {
 }
 
 func sortedStrs(s []string) []string { sort.Strings(s); return s }
-
-func sortedVIDs(m map[uint16]*config.Subinterface) []uint16 {
-	out := make([]uint16, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
-}
 
 // aclMatchSummary renders a term's match criteria for display ("any" if none).
 func aclMatchSummary(t *config.ACLTerm) string {
@@ -2204,7 +2196,11 @@ func (s *Server) gatherInterfaces() []api.Interface {
 		if ll, ok := linkLocals[config.LogicalIf{Device: name}]; ok {
 			e.Addresses = append(e.Addresses, ll.String()+"/64") // last: the configured ones keep their order
 		}
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range config.SortedVIDs(ifc.VLANs) {
+			if vid.IsStacked() {
+				e.StackedVLANs = append(e.StackedVLANs, vid.String())
+				continue
+			}
 			e.VLANs = append(e.VLANs, int(vid))
 		}
 		out = append(out, e)
@@ -2212,10 +2208,10 @@ func (s *Server) gatherInterfaces() []api.Interface {
 		// addresses, table binding, and per-unit RX and (routed-egress) TX. The
 		// parent row's TX still shows the physical-port total (which also catches
 		// locally-originated and L2/bridged egress that isn't attributed to a unit).
-		for _, vid := range sortedVIDs(ifc.VLANs) {
-			sname := fmt.Sprintf("%s.%d", name, vid)
+		for _, vid := range config.SortedVIDs(ifc.VLANs) {
+			sname := fmt.Sprintf("%s.%s", name, vid)
 			sub := ifc.VLANs[vid]
-			smtu := sub.MTU
+			smtu := ifc.UnitMTU(vid) // a pair without one has the port's
 			if smtu == 0 {
 				smtu = mtu
 			}
@@ -2231,8 +2227,14 @@ func (s *Server) gatherInterfaces() []api.Interface {
 				}
 			}
 			se := api.Interface{Name: sname, Parent: name, Driver: ifc.Driver, MAC: smac,
-				Table: tableOr(stable), Inactive: sub.Inactive || ifc.Inactive, MTU: smtu,
+				Table: tableOr(stable), Inactive: ifc.UnitInactive(vid) || ifc.Inactive, MTU: smtu,
 				Bridge: sub.Bridge}
+			if vid.IsStacked() {
+				se.ServiceProtocol = "802.1ad"
+				if ifc.Tags(vid).OuterIs8021Q() {
+					se.ServiceProtocol = config.ProtocolDot1Q
+				}
+			}
 			if id, ok := run.IfID(config.LogicalIf{Device: name, VLAN: vid}); ok {
 				se.RxPackets = rxPerIf[id]
 				se.RxBytes = rxBytesPerIf[id]
@@ -2701,7 +2703,7 @@ func (s *Server) capture(w http.ResponseWriter, r *http.Request) {
 
 // splitIfUnit splits an interface unit name like "irb.100" into its device
 // ("irb") and unit number (100). ok is false when there is no ".<number>" suffix.
-func splitIfUnit(name string) (dev string, unit uint16, ok bool) {
+func splitIfUnit(name string) (dev string, unit wire.VLAN, ok bool) {
 	dev, u, found := strings.Cut(name, ".")
 	if !found {
 		return "", 0, false
@@ -2710,7 +2712,7 @@ func splitIfUnit(name string) (dev string, unit uint16, ok bool) {
 	if err != nil {
 		return "", 0, false
 	}
-	return dev, uint16(n), true
+	return dev, wire.VLAN(n), true
 }
 
 // buildCaptureFilter parses the capture query params into a dataplane filter.
@@ -2776,7 +2778,7 @@ func (s *Server) stateTables(w http.ResponseWriter, r *http.Request) {
 		if ifc.Bridge == "" && name != config.IRBDevice && (len(ifc.Addrs) > 0 || ifc.Table != "") {
 			bind(ifc.Table, name)
 		}
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range config.SortedVIDs(ifc.VLANs) {
 			sub := ifc.VLANs[vid]
 			if sub.Bridge != "" {
 				continue
@@ -2785,9 +2787,9 @@ func (s *Server) stateTables(w http.ResponseWriter, r *http.Request) {
 			if t == "" {
 				t = ifc.Table
 			}
-			label := fmt.Sprintf("%s.%d", name, vid)
+			label := fmt.Sprintf("%s.%s", name, vid)
 			if name == config.IRBDevice {
-				label = fmt.Sprintf("%s.%d", config.IRBDevice, vid)
+				label = fmt.Sprintf("%s.%s", config.IRBDevice, vid)
 			}
 			bind(t, label)
 		}
@@ -2810,9 +2812,9 @@ func (s *Server) stateBridgeDomains(w http.ResponseWriter, r *http.Request) {
 		if ifc.Bridge != "" {
 			membersOf[ifc.Bridge] = append(membersOf[ifc.Bridge], iname)
 		}
-		for _, vid := range sortedVIDs(ifc.VLANs) {
+		for _, vid := range config.SortedVIDs(ifc.VLANs) {
 			if sub := ifc.VLANs[vid]; sub.Bridge != "" {
-				membersOf[sub.Bridge] = append(membersOf[sub.Bridge], fmt.Sprintf("%s.%d", iname, vid))
+				membersOf[sub.Bridge] = append(membersOf[sub.Bridge], fmt.Sprintf("%s.%s", iname, vid))
 			}
 		}
 	}

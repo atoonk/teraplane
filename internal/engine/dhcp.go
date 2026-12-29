@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"cmp"
 	"log/slog"
 	"maps"
 	"net/netip"
@@ -109,7 +108,7 @@ func dhcpConfigured(eff *config.Config, lif config.LogicalIf) (*config.DHCPConfi
 	d, table := ifc.DHCP, ifc.Table
 	if lif.VLAN != 0 {
 		sub := ifc.VLANs[lif.VLAN]
-		if sub == nil || sub.Inactive {
+		if sub == nil || ifc.UnitInactive(lif.VLAN) {
 			return nil, ""
 		}
 		d, table = sub.DHCP, sub.Table
@@ -192,9 +191,7 @@ type dhcpDefault struct {
 // has the kernel's default before any other, whatever the names
 // (lcpLeaseWant). The RIB keeps one default per table and nothing meets there.
 func dhcpDefaults(eff *config.Config, leases map[config.LogicalIf]dhcp.Lease) []dhcpDefault {
-	lifs := slices.SortedFunc(maps.Keys(leases), func(a, b config.LogicalIf) int {
-		return cmp.Or(cmp.Compare(a.Device, b.Device), cmp.Compare(a.VLAN, b.VLAN))
-	})
+	lifs := slices.SortedFunc(maps.Keys(leases), config.LogicalIf.Compare)
 	seen := map[string]bool{}
 	var out []dhcpDefault
 	for _, lif := range lifs {
@@ -241,5 +238,5 @@ func lifPresent(eff *config.Config, lif config.LogicalIf) bool {
 		return true
 	}
 	sub := ifc.VLANs[lif.VLAN]
-	return sub != nil && !sub.Inactive
+	return sub != nil && !ifc.UnitInactive(lif.VLAN)
 }

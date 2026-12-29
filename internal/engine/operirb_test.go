@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"maps"
 	"net/netip"
 	"slices"
@@ -13,7 +14,9 @@ import (
 	"github.com/atoonk/teraplane/internal/runner"
 )
 
-func irbUnit(n uint16) config.LogicalIf { return config.LogicalIf{Device: config.IRBDevice, VLAN: n} }
+func irbUnit(n uint16) config.LogicalIf {
+	return config.LogicalIf{Device: config.IRBDevice, VLAN: wire.VLAN(n)}
+}
 
 // The topology is read from the bridge configuration, with every member by
 // its configured name, as the runner keys its links: a DPDK port by its

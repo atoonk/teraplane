@@ -15,6 +15,7 @@ package runner
 
 import (
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"log/slog"
 	"net/netip"
 	"slices"
@@ -70,27 +71,31 @@ func (k vrrpKey) String() string {
 
 // name is the virtual router as the configuration writes it in `follow`.
 func (k vrrpKey) name() string {
-	name := k.lif.Device
-	if k.lif.VLAN != 0 || name == config.IRBDevice { // irb.0 is a unit
-		name = fmt.Sprintf("%s.%d", name, k.lif.VLAN)
-	}
-	return fmt.Sprintf("%s vrrp %d", name, k.vrid)
+	return fmt.Sprintf("%s vrrp %d", k.lif.Name(), k.vrid)
 }
 
 // tag is the 802.1Q tag its frames are built with: the VLAN of a VLAN
 // interface. An IRB unit's number is no VLAN: its frames are built untagged
 // and each member of the bridge domain adds its own tag.
-func (k vrrpKey) tag() uint16 {
+func (k vrrpKey) tag() wire.VLAN {
 	if k.lif.Device == config.IRBDevice {
 		return 0
 	}
 	return k.lif.VLAN
 }
 
+// tagOf is the key's tag as the dataplane is given it (Interface.Tags).
+func tagOf(cfg *config.Config, k vrrpKey) wire.VLAN {
+	return cfg.Interfaces[k.lif.Device].Tags(k.tag())
+}
+
 // vrrpWant is a virtual router as the configuration asks for it, resolved
 // against the running dataplane.
 type vrrpWant struct {
-	key    vrrpKey
+	key vrrpKey
+	// tag is what the frames are built with (key.tag, plus the mark of a
+	// service-vlan whose outer tag is 802.1Q).
+	tag    wire.VLAN
 	cfg    vrrp.Config
 	ifID   uint16 // the logical interface
 	port   uint16 // what a frame for it names as its port (Runner.TxPort)
@@ -599,7 +604,7 @@ func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (net
 		r.vrrp.log.add(vrrpLogLine{warn: true, msg: "vrrp: the virtual router does not run", args: []any{"router", key.String(), "why", why}})
 		skipped = append(skipped, VRRPNotRunning{If: key.lif, VRID: key.vrid, V6: key.v6, Why: why})
 	}
-	one := func(name string, vid uint16, ifAddrs []netip.Prefix, groups map[uint8]*config.VRRPGroup) {
+	one := func(name string, vid wire.VLAN, ifAddrs []netip.Prefix, groups map[uint8]*config.VRRPGroup) {
 		if len(groups) == 0 {
 			return
 		}
@@ -708,6 +713,7 @@ func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (net
 					}
 					out = append(out, vrrpWant{
 						key:  key,
+						tag:  tagOf(cfg, key),
 						cfg:  vrrp.Config{VRID: uint8(v), Addrs: addrs},
 						ifID: ifID, port: port, accept: !g.NoAccept,
 						bond: link.Bond, netdev: link.Netdev, linkPort: link.Port,
@@ -731,6 +737,7 @@ func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (net
 				fixed := !v6 && g.Checksum != ""
 				out = append(out, vrrpWant{
 					key: key,
+					tag: tagOf(cfg, key),
 					cfg: vrrp.Config{
 						VRID: uint8(v), Version: g.EffectiveVersion(), Priority: g.EffectivePriority(ifAddrs),
 						Interval: g.EffectiveInterval(), NoPreempt: g.NoPreempt, Source: src, Addrs: addrs,
@@ -749,14 +756,9 @@ func (r *Runner) vrrpResolve(cfg *config.Config, derived6 func(ifID uint16) (net
 			continue
 		}
 		one(name, 0, ifc.Addrs, ifc.VRRP)
-		vids := make([]int, 0, len(ifc.VLANs))
-		for v := range ifc.VLANs {
-			vids = append(vids, int(v))
-		}
-		sort.Ints(vids)
-		for _, v := range vids {
-			if sub := ifc.VLANs[uint16(v)]; !sub.Inactive {
-				one(name, uint16(v), sub.Addrs, sub.VRRP)
+		for _, v := range config.SortedVIDs(ifc.VLANs) {
+			if sub := ifc.VLANs[v]; !ifc.UnitInactive(v) {
+				one(name, v, sub.Addrs, sub.VRRP)
 			}
 		}
 	}
@@ -1209,7 +1211,7 @@ func (r *Runner) vrrpFlush(now time.Time, first []dataplane.RawFrame) {
 			rt.fnext = now.Add(every)
 			for _, a := range rt.cfg.Addrs {
 				*to = append(*to, dataplane.RawFrame{Port: rt.port,
-					Data: vrrp.AnnounceFrame(rt.key.vrid, a, rt.key.tag())})
+					Data: vrrp.AnnounceFrame(rt.key.vrid, a, rt.tag)})
 			}
 			continue
 		}
@@ -1217,7 +1219,7 @@ func (r *Runner) vrrpFlush(now time.Time, first []dataplane.RawFrame) {
 		if rt.inst.State() == vrrp.Active && !rt.active {
 			to = &takeover
 		}
-		for _, f := range rt.inst.Frames(rt.key.tag()) {
+		for _, f := range rt.inst.Frames(rt.tag) {
 			*to = append(*to, dataplane.RawFrame{Port: rt.port, Data: f})
 		}
 	}
@@ -1491,7 +1493,7 @@ func (r *Runner) SetVRRP(cfg *config.Config) {
 		}
 		if old.inst != nil {
 			old.inst.Shutdown(now)
-			for _, f := range old.inst.Frames(old.key.tag()) {
+			for _, f := range old.inst.Frames(old.tag) {
 				bye = append(bye, dataplane.RawFrame{Port: old.port, Data: f})
 			}
 		}
@@ -1557,7 +1559,7 @@ func (r *Runner) vrrpQuit(ifID uint16) {
 		}
 		if rt.inst != nil {
 			rt.inst.Shutdown(now)
-			for _, f := range rt.inst.Frames(rt.key.tag()) {
+			for _, f := range rt.inst.Frames(rt.tag) {
 				bye = append(bye, dataplane.RawFrame{Port: rt.port, Data: f})
 			}
 		}
@@ -1634,7 +1636,7 @@ func (r *Runner) vrrpStalePorts(cfg *config.Config, bridge string) bool {
 			}
 		}
 		for vid, sub := range ifc.VLANs {
-			if !sub.Inactive && sub.Bridge == bridge {
+			if !ifc.UnitInactive(vid) && sub.Bridge == bridge {
 				if ifID, ok := r.IfID(config.LogicalIf{Device: name, VLAN: vid}); ok {
 					want[ifID] = true
 				}

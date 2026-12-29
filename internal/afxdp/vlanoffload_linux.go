@@ -70,6 +70,12 @@ const (
 // else on the next one.
 var vlanOffloadNames = []string{"rx-vlan-hw-parse", "rx-vlan-filter"}
 
+// stagOffloadNames are the same two for the 802.1ad service tag. A port that
+// carries a pair needs all four off, in one call and in this order: bnxt and
+// ice tie the two families together, and a request for one that leaves the
+// other on is refused or answered with the other one changed.
+var stagOffloadNames = []string{"rx-vlan-stag-hw-parse", "rx-vlan-stag-filter"}
+
 // vlanOffloadFlag maps the kernel's internal feature name to the shorthand the
 // documentation and the operator's muscle memory both use.
 //
@@ -82,6 +88,9 @@ var vlanOffloadNames = []string{"rx-vlan-hw-parse", "rx-vlan-filter"}
 var vlanOffloadFlag = map[string]string{
 	"rx-vlan-hw-parse": "rxvlan",
 	"rx-vlan-filter":   "rx-vlan-filter",
+
+	"rx-vlan-stag-hw-parse": "rx-vlan-stag-hw-parse",
+	"rx-vlan-stag-filter":   "rx-vlan-stag-filter",
 }
 
 // ethtoolFlags renders the -K argument list for a set of features.
@@ -105,6 +114,11 @@ var vlanOffloadWhy = map[string]string{
 		"and NAT rules never apply",
 	"rx-vlan-filter": "the NIC drops VLANs the kernel has not registered, and " +
 		"the dataplane registers none, so tagged frames never arrive at all",
+	"rx-vlan-stag-hw-parse": "the NIC strips the 802.1ad service tag, so a frame behind " +
+		"two tags is classified without its outer one and the pair's addresses, " +
+		"ACLs and NAT rules never apply",
+	"rx-vlan-stag-filter": "the NIC drops service tags the kernel has not registered, " +
+		"and the dataplane registers none, so frames behind two tags never arrive at all",
 }
 
 // featureState is one ethtool feature as the driver reports it.
@@ -121,11 +135,16 @@ type featureState struct {
 // devices report rx-vlan-filter fixed-on and pass tagged frames anyway -- so it
 // is reported for the caller to mention, not to refuse over. Refusing would
 // take out a working box on the strength of a flag.
-func decideVlanOffloads(have map[string]featureState, hasVLANs bool) (turnOff, stuck []string) {
-	if !hasVLANs {
+func decideVlanOffloads(have map[string]featureState, hasVLANs, hasStacked bool) (turnOff, stuck []string) {
+	if !hasVLANs && !hasStacked {
 		return nil, nil // a port with no subinterfaces has no tag to lose
 	}
-	for _, name := range vlanOffloadNames {
+	names := vlanOffloadNames
+	if hasStacked {
+		// the S-tag ones too, after the C-tag ones, for one ethtool call
+		names = append(append([]string(nil), vlanOffloadNames...), stagOffloadNames...)
+	}
+	for _, name := range names {
 		st, known := have[name]
 		if !known || !st.active {
 			continue
@@ -261,6 +280,11 @@ type vlanRef struct {
 var (
 	vlanMu   sync.Mutex
 	vlanRefs = map[string]*vlanRef{}
+
+	// The ethtool calls, as variables so a test can make a driver that
+	// accepts a request and ignores it, or half-applies it.
+	getFeaturesFn = getFeatures
+	setFeaturesFn = setFeatures
 )
 
 // reconcileVlanOffloads turns off the RX VLAN offloads that would hide 802.1Q
@@ -274,11 +298,11 @@ var (
 // lab 432 exercise this code at all. What a veth cannot do is STRIP the tag on
 // receive, so the lab can prove the enforcement runs but not that it matters --
 // only a real NIC in native mode shows that half.
-func reconcileVlanOffloads(ifname string, hasVLANs bool) (*vlanTuning, error) {
-	if !hasVLANs {
+func reconcileVlanOffloads(ifname string, hasVLANs, hasStacked bool) (*vlanTuning, error) {
+	if !hasVLANs && !hasStacked {
 		return nil, nil
 	}
-	have, all, err := getFeatures(ifname)
+	have, all, err := getFeaturesFn(ifname)
 	if err != nil {
 		// No ethtool view of the features (a virtual netdev, or an old
 		// driver). Leave it alone rather than guess: on such a device there is
@@ -296,7 +320,7 @@ func reconcileVlanOffloads(ifname string, hasVLANs bool) (*vlanTuning, error) {
 			"check", "ethtool -k "+ifname+" | grep rx-vlan")
 		return nil, nil
 	}
-	turnOff, stuck := decideVlanOffloads(have, hasVLANs)
+	turnOff, stuck := decideVlanOffloads(have, hasVLANs, hasStacked)
 	for _, name := range stuck {
 		slog.Warn("afxdp: a VLAN offload is on and cannot be turned off",
 			"iface", ifname, "feature", name, "consequence", vlanOffloadWhy[name])
@@ -318,8 +342,10 @@ func reconcileVlanOffloads(ifname string, hasVLANs bool) (*vlanTuning, error) {
 		return nil, nil
 	}
 	journalRecord(journalEntry{Ifname: ifname, Kind: jVLAN, FeaturesOn: turnOff})
-	if err := setFeatures(ifname, turnOff, all, false); err != nil {
-		journalForget(ifname, jVLAN)
+	if err := setFeaturesFn(ifname, turnOff, all, false); err != nil {
+		// A driver that ties two families together may have changed one before
+		// refusing the other: give back what we asked to turn off.
+		giveBackVlanOffloads(ifname, turnOff, all)
 		return nil, fmt.Errorf("afxdp %s: %s is enabled and this port carries VLAN "+
 			"subinterfaces, so %s. Turning it off failed: %v. Run "+
 			"`ethtool -K %s %s` -- note that is NOT persistent "+
@@ -329,9 +355,12 @@ func reconcileVlanOffloads(ifname string, hasVLANs bool) (*vlanTuning, error) {
 			ifname, ethtoolFlags(turnOff))
 	}
 	// Confirm rather than assume: a driver may accept the request and ignore it.
-	if after, _, err := getFeatures(ifname); err == nil {
+	if after, _, err := getFeaturesFn(ifname); err == nil {
 		for _, name := range turnOff {
 			if after[name].active {
+				// The port does not open, so nothing would ever give the
+				// others back: do it here.
+				giveBackVlanOffloads(ifname, turnOff, all)
 				return nil, fmt.Errorf("afxdp %s: asked the driver to disable %s and it "+
 					"reports it still enabled; tagged traffic on this port would be "+
 					"misclassified. Run `ethtool -K %s %s` and check the driver",
@@ -345,6 +374,18 @@ func reconcileVlanOffloads(ifname string, hasVLANs bool) (*vlanTuning, error) {
 	// reads like tuning rather than the correctness fix it is.
 	slog.Warn("afxdp: disabled RX VLAN offloads to keep 802.1Q tags", "detail", t.String())
 	return t, nil
+}
+
+// giveBackVlanOffloads turns back on what a failed reconcile turned off, and
+// forgets the journal entry only if that worked: otherwise the entry stays for
+// the recovery that runs when the daemon next starts.
+func giveBackVlanOffloads(ifname string, turnedOff, all []string) {
+	if err := setFeaturesFn(ifname, turnedOff, all, true); err != nil {
+		slog.Warn("afxdp: could not give back the VLAN offloads turned off for a port that did not open",
+			"iface", ifname, "err", err, "restore", "ethtool -K "+ifname+" "+strings.ReplaceAll(ethtoolFlags(turnedOff), " off", " on"))
+		return
+	}
+	journalForget(ifname, jVLAN)
 }
 
 // restore puts the offloads back once the last port using the interface has
@@ -366,7 +407,7 @@ func (t *vlanTuning) restore() {
 		return
 	}
 	delete(vlanRefs, t.ifname)
-	_ = setFeatures(t.ifname, t.turned, t.allName, true)
+	_ = setFeaturesFn(t.ifname, t.turned, t.allName, true)
 	journalForget(t.ifname, jVLAN)
 }
 

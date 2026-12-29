@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/atoonk/teraplane/internal/config"
+	"github.com/atoonk/teraplane/internal/wire"
 )
 
 // announceRig is an engine with n VLAN twins, dummies in this namespace when
@@ -29,11 +30,11 @@ import (
 func announceRig(t *testing.T, n int, real bool) (*Engine, *lcpManager) {
 	t.Helper()
 	m := newLCPManager(nil, nil)
-	trunk := &config.Interface{VLANs: map[uint16]*config.Subinterface{}}
+	trunk := &config.Interface{VLANs: map[wire.VLAN]*config.Subinterface{}}
 	for i := uint16(1); i <= uint16(n); i++ {
-		p := &lcpPair{vif: int(i), lif: config.LogicalIf{Device: "trunk", VLAN: i}}
+		p := &lcpPair{vif: int(i), lif: config.LogicalIf{Device: "trunk", VLAN: wire.VLAN(i)}}
 		a := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 1}), 24)
-		trunk.VLANs[i] = &config.Subinterface{Addrs: []netip.Prefix{a}}
+		trunk.VLANs[wire.VLAN(i)] = &config.Subinterface{Addrs: []netip.Prefix{a}}
 		if real {
 			name := fmt.Sprintf("tw%d", i)
 			if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}); err != nil {
@@ -81,12 +82,12 @@ func TestLCPAnnounceAgainOnTheWire(t *testing.T) {
 				t.Errorf("%s: %v", a, err)
 			}
 			if configured {
-				cfg[i].Addrs = append(cfg[i].Addrs, p)
+				cfg[wire.VLAN(i)].Addrs = append(cfg[wire.VLAN(i)].Addrs, p)
 				want = append(want, say(m.pairs[i].vif, more.IP))
 			}
 		}
 		for i := uint16(1); i <= 3; i++ { // each twin's first address
-			want = append(want, say(m.pairs[i].vif, cfg[i].Addrs[0].Addr().AsSlice()))
+			want = append(want, say(m.pairs[i].vif, cfg[wire.VLAN(i)].Addrs[0].Addr().AsSlice()))
 		}
 		timed := netlink.Addr{ValidLft: 600, PreferedLft: 300}
 		put(1, true, "10.0.1.2/24", netlink.Addr{}) // a secondary
@@ -249,7 +250,7 @@ func TestLCPAnnounceAgainInPortions(t *testing.T) {
 	e, m := announceRig(t, 3*lcpAnnounceBatch, false)
 	var all []netlink.Addr
 	for i, p := range m.pairs {
-		all = append(all, onTwin(p, e.active.Load().Effective.Interfaces["trunk"].VLANs[i].Addrs[0]))
+		all = append(all, onTwin(p, e.active.Load().Effective.Interfaces["trunk"].VLANs[wire.VLAN(i)].Addrs[0]))
 	}
 	reads, said := 0, 0
 	var once sync.Once
@@ -316,7 +317,7 @@ func TestLCPAnnounceAgainInterrupted(t *testing.T) {
 				m.log = slog.New(slog.NewTextHandler(&log, nil)) // no debug lines
 				var all list
 				for i, p := range m.pairs {
-					all = append(all, onTwin(p, e.active.Load().Effective.Interfaces["trunk"].VLANs[i].Addrs[0]))
+					all = append(all, onTwin(p, e.active.Load().Effective.Interfaces["trunk"].VLANs[wire.VLAN(i)].Addrs[0]))
 				}
 				reads, said := 0, map[int]int{}
 				announceStub(t, nil, func(a netlink.Addr) { said[a.LinkIndex]++ })
@@ -353,7 +354,7 @@ func TestLCPAnnounceAgainSkips(t *testing.T) {
 	m.log = slog.New(slog.DiscardHandler)
 	var all []netlink.Addr
 	for i := uint16(1); i <= 3; i++ {
-		all = append(all, onTwin(m.pairs[i], e.active.Load().Effective.Interfaces["trunk"].VLANs[i].Addrs[0]))
+		all = append(all, onTwin(m.pairs[i], e.active.Load().Effective.Interfaces["trunk"].VLANs[wire.VLAN(i)].Addrs[0]))
 	}
 	all[1].ValidLft, all[1].PreferedLft = 0, 0
 	var got []int

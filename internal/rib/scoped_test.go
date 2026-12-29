@@ -2,6 +2,7 @@ package rib
 
 import (
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"math/rand"
 	"net/netip"
 	"os"
@@ -28,7 +29,7 @@ var (
 
 	// The mirrors: each is in or out, and may move to another owner.
 	scMirrors = func() []Entry {
-		c := func(table, pfx, dev string, vlan uint16, src string) Entry {
+		c := func(table, pfx, dev string, vlan wire.VLAN, src string) Entry {
 			return Entry{Table: table, Prefix: netip.MustParsePrefix(pfx), Source: src,
 				If: config.LogicalIf{Device: dev, VLAN: vlan}}
 		}

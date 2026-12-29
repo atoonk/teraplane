@@ -3,6 +3,7 @@ package dataplane
 import (
 	"bytes"
 	"encoding/binary"
+	"github.com/atoonk/teraplane/internal/wire"
 	"testing"
 )
 
@@ -15,7 +16,7 @@ func TestRewriteInlineSpill(t *testing.T) {
 	src := [6]byte{2, 0, 0, 0, 0, 1}
 
 	// untagged (14B) and tagged (18B): inline, and rw() == L2[:L2Len].
-	for _, vlan := range []uint16{0, 100} {
+	for _, vlan := range []wire.VLAN{0, 100} {
 		a := NewAdjacency(dst, src, vlan, 7)
 		want := 14
 		if vlan != 0 {

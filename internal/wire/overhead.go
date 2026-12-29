@@ -1,6 +1,7 @@
-// Package wire is the one place the L1 framing arithmetic lives, so that
-// teractl monitor, the status page and the rate sampler all turn a byte
-// counter into the same bit/s figure.
+// Package wire holds the wire-level values shared by every layer: the L1
+// framing arithmetic (teractl monitor, the status page and the rate sampler
+// all turn a byte counter into the same bit/s figure) and the VLAN tagging of
+// a logical interface.
 package wire
 
 // Overhead is the per-frame bytes that are on the physical wire but NOT in

@@ -1,6 +1,7 @@
 package vrrp
 
 import (
+	"github.com/atoonk/teraplane/internal/wire"
 	"net/netip"
 	"time"
 )
@@ -504,7 +505,7 @@ func (i *Instance) Drain() []Action {
 
 // Frames drains the instance into Ethernet frames for an interface with the
 // given 802.1Q tag (0 for none).
-func (i *Instance) Frames(vlan uint16) [][]byte {
+func (i *Instance) Frames(vlan wire.VLAN) [][]byte {
 	var frames [][]byte
 	for _, act := range i.Drain() {
 		switch act.Kind {

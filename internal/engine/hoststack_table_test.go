@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"io"
 	"log/slog"
 	"net/netip"
@@ -79,7 +80,7 @@ func TestHostStackBGPSessionToANeighborOfAnotherTable(t *testing.T) {
 	type layout struct {
 		name         string
 		member, wan  uint16 // ports: the bridge domain's member, the routed port
-		tag          uint16
+		tag          wire.VLAN
 		localAddress string
 		irbFib       dataplane.FibID // the irb unit's and the neighbor's table
 		wanFib       dataplane.FibID // the routed port's
@@ -152,7 +153,7 @@ func TestHostStackBGPSessionToANeighborOfAnotherTable(t *testing.T) {
 					ok := m.OutputIf == c.member && [6]byte(f[:6]) == hstPeerMAC && [6]byte(f[6:12]) == hstGwMAC
 					if c.tag != 0 {
 						l3 = 18
-						ok = ok && f[12] == 0x81 && f[13] == 0 && uint16(f[14])<<8|uint16(f[15]) == c.tag
+						ok = ok && f[12] == 0x81 && f[13] == 0 && wire.VLAN(f[14])<<8|wire.VLAN(f[15]) == c.tag
 					} else {
 						ok = ok && f[12] == 0x08 && f[13] == 0
 					}

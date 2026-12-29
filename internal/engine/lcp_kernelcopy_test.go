@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"github.com/atoonk/teraplane/internal/wire"
 	"reflect"
 	"strings"
 	"testing"
@@ -29,7 +30,7 @@ func portSysctls(m map[string]string, dev, disableV6, rp, fwd string) {
 func TestLCPAFPacketDevs(t *testing.T) {
 	lcp := &config.LinuxCPConfig{}
 	cfg := &config.Config{Interfaces: map[string]*config.Interface{
-		"eth0": {Driver: "afpacket", LinuxCP: lcp, VLANs: map[uint16]*config.Subinterface{
+		"eth0": {Driver: "afpacket", LinuxCP: lcp, VLANs: map[wire.VLAN]*config.Subinterface{
 			30: {LinuxCP: lcp}, 10: {LinuxCP: lcp}, 20: {}, 40: {LinuxCP: lcp, Inactive: true}}},
 		"eth1":  {Driver: "afxdp", LinuxCP: lcp}, // the kernel never sees its packets
 		"eth2":  {Driver: "afpacket"},            // no twin: the kernel has nothing to answer with
@@ -62,7 +63,7 @@ func TestKernelCopyWarnings(t *testing.T) {
 	}
 	plain := one(&config.Interface{Driver: "afpacket", LinuxCP: lcp})
 	tagged := one(&config.Interface{Driver: "afpacket", LinuxCP: lcp,
-		VLANs: map[uint16]*config.Subinterface{100: {LinuxCP: lcp}, 200: {LinuxCP: lcp}}})
+		VLANs: map[wire.VLAN]*config.Subinterface{100: {LinuxCP: lcp}, 200: {LinuxCP: lcp}}})
 
 	for _, tc := range []struct {
 		name string

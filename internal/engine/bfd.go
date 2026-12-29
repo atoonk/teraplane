@@ -2,7 +2,6 @@ package engine
 
 import (
 	"cmp"
-	"fmt"
 	"log/slog"
 	"maps"
 	"net/netip"
@@ -460,10 +459,7 @@ func bfdState(sess []runner.BFDStatus, st map[bfdKey]runner.BFDStatus, clients m
 			Diag: s.Diag.String(), TxMs: s.Tx.Milliseconds(), DetectMs: s.Detect.Milliseconds(), Downs: s.Downs,
 			Clients: cl, Reason: s.Reason}
 		if s.If != (config.LogicalIf{}) {
-			in.Interface = s.If.Device
-			if s.If.VLAN != 0 || s.If.Device == config.IRBDevice {
-				in.Interface = fmt.Sprintf("%s.%d", s.If.Device, s.If.VLAN)
-			}
+			in.Interface = s.If.Name()
 		}
 		if s.Local.IsValid() {
 			in.Local = s.Local.Unmap().String()

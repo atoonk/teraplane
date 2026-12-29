@@ -7,6 +7,23 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
+// netdevOps are the two kernel calls the netdev raise makes. A Runner uses the
+// netlink ones unless a test gave it others (SetTestNetdev), so nothing is
+// shared between runners and nothing here reaches a host netdev by name.
+type netdevOps struct {
+	byName func(string) (netlink.Link, error)
+	setMTU func(netlink.Link, int) error
+}
+
+func (r *Runner) netdevKernel() netdevOps {
+	r.mapMu.RLock()
+	defer r.mapMu.RUnlock()
+	if r.netdevOps != nil {
+		return *r.netdevOps
+	}
+	return netdevOps{netlink.LinkByName, netlink.LinkSetMTU}
+}
+
 // ensureNetdevMTU raises a kernel netdev's MTU to what the port is configured
 // for, before the port opens on it. What the NIC accepts off the wire is
 // governed by the netdev MTU on every driver -- an AF_PACKET or AF_XDP socket
@@ -21,11 +38,22 @@ import (
 // runner closes, after the port on it has. Failure is the driver's answer
 // and refuses the open -- a NIC that cannot take the MTU cannot carry it.
 func (r *Runner) ensureNetdevMTU(dev string, mtu int) error {
-	link, err := netlink.LinkByName(dev)
+	_, err := r.raiseNetdev(dev, mtu)
+	return err
+}
+
+// raiseNetdev is ensureNetdevMTU, and says whether the netdev was found and
+// now carries mtu (read at it or set to it). A netdev that is not there --
+// a name that is not a kernel netdev, or one that is gone for the moment --
+// is not an error here, but it is not settled either, and a caller that
+// remembers having raised it must not remember that.
+func (r *Runner) raiseNetdev(dev string, mtu int) (settled bool, err error) {
+	k := r.netdevKernel()
+	link, err := k.byName(dev)
 	if err != nil {
 		// Not a kernel netdev (a DPDK vdev name, say): nothing to set, and
 		// the open that follows decides whether the name means anything.
-		return nil
+		return false, nil
 	}
 	have := link.Attrs().MTU
 	r.mapMu.Lock()
@@ -38,25 +66,25 @@ func (r *Runner) ensureNetdevMTU(dev string, mtu int) error {
 	}
 	r.mapMu.Unlock()
 	if have >= mtu {
-		return nil
+		return true, nil
 	}
-	if err := netlink.LinkSetMTU(link, mtu); err != nil {
-		return fmt.Errorf("%s: mtu %d is configured and the netdev is at %d; raising it failed: %w",
+	if err := k.setMTU(link, mtu); err != nil {
+		return false, fmt.Errorf("%s: the netdev must be at mtu %d for the configuration and is at %d; raising it failed: %w",
 			dev, mtu, have, err)
 	}
 	slog.Info("raised the netdev MTU to the configured mtu", "interface", dev, "from", have, "to", mtu)
 	if seen && orig < have {
 		// Already raised once (at open); that restore covers this one.
-		return nil
+		return true, nil
 	}
 	r.closeAll = append(r.closeAll, func() error {
-		l, err := netlink.LinkByName(dev)
+		l, err := k.byName(dev)
 		if err != nil {
 			return nil
 		}
-		return netlink.LinkSetMTU(l, have)
+		return k.setMTU(l, have)
 	})
-	return nil
+	return true, nil
 }
 
 // isNetdevPort reports whether dev is a port the runner opened on a kernel
@@ -73,6 +101,11 @@ func (r *Runner) isNetdevPort(dev string) bool {
 func (r *Runner) netdevsOf(dev string) []string {
 	r.mapMu.RLock()
 	defer r.mapMu.RUnlock()
+	return r.netdevsOfLocked(dev)
+}
+
+// netdevsOfLocked is netdevsOf with mapMu held.
+func (r *Runner) netdevsOfLocked(dev string) []string {
 	if _, ok := r.netdevMTUOrig[dev]; ok {
 		return []string{dev}
 	}

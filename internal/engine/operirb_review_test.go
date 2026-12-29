@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"github.com/atoonk/teraplane/internal/wire"
 	"strings"
 	"testing"
 	"time"
@@ -156,7 +157,7 @@ func TestOperIRBMemberSwapForgetsLearnDuringCommit(t *testing.T) {
 			}
 			injected := false
 			n := 0
-			g.r.SetTestBridgeHook(func(dev string, _ uint16, bridge string) {
+			g.r.SetTestBridgeHook(func(dev string, _ wire.VLAN, bridge string) {
 				n++
 				g.r.Exec(func(dp *dataplane.Dataplane) {
 					t.Logf("SetBridge %s -> %s, bd1 ports=%v worker stamp=%d", dev, bridge, dp.BridgePorts(g.r.BdIDs["bd1"]), dp.LossApplied(id))

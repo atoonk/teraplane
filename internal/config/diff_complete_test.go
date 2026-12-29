@@ -42,6 +42,9 @@ interfaces {
         vlan 11 { address 10.11.0.1/24; mtu 1600;
             vrrp 11 { address 10.11.0.254; version 2; advertise-interval 3; }
         }
+        service-vlan 11 {
+            vlan 7 { address 10.11.7.1/24; mtu 1500; tcp-mss 1400; }
+        }
     }
     lan0 { driver afpacket; address 10.0.0.1/24; address 2001:db8::1/64;
         vrrp 7 { address 10.0.0.254; address 2001:db8::fe; address fe80::7;

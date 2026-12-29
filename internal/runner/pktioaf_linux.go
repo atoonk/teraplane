@@ -277,7 +277,7 @@ func (r *Runner) openPktioAFPQueues(cfg *config.Config, n string, rx, tx int, po
 		return nil, fmt.Errorf("afpacket %s: several transmit queues need the packetio "+
 			"implementation; unset TERAPLANE_AFPACKET_PKTIO=0", n)
 	}
-	if err := r.ensureNetdevMTU(n, portMaxMTU(cfg, n)); err != nil {
+	if err := r.ensureNetdevMTU(n, portNetdevMTU(cfg, n)); err != nil {
 		return nil, fmt.Errorf("afpacket %w", err)
 	}
 	if afpacketLowLatencyAsked() {
@@ -428,7 +428,7 @@ func (r *Runner) openMultiPktioAFPacket(cfg *config.Config, ifNames []string) (i
 	// history at d4f05a1 if the API lands.
 	ports := make([]*pktio.Port, len(ifNames))
 	for i, n := range ifNames {
-		if err := r.ensureNetdevMTU(n, portMaxMTU(cfg, n)); err != nil {
+		if err := r.ensureNetdevMTU(n, portNetdevMTU(cfg, n)); err != nil {
 			for _, q := range ports[:i] {
 				q.Close()
 			}

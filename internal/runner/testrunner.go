@@ -1,11 +1,16 @@
 package runner
 
 import (
+	"fmt"
 	"maps"
 	"net/netip"
+	"sync"
+
+	"github.com/vishvananda/netlink"
 
 	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/dataplane"
+	"github.com/atoonk/teraplane/internal/wire"
 )
 
 // NewTestRunner is a Runner with ONE live worker over an idlePort (the same
@@ -101,6 +106,68 @@ func (r *Runner) SetTestEligible(name string, eligible bool) {
 // SetTestBridgeHook makes fn be called as each SetBridge begins, with its
 // arguments, for tests in other packages that act between the steps of a
 // commit. Set it before the commit.
-func (r *Runner) SetTestBridgeHook(fn func(dev string, vid uint16, bridge string)) {
+func (r *Runner) SetTestBridgeHook(fn func(dev string, vid wire.VLAN, bridge string)) {
 	r.testBridgeHook = fn
+}
+
+// SetTestNetdevs makes each port of mtus a kernel netdev the kernel reports at
+// that MTU and lets be changed, and returns what has been written to them so
+// far ("name=mtu"), for tests that check something does not touch the kernel.
+// Any other name is "not a netdev", as in SetTestNetdev.
+func (r *Runner) SetTestNetdevs(mtus map[string]int) (writes func() []string) {
+	var mu sync.Mutex
+	var log []string
+	r.mapMu.Lock()
+	defer r.mapMu.Unlock()
+	if r.netdevMTUOrig == nil {
+		r.netdevMTUOrig = map[string]int{}
+	}
+	for dev, mtu := range mtus {
+		r.netdevMTUOrig[dev] = mtu
+	}
+	r.netdevOps = &netdevOps{
+		byName: func(name string) (netlink.Link, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			mtu, ok := mtus[name]
+			if !ok {
+				return nil, fmt.Errorf("%s: not a netdev (test)", name)
+			}
+			return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, MTU: mtu}}, nil
+		},
+		setMTU: func(l netlink.Link, to int) error {
+			mu.Lock()
+			defer mu.Unlock()
+			log = append(log, fmt.Sprintf("%s=%d", l.Attrs().Name, to))
+			mtus[l.Attrs().Name] = to
+			return nil
+		},
+	}
+	return func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), log...) }
+}
+
+// SetTestNetdev makes port dev, for this runner, a kernel netdev the kernel
+// reports at mtu and refuses to change, as one whose driver will not take a
+// larger MTU does: raising it for a double-tagged unit then fails. The fake
+// answers for dev alone, and any other name is "not a netdev": it makes no
+// kernel call, so it cannot reach a netdev of the host. For tests in other
+// packages.
+func (r *Runner) SetTestNetdev(dev string, mtu int) {
+	r.mapMu.Lock()
+	defer r.mapMu.Unlock()
+	if r.netdevMTUOrig == nil {
+		r.netdevMTUOrig = map[string]int{}
+	}
+	r.netdevMTUOrig[dev] = mtu
+	r.netdevOps = &netdevOps{
+		byName: func(name string) (netlink.Link, error) {
+			if name != dev {
+				return nil, fmt.Errorf("%s: not a netdev (test)", name)
+			}
+			return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, MTU: mtu}}, nil
+		},
+		setMTU: func(l netlink.Link, to int) error {
+			return fmt.Errorf("%s cannot be set to %d (test)", l.Attrs().Name, to)
+		},
+	}
 }

@@ -29,7 +29,7 @@ import (
 // On a one-frame-per-packet device it is the BACKEND's limit, not this
 // tree's: with WithGSO a packetio frame is 64 KiB and its usable span is that
 // less the receive headroom, so 65472 -- while dataplane's own ceiling is
-// 65553. Frames in the 81-byte band between them are legal to the graph and
+// 65557. Frames in the 85-byte band between them are legal to the graph and
 // refused by the backend, which is a drop with no counter unless it is
 // caught here. On a multi-buffer device the per-frame limit bounds a
 // SEGMENT, not a packet -- a super-frame arrives across many frames and
@@ -286,7 +286,7 @@ func (p *Port) writeIDsOffload(dp *dataplane.Dataplane, ids []dataplane.BufferID
 // receive batch smaller than this is not taken at all, because packetio drops
 // a chain that does not fit the batch it was given.
 //
-// The real worst case is 17 -- a 65553-byte super-frame across the 4032 usable
+// The real worst case is 17 -- a 65557-byte super-frame across the 4032 usable
 // bytes of the 4096-byte frames openPktioAFPDevice opens -- and this is more
 // than double that, so a smaller frame size stays inside it.
 const maxChainDescs = 40

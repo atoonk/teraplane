@@ -12,12 +12,14 @@ package runner
 import (
 	"errors"
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"log/slog"
 	"net"
 	"net/netip"
 	"os"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -414,6 +416,15 @@ type Runner struct {
 	// live mtu edit raise the netdev too without touching an unrelated device
 	// that happens to share a tunnel's name (the kernel's own gre0). Under mapMu.
 	netdevMTUOrig map[string]int
+	// netdevRaised is, per netdev, the MTU a double-tagged unit found it at
+	// or raised it to (raiseNetdevFor; only when the netdev was found), so
+	// that the next pair on the port asks the kernel nothing. A netdev
+	// recreated or lowered by hand afterwards is not looked at again. Under
+	// mapMu.
+	netdevRaised map[string]int
+	// netdevOps replaces the kernel calls of the netdev raise, for tests
+	// (SetTestNetdev, qinq_test.go). Under mapMu.
+	netdevOps *netdevOps
 	// poolBufSize is the packet-buffer stride every worker's pool was built
 	// with, chosen from the config at Start (config.PoolBufSize). It cannot
 	// change while the runner lives, so an mtu above what it carries is
@@ -502,7 +513,7 @@ type Runner struct {
 	primeBell   atomic.Bool                     // an up hold began that the prime hook has not been rung for
 	primeHook   atomic.Pointer[func()]          // SetPrimeHook
 	// testBridgeHook is called as each SetBridge begins (SetTestBridgeHook).
-	testBridgeHook func(dev string, vid uint16, bridge string)
+	testBridgeHook func(dev string, vid wire.VLAN, bridge string)
 	// bondStop/bondWG drive the bond monitor (bondsync.go): member link
 	// state, and LACP for the bonds that run it. bondMu serializes everything
 	// that works out a bond's member state and writes it to the workers, and
@@ -728,11 +739,7 @@ func (r *Runner) IfNames() map[uint16]string {
 	defer r.mapMu.RUnlock()
 	out := make(map[uint16]string, len(r.IfIDs))
 	for lif, id := range r.IfIDs {
-		if lif.VLAN != 0 || lif.Device == config.IRBDevice { // irb.0 is a unit
-			out[id] = fmt.Sprintf("%s.%d", lif.Device, lif.VLAN)
-		} else {
-			out[id] = lif.Device
-		}
+		out[id] = lif.Name()
 	}
 	return out
 }
@@ -1953,7 +1960,7 @@ func (r *Runner) openMulti(cfg *config.Config, ifNames []string) (ioPort, error)
 		}
 		hs := make([]*afpacket.Handle, len(ifNames))
 		for i, n := range ifNames {
-			if err := r.ensureNetdevMTU(n, portMaxMTU(cfg, n)); err != nil {
+			if err := r.ensureNetdevMTU(n, portNetdevMTU(cfg, n)); err != nil {
 				return nil, fmt.Errorf("afpacket %w", err)
 			}
 			h, err := afpacket.Open(n)
@@ -1984,7 +1991,7 @@ func (r *Runner) openMulti(cfg *config.Config, ifNames []string) (ioPort, error)
 			// given first) may reset the NIC, and its grace runs from here,
 			// not from when the first port was opened (operAttachLocked).
 			r.markLinkOpen(n)
-			if err := r.ensureNetdevMTU(n, portMaxMTU(cfg, n)); err != nil {
+			if err := r.ensureNetdevMTU(n, portNetdevMTU(cfg, n)); err != nil {
 				return nil, fmt.Errorf("afxdp %w", err)
 			}
 			// Library-default UMEM and ring sizes: deeper values were measured
@@ -1994,7 +2001,7 @@ func (r *Runner) openMulti(cfg *config.Config, ifNames []string) (ioPort, error)
 			// chunk the socket goes multi-buffer.
 			frame := portFrameFor(cfg, n)
 			p, err := afxdp.Open(n, afxdp.Config{Generic: ifc.Generic, ZeroCopy: ifc.ZeroCopy,
-				TxReuseRxFrames: inplace, HasVLANs: portCarriesVLANs(cfg, n),
+				TxReuseRxFrames: inplace, HasVLANs: portCarriesVLANs(cfg, n), HasStackedVLANs: cfg.PortHasStacked(n),
 				FrameSize:   afxdpFrameSizeFor(r.poolBufSize, frame),
 				MultiBuffer: afxdpMultiBufferFor(frame)})
 			if err != nil {
@@ -2070,12 +2077,12 @@ func (r *Runner) openMultiQueue(cfg *config.Config, name string, queues int, por
 	switch ifc.Driver {
 	case "afxdp":
 		r.markLinkOpen(name) // the physical restart of this port, as in openMulti
-		if err := r.ensureNetdevMTU(name, portMaxMTU(cfg, name)); err != nil {
+		if err := r.ensureNetdevMTU(name, portNetdevMTU(cfg, name)); err != nil {
 			return nil, fmt.Errorf("afxdp %w", err)
 		}
 		frame := portFrameFor(cfg, name)
 		ports, closeFleet, err := afxdp.OpenMulti(name, queues, afxdp.Config{
-			ZeroCopy: ifc.ZeroCopy, Generic: ifc.Generic, HasVLANs: portCarriesVLANs(cfg, name),
+			ZeroCopy: ifc.ZeroCopy, Generic: ifc.Generic, HasVLANs: portCarriesVLANs(cfg, name), HasStackedVLANs: cfg.PortHasStacked(name),
 			TxReuseRxFrames: inplace, // in-place TX needs region-routed completions
 			FrameSize:       afxdpFrameSizeFor(r.poolBufSize, frame),
 			MultiBuffer:     afxdpMultiBufferFor(frame)})
@@ -2329,16 +2336,11 @@ func (r *Runner) program(dp *dataplane.Dataplane, cfg *config.Config) error {
 		if ifc.LinuxCP != nil { // Linux Control Plane: punt control traffic to the TAP
 			dp.SetInterfaceLCP(mainIf, true)
 		}
-		vids := make([]int, 0, len(ifc.VLANs))
-		for v := range ifc.VLANs {
-			vids = append(vids, int(v))
-		}
-		sort.Ints(vids)
-		for _, v := range vids {
-			sub := ifc.VLANs[uint16(v)]
-			ifID := dp.AddInterface(port, uint16(v))
-			r.IfIDs[config.LogicalIf{Device: name, VLAN: uint16(v)}] = ifID
-			r.programLogical(dp, ifID, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, effMTU(sub.MTU, ifc.MTU), sub.TCPMSS})
+		for _, v := range config.SortedVIDs(ifc.VLANs) {
+			sub := ifc.VLANs[v]
+			ifID := dp.AddInterface(port, ifc.Tags(v))
+			r.IfIDs[config.LogicalIf{Device: name, VLAN: v}] = ifID
+			r.programLogical(dp, ifID, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, ifc.UnitMTU(v), sub.TCPMSS})
 			// The LCP flag is per LOGICAL interface, and ethernet-input rewrites
 			// InputIf from the port to the subinterface before any punt site
 			// looks at it -- so flagging only the parent (above) meant tagged
@@ -2723,7 +2725,7 @@ func keepBridgeSeed(seed [6]byte) [6]byte {
 
 // irbUnitOf resolves a bridge domain's l3-interface to its irb unit number
 // and config (docs/DESIGN-IRB.md). ok=false for a pure-L2 domain.
-func (r *Runner) irbUnitOf(cfg *config.Config, bd *config.BridgeDomain) (uint16, *config.Subinterface, bool) {
+func (r *Runner) irbUnitOf(cfg *config.Config, bd *config.BridgeDomain) (wire.VLAN, *config.Subinterface, bool) {
 	if bd == nil || bd.L3Interface == "" {
 		return 0, nil, false
 	}
@@ -2882,7 +2884,7 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 	// addresses are too: "add cc" put them on cc's gateway, which took their
 	// routes over from bd's (one entry per prefix), and the detach above took
 	// them out of the table.
-	elsewhere := map[uint16]uint16{} // unit -> the gateway of the other domain cfg gives it
+	elsewhere := map[wire.VLAN]uint16{} // unit -> the gateway of the other domain cfg gives it
 	if hadBVI {
 		for n, o := range cfg.Bridges {
 			if n == name || o == nil {
@@ -2899,7 +2901,7 @@ func (r *Runner) SetBridgeIRB(cfg *config.Config, name string) {
 			})
 		}
 	}
-	remapped := map[uint16]uint16{} // unit -> the gateway elsewhere it is mapped back to
+	remapped := map[wire.VLAN]uint16{} // unit -> the gateway elsewhere it is mapped back to
 	r.mapMu.Lock()
 	// A domain keeps ONE BVI, so an irb unit that no longer names it must lose
 	// its mapping: everything that reads back per-interface state keys off
@@ -4157,13 +4159,33 @@ func (r *Runner) CreateBridge(name string) dataplane.BdID {
 	return id
 }
 
+// FreeIfIDs is how many logical interfaces the dataplanes can still name: the
+// least of the workers'. The ids of removed interfaces are not given again, so
+// it only falls, until the ports restart.
+func (r *Runner) FreeIfIDs() int {
+	least := int(^uint(0) >> 1)
+	free := make([]int, len(r.Workers)) // one slot per worker: they run in parallel
+	for i := range free {
+		free[i] = least // a worker that does not answer (stopped) says nothing
+	}
+	r.ExecEach(func(i int, dp *dataplane.Dataplane) { free[i] = dp.FreeIfIDs() })
+	for _, f := range free {
+		least = min(least, f)
+	}
+	return least
+}
+
 // AddVLAN creates a subinterface live and programs its bindings,
 // addresses, and bridge membership from cfg — one command, so a worker
 // never sees a half-configured subinterface between batches.
-func (r *Runner) AddVLAN(cfg *config.Config, dev string, vid uint16) {
+//
+// A unit behind two tags first raises the kernel netdev to the room its two
+// tags need (ensureNetdevMTU), and returns the kernel's refusal before the
+// dataplane has changed: the commit then fails with nothing applied.
+func (r *Runner) AddVLAN(cfg *config.Config, dev string, vid wire.VLAN) error {
 	ifc := cfg.Interfaces[dev]
 	if ifc == nil || ifc.VLANs[vid] == nil {
-		return
+		return nil
 	}
 	sub := ifc.VLANs[vid]
 	// A subinterface belongs to a physical port or to a bond. The device has
@@ -4178,47 +4200,61 @@ func (r *Runner) AddVLAN(cfg *config.Config, dev string, vid uint16) {
 	// same commit runs when the unit is bound), so a new unit that no domain
 	// names programs nothing, as a boot with that configuration does.
 	if dev == config.IRBDevice {
-		return
+		return nil
 	}
 	r.mapMu.RLock()
 	port, isPort := r.Ports[dev]
 	bond, isBond := r.bonds[dev]
 	r.mapMu.RUnlock()
 	if !isPort && !isBond {
-		return
+		return nil
+	}
+	if vid.IsStacked() {
+		if err := r.raiseNetdevFor(dev, ifc.UnitMTU(vid)); err != nil {
+			return err
+		}
 	}
 	if sub.Bridge != "" {
 		r.CreateBridge(sub.Bridge)
 	}
 	var id0 uint16
 	var made bool
+	noIDs := make([]bool, len(r.Workers)) // one slot per worker: they run in parallel
 	r.ExecEach(func(i int, dp *dataplane.Dataplane) {
 		var id uint16 // deterministic across replicas
+		if dp.FreeIfIDs() < 1 {
+			noIDs[i] = true // the next id would wrap onto a port's
+			return
+		}
 		if isBond {
 			// bond0.<vid>: tagged frames on every member are it, and it
 			// shares the bundle (programBond does the same at boot).
-			if id = dp.AddBondSubif(bond.ifID, vid); id == 0 {
+			if id = dp.AddBondSubif(bond.ifID, ifc.Tags(vid)); id == 0 {
 				return // not a bond in this dataplane; 0 is a port, never a subinterface
 			}
 		} else {
-			id = dp.AddInterface(port, vid)
+			id = dp.AddInterface(port, ifc.Tags(vid))
 		}
 		if i == 0 {
 			id0, made = id, true
 		}
-		r.programLogical(dp, id, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, effMTU(sub.MTU, ifc.MTU), sub.TCPMSS})
+		r.programLogical(dp, id, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, ifc.UnitMTU(vid), sub.TCPMSS})
 	})
+	if slices.Contains(noIDs, true) {
+		return fmt.Errorf("%s: no interface id is left in the dataplane (the ids of removed interfaces are not given again until the ports restart)", config.LogicalIf{Device: dev, VLAN: vid}.Name())
+	}
 	if !made {
-		return
+		return nil
 	}
 	r.mapMu.Lock()
 	r.IfIDs[config.LogicalIf{Device: dev, VLAN: vid}] = id0
 	r.mapMu.Unlock()
+	return nil
 }
 
 // RemoveVLAN tears a subinterface down live. oldCfg supplies the address
 // prefixes (the dataplane stores bare IPs, not prefix lengths).
-func (r *Runner) RemoveVLAN(oldCfg *config.Config, dev string, vid uint16) {
+func (r *Runner) RemoveVLAN(oldCfg *config.Config, dev string, vid wire.VLAN) {
 	if dev == config.IRBDevice {
 		// Not a subinterface (see AddVLAN). A bound unit's name maps to its
 		// domain's BVI, which the binding owns and SetBridgeIRB strips.
@@ -4241,13 +4277,29 @@ func (r *Runner) RemoveVLAN(oldCfg *config.Config, dev string, vid uint16) {
 	})
 	r.mapMu.Lock()
 	delete(r.IfIDs, lif)
+	if vid.IsStacked() {
+		// With the device's last pair gone, what was remembered of raising its
+		// netdev goes too: the next pair reads the netdev again.
+		more := false
+		for l := range r.IfIDs {
+			if l.Device == dev && l.VLAN.IsStacked() {
+				more = true
+				break
+			}
+		}
+		if !more {
+			for _, n := range r.netdevsOfLocked(dev) {
+				delete(r.netdevRaised, n)
+			}
+		}
+	}
 	r.mapMu.Unlock()
 }
 
 // AddAddress / RemoveAddress change one interface address live. rest is the
 // interface's address list in the configuration the change moves to (see
 // delAddr): it is how a changed prefix length keeps its address.
-func (r *Runner) AddAddress(dev string, vid uint16, a netip.Prefix) {
+func (r *Runner) AddAddress(dev string, vid wire.VLAN, a netip.Prefix) {
 	if ifID, ok := r.IfID(config.LogicalIf{Device: dev, VLAN: vid}); ok {
 		r.Exec(func(dp *dataplane.Dataplane) { r.addAddr(dp, ifID, a) })
 		if dev == config.IRBDevice {
@@ -4263,7 +4315,7 @@ func (r *Runner) AddAddress(dev string, vid uint16, a netip.Prefix) {
 // calls it once a commit has applied in full, so a commit that is undone
 // announces nothing. Nothing for an interface without a link layer, or for
 // an address a virtual router holds (the dataplane leaves that to VRRP).
-func (r *Runner) Announce(dev string, vid uint16, addrs ...netip.Prefix) {
+func (r *Runner) Announce(dev string, vid wire.VLAN, addrs ...netip.Prefix) {
 	ifID, ok := r.IfID(config.LogicalIf{Device: dev, VLAN: vid})
 	if !ok || r.tunnelPorts[ifID] || len(addrs) == 0 {
 		return
@@ -4279,7 +4331,7 @@ func (r *Runner) Announce(dev string, vid uint16, addrs ...netip.Prefix) {
 	})
 }
 
-func (r *Runner) RemoveAddress(dev string, vid uint16, a netip.Prefix, rest []netip.Prefix) {
+func (r *Runner) RemoveAddress(dev string, vid wire.VLAN, a netip.Prefix, rest []netip.Prefix) {
 	if ifID, ok := r.IfID(config.LogicalIf{Device: dev, VLAN: vid}); ok {
 		r.Exec(func(dp *dataplane.Dataplane) { r.delAddr(dp, ifID, a, rest) })
 		if dev == config.IRBDevice {
@@ -4292,7 +4344,7 @@ func (r *Runner) RemoveAddress(dev string, vid uint16, a netip.Prefix, rest []ne
 // a logical interface with virtual routers: own is what the interface has
 // itself from here on. See Dataplane.VRRPSettle for what went wrong without
 // it. Putting an address back that is there changes nothing.
-func (r *Runner) SettleAddrs(dev string, vid uint16, own []netip.Prefix) {
+func (r *Runner) SettleAddrs(dev string, vid wire.VLAN, own []netip.Prefix) {
 	ifID, ok := r.IfID(config.LogicalIf{Device: dev, VLAN: vid})
 	if !ok {
 		return
@@ -4341,7 +4393,7 @@ func dpTCPMSS(v int) uint16 {
 }
 
 // SetTCPMSS updates a logical interface's TCP MSS clamp live (0 = off).
-func (r *Runner) SetTCPMSS(dev string, vid uint16, v int) error {
+func (r *Runner) SetTCPMSS(dev string, vid wire.VLAN, v int) error {
 	if ifID, ok := r.IfID(config.LogicalIf{Device: dev, VLAN: vid}); ok {
 		r.Exec(func(dp *dataplane.Dataplane) { dp.SetInterfaceTCPMSS(ifID, dpTCPMSS(v)) })
 	}
@@ -4349,7 +4401,13 @@ func (r *Runner) SetTCPMSS(dev string, vid uint16, v int) error {
 }
 
 // SetMTU updates a logical interface's egress MTU live (0 = default).
-func (r *Runner) SetMTU(dev string, vid uint16, mtu int) error {
+func (r *Runner) SetMTU(dev string, vid wire.VLAN, mtu int) error {
+	if vid.IsStacked() {
+		// A pair's frames need the netdev to accept their two tags too.
+		if err := r.raiseNetdevFor(dev, mtu); err != nil {
+			return err
+		}
+	}
 	if vid == 0 {
 		// The kernel decides what comes off the wire (netdevmtu.go): a port
 		// raised to 9000 live on a netdev left at 1500 would take nothing
@@ -4370,12 +4428,83 @@ func (r *Runner) SetMTU(dev string, vid uint16, mtu int) error {
 	return nil
 }
 
+// raiseNetdevFor raises the netdev(s) under dev to carry an L3 mtu behind two
+// tags (stackedExtra more). A dev that is not a netdev port has none to raise.
+func (r *Runner) raiseNetdevFor(dev string, mtu int) error {
+	if mtu == 0 {
+		mtu = 1500
+	}
+	return r.raiseNetdevs(r.netdevsOf(dev), mtu)
+}
+
+// raiseNetdevs raises each of the netdevs ns to carry an L3 mtu behind two tags.
+func (r *Runner) raiseNetdevs(ns []string, mtu int) error {
+	need := mtu + stackedExtra
+	for _, n := range ns {
+		r.mapMu.RLock()
+		done := r.netdevRaised[n] >= need
+		r.mapMu.RUnlock()
+		if done {
+			continue // a commit of thousands of pairs reads the netdev once, not once each
+		}
+		settled, err := r.raiseNetdev(n, need)
+		if err != nil {
+			return fmt.Errorf("%w (a unit of mtu %d behind two tags needs the netdev at %d)", err, mtu, need)
+		}
+		if !settled {
+			continue // not found just now: the next pair looks again
+		}
+		r.mapMu.Lock()
+		if r.netdevRaised == nil {
+			r.netdevRaised = map[string]int{}
+		}
+		r.netdevRaised[n] = need
+		r.mapMu.Unlock()
+	}
+	return nil
+}
+
+// raiseBondPairs raises the netdevs under a bond for its double-tagged units,
+// for the members cfg gives it: they were raised as the pairs were added, for
+// the members the bond had then, and a port that joins the bond is not one of
+// those. A member raised before a refusal stays raised (it only accepts more)
+// and is given back when the runner closes.
+func (r *Runner) raiseBondPairs(cfg *config.Config, bond string) error {
+	ifc := cfg.Interfaces[bond]
+	if ifc == nil || ifc.Bond == nil {
+		return nil
+	}
+	mtu := 0
+	for v := range ifc.VLANs {
+		if !v.IsStacked() || ifc.UnitInactive(v) {
+			continue
+		}
+		m := ifc.UnitMTU(v)
+		if m == 0 {
+			m = 1500
+		}
+		mtu = max(mtu, m)
+	}
+	if mtu == 0 {
+		return nil
+	}
+	// the members the configuration gives it, which a commit that adds one has
+	// not yet made the runner's
+	var ns []string
+	for _, m := range ifc.Bond.Members {
+		if r.isNetdevPort(m) {
+			ns = append(ns, m)
+		}
+	}
+	return r.raiseNetdevs(ns, mtu)
+}
+
 // Rebind moves a logical interface to another table: connected/local
 // routes move with it (remove from the old FIB, rebind, re-install into
 // the new). addrs is the interface's current address set with prefix
 // lengths (from the pre-change config). The addresses a tailnet assigned
 // to a tailscale interface are not in any config and move with it too.
-func (r *Runner) Rebind(dev string, vid uint16, table string, addrs []netip.Prefix) {
+func (r *Runner) Rebind(dev string, vid wire.VLAN, table string, addrs []netip.Prefix) {
 	ifID, ok := r.IfID(config.LogicalIf{Device: dev, VLAN: vid})
 	if !ok {
 		return
@@ -4429,7 +4558,7 @@ func (r *Runner) Rebind(dev string, vid uint16, table string, addrs []netip.Pref
 }
 
 // SetBridge flips a logical interface between routed and bridged.
-func (r *Runner) SetBridge(dev string, vid uint16, bridge string) {
+func (r *Runner) SetBridge(dev string, vid wire.VLAN, bridge string) {
 	if r.testBridgeHook != nil {
 		r.testBridgeHook(dev, vid, bridge)
 	}
@@ -5227,16 +5356,11 @@ func (r *Runner) programBond(dp *dataplane.Dataplane, cfg *config.Config) {
 		// 802.1Q subinterfaces of the bond (bond0.<vid>): each is a routed logical
 		// interface with the bond MAC, classified on every member and load-balanced
 		// across them like the bond itself (docs/DESIGN-BOND.md).
-		vids := make([]int, 0, len(ifc.VLANs))
-		for v := range ifc.VLANs {
-			vids = append(vids, int(v))
-		}
-		sort.Ints(vids)
-		for _, v := range vids {
-			sub := ifc.VLANs[uint16(v)]
-			subID := dp.AddBondSubif(ifID, uint16(v))
-			r.IfIDs[config.LogicalIf{Device: name, VLAN: uint16(v)}] = subID
-			r.programLogical(dp, subID, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, effMTU(sub.MTU, ifc.MTU), sub.TCPMSS})
+		for _, v := range config.SortedVIDs(ifc.VLANs) {
+			sub := ifc.VLANs[v]
+			subID := dp.AddBondSubif(ifID, ifc.Tags(v))
+			r.IfIDs[config.LogicalIf{Device: name, VLAN: v}] = subID
+			r.programLogical(dp, subID, logicalCfg{sub.Table, sub.Addrs, sub.Bridge, ifc.UnitMTU(v), sub.TCPMSS})
 			if sub.LinuxCP != nil { // per logical interface, as on a port's VLANs
 				dp.SetInterfaceLCP(subID, true)
 			}
@@ -5302,7 +5426,7 @@ func bondMAC(name string, first [6]byte) [6]byte {
 }
 
 // irbUnitAddrs is the addresses cfg gives irb unit u.
-func irbUnitAddrs(cfg *config.Config, u uint16) []netip.Prefix {
+func irbUnitAddrs(cfg *config.Config, u wire.VLAN) []netip.Prefix {
 	if irb := cfg.Interfaces[config.IRBDevice]; irb != nil && irb.VLANs[u] != nil {
 		return irb.VLANs[u].Addrs
 	}

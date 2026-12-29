@@ -3,6 +3,7 @@ package dataplane
 import (
 	"bytes"
 	"encoding/binary"
+	"github.com/atoonk/teraplane/internal/wire"
 	"testing"
 )
 
@@ -87,8 +88,8 @@ func mkEchoReq(dstMAC, srcMAC [6]byte, vlan uint16, srcIP, dstIP uint32) []byte 
 func irbHome(t *testing.T, vlan uint16) (dp *Dataplane, bvi uint16) {
 	t.Helper()
 	dp = NewForwarder(Config{Routes: -1, Outputs: 3})
-	dp.SetInterfaceL2Bridge(dp.AddInterface(0, vlan), 1)
-	dp.SetInterfaceL2Bridge(dp.AddInterface(1, vlan), 1)
+	dp.SetInterfaceL2Bridge(dp.AddInterface(0, wire.VLAN(vlan)), 1)
+	dp.SetInterfaceL2Bridge(dp.AddInterface(1, wire.VLAN(vlan)), 1)
 
 	bvi = dp.AddBVI(1, bviMAC)
 	dp.BindInterfaceV4Fib(bvi, 0)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"net"
 	"os"
 	"os/signal"
@@ -58,7 +59,7 @@ func runMultiQueue(cfg multiQueueConfig) {
 		dp.SetPortMAC(0, mac)
 		ifID := uint16(0)
 		if cfg.vlan != 0 {
-			ifID = dp.AddInterface(0, cfg.vlan) // 802.1Q subinterface
+			ifID = dp.AddInterface(0, wire.VLAN(cfg.vlan)) // 802.1Q subinterface
 		}
 		for _, a := range cfg.addrs {
 			if a.v6 {

@@ -8,7 +8,9 @@ package config
 // 2048-byte buffers whose cache footprint the fast path was measured with.
 //
 // A buffer holds Headroom (64, dataplane.Headroom) + the largest L2 header
-// (18, 802.1Q) + the MTU, so a tier carries MTUs up to size-82.
+// (18, 802.1Q) + the MTU, so a tier carries MTUs up to size-82. A frame
+// behind two tags carries 4 more, so a config with such a unit sizes its pool
+// for MTU+4 and a tier carries MTUs up to size-86.
 const (
 	PoolBufSizeDefault = 2048 // MTU <= 1966: today's geometry
 	PoolBufSizeMid     = 4096 // MTU <= 4014: one page, the largest AF_XDP chunk
@@ -21,7 +23,11 @@ const (
 // PoolBufSize is the packet-buffer stride the config needs: the smallest tier
 // that carries every configured MTU. An unset MTU is the 1500 default.
 func PoolBufSize(c *Config) int {
-	return PoolBufSizeFor(MaxConfiguredMTU(c))
+	mtu := MaxConfiguredMTU(c)
+	if c.HasStacked("") {
+		mtu += 4 // the second tag
+	}
+	return PoolBufSizeFor(mtu)
 }
 
 // PoolBufSizeFor is the smallest tier that carries an MTU.

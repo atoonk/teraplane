@@ -12,6 +12,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"github.com/atoonk/teraplane/internal/wire"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -846,13 +847,14 @@ func (e *Engine) planLocked(restore bool) (changes []config.Change, tolerated []
 	if err != nil {
 		return nil, nil, err
 	}
-	changes, err = e.preflightLocked(config.Diff(e.active.Load().Effective, eff))
+	changes, err = e.preflightLocked(config.Diff(e.active.Load().Effective, eff), eff)
 	return changes, tolerated, err
 }
 
 // preflightLocked refuses a plan the running dataplane cannot take, before
-// anything is applied, and writes what a port restart costs into it.
-func (e *Engine) preflightLocked(changes []config.Change) ([]config.Change, error) {
+// anything is applied, and writes what a port restart costs into it. eff is the
+// configuration the changes lead to.
+func (e *Engine) preflightLocked(changes []config.Change, eff *config.Config) ([]config.Change, error) {
 	// DPDK's EAL is configured once per process, by the first dpdk port that
 	// opens. After that a `system dpdk` change has no way to take effect --
 	// a port restart reopens the ports against the EAL that already exists
@@ -884,6 +886,21 @@ func (e *Engine) preflightLocked(changes []config.Change) ([]config.Change, erro
 			}
 		}
 	}
+	// Every vlan unit or pair added takes an interface id in the dataplane, and
+	// the id of a removed one is not given again: a container of many pairs
+	// switched off and on, or a run of commits that expire, uses them up, and the
+	// id after the last would be a port's. Refused here, before anything is
+	// applied, as a best effort: Runner.AddVLAN refuses on its own what this does
+	// not see (tunnels, irb units, bonds take ids as they did, and are not counted).
+	if !portRestart && run != nil {
+		if need, first := newUnits(changes); need > 0 {
+			if free := run.FreeIfIDs(); need > free {
+				return nil, fmt.Errorf("%s: %d interfaces to create, and only %d interface ids are left in the dataplane "+
+					"(the ids of removed interfaces are not given again until the ports restart); "+
+					"restart %s to have them back, or add fewer", first, need, free, DaemonName)
+			}
+		}
+	}
 	for _, c := range changes {
 		if c.Kind == config.KindDPDK && dpdkEALStarted() {
 			return nil, fmt.Errorf("%s: DPDK's environment (EAL) is configured once per process "+
@@ -896,6 +913,23 @@ func (e *Engine) preflightLocked(changes []config.Change) ([]config.Change, erro
 		// and dropped on the wire, so it is refused here, where the operator
 		// sees it. A commit that restarts the ports rebuilds both from the
 		// new config, so it needs no refusal.
+		if c.If != nil && run != nil && !portRestart && c.If.VID.IsStacked() &&
+			(c.Kind == config.KindMTU || c.Kind == config.KindVLAN && c.Verb == config.Add) {
+			// A frame behind two tags carries 4 bytes more than the pool's
+			// buffers were sized for when no unit had them (config.PoolBufSize).
+			mtu := c.If.MTU
+			if c.Kind == config.KindVLAN {
+				mtu = mtuAt(eff, c.If.Device, c.If.VID)
+			}
+			if mtu <= 0 {
+				mtu = 1500
+			}
+			if cap := run.PoolMTUCeiling() - 4; mtu > cap {
+				return nil, fmt.Errorf("%s: %d is above the %d the running dataplane's %d-byte packet "+
+					"buffers carry behind two tags; the buffers are sized from the config at start, so put "+
+					"the larger mtu in the config file and restart %s", c.Path, mtu, cap, run.PoolBufSize(), DaemonName)
+			}
+		}
 		if c.Kind == config.KindMTU && c.If != nil && run != nil && !portRestart {
 			mtu := c.If.MTU
 			if mtu <= 0 {
@@ -1464,15 +1498,26 @@ func (e *Engine) rollbackBlockerLocked(target, cand *config.Config, forward []co
 	if !restartsPorts(forward) {
 		if run := e.run.Load(); run != nil && !restartsPorts(back) {
 			portCeiling := func(dev string) (int, bool) { return run.PortMTUCeiling(dev) }
-			if c, mtu, ceiling, ok := mtuAbove(back, run.PoolMTUCeiling(), portCeiling); ok {
+			if c, mtu, ceiling, ok := mtuAbove(back, target, run.PoolMTUCeiling(), portCeiling); ok {
 				return fmt.Errorf(lead+"%s would have to put %s back at %d, and the running dataplane "+
 					"carries at most %d there, so this change cannot be made under -confirm; commit "+
 					"it without -confirm", rollback, c.Path, mtu, ceiling)
 			}
 		}
-		if _, err := e.preflightLocked(back); err != nil {
+		if _, err := e.preflightLocked(back, target); err != nil {
 			return fmt.Errorf(lead+"%s would be refused, so this change cannot be made under "+
 				"-confirm: %w", rollback, err)
+		}
+		// Each way fits the ids left, and the two together must: the rollback
+		// adds back what this commit removes after this commit has added its own.
+		if run := e.run.Load(); run != nil {
+			fwd, _ := newUnits(forward)
+			bk, _ := newUnits(back)
+			if free := run.FreeIfIDs(); fwd+bk > free {
+				return fmt.Errorf(lead+"this change creates %d interfaces and %s would create %d more, and only %d "+
+					"interface ids are left in the dataplane (the ids of removed interfaces are not given again until "+
+					"the ports restart); commit it without -confirm, or restart %s", fwd, rollback, bk, free, DaemonName)
+			}
 		}
 	}
 
@@ -1480,9 +1525,13 @@ func (e *Engine) rollbackBlockerLocked(target, cand *config.Config, forward []co
 	// the buffers cand is given.
 	if restartsPorts(forward) && !restartsPorts(back) {
 		ceiling := config.PoolMTUCeiling(config.PoolBufSize(cand))
-		if c, mtu, _, ok := mtuAbove(back, ceiling, nil); ok {
+		if c, mtu, ceiling, ok := mtuAbove(back, target, ceiling, nil); ok {
 			advice := ""
-			if keep, ok := smallestMTUCarrying(mtu); ok {
+			want := mtu // a pair's buffers also carry its second tag
+			if c.If.VID.IsStacked() {
+				want += 4
+			}
+			if keep, ok := smallestMTUCarrying(want); ok {
 				advice = fmt.Sprintf("Keep an interface mtu of %d or more in this commit, make", keep)
 			} else {
 				advice = "Make"
@@ -1498,22 +1547,37 @@ func (e *Engine) rollbackBlockerLocked(target, cand *config.Config, forward []co
 }
 
 // mtuAbove finds the first mtu a plan sets above what the dataplane carries:
-// poolCeiling for every interface, and what portCeiling gives for a port
-// whose backend takes less (nil: not known). It is preflightLocked's rule
+// poolCeiling for every interface (4 less for a unit behind two tags, whose
+// frame is 4 bytes longer), and what portCeiling gives for a port whose backend
+// takes less (nil: not known). cfg is the configuration the plan leads to: a
+// pair the plan adds is read there for its mtu. It is preflightLocked's rule
 // for a plan that keeps the ports.
-func mtuAbove(plan []config.Change, poolCeiling int, portCeiling func(dev string) (int, bool)) (c config.Change, mtu, ceiling int, found bool) {
+func mtuAbove(plan []config.Change, cfg *config.Config, poolCeiling int, portCeiling func(dev string) (int, bool)) (c config.Change, mtu, ceiling int, found bool) {
 	for _, c := range plan {
-		if c.Kind != config.KindMTU || c.If == nil {
+		if c.If == nil {
 			continue
 		}
-		mtu := c.If.MTU
+		pair := c.If.VID.IsStacked()
+		var mtu int
+		switch {
+		case c.Kind == config.KindMTU:
+			mtu = c.If.MTU
+		case c.Kind == config.KindVLAN && c.Verb == config.Add && pair:
+			mtu = mtuAt(cfg, c.If.Device, c.If.VID)
+		default:
+			continue
+		}
 		if mtu <= 0 {
 			mtu = 1500
 		}
-		if mtu > poolCeiling {
-			return c, mtu, poolCeiling, true
+		pool := poolCeiling
+		if pair {
+			pool -= 4
 		}
-		if portCeiling != nil {
+		if mtu > pool {
+			return c, mtu, pool, true
+		}
+		if portCeiling != nil && c.Kind == config.KindMTU {
 			if cap, ok := portCeiling(c.If.Device); ok && mtu > cap {
 				return c, mtu, cap, true
 			}
@@ -1540,6 +1604,21 @@ func smallestMTUCarrying(mtu int) (int, bool) {
 // restartsPorts reports whether a plan closes and reopens the ports.
 func restartsPorts(changes []config.Change) bool {
 	return slices.ContainsFunc(changes, func(c config.Change) bool { return c.PortRestart })
+}
+
+// newUnits counts the vlan units and pairs a plan creates, each of which takes
+// an interface id in the dataplane, and names the first. An irb unit takes none
+// (it exists as the bridge domain's BVI, which a binding makes).
+func newUnits(changes []config.Change) (n int, first string) {
+	for _, c := range changes {
+		if c.Kind == config.KindVLAN && c.Verb == config.Add && c.If != nil && c.If.Device != config.IRBDevice {
+			if n == 0 {
+				first = c.Path
+			}
+			n++
+		}
+	}
+	return n, first
 }
 
 // changesDPDK reports whether a plan changes `system dpdk`.
@@ -2084,7 +2163,9 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 				e.vrrpSyncLocked(cfg)
 			}
 		} else {
-			run.AddVLAN(cfg, c.If.Device, c.If.VID)
+			if err := run.AddVLAN(cfg, c.If.Device, c.If.VID); err != nil {
+				return err
+			}
 			// The ACL program is keyed by logical ifID and holds the
 			// track-everything set; a subinterface that did not exist when it
 			// was compiled would forward untracked until the next ACL edit.
@@ -2121,7 +2202,7 @@ func (e *Engine) applyOne(c config.Change, cfg, old *config.Config) error {
 			return e.rebindInterfacePrograms(run, cfg)
 		}
 	case config.KindBond:
-		run.SetBond(cfg)
+		return run.SetBond(cfg)
 	case config.KindVRRP:
 		// Declarative, like a bond: the runner keeps the virtual routers the
 		// commit left alone and replaces the rest. Which addresses that moves
@@ -2340,7 +2421,9 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 		switch c.Kind {
 		case config.KindVLAN:
 			if c.Verb == config.Delete {
-				run.AddVLAN(old, c.If.Device, c.If.VID)
+				if err := run.AddVLAN(old, c.If.Device, c.If.VID); err != nil {
+					slog.Warn("undo: re-adding the unit failed", "interface", c.If.Device, "vlan", c.If.VID.String(), "err", err)
+				}
 			} else {
 				run.RemoveVLAN(cfg, c.If.Device, c.If.VID)
 			}
@@ -2416,7 +2499,9 @@ func (e *Engine) revert(applied []config.Change, cfg, old *config.Config) {
 				e.revertFailed(c, err)
 			}
 		case config.KindBond:
-			run.SetBond(old) // re-push the old member set (declarative)
+			if err := run.SetBond(old); err != nil { // re-push the old member set (declarative)
+				e.revertFailed(c, err)
+			}
 		case config.KindVRRP:
 			vrrpMoved = true // put back below, once the interfaces are
 		case config.KindDHCP:
@@ -2569,13 +2654,13 @@ func announcements(changes []config.Change, cfg, old *config.Config) []announcem
 			if ifc == nil {
 				break
 			}
-			vids := []uint16{0}
+			vids := []wire.VLAN{0}
 			for vid := range ifc.VLANs {
 				if vid != 0 {
 					vids = append(vids, vid)
 				}
 			}
-			slices.Sort(vids)
+			slices.SortFunc(vids, wire.VLAN.Compare)
 			for _, vid := range vids {
 				add(config.LogicalIf{Device: c.If.Device, VLAN: vid}, addrsOf(cfg, c.If.Device, vid)...)
 			}
@@ -2590,11 +2675,11 @@ func announcements(changes []config.Change, cfg, old *config.Config) []announcem
 	// hosts behind it may have the unit's addresses at another MAC, from
 	// before the unit's last change: nothing told them, they were not there.
 	if irb := cfg.Interfaces[config.IRBDevice]; irb != nil && old != nil {
-		units := make([]uint16, 0, len(irb.VLANs))
+		units := make([]wire.VLAN, 0, len(irb.VLANs))
 		for unit := range irb.VLANs {
 			units = append(units, unit)
 		}
-		slices.Sort(units)
+		slices.SortFunc(units, wire.VLAN.Compare)
 		for _, unit := range units {
 			lif := config.LogicalIf{Device: config.IRBDevice, VLAN: unit}
 			had := linksOf(old, lif)
@@ -2612,13 +2697,13 @@ func announcements(changes []config.Change, cfg, old *config.Config) []announcem
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		vids := []uint16{0}
+		vids := []wire.VLAN{0}
 		for vid := range old.Interfaces[name].VLANs {
 			if vid != 0 {
 				vids = append(vids, vid)
 			}
 		}
-		slices.Sort(vids)
+		slices.SortFunc(vids, wire.VLAN.Compare)
 		for _, vid := range vids {
 			held := map[netip.Addr]bool{}
 			for _, g := range vrrpAt(old, name, vid) {
@@ -2646,7 +2731,7 @@ func announcements(changes []config.Change, cfg, old *config.Config) []announcem
 // addrsOf is the addresses of a logical interface in c: of the unit when the
 // interface has that unit (irb.0 is a unit like irb.1, so the number alone
 // does not say), of the interface itself otherwise.
-func addrsOf(c *config.Config, dev string, vid uint16) []netip.Prefix {
+func addrsOf(c *config.Config, dev string, vid wire.VLAN) []netip.Prefix {
 	if ifc := c.Interfaces[dev]; ifc != nil {
 		if sub := ifc.VLANs[vid]; sub != nil {
 			return sub.Addrs
@@ -2658,7 +2743,7 @@ func addrsOf(c *config.Config, dev string, vid uint16) []netip.Prefix {
 	return nil
 }
 
-func tableAt(c *config.Config, dev string, vid uint16) string {
+func tableAt(c *config.Config, dev string, vid wire.VLAN) string {
 	if ifc := c.Interfaces[dev]; ifc != nil {
 		if sub := ifc.VLANs[vid]; sub != nil {
 			return sub.Table
@@ -2671,10 +2756,10 @@ func tableAt(c *config.Config, dev string, vid uint16) string {
 }
 
 // vrrpAt is the virtual routers of a logical interface in c.
-func vrrpAt(c *config.Config, dev string, vid uint16) map[uint8]*config.VRRPGroup {
+func vrrpAt(c *config.Config, dev string, vid wire.VLAN) map[uint8]*config.VRRPGroup {
 	if ifc := c.Interfaces[dev]; ifc != nil && !ifc.Inactive {
 		if sub := ifc.VLANs[vid]; sub != nil {
-			if sub.Inactive {
+			if ifc.UnitInactive(vid) {
 				return nil
 			}
 			return sub.VRRP
@@ -2690,16 +2775,13 @@ func vrrpAt(c *config.Config, dev string, vid uint16) map[uint8]*config.VRRPGrou
 // else the parent's, matching the inheritance the diff uses (diff.go
 // logicalOfSub). The revert needs the pre-change effective value, and the
 // change itself only carries the new one.
-func mtuAt(c *config.Config, dev string, vid uint16) int {
+func mtuAt(c *config.Config, dev string, vid wire.VLAN) int {
 	ifc := c.Interfaces[dev]
 	if ifc == nil {
 		return 0
 	}
 	if sub := ifc.VLANs[vid]; sub != nil { // irb.0 is a unit too
-		if sub.MTU != 0 {
-			return sub.MTU
-		}
-		return ifc.MTU
+		return ifc.UnitMTU(vid)
 	}
 	if vid == 0 {
 		return ifc.MTU
@@ -2709,7 +2791,7 @@ func mtuAt(c *config.Config, dev string, vid uint16) int {
 
 // tcpMSSAt is the tcp-mss a logical interface has in c; a VLAN unit does not
 // inherit its parent's.
-func tcpMSSAt(c *config.Config, dev string, vid uint16) int {
+func tcpMSSAt(c *config.Config, dev string, vid wire.VLAN) int {
 	ifc := c.Interfaces[dev]
 	if ifc == nil {
 		return 0
@@ -2723,7 +2805,7 @@ func tcpMSSAt(c *config.Config, dev string, vid uint16) int {
 	return 0
 }
 
-func bridgeAt(c *config.Config, dev string, vid uint16) string {
+func bridgeAt(c *config.Config, dev string, vid wire.VLAN) string {
 	if ifc := c.Interfaces[dev]; ifc != nil {
 		if sub := ifc.VLANs[vid]; sub != nil {
 			return sub.Bridge
