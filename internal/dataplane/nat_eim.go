@@ -164,14 +164,13 @@ func (m *cgMapping) tryRef() bool {
 	}
 }
 
+// live reports how many indices are handed out (see sessSlab.live).
 func (s *mapSlab) live() int {
 	s.mu.Lock()
-	next := s.next
-	s.mu.Unlock()
+	defer s.mu.Unlock()
 	s.freeMu.Lock()
-	free := s.freeN
-	s.freeMu.Unlock()
-	return int(next - free)
+	defer s.freeMu.Unlock()
+	return int(s.next - s.freeN)
 }
 
 // --- the mapping index ------------------------------------------------------

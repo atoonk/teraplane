@@ -240,15 +240,15 @@ func (s *sessSlab) putBack(idx uint32) {
 	s.freeMu.Unlock()
 }
 
-// live reports how many indices are handed out.
+// live reports how many indices are handed out. It reads both numbers under both locks,
+// taken in the order Verify takes them: an index handed out and put back between two
+// reads would be missing in one only, and the difference would wrap below zero.
 func (s *sessSlab) live() int {
 	s.mu.Lock()
-	next := s.next
-	s.mu.Unlock()
+	defer s.mu.Unlock()
 	s.freeMu.Lock()
-	free := s.freeN
-	s.freeMu.Unlock()
-	return int(next - free)
+	defer s.freeMu.Unlock()
+	return int(s.next - s.freeN)
 }
 
 // --- the index -------------------------------------------------------------

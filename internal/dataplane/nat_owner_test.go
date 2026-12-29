@@ -174,6 +174,37 @@ func TestPortlessTwoHostsAtOnce(t *testing.T) {
 	ownerSound(t, h, 0)
 }
 
+// The number of records in use is right at any moment: a record that is made and given
+// back while it is being worked out must not be missing in one half of it only.
+func TestLiveWhileRecordsComeAndGo(t *testing.T) {
+	deadline(t)
+	st := NewCGStore(64, wholeRange(natExt), nil).st
+	for _, s := range []struct {
+		name       string
+		mu, freeMu *sync.Mutex
+		next, free *uint32
+		live       func() int
+	}{
+		{"sessSlab", &st.sessions.mu, &st.sessions.freeMu, &st.sessions.next, &st.sessions.freeN, st.sessions.live},
+		{"mapSlab", &st.mappings.mu, &st.mappings.freeMu, &st.mappings.next, &st.mappings.freeN, st.mappings.live},
+		{"subSlab", &st.subs.mu, &st.subs.freeMu, &st.subs.next, &st.subs.freeN, st.subs.live},
+	} {
+		s.freeMu.Lock()
+		got := make(chan int)
+		go func() { got <- s.live() }()
+		met := waitForStacks("(*"+s.name+").live(", 1)
+		if s.mu.TryLock() { // a worker could make a record now, and give it back
+			*s.next++
+			*s.free++
+			s.mu.Unlock()
+		}
+		s.freeMu.Unlock()
+		if n := <-got; !met || n != 0 {
+			t.Errorf("%s: %d records in use, want 0 (setup: %v)", s.name, n, met)
+		}
+	}
+}
+
 // waitForStacks waits until n goroutines are in the function f. Two tests name a function
 // of package sync here, because there is none of ours to wait for. If a new Go version
 // names it otherwise, they fail with "setup", and only the name has to be changed.
