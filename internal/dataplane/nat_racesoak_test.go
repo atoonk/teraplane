@@ -103,6 +103,18 @@ func TestCGNATRaceSoak(t *testing.T) {
 		go func() { defer wg.Done(); fn() }()
 	}
 
+	// The sweep's clock, see below. It is far ahead of the store's, and the sweep's
+	// cursor takes a slot a call on its way there. New sessions are filed some
+	// forty slots on (a timeout of 300 s), or where the cursor is once it is
+	// further. A clear and a tick of the sweep take turns, and under the race
+	// detector a clear is so much the longer one that the sweep gets about one tick
+	// for each clear. Without this head start, before anything else runs, the
+	// clears would have taken every session before the cursor came to the first.
+	simBase := uint32(time.Now().Unix())
+	for range 64 {
+		h.SweepSessionsAt(simBase)
+	}
+
 	// The datapath: real packets through real forwarders, creating real sessions,
 	// subscribers and port blocks. Source ports advance so every packet is a new
 	// flow, which is what keeps the allocator and the wheel busy rather than
@@ -128,10 +140,12 @@ func TestCGNATRaceSoak(t *testing.T) {
 	// still creating them, which is the contention this test exists to find:
 	// sweepSessions and sweepPending walking the wheels and the pending bitmap
 	// while four forwarders insert into the same slots.
-	simBase := uint32(time.Now().Unix())
+	//
+	// A slot of the wheel a call: a new session is filed where the sweep's cursor
+	// is, so each call comes to what was made since the last but one.
 	actor(func() {
 		for i := 0; i < iters && !stop.Load(); i++ {
-			at := simBase + uint32(i/10)
+			at := simBase + uint32(i)*cgTickSec
 			sweeps.Add(int64(h.SweepSessionsAt(at)))
 			h.SweepBlocksAt(at)
 		}
@@ -215,7 +229,7 @@ func TestCGNATRaceSoak(t *testing.T) {
 	// test. Swept at a time past every timeout because the wall clock does not
 	// advance in a tight loop; bounded iterations, so a sweep that cannot make
 	// progress fails the test instead of hanging it.
-	future := uint32(time.Now().Unix()) + 3600
+	future := simBase + iters*cgTickSec + 3600 // past where the sweep's clock has come to
 	drained := false
 	for i := 0; i < 4000 && !drained; i++ {
 		h.SweepSessionsAt(future)

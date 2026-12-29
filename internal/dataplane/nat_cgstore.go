@@ -133,6 +133,49 @@ type cgStore struct {
 	logBuf  atomic.Pointer[natLogBuffer]
 
 	mu sync.Mutex // guards store-wide reconfiguration (not the datapath)
+
+	// walkMu is held by a walker of the wheels on the control plane: by the expiry
+	// sweep for one tick, and by a clear for its whole walk. So the two never run
+	// at the same time.
+	//
+	// A clear has to be complete: it visits every slot once, in order, and takes
+	// what it is asked for. The sweep files the live sessions it meets into other
+	// slots, and a tick in the middle of a clear moved a session from a slot the
+	// clear had not reached into one it had done with. The clear then returned
+	// without it: a session of a host that was to be cleared, or one that no rule
+	// covers any more after a commit, stayed.
+	//
+	// A clear waits for the tick of the sweep that is under way, and for a whole
+	// other clear if one is under way (0.2 s for one host among 765,000 sessions).
+	// A tick of a sweep that is on time is short. One of a sweep that is behind
+	// looks at up to a tick's part of the sessions (cgCPSweepExamBudget,
+	// cgPendingBudget, 262,144 together) and holds this for all of it: about
+	// 0.3 s on a quiet core by estimate, 0.8 to 2.2 s measured on a loaded
+	// machine. The sweep waits for a whole clear, which shows as its lag
+	// once it is a second or more. It is the first lock a
+	// walker takes, before any shard's,
+	// and nothing that holds another lock of the store waits for it. No packet
+	// takes it.
+	walkMu sync.Mutex
+
+	// clearing is set while a clear walks. A packet moves a session by itself in
+	// one case, a reset or a second FIN, which takes the closed session to the slot
+	// the sweep comes to next (expedite). That slot can be one the clear has done
+	// with, and the clear then ended without the session. A packet does not wait
+	// for a clear, so while this is set a reset leaves the session where it is:
+	// the clear finds it there. One it is not asked for it files by its closed
+	// deadline, if it has yet to come to it. If it has passed it, the session
+	// keeps its place and gets its closed timeout at its ordinary look: up to
+	// cgRevisitSec and a slot after it was filed, and the visit of that slot,
+	// 529 s after the reset at most. A reset that cannot find the session's place
+	// in its chain costs the same. It is read under the lock of
+	// the session's shard, which the clear takes for each of the shard's slots
+	// after it has set this: a reset that read it as not set has moved its session
+	// before the clear came to that shard, or after the clear was over.
+	//
+	// A clear takes the sessions that are there when it begins. One that a packet
+	// makes during the walk may stay.
+	clearing atomic.Bool
 }
 
 func newCGStore(maxSessions uint32, ports *cgPortSpace) *cgStore {
@@ -703,13 +746,15 @@ const (
 // parts is how many calls share a second's budgets: cgSweepHz for the runner's
 // ticker, 1 for a caller that comes once a second.
 func (st *cgStore) sweepSessions(nowTick uint64, parts int) int {
+	st.walkMu.Lock()
+	defer st.walkMu.Unlock()
 	st.passes.Add(1)
 	nowSec := uint32(nowTick / cgSweepHz)
 	return st.sweepScheduled(nowTick, nowSec, parts) + st.sweepPending(nowSec, cgPendingBudget/parts)
 }
 
 // sweepScheduled is the visits of the positions that the schedule owes at nowTick, a
-// tick's part of them.
+// tick's part of them. The caller holds walkMu.
 func (st *cgStore) sweepScheduled(nowTick uint64, nowSec uint32, parts int) int {
 	dead := 0
 	// A few positions at a time, and never more than the sessions the tick may
@@ -1029,6 +1074,11 @@ func (st *cgStore) expedite(idx uint32, nowSec uint32, fwd cgKey) {
 		sh.mu.Unlock()
 		return
 	}
+	if st.clearing.Load() {
+		// A clear is walking, and must not be passed: see clearing.
+		sh.mu.Unlock()
+		return
+	}
 	// Filed again by its deadline, like every session (cgFileSlot): its last use
 	// and the closed timeout, in a position the sweep has not passed. It was filed
 	// for the timeout it had before, up to cgRevisitSec away. So it ends within a
@@ -1162,6 +1212,10 @@ func (st *cgStore) clearExternal(pairs [][2]uint32, nowSec uint32) int {
 }
 
 func (st *cgStore) clearMatching(spec cgClearSpec, nowSec uint32) int {
+	st.walkMu.Lock()
+	defer st.walkMu.Unlock()
+	st.clearing.Store(true)
+	defer st.clearing.Store(false)
 	n := 0
 	// Every wheel position, because a clear must be complete rather than
 	// scheduled: the operator expects the ports back when the command returns.
