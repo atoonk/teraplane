@@ -106,8 +106,9 @@ const (
 // VerifyCounted is Verify, and says what became of the counts.
 //
 // The expected cost is O(sessions + index slots + wheel slots), with no allocation per
-// item. For each entry it repeats the search that a lookup of its key makes, so a shard
-// with n entries that all want the same slot costs n*n/2 steps, as filling it did.
+// item. For each entry it looks for another one with the same key, over the slots that a
+// lookup passes, and only if these are at most cgVerifySearch. Farther entries are counted
+// in a finding, CGNotChecked. So the walk takes at most so many steps for each entry.
 // See the note at the top of this file for who may call it.
 //
 // # WHAT IS NOT DAMAGE
@@ -143,6 +144,15 @@ func (h *CGStoreHandle) VerifyCounted() ([]CGViolation, CGCounts) {
 	}
 	return v, CGCountsBusy
 }
+
+const (
+	cgVerifyWalks  = 16  // how many wheel chains are walked at once
+	cgVerifySearch = 256 // how far an entry may be from where its search starts, to be searched for
+)
+
+// CGNotChecked is the check of a finding that is not damage: part of the index was left out,
+// because looking at it would have held the packets for too long.
+const CGNotChecked = "index-not-checked"
 
 // cgEntrySum is what an index entry adds to a sum that does not depend on the order. It is
 // not linear, so that two entries which have each other's hash change the sum.
@@ -198,18 +208,21 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 	// the checks need of the records is copied once, in the order of the memory, and packed.
 	const (
 		isFree   = 1 << iota // on the free list
-		isCopied             // links has its fields
+		isCopied             // links has its successor
 		isSeen               // it was found in a wheel chain
 		isNamed              // its forward entry is in the index; the next bit, its reverse one
+		_
+		oneEntry // counts its sound forward entries up to 3, two bits; the next two, its reverse ones
 	)
-	is := make([]uint8, next)
-	links := make([]struct{ next, slot uint32 }, next)
-	where := make([]uint32, next)     // the wheel slot it was found in: shard*cgWheelSlots + slot
-	entries := make([][2]uint8, next) // how many forward and reverse entries it has
+	entriesOf := func(is uint16, dir cgDir) uint16 { return is / oneEntry >> (2 * dir) & 3 }
+	is := make([]uint16, next)
+	links := make([]struct {
+		next uint32 // its successor in the wheel
+		at   uint32 // the wheel slot it was found in: shard*cgWheelSlots + slot
+	}, next)
 	read := func(idx uint32) {
-		se := st.sessions.at(idx)
 		is[idx] |= isCopied
-		links[idx].next, links[idx].slot = se.wheelNext, se.wheelSlot
+		links[idx].next = st.sessions.at(idx).wheelNext
 	}
 	perMapping := make([]int32, mapNext)
 	perSubSessions := make([]int32, subNext)
@@ -295,65 +308,97 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 	// two sightings are in the same chain, so isSeen catches a cycle and a
 	// cross-chain duplicate with one test. That matters because a per-slot map
 	// would allocate 262,144 times per walk.
-	for shard := range st.wheels {
-		w := &st.wheels[shard]
-		for slot := uint32(0); slot < cgWheelSlots; slot++ {
-			n := uint32(0)
-			for idx := w.slots[slot]; idx != cgNil; {
-				if idx >= next {
-					add("wheel-range", idx, "chain in shard %d slot %d points past the "+
-						"high water mark %d", shard, slot, next)
-					break
-				}
-				if is[idx]&isSeen != 0 {
-					if at := where[idx]; at == uint32(shard)*cgWheelSlots+slot {
-						add("wheel-cycle", idx, "chain in shard %d slot %d returns to this "+
-							"index: a session is its own successor, and the sweeper will "+
-							"reclaim it once per lap", shard, slot)
-					} else {
-						add("wheel-duplicate", idx, "reachable from two chains (shard %d slot %d and "+
-							"shard %d slot %d): two sweepers can claim it, and it will be "+
-							"freed twice", at/cgWheelSlots, at%cgWheelSlots, shard, slot)
+	//
+	// The next session of a chain is known only when this one has been read, and that is a
+	// cache miss each. So many chains are walked at once, and their misses overlap.
+	type walk struct {
+		shard, slot int
+		idx, n      uint32
+	}
+	var walks [cgVerifyWalks]walk
+	for i := range walks {
+		walks[i] = walk{shard: i, slot: -1, idx: cgNil}
+	}
+	for left := len(walks); left > 0; {
+		for i := range walks {
+			w := &walks[i]
+			for w.idx == cgNil && w.shard < len(st.wheels) { // the next chain
+				if w.slot++; w.slot == cgWheelSlots {
+					if w.shard, w.slot = w.shard+len(walks), -1; w.shard >= len(st.wheels) {
+						left--
 					}
-					break // the chain is not walkable past here
+					continue
 				}
-				is[idx] |= isSeen
-				where[idx] = uint32(shard)*cgWheelSlots + slot
-				if is[idx]&isFree != 0 {
-					add("wheel-freed", idx, "a FREED index is linked into shard %d slot %d; "+
-						"every sweep of that slot will reclaim it again", shard, slot)
-					break // it can be somebody else's by now: do not read it
-				}
-				if is[idx]&isCopied == 0 {
-					read(idx) // no entry names it, but the wheel does
-				}
-				if got := links[idx].slot; got != slot {
-					add("wheel-slot-mismatch", idx, "is linked in slot %d but records slot %d; "+
-						"an unlink would go looking in the wrong chain", slot, got)
-				}
-				n++
-				if n > next+1 {
-					add("wheel-runaway", idx, "chain in shard %d slot %d is longer than the "+
-						"slab", shard, slot)
-					break
-				}
-				idx = links[idx].next
+				w.idx, w.n = st.wheels[w.shard].slots[w.slot], 0
 			}
+			if w.idx == cgNil {
+				continue
+			}
+			idx := w.idx
+			w.idx = cgNil // the chain is not walkable past a fault
+			if idx >= next {
+				add("wheel-range", idx, "chain in shard %d slot %d points past the "+
+					"high water mark %d", w.shard, w.slot, next)
+				continue
+			}
+			at := uint32(w.shard*cgWheelSlots + w.slot)
+			if is[idx]&isSeen != 0 {
+				if was := links[idx].at; was == at {
+					add("wheel-cycle", idx, "chain in shard %d slot %d returns to this "+
+						"index: a session is its own successor, and the sweeper will "+
+						"reclaim it once per lap", w.shard, w.slot)
+				} else {
+					add("wheel-duplicate", idx, "reachable from two chains (shard %d slot %d and "+
+						"shard %d slot %d): two sweepers can claim it, and it will be "+
+						"freed twice", was/cgWheelSlots, was%cgWheelSlots, w.shard, w.slot)
+				}
+				continue
+			}
+			is[idx] |= isSeen
+			links[idx].at = at
+			if is[idx]&isFree != 0 {
+				add("wheel-freed", idx, "a FREED index is linked into shard %d slot %d; "+
+					"every sweep of that slot will reclaim it again", w.shard, w.slot)
+				continue // it can be somebody else's by now: do not read it
+			}
+			if is[idx]&isCopied == 0 {
+				read(idx) // no entry names it, but the wheel does
+			}
+			if w.n++; w.n > next+1 {
+				add("wheel-runaway", idx, "chain in shard %d slot %d is longer than the "+
+					"slab", w.shard, w.slot)
+				continue
+			}
+			w.idx = links[idx].next
 		}
 	}
+
 	// --- 3. the index against the slab -------------------------------------
 	// Every occupied slot must resolve to a live session. A slot pointing at a
 	// freed index is a lookup that hands a packet somebody else's translation.
 	steps := uint64(0) // the slots that these searches pass
 	for shard := range st.index.shards {
 		sh := &st.index.shards[shard]
-		used := 0
-		for j := range sh.slots {
+		used, far := 0, 0
+		// Begin behind an empty slot. run is how many slots before this one are not empty.
+		first, run := 0, 0
+		for ; first < len(sh.slots); first++ {
+			if _, sess := sh.slots[first].load(); sess == cgNil {
+				break
+			}
+		}
+		if first == len(sh.slots) {
+			run = first
+		}
+		for n := range uint32(len(sh.slots)) {
+			j := (uint32(first) + n) & sh.mask
 			hash, sess := sh.slots[j].load()
 			if sess == cgNil {
+				run = 0
 				continue
 			}
 			used++
+			run++
 			si := sess & cgSlotIdxMask
 			if si >= next {
 				add("index-range", si, "index slot in shard %d points past the high water "+
@@ -375,17 +420,24 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 					cgEntryName[dir], shard, hash, want)
 				continue
 			}
-			entries[si][dir]++
+			if entriesOf(is[si], dir) < 3 {
+				is[si] += oneEntry << (2 * dir)
+			}
 			// A lookup of its key ends here: it passes no empty slot, and none that
 			// names another session for the same key.
-			for i := hash & sh.mask; i != uint32(j); i = (i + 1) & sh.mask {
+			dist := (j - hash) & sh.mask
+			if int(dist) >= run {
+				add("index-unreachable", si, "%s entry in shard %d slot %d lies behind the empty slot %d",
+					cgEntryName[dir], shard, j, (j-uint32(run))&sh.mask)
+				continue
+			}
+			if dist > cgVerifySearch {
+				far++
+				continue
+			}
+			for i := hash & sh.mask; i != j; i = (i + 1) & sh.mask {
 				steps++
 				h2, s2 := sh.slots[i].load()
-				if s2 == cgNil {
-					add("index-unreachable", si, "%s entry in shard %d slot %d lies behind the empty slot %d",
-						cgEntryName[dir], shard, j, i)
-					break
-				}
 				if o := s2 & cgSlotIdxMask; h2 == hash && cgDir(s2>>31) == dir && o < next &&
 					is[o]&isFree == 0 && st.sessions.at(o).keyOf(dir) == st.sessions.at(si).keyOf(dir) {
 					add("index-duplicate", si, "session %d has the same %s key, and its entry is found first",
@@ -393,6 +445,11 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 					break
 				}
 			}
+		}
+		if far > 0 {
+			add(CGNotChecked, cgNil, "shard %d has %d entries that a lookup finds only after more than %d "+
+				"others. That is no damage, but whether one of those has the same key was not checked",
+				shard, far, cgVerifySearch)
 		}
 		if used != sh.used {
 			add("index-used", cgNil, "shard %d counts %d used slots, %d are occupied",
@@ -420,33 +477,38 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 		}
 		liveN++
 		seen := is[i]&isSeen != 0
-		if !seen && entries[i] == [2]uint8{} {
+		if !seen && is[i]/oneEntry == 0 {
 			unfiled = cgKeep(unfiled, i)
 			continue
 		}
 		se := st.sessions.at(i)
 		dying := se.state.Load()&cgStateDying != 0
 		if seen {
-			if shard, want := where[i]/cgWheelSlots, se.keyOf(cgFwd).hash()>>24; want != shard {
+			shard, slot := links[i].at/cgWheelSlots, links[i].at%cgWheelSlots
+			if se.wheelSlot != slot {
+				add("wheel-slot-mismatch", i, "is linked in slot %d but records slot %d; "+
+					"an unlink would go looking in the wrong chain", slot, se.wheelSlot)
+			}
+			if want := se.keyOf(cgFwd).hash() >> 24; want != shard {
 				add("wheel-shard", i, "is linked in shard %d, but its forward entry belongs in "+
 					"shard %d: a sweeper would look for the entry in the wrong one", shard, want)
 			}
 			if dying {
 				// It is claimed and taken out of its chain under one lock.
 				add("wheel-claimed", i, "is claimed by a sweeper and still in the chain of slot %d: "+
-					"the next sweep drops it, and nothing will ever reclaim it", where[i]%cgWheelSlots)
+					"the next sweep drops it, and nothing will ever reclaim it", slot)
 			}
 			// Without its two entries the session's conversation goes on in another
 			// session, or an answer finds none.
-			for dir, n := range entries[i] {
-				if n != 1 {
+			for _, dir := range [2]cgDir{cgFwd, cgRev} {
+				if n := entriesOf(is[i], dir); n != 1 {
 					add("index-missing", i, "live session has %d %s entries, want one", n, cgEntryName[dir])
 				}
 			}
 		} else if dying {
 			claimed = cgKeep(claimed, i)
 			// The reverse entry may still be there for a moment.
-			if entries[i][cgFwd] != 0 {
+			if entriesOf(is[i], cgFwd) != 0 {
 				add("index-claimed", i, "is claimed and still has its forward entry: that goes under the "+
 					"same lock as the claim, and the sweeper does not come back for it")
 			}

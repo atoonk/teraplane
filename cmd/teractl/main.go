@@ -297,7 +297,7 @@ const usageText = ` [-socket PATH] [-json] <command>
   show applications [-known [-match S]] applications seen | names this build can classify
   show nat sessions [-inside IP] [-external IP] [-port N] [-proto tcp|udp|icmp] [-limit N]
   show nat consistency                 walk the session store and check its invariants; this
-                                       pauses forwarding, for some tenths of a second with a million sessions
+                                       pauses forwarding, for 0.1 to 0.2 s with a million sessions
   show nat subscribers [IP] [-limit N]  per-subscriber sessions, ports, external
   show nat errors                       why session creation is being refused
   show nat lookup <proto> <src[:port]> <dst[:port]>   explain one tuple end to end
@@ -2196,6 +2196,9 @@ func show(ctx context.Context, c *client.Client, what string, rest []string, asJ
 				fmt.Fprintf(tw, "%s\t%s\t%s\n", v.Check, idx, v.Detail)
 			}
 			tw.Flush()
+			if !natDamaged(res) {
+				return nil
+			}
 			return fmt.Errorf("the NAT session store is inconsistent")
 		}
 		if pos := positional(rest); len(pos) > 0 && pos[0] == "subscribers" {
@@ -4704,6 +4707,11 @@ func printRibStats(st api.RibStats) {
 	}
 }
 
+// natDamaged reports whether the check found damage, and not only parts that it left out.
+func natDamaged(res api.NATConsistency) bool {
+	return slices.ContainsFunc(res.Violations, func(v api.NATViolation) bool { return v.Check != api.NATNotChecked })
+}
+
 // natConsistencyText is the first lines of `show nat consistency`, above the violations if
 // there are any. It says no more than what was checked: the indexes of the mappings and of
 // the subscribers are not.
@@ -4721,9 +4729,20 @@ func natConsistencyText(res api.NATConsistency) string {
 			"They are compared only while no session comes or goes. On a router that is always busy, " +
 			"that takes a moment with the traffic drained."
 	}
+	damage := res.Count
+	for _, v := range res.Violations {
+		if v.Check == api.NATNotChecked {
+			damage--
+		}
+	}
+	if damage < res.Count {
+		skipped = strings.TrimSpace("PART OF THE SESSION INDEX WAS NOT CHECKED, see below. That is no damage. " + skipped)
+	}
 	switch {
-	case res.Count != 0:
-		return fmt.Sprintf("%d INVARIANT VIOLATION(S)\n\n%s", res.Count, skipped)
+	case damage != 0:
+		return fmt.Sprintf("%d INVARIANT VIOLATION(S)\n\n%s", damage, skipped)
+	case damage < res.Count:
+		return "No violation in what was checked. " + skipped
 	case skipped != "":
 		return "No violation in " + parts + ". " + skipped
 	}

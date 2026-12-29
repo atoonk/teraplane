@@ -2039,6 +2039,55 @@ func TestVerifyCostOfACluster(t *testing.T) {
 	}
 }
 
+// A cluster of thousands of entries does not hold the packets up: Verify leaves the far ones
+// out, and says so. It still sees one that no lookup reaches.
+func TestVerifyBoundsTheSearchInACluster(t *testing.T) {
+	defer func() { testHookVerifySteps = nil }()
+	const shard, n = 7, 4000
+	h := NewCGStore(1<<18, wholeRange(natExt, natExt+1), nil)
+	sh := &h.st.index.shards[shard]
+	last := uint32(0)
+	for i, made := uint32(0), 0; made < n; i++ {
+		host, port, rem := lanHost+i>>26, uint16(1024+i>>16&0x3ff), uint16(i)
+		f := cgMakeKey(protoUDP, host, wanHost, port, rem, 0).hash()
+		if f>>24 != shard || f&sh.mask >= 256 {
+			continue
+		}
+		se, idx := h.st.create(mkReq(protoUDP, host, port, wanHost, rem, 100))
+		if se == nil {
+			t.Fatal("setup")
+		}
+		last = idx
+		made++
+	}
+	steps := uint64(0)
+	testHookVerifySteps = func(s uint64) { steps = s }
+	began := time.Now()
+	v := h.Verify()
+	took := time.Since(began)
+	if len(v) != 1 || v[0].Check != CGNotChecked {
+		t.Error("a sound store:", v)
+	}
+	t.Logf("%d steps, %v", steps, took)
+	if steps == 0 || steps > 2*n*cgVerifySearch {
+		t.Errorf("%d steps for %d entries", steps, n)
+	}
+	if took > 5*time.Second { // it is some milliseconds; without a bound, minutes in a large table
+		t.Error("it took", took)
+	}
+	// An empty slot before the last one.
+	key := h.st.sessions.at(last).keyOf(cgFwd).hash()
+	for i := key & sh.mask; ; i = (i + 1) & sh.mask {
+		if _, sess := sh.slots[i].load(); sess == last {
+			sh.slots[(i-1)&sh.mask].store(0, cgNil)
+			break
+		}
+	}
+	if v := h.Verify(); !hasCheck(v, "index-unreachable") {
+		t.Error("no index-unreachable in", v)
+	}
+}
+
 // Verify does not call it a fault that a worker is in the middle of its bookkeeping: it
 // has reserved a session and a port of the subscriber and has no record yet, or it has
 // given the record back and not yet the port. It says that it has not compared the counts.

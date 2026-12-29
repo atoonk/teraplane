@@ -21,6 +21,8 @@ func TestNATConsistencyText(t *testing.T) {
 		{api.NATConsistency{Checked: true, Count: 2, CountsSkipped: true}, []string{"2 INVARIANT VIOLATION(S)", "NOT CHECKED: the store was busy"}},
 		{api.NATConsistency{Checked: true, CountsSkipped: true}, []string{"the sessions and ports of each subscriber", "the references to each mapping", "the totals by protocol", "always busy"}},
 		{api.NATConsistency{Checked: true, CountsSkipped: true, CountsOpen: true}, []string{"the references to each mapping"}},
+		{api.NATConsistency{Checked: true, Count: 1, Violations: []api.NATViolation{{Check: api.NATNotChecked}}}, []string{"No violation in what was checked", "PART OF THE SESSION INDEX WAS NOT CHECKED"}},
+		{api.NATConsistency{Checked: true, Count: 2, Violations: []api.NATViolation{{Check: api.NATNotChecked}, {Check: "wheel-cycle"}}}, []string{"1 INVARIANT VIOLATION(S)", "PART OF THE SESSION INDEX WAS NOT CHECKED"}},
 	} {
 		got := natConsistencyText(tc.res)
 		for _, w := range tc.want {

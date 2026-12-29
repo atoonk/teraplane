@@ -2473,6 +2473,11 @@ type NATConsistency struct {
 	Count         int            `json:"count"`
 }
 
+// NATNotChecked is the Check of a NATViolation that is not damage: a part of the session
+// index was left out, because to check it would have stopped forwarding for too long. It is
+// in Count, for the store has not been found clean.
+const NATNotChecked = "index-not-checked"
+
 // NATViolation is one broken invariant, named so it can be acted on.
 type NATViolation struct {
 	Check  string `json:"check"`
