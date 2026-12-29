@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -55,6 +56,8 @@ type Stack struct {
 	stack  *stack.Stack
 	onOut  func([]byte, GSOInfo) // called per outbound IP packet, in order
 	drainM sync.Mutex            // serializes WriteNotify so packets egress in FIFO order
+	mtu    int
+	sec    atomic.Pointer[secTable] // peersec.go; nil = no peer has any
 
 	// One default route per family, ever: gVisor's AddRoute appends without
 	// deduplication, so AddAddress must know whether the family has one. It
@@ -91,6 +94,7 @@ func New(addrs []netip.Prefix, mtu int, hostGSO bool, onOut func([]byte, GSOInfo
 		ep:    ep,
 		stack: stack.New(opts),
 		onOut: onOut,
+		mtu:   mtu,
 	}
 	sack := tcpip.TCPSACKEnabled(true)
 	if e := s.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &sack); e != nil {
@@ -142,7 +146,7 @@ func (s *Stack) WriteNotify() {
 		view := pkt.ToView()
 		pkt.DecRef()
 		if s.onOut != nil {
-			s.onOut(view.AsSlice(), info)
+			s.secureOut(view.AsSlice(), info, s.onOut)
 		}
 	}
 }
@@ -160,6 +164,10 @@ func (s *Stack) InjectInbound(ip []byte) {
 	case 6:
 		proto = header.IPv6ProtocolNumber
 	default:
+		return
+	}
+	ip, ok := s.secureIn(ip)
+	if !ok {
 		return
 	}
 	pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(ip)})

@@ -17,7 +17,7 @@ func wire(t *testing.T, a, b []netip.Prefix) (*Stack, *Stack) {
 	var s [2]*Stack
 	var q [2]chan []byte
 	for i, addrs := range [][]netip.Prefix{a, b} {
-		q[i] = make(chan []byte, 256)
+		q[i] = make(chan []byte, 8192) // more than a test has in flight
 		st, err := New(addrs, 1500, false, func(p []byte, _ GSOInfo) {
 			select {
 			case q[i] <- append([]byte(nil), p...):
