@@ -391,6 +391,39 @@ else
 fi
 
 # --------------------------------------------------------------------------
+sect "store consistency: only a full check passes at rest"
+# In a shell of its own: lib.sh wants to be sourced, and its rc is replaced by one that
+# answers from a file. The answers are the server's.
+gate() { # <json> <expression> -> its output
+    printf '%s' "$1" > "$TMP/answer.json"
+    RIG_ROUTER=x RIG_GEN=x RIG_SINK=x RIG_PASS=x CONSISTENCY_WAIT=0 VERIFY_JSON="$TMP/verify.json" bash -c '
+        answer=$2 what=$3
+        . "$1/lib.sh" >/dev/null 2>&1
+        ok() { echo "ok $1"; }; bad() { echo "bad $1"; }
+        rc() { cat "$answer"; }
+        eval "$what"' _ "$HERE" "$TMP/answer.json" "$2" 2>/dev/null
+}
+CLEAN='{"checked":true,"violations":[],"count":0}'
+BUSY='{"checked":true,"countsSkipped":true,"violations":[],"count":0}'
+OPEN='{"checked":true,"countsSkipped":true,"countsOpen":true,"violations":[],"count":0}'
+WRONG='{"checked":true,"countsSkipped":true,"violations":[{"check":"index-missing","detail":"x"}],"count":1}'
+NONAT='{"checked":false,"violations":[],"count":0}'
+while read -r name want rest; do
+    v=$(gate "${!name}" verify_gate)
+    [ "$v" = "$want" ] && ok "$name -> $want" || bad "$name -> $v, expected $want"
+    v=$(gate "${!name}" 'verify_or_fail x' | cut -d' ' -f1)
+    [ "$v" = "$rest" ] && ok "$name at rest -> $rest" || bad "$name at rest -> $v, expected $rest"
+done <<'CASES'
+CLEAN 0 ok
+BUSY NO-COUNTS bad
+OPEN COUNTS-OPEN bad
+WRONG 1 bad
+NONAT NOT-CHECKED bad
+CASES
+v=$(gate 'connection refused' verify_gate)
+[ "$v" = READ-FAILED ] && ok "no JSON -> READ-FAILED" || bad "no JSON -> $v"
+
+# --------------------------------------------------------------------------
 sect "the suite itself"
 if [ "$RAN" -lt 15 ]; then
     bad "only $RAN checks ran; a self-test suite that does no work must not pass"

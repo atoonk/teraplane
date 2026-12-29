@@ -87,7 +87,7 @@ REQUIRED_FNS=(
     push_script start_remote              # verified remote deployment
     rig_up nic_prep mac_of                # rig bring-up
     router_conf router_start rc           # DUT config and control
-    verify_gate verify_or_fail           # the store's own invariant walk
+    verify_gate verify_at_rest verify_or_fail  # the store's own invariant walk
     start_traffic stop_traffic gen_procs  # the load itself
 )
 preflight() {
@@ -476,6 +476,9 @@ exactly_one_reason() { # <label> <want:pool|grid|subsess|subport> <before-row> <
     read -r a0 a1 a2 a3 _ <<<"$(refusals "$4")"
     local d_pool=$((a0-b0)) d_grid=$((a1-b1)) d_sess=$((a2-b2)) d_port=$((a3-b3))
     note "$label refusal deltas: pool-exhausted +${d_pool}, block-grid-full +${d_grid}, subscriber-session-limit +${d_sess}, subscriber-port-limit +${d_port}"
+    # A reason counts refused creations, not lost packets: a packet whose own session was
+    # refused can go with one that another worker has made of the same conversation.
+    #
     # THE OTHER REASONS. session-table-full, portless-collision and
     # session-key-taken are the ones with no column of their own, and the
     # first version of this check tracked only four. That is a substitution

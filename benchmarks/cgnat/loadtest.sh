@@ -35,6 +35,7 @@ command_not_found_handle() {
 }
 
 HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/consistency.sh"
 REPO=$(cd "$HERE/../.." && pwd)
 
 DURATION=${DURATION:-600}        # seconds of load
@@ -384,7 +385,8 @@ sample() {
     [ "${bu:-0}" -le "${bc:-0}" ] 2>/dev/null || \
         printf 'T+%ds blocksUsed %s exceeds blocksCap %s\n' "$t" "$bu" "$bc" >> "$VIOL"
     # 100 ports per subscriber against a 1024-port cap: this load is nowhere
-    # near any wall, so a refusal of ANY kind is a finding, not a wall reached.
+    # near any wall, so a refusal of ANY kind is a finding, not a wall reached. (It is
+    # a session that was refused. The packet can have gone with another worker's.)
     local i=0
     for f in 12 13 14 15 16 17 18; do
         i=$(( i + 1 ))
@@ -404,18 +406,11 @@ sample() {
         vout=$(rc -json show nat consistency 2>/dev/null)
         vend=$(date +%s%N)
         vms=$(( (vend - vstart) / 1000000 ))
-        vn=$(printf '%s' "$vout" | python3 -c "
-import json,sys
-try:
-    d=json.load(sys.stdin)
-except Exception:
-    print('READ-FAILED'); raise SystemExit
-n=d.get('count',0)
-print('NOT-CHECKED' if not d.get('checked') else 'NO-COUNTS' if n == 0 and d.get('countsSkipped') else n)" 2>/dev/null)
+        vn=$(printf '%s' "$vout" | consistency_verdict)
         printf '%s %s %s\n' "$t" "$vms" "${vn:-READ-FAILED}" >> "$RUN/verify.txt"
         case "$vn" in
             0) VERIFY_OK=$(( VERIFY_OK + 1 )) ;;
-            NO-COUNTS) VERIFY_OK=$(( VERIFY_OK + 1 )); VERIFY_NOCOUNTS=$(( VERIFY_NOCOUNTS + 1 )) ;;
+            NO-COUNTS|COUNTS-OPEN) VERIFY_OK=$(( VERIFY_OK + 1 )); VERIFY_NOCOUNTS=$(( VERIFY_NOCOUNTS + 1 )) ;;
             "") VERIFY_BAD=$(( VERIFY_BAD + 1 ))
                 printf 'T+%ds consistency check could not be read\n' "$t" >> "$VIOL" ;;
             NOT-CHECKED|READ-FAILED)
@@ -645,6 +640,12 @@ if [ "$drained" = 0 ]; then
         bad "STILL not drained after a clear: sessions=${s} mappings=${m} subscribers=${sub}"
     fi
 fi
+
+# The walks during the load can go without a comparison of the counts every time. This one
+# has to make it.
+vn=$(consistency_at_rest "$RUN/consistency-final.json" rc -json show nat consistency)
+if [ "$vn" = 0 ]; then ok "with the traffic stopped the store agrees with itself, counts included"
+else bad "with the traffic stopped the consistency check says $vn, want 0 (consistency-final.json)"; fi
 
 rc -json show nat > "$RUN/nat-final.json" 2>&1
 sect "teardown"

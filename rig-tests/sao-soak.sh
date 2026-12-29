@@ -26,6 +26,7 @@ EV=${EV:-/tmp/qa-soak}; SOCK=/tmp/sk.sock; CONF=/tmp/sk.conf; LOG=/tmp/sk.log
 dut()  { $SSH "$DUT"  "$@"; }
 peer() { $SSH "$PEER" "$@"; }
 mkdir -p "$EV"
+. "$(dirname "$0")/../benchmarks/cgnat/consistency.sh"
 pass=0; fail=0
 ok()  { echo -e "  \033[1;32mPASS\033[0m $*"; pass=$((pass+1)); }
 bad() { echo -e "  \033[1;31mFAIL\033[0m $*"; fail=$((fail+1)); }
@@ -140,10 +141,9 @@ if pan: verdict.append(f"panic counter is {pan}")
 print("VERDICT " + ("PASS" if not verdict else "FAIL: " + "; ".join(verdict)))
 PY
 grep -q "VERDICT PASS" "$EV/verdict.txt" && ok "the soak held: no drift, no growth, no panics" || bad "soak verdict: $(grep VERDICT "$EV/verdict.txt")"
-dut "sudo $RC -socket $SOCK show nat consistency" > "$EV/consistency.txt" 2>&1
-grep -qiE "0 violations|agrees with itself|no violations" "$EV/consistency.txt" \
-    && ok "the session store agrees with itself after the soak" \
-    || bad "store inconsistent after the soak: $(head -2 "$EV/consistency.txt" | tr '\n' ' ')"
+n=$(consistency_at_rest "$EV/consistency.json" dut "sudo $RC -socket $SOCK -json show nat consistency")
+[ "$n" = 0 ] && ok "the session store agrees with itself after the soak" \
+    || bad "the session store after the soak: $n, want 0 ($EV/consistency.json)"
 dut "sudo $RC -socket $SOCK show nat" > "$EV/nat-final.txt" 2>&1
 dut "sudo $RC -socket $SOCK show flows" > "$EV/flows-final.txt" 2>&1
 dut "sudo $RC -socket $SOCK show counters" > "$EV/counters-final.txt" 2>&1

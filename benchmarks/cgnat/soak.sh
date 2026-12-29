@@ -609,7 +609,9 @@ sys.exit(0 if (a == b == 0) or (a and b and 0.5 <= a/b <= 2.0) else 1)" "${sess:
             printf '%s %s %s\n' "$elapsed" "$(( (vt1-vt0)/1000000 ))" "$vn" >> "$VERIFY_LOG"
             case "$vn" in
                 0) VERIFY_OK=$(( VERIFY_OK + 1 )) ;;
-                NO-COUNTS) VERIFY_OK=$(( VERIFY_OK + 1 )); VERIFY_NOCOUNTS=$(( VERIFY_NOCOUNTS + 1 )) ;;
+                NO-COUNTS|COUNTS-OPEN)
+                    VERIFY_OK=$(( VERIFY_OK + 1 )); VERIFY_NOCOUNTS=$(( VERIFY_NOCOUNTS + 1 ))
+                    [ "$vn" = COUNTS-OPEN ] && ev "consistency at T+${elapsed}s: work on a session was open and did not move" ;;
                 NOT-CHECKED|READ-FAILED|"")
                     VERIFY_BAD=$(( VERIFY_BAD + 1 ))
                     ev "consistency NOT MEASURED at T+${elapsed}s ($vn)" ;;
@@ -822,7 +824,7 @@ except Exception: print(-1)" 2>/dev/null)
     # The walk that has to compare the counts: during traffic the store can be too busy for
     # it every time, and now it is not.
     if [ "$VERIFY_EVERY" -gt 0 ]; then
-        VERIFY_END=$(verify_gate)
+        VERIFY_END=$(verify_at_rest)
         ev "consistency with the traffic stopped: ${VERIFY_END:-READ-FAILED}"
         cp "${VERIFY_JSON:-/tmp/cgnat-verify-last.json}" "${OUT%.csv}.verify-end.json" 2>/dev/null || true
     fi
@@ -866,14 +868,17 @@ except Exception: print(-1)" 2>/dev/null)
     # harness exists to certify once passed while the store was freeing the same
     # slab index every lap.
     VERIFY_TOTAL=$(( VERIFY_OK + VERIFY_BAD ))
+    CONSISTENCY_OK=1
     if [ "$VERIFY_EVERY" -le 0 ]; then
         warn "the invariant walk was disabled: this run CANNOT certify store consistency"
-    elif [ "$VERIFY_TOTAL" -eq 0 ]; then
-        warn "the invariant walk never ran: this run CANNOT certify store consistency"
     elif [ "$VERIFY_BAD" -gt 0 ]; then
+        CONSISTENCY_OK=0
         warn "CONSISTENCY FAILED: ${VERIFY_BAD} of ${VERIFY_TOTAL} invariant walks found violations or could not run"
     elif [ "$VERIFY_END" != 0 ]; then
+        CONSISTENCY_OK=0
         warn "CONSISTENCY FAILED: the walk with the traffic stopped says ${VERIFY_END:-READ-FAILED}, and it has to compare the counts and find nothing"
+    elif [ "$VERIFY_TOTAL" -eq 0 ]; then
+        warn "no invariant walk ran during the traffic: only the one after it says that the store is consistent"
     else
         info "consistency: ${VERIFY_OK} invariant walks during traffic, every one clean, ${VERIFY_NOCOUNTS} of them too busy to compare the counts; the one with the traffic stopped compared them"
     fi
@@ -957,6 +962,7 @@ print(f'  .... subscribers: first half mean {a:.0f}, second half {b:.0f} '
     say "events:    $EVENTS"
     say "collector: ${OUT%.csv}.collector.json"
     [ -n "$ABORT_REASON" ] && { warn "run aborted: $ABORT_REASON"; exit 1; }
+    [ "$CONSISTENCY_OK" = 1 ] || { warn "run failed: the store is not known to be consistent"; exit 1; }
     return 0
 }
 
