@@ -10,6 +10,7 @@
 //	teractl activate | deactivate <path...>
 //	teractl config load <file> | validate
 //	teractl commit [-comment ...] [-confirm 5m]
+//	teractl commit check
 //	teractl confirm | discard | rollback <n>
 //	teractl route add <prefix> <next-hop>[@weight]... [-table X] | del <prefix> [-table X]
 //	teractl events [-filter commit,...]
@@ -353,7 +354,8 @@ const usageText = ` [-socket PATH] [-json] <command>
   monitor [-interval 2s] [-count N] [-iface X]   live per-interface RX/TX rates (pps + bit/s)
   set|delete|activate|deactivate <path...>   edit the candidate
   config load <file>                    replace the candidate from a file
-  config validate                       commit check
+  config validate                       check the candidate, apply nothing
+  commit check                          the same, and whether ports would restart
   commit [-comment C] [-confirm 5m]     apply the candidate
   confirm                               make a confirmed commit permanent
   discard                               reset candidate to active
@@ -483,12 +485,25 @@ func run(ctx context.Context, c *client.Client, args []string, asJSON bool) erro
 		return fmt.Errorf("unknown config subcommand %q", args[1])
 
 	case "commit":
+		// `commit check` is the dry run of other routers' command lines. There was no
+		// such subcommand here: the word was taken for nothing and the candidate was
+		// committed, port restarts and all. So is any other word after commit: a
+		// command that changes the router does not guess what was meant.
+		if len(args) >= 2 && args[1] == "check" {
+			if len(args) != 2 {
+				return fmt.Errorf("commit check takes nothing after it (nothing was checked or committed)\n%s", commitForm)
+			}
+			return commitCheck(ctx, c)
+		}
 		fs := flag.NewFlagSet("commit", flag.ContinueOnError)
 		comment := fs.String("comment", "", "commit comment")
 		confirm := fs.Duration("confirm", 0, "auto-rollback unless confirmed within this duration")
 		ifMatch := fs.Uint64("if-match", 0, "commit only if the active generation is still this (412 otherwise)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
+		}
+		if fs.NArg() != 0 {
+			return fmt.Errorf("commit: %q is not something commit takes; nothing was committed\n%s", fs.Arg(0), commitForm)
 		}
 		var opts []client.ReqOption
 		if *ifMatch != 0 {
@@ -542,6 +557,9 @@ func run(ctx context.Context, c *client.Client, args []string, asJSON bool) erro
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
+		if fs.NArg() != 0 {
+			return fmt.Errorf("confirm: %q is not something confirm takes; nothing was confirmed\nconfirm [-generation N]", fs.Arg(0))
+		}
 		var opts []client.ReqOption
 		if *gen != 0 {
 			opts = append(opts, client.IfMatch(*gen))
@@ -567,6 +585,9 @@ func run(ctx context.Context, c *client.Client, args []string, asJSON bool) erro
 		return nil
 
 	case "discard":
+		if len(args) != 1 {
+			return fmt.Errorf("discard takes nothing after it; the candidate was not discarded\ndiscard")
+		}
 		if err := c.Discard(ctx); err != nil {
 			return err
 		}
@@ -1043,6 +1064,9 @@ func clearNATPCP(ctx context.Context, c *client.Client, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("clear nat pcp: %q is not something it takes; nothing was cleared\nclear nat pcp [-inside <ip>] [-all]", fs.Arg(0))
+	}
 	if *inside == "" && !*all {
 		return fmt.Errorf("clear nat pcp: pass -inside <ip>, or -all to clear every lease")
 	}
@@ -1086,6 +1110,9 @@ func clear(ctx context.Context, c *client.Client, args []string) error {
 	all := fs.Bool("all", false, "clear every session (required when no -inside is given)")
 	if err := fs.Parse(args[2:]); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("clear nat sessions: %q is not something it takes; nothing was cleared\nclear nat sessions [-inside <ip>] [-all]", fs.Arg(0))
 	}
 	// Clearing the whole table drops every connection behind the NAT. That is a
 	// legitimate thing to want and a terrible thing to do by accident, so the
@@ -4015,6 +4042,9 @@ func clearFlows(ctx context.Context, c *client.Client, args []string) error {
 	if err := fs.Parse(tailFlags(args)); err != nil {
 		return err
 	}
+	if words := append(positional(args), fs.Args()...); len(words) != 0 {
+		return fmt.Errorf("clear flows: %q is not something it takes; nothing was cleared\nclear flows [-src <ip>] [-dst <ip>] [-proto P] [-port N] [-family F] [-all]", words[0])
+	}
 	filtered := *src != "" || *dst != "" || *proto != "" || *port != 0 || *family != ""
 	if !filtered && !*all {
 		return fmt.Errorf("clear flows: pass a filter (-src/-dst/-proto/-port), or -all to clear every flow")
@@ -4762,4 +4792,48 @@ func natConsistencyText(res api.NATConsistency) string {
 		return "No violation in " + parts + ". " + skipped
 	}
 	return "ok: " + parts + " are sound, and the counts of mappings, subscribers and protocols agree with them"
+}
+
+// commitForm is the forms of commit, for a command line that is none of them.
+const commitForm = "commit [-comment C] [-confirm 5m] [-if-match N]   apply the candidate\n" +
+	"commit check                                      check the candidate, apply nothing"
+
+// commitCheck is `commit check`: what a commit of the candidate would do, without
+// doing it. The router checks the candidate as a commit does before it applies
+// anything and plans the changes. It does not touch the candidate, what runs, what
+// is saved, or a commit that waits to be confirmed.
+func commitCheck(ctx context.Context, c *client.Client) error {
+	res, err := c.Validate(ctx)
+	if err != nil {
+		var ae *client.APIError
+		if errors.As(err, &ae) && ae.Kind == api.KindValidation {
+			return fmt.Errorf("commit check: a commit would be refused: %s\n(nothing was applied)", ae.Msg)
+		}
+		return err
+	}
+	fmt.Print(res.Plan)
+	fmt.Println("commit check: the candidate is in order. Nothing was applied.")
+	if len(res.Changes) != 0 {
+		restarts := 0
+		for _, ch := range res.Changes {
+			if ch.PortRestart {
+				restarts++
+			}
+		}
+		switch {
+		case restarts == 0:
+			fmt.Println("No port restarts: a commit applies this without taking a port down.")
+		case restarts == 1:
+			fmt.Printf("1 of the %d changes restarts the ports: a commit takes every port down and up again.\n", len(res.Changes))
+		default:
+			fmt.Printf("%d of the %d changes restart the ports: a commit takes every port down and up again.\n", restarts, len(res.Changes))
+		}
+	}
+	printWarnings(res.Warnings)
+	// What it cannot know.
+	fmt.Println()
+	fmt.Println("A check does not open a device or a socket. What only fails then shows when the")
+	fmt.Println("candidate is committed: a port that will not open, a listener's address in use.")
+	fmt.Println("`commit -confirm 5m` goes back by itself unless it is confirmed.")
+	return nil
 }
