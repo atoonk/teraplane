@@ -121,14 +121,14 @@ func (s *mapSlab) free(idx uint32) {
 	// load however unlikely the reader, and the race detector fails the build
 	// on it.
 	//
-	// No reader should be left by now: both index entries are removed before
-	// this runs, mapProbe only dereferences a mapping while holding the shard
-	// lock that removal takes, and a lookup takes its reference under that same
-	// lock (mapLookupRef). It used not to: mappingFor read the index, dropped
-	// the shard lock and only then did its CAS, so it could be inside tryRef
-	// here, and if the slot had been handed out again its reference landed on
-	// the new owner. Should a path like that reappear, zero is what makes
-	// tryRef walk away from a slot that is still free.
+	// No reader is left by now: both index entries are removed before this runs,
+	// and whoever finds a mapping in an index copies it (mappingByExternal,
+	// mappingByInside) or takes a reference (mapLookupRef) under the shard lock that
+	// the removal takes. mapLookup gives only the number, which may be another
+	// mapping's by the time it returns: do not read the record with it. mappingFor
+	// once did, so it could be inside tryRef here, and if the slot had been handed
+	// out again its reference landed on the new owner. Should a path like that
+	// reappear, zero is what makes tryRef walk away from a slot that is still free.
 	m.sessions.Store(0)
 	m.pin.Store(0)
 	m.inAddr, m.vrf, m.extAddr = 0, 0, 0
@@ -235,7 +235,8 @@ func (m *cgMapping) fwdKey() cgKey { return mapFwdKey(m.proto, m.inAddr, m.inPor
 func (m *cgMapping) revKey() cgKey { return mapRevKey(m.proto, m.extAddr, m.extPort) }
 
 // mapLookup resolves a key to a mapping index. Like the session index, a hash
-// match is confirmed against the record, so the key is never stored twice.
+// match is confirmed against the record, so the key is never stored twice. The lock is
+// gone when it returns, so without a reference the caller may not read the record.
 func (st *cgStore) mapLookup(ix *cgMapIndex, k cgKey, dir cgDir) (uint32, bool) {
 	h := k.hash()
 	sh := ix.shardFor(h)
@@ -592,6 +593,20 @@ func (st *cgStore) mappingByExternal(proto uint8, extAddr uint32, extPort uint16
 	return out, true
 }
 
+// mappingByInside is the same for an inside socket, for `show nat lookup`.
+func (st *cgStore) mappingByInside(proto uint8, inAddr uint32, inPort uint16, vrf uint32) (mappingSnapshot, bool) {
+	k := mapFwdKey(proto, inAddr, inPort, vrf)
+	h := k.hash()
+	sh := st.mapFwd.shardFor(h)
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	idx, ok := st.mapProbe(sh, k, h, cgFwd)
+	if !ok {
+		return mappingSnapshot{}, false
+	}
+	return st.mappings.at(idx).snapshot(), true
+}
+
 // cgMapLockShards stripes the mapping-creation lock. 256 stripes over up to 48
 // workers means two workers contend only when their inside sockets collide.
 const cgMapLockShards = 256
@@ -615,6 +630,9 @@ func (st *cgStore) acceptInbound(proto uint8, remAddr uint32, remPort uint16,
 	if !st.eif.Load() {
 		return m, cgSessRefused, false
 	}
+	// The reference to the mapping is taken before the session is reserved. So the
+	// bookkeeping begins here, and subscriberAcquire counts it a second time, as each is
+	// counted as done by itself.
 	st.bookBegun.Add(1)
 	defer st.bookDone.Add(1)
 	m, mapIdx, ok := st.mapLookupRef(st.mapRev, mapRevKey(proto, extAddr, extPort), cgRev)

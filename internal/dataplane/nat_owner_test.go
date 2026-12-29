@@ -93,6 +93,16 @@ func deadline(t *testing.T) {
 	t.Cleanup(func() { timer.Stop() })
 }
 
+// leased3000 makes a lease for the port 3000 of lanHost.
+func leased3000(t *testing.T, h *CGStoreHandle) CGPinResult {
+	t.Helper()
+	pin, got := h.PinMapping(CGPinReq{Proto: protoUDP, InAddr: lanHost, InPort: 3000, ExtAddr: natExt})
+	if got != CGPinOK {
+		t.Error("setup: the lease was refused:", got)
+	}
+	return pin
+}
+
 func (ix *cgMapIndex) used() (n int) {
 	for i := range ix.shards {
 		n += ix.shards[i].used
@@ -164,7 +174,9 @@ func TestPortlessTwoHostsAtOnce(t *testing.T) {
 	ownerSound(t, h, 0)
 }
 
-// waitForStacks waits until n goroutines are in the function f.
+// waitForStacks waits until n goroutines are in the function f. Two tests name a function
+// of package sync here, because there is none of ours to wait for. If a new Go version
+// names it otherwise, they fail with "setup", and only the name has to be changed.
 func waitForStacks(f string, n int) bool {
 	buf := make([]byte, 1<<20)
 	for end := time.Now().Add(20 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
@@ -451,7 +463,7 @@ func TestOneConversationAtOnce(t *testing.T) {
 			for round := range rounds {
 				var pin CGPinResult
 				if tc.pin {
-					pin, _ = h.PinMapping(CGPinReq{Proto: protoUDP, InAddr: lanHost, InPort: 3000, ExtAddr: natExt})
+					pin = leased3000(t, h)
 				}
 				made, _, _, _ := h.Counters()
 				var before, after NatStats
@@ -531,6 +543,9 @@ func TestOneConversationAtOnce(t *testing.T) {
 				}
 				h.Clear(0, nil)
 				if tc.pin {
+					if n := h.PinnedMappings(); n != 1 {
+						t.Fatalf("round %d: %d leases after the clear, want one", round, n)
+					}
 					h.UnpinMapping(pin.MapIdx, pin.SubIdx)
 				}
 				if round%50 == 0 {
@@ -741,7 +756,7 @@ func TestSuccessorGoesBeforeItsPredecessor(t *testing.T) {
 		}
 		var pin CGPinResult
 		if leased {
-			pin, _ = h.PinMapping(CGPinReq{Proto: protoUDP, InAddr: lanHost, InPort: 3000, ExtAddr: natExt})
+			pin = leased3000(t, h)
 		}
 		d := newDelayedReclaim(t, h, mkReq(protoUDP, lanHost, 3000, wanHost, 80, 100))
 		next := d.again(t)
@@ -770,6 +785,9 @@ func TestSuccessorGoesBeforeItsPredecessor(t *testing.T) {
 		h.Clear(0, nil)
 		if leased {
 			ownerSound(t, h, 0)
+			if n := h.PinnedMappings(); n != 1 {
+				t.Errorf("%d leases after the clear, want one", n)
+			}
 			h.UnpinMapping(pin.MapIdx, pin.SubIdx)
 		}
 		ownerSound(t, h, 0)
@@ -1060,16 +1078,21 @@ func TestSessionListDuringTwins(t *testing.T) {
 	h := NewCGStore(1<<10, wholeRange(natExt), nil)
 	st := h.st
 	const conversations = 300
+	listed := make(chan struct{}) // with the workers in the middle of their work
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
 			for i := range uint32(conversations) {
+				if i == conversations/2 {
+					<-listed
+				}
 				st.newSession(mkReq(protoUDP, lanHost+i, uint16(3000+i), wanHost+i, uint16(5000+i), 100))
 			}
 		})
 	}
 	all := make(chan struct{})
 	go func() { wg.Wait(); close(all) }()
+	once := false
 	for busy := true; busy; {
 		select {
 		case <-all:
@@ -1084,6 +1107,13 @@ func TestSessionListDuringTwins(t *testing.T) {
 				t.Fatalf("listed %+v", s)
 			}
 			seen[s.RemAddr] = true
+		}
+		if len(l) != n {
+			t.Fatalf("%d sessions listed, and %d counted", len(l), n)
+		}
+		if n > 0 && !once {
+			once = true
+			close(listed)
 		}
 		if !busy && n != conversations {
 			t.Errorf("%d sessions listed, want %d", n, conversations)
@@ -1694,7 +1724,7 @@ func (st *cgStore) claim(idx uint32) {
 	se.state.Or(cgStateDying)
 	se.wheelSlot = cgNil
 	sh.remove(fh, idx, cgFwd)
-	st.wheels[fh>>24].begun++
+	st.wheels[fh>>24].reclaimsBegun++
 }
 
 func verifyFinds(t *testing.T, h *CGStoreHandle, when string, count bool, want ...string) {
@@ -1910,9 +1940,11 @@ func TestVerifySeesTheLiveCountDrift(t *testing.T) {
 	}
 }
 
-// However a creation ends, it is done then: its bookkeeping is counted as done, and what it
-// had reserved is given back. After one that is not, the counts are never compared again.
-func TestEveryRefusalIsDone(t *testing.T) {
+// An outbound creation or a lease that is refused is done then, for each reason: its
+// bookkeeping is counted as done, and what it had reserved is given back. After one that is
+// not, the counts are never compared again. For what else can end one, see
+// TestVerifyDuringBookkeeping.
+func TestRefusedOutboundCreationIsDone(t *testing.T) {
 	first := mkReq(protoUDP, lanHost, 3000, wanHost, 80, 100)
 	other := mkReq(protoUDP, lanHost, 3001, wanHost, 80, 100) // needs a port of its own
 	third := mkReq(protoUDP, lanHost+1, 3000, wanHost, 80, 100)
@@ -2180,7 +2212,7 @@ func TestVerifyDuringBookkeeping(t *testing.T) {
 		h := NewCGStore(64, wholeRange(natExt), nil)
 		var pin CGPinResult
 		during(t, h, lockOf(h.st), "(*cgStore).mappingFor(", func() {
-			pin, _ = h.PinMapping(CGPinReq{Proto: protoUDP, InAddr: lanHost, InPort: 3000, ExtAddr: natExt})
+			pin = leased3000(t, h)
 		})
 		verifyFinds(t, h, "with the lease", true)
 		during(t, h, lockOf(h.st), "(*cgStore).releaseMapping(", func() { h.UnpinMapping(pin.MapIdx, pin.SubIdx) })
@@ -2273,6 +2305,9 @@ func TestVerifyWhileSessionsComeAndGo(t *testing.T) {
 	// Under this load the counts can go without a comparison every time. That they are
 	// compared, and right, once the workers rest is what ownerSound looks at.
 	made, _, _, _ := h.Counters()
+	if made == 0 {
+		t.Error("no session was made")
+	}
 	t.Logf("%d sessions made, the counts compared in %d of %d checks", made, counted.Load(), 2*rounds)
 	h.Clear(0, nil)
 	ownerSound(t, h, 0)
@@ -2372,4 +2407,209 @@ func TestCGNATVerifyCatchesWrongEntries(t *testing.T) {
 			t.Errorf("a free record was read: %v", v)
 		}
 	}
+}
+
+// A store that is damaged all over makes the report full, and no more: what is not in it
+// takes no memory, for the packets wait for the walk.
+func TestVerifyKeepsNoMoreThanItReports(t *testing.T) {
+	const n = 1 << 16
+	exts := []uint32{natExt, natExt + 1}
+	full := func(t *testing.T) *CGStoreHandle {
+		h := NewCGStore(n, wholeRange(exts...), nil)
+		for i := range uint32(n) { // a mapping each
+			if se, _ := h.st.create(mkReq(protoUDP, lanHost+i%256, uint16(1024+i/256), wanHost, 80, 100)); se == nil {
+				t.Fatal("setup")
+			}
+		}
+		return h
+	}
+	allocated := func(h *CGStoreHandle) ([]CGViolation, uint64) {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		v, _ := h.st.verify()
+		runtime.ReadMemStats(&after)
+		return v, after.TotalAlloc - before.TotalAlloc
+	}
+	unchain := func(st *cgStore) {
+		for i := range st.wheels {
+			for j := range st.wheels[i].slots {
+				st.wheels[i].slots[j] = cgNil
+			}
+		}
+	}
+	h := full(t)
+	v, sound := allocated(h)
+	if len(v) != 0 {
+		t.Fatal("setup:", v[0])
+	}
+	for _, tc := range []struct {
+		check string
+		hurt  func(st *cgStore)
+	}{
+		{"mapping-refcount", func(st *cgStore) {
+			for i := range uint32(n) {
+				st.mappings.at(i).sessions.Add(1)
+			}
+		}},
+		{"orphan-claim", func(st *cgStore) {
+			unchain(st)
+			for i := range uint32(n) {
+				se := st.sessions.at(i)
+				se.state.Or(cgStateDying)
+				st.remove(se.keyOf(cgFwd).hash(), i, cgFwd)
+			}
+		}},
+		{"orphan-index", func(st *cgStore) {
+			unchain(st)
+			for i := range uint32(n) {
+				se := st.sessions.at(i)
+				st.remove(se.keyOf(cgFwd).hash(), i, cgFwd)
+				st.remove(se.keyOf(cgRev).hash(), i, cgRev)
+			}
+			// The counts are as they should be if there were no session.
+			st.udpN.Store(0)
+			for i := range uint32(n) {
+				st.mappings.at(i).sessions.Store(0)
+			}
+			for i := range st.subs.next {
+				st.subs.at(i).sessions.Store(0)
+				st.subs.at(i).ports.Store(0)
+			}
+		}},
+	} {
+		h := full(t)
+		tc.hurt(h.st)
+		v, all := allocated(h)
+		if len(v) != cgVerifyMaxViolations+1 || v[len(v)-1].Check != "truncated" {
+			t.Errorf("%s: %d findings, and the last one is not that there are more", tc.check, len(v))
+			continue
+		}
+		for _, f := range v[:len(v)-1] {
+			if f.Check != tc.check {
+				t.Errorf("found %v, want only %s", f, tc.check)
+				break
+			}
+		}
+		if all > sound+1<<18 {
+			t.Errorf("%s: a check allocates %d bytes, and %d if nothing is wrong", tc.check, all, sound)
+		}
+	}
+}
+
+// `show nat lookup` explains a socket by its mapping while the mapping goes and its record
+// becomes another host's. It must not show the other host's.
+func TestLookupWhileTheMappingGoes(t *testing.T) {
+	deadline(t)
+	h := NewCGStore(64, wholeRange(natExt), nil)
+	st := h.st
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for host := uint32(0); !stop.Load(); host ^= 1 {
+			se, _ := st.create(mkReq(protoUDP, lanHost+host, uint16(3000+host), wanHost, 80, 100))
+			st.sweepSlotN(se.keyOf(cgFwd).hash()>>24, se.wheelSlot, 100, ^uint32(0), cgClearSpec{on: true})
+		}
+	})
+	for seen := 0; seen < 20000; {
+		l := h.Lookup(protoUDP, lanHost, 3000, wanHost, 81, 0) // no session with this remote
+		if !l.HasMapping {
+			continue
+		}
+		seen++
+		if l.InAddr != lanHost || l.InPort != 3000 || l.ExtAddr != natExt || l.ExtPort != 3000 {
+			t.Errorf("the mapping is shown as %x:%d behind %x:%d", l.InAddr, l.InPort, l.ExtAddr, l.ExtPort)
+			break
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+}
+
+// Workers open a few conversations from both sides while they, an operator and a sweeper end
+// them, and while the store is checked and listed. Each session that a look finds has the
+// key that was asked for, and its external port is its own mapping's.
+func TestSessionsFromBothSidesWhileTheyEnd(t *testing.T) {
+	deadline(t)
+	h := NewCGStore(1<<10, wholeRange(natExt), nil)
+	st := h.st
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	var used [2]atomic.Int64
+	check := func(se *cgSession, k cgKey, dir cgDir) {
+		if se.keyOf(dir) != k {
+			t.Error("found a session with another key")
+			stop.Store(true)
+			return
+		}
+		m, ok := st.mappingByExternal(protoUDP, se.extAddr, se.extPort)
+		if !ok || !m.owns(se) {
+			t.Errorf("the external port of %x:%d is of the mapping %+v (%v)", se.inAddr, se.inPort, m, ok)
+			stop.Store(true)
+		}
+		used[dir].Add(1)
+	}
+	for w := range uint32(4) {
+		wg.Go(func() {
+			var ext [16]uint16 // the last external port of each inside socket
+			for i := w * 7; !stop.Load(); i++ {
+				sock := i % 16
+				in, inPort, rem := lanHost+sock%2, uint16(3000+sock/2), wanHost+i/16%2
+				if i%3 != 2 || ext[sock] == 0 {
+					k := cgMakeKey(protoUDP, in, rem, inPort, 53, 0)
+					se, _, sh, ok := st.find(k, cgFwd)
+					if !ok {
+						_, mapping, got := st.newSession(mkReq(protoUDP, in, inPort, rem, 53, 100))
+						if se, _, sh, ok = st.findMade(k, cgFwd, mapping, got); !ok {
+							continue
+						}
+					}
+					check(se, k, cgFwd)
+					ext[sock] = se.extPort
+					slot := se.wheelSlot
+					release(sh)
+					if i%5 == 0 && slot != cgNil {
+						st.sweepSlotN(k.hash()>>24, slot, 100, cgSweepSessionBudget, cgClearSpec{on: true})
+					}
+					continue
+				}
+				// To the port that the socket had: it can be gone, or another socket's by now.
+				k := cgMakeKey(protoUDP, rem, natExt, 53, ext[sock], 0)
+				se, _, sh, ok := st.find(k, cgRev)
+				if !ok {
+					mapping, got, tried := st.acceptInbound(protoUDP, rem, 53, natExt, ext[sock], 100)
+					if !tried {
+						continue
+					}
+					if se, _, sh, ok = st.findMade(k, cgRev, mapping, got); !ok {
+						continue
+					}
+				}
+				check(se, k, cgRev)
+				release(sh)
+			}
+		})
+	}
+	wg.Go(func() {
+		for inside := uint32(0); !stop.Load(); inside ^= lanHost {
+			h.Clear(inside, nil)
+		}
+	})
+	for end := time.Now().Add(time.Second); time.Now().Before(end) || used[cgFwd].Load() == 0 || used[cgRev].Load() == 0; {
+		if v := h.Verify(); len(v) != 0 {
+			dumpViolations(t, v)
+			t.Errorf("%d faults in a sound store", len(v))
+		}
+		h.SnapshotFiltered(NATSessionFilter{}, func(uint32, uint32) string { return "" })
+		if t.Failed() {
+			break
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	if n := st.taken.Load(); n != 0 {
+		t.Errorf("%d times a key was another session's", n)
+	}
+	t.Logf("%d looks from inside, %d from outside", used[cgFwd].Load(), used[cgRev].Load())
+	h.Clear(0, nil)
+	ownerSound(t, h, 0)
 }

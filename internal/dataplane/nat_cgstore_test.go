@@ -858,29 +858,33 @@ func TestMapLookupRefPinsMappingForInboundSession(t *testing.T) {
 		t.Fatalf("snapshot lost mapping identity: %+v", snap)
 	}
 
-	// The outbound session ends while the inbound path is between its lookup
+	// The outbound session expires while the inbound path is between its lookup
 	// and the session installation. The lookup's reference must keep the
-	// mapping alive; releasing it here must not free the slot.
-	if st.releaseMapping(mapIdx) {
-		t.Fatal("mapping was freed while mapLookupRef's reference was held")
+	// mapping alive.
+	if sweepAll(st, 100000); st.Active() != 0 {
+		t.Fatal("setup: the outbound session has not expired")
 	}
-	if _, ok := st.mapLookup(st.mapRev, mapRevKey(protoTCP, se.extAddr, se.extPort), cgRev); !ok {
+	if n := st.mappings.at(mapIdx).sessions.Load(); n != 1 {
+		t.Fatalf("the mapping has %d references, want mapLookupRef's", n)
+	}
+	if _, ok := st.mapLookup(st.mapRev, mapRevKey(protoTCP, snap.extAddr, snap.extPort), cgRev); !ok {
 		t.Fatal("mapping vanished from the reverse index")
 	}
 
-	idx, got := st.createOnMapping(mapIdx, snap, wanHost, 81, 200)
+	idx, got := st.createOnMapping(mapIdx, snap, wanHost, 81, 100000)
 	if got != cgSessNew {
 		t.Fatal("inbound session on the referenced mapping was refused")
 	}
 	in := st.sessions.at(idx)
-	if in.inAddr != lanHost || in.extAddr != se.extAddr || in.extPort != se.extPort {
+	if in.inAddr != lanHost || in.extAddr != snap.extAddr || in.extPort != snap.extPort {
 		t.Fatalf("inbound session has the wrong mapping: %+v", in)
 	}
 
-	// The created session owns the reference now; dropping it retires the
-	// mapping (the reference count is not a leak).
-	if !st.releaseMapping(mapIdx) {
-		t.Fatal("the inbound session's reference did not retire the mapping")
+	// The created session owns the reference now, so the mapping, its port and the
+	// subscriber go with it.
+	sweepAll(st, 200000)
+	if st.Active() != 0 || st.mappings.live() != 0 || st.subs.live() != 0 {
+		t.Fatalf("%d sessions, %d mappings and %d subscribers are left", st.Active(), st.mappings.live(), st.subs.live())
 	}
 }
 

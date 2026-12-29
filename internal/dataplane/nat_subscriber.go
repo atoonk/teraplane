@@ -253,6 +253,11 @@ type cgSubLock struct {
 // the record" and "counted a session on it" in which the last session could go
 // away and the slot be handed to a different subscriber.
 //
+// With ok, a piece of bookkeeping has begun (booksBegun), and the caller has to see that it
+// is counted as done, once, however it goes on: publish does it for a new session, giveUp
+// for a creation that comes to nothing, and whoever keeps the reservation without a
+// session adds one to bookDone.
+//
 // Doing admission in the same locked step also makes it exact. Checking the
 // limit and then incrementing let two workers at limit-1 both pass the check
 // and both increment, which is precisely the moment a browser opening several
@@ -619,7 +624,9 @@ func (h *CGStoreHandle) Limits() (maxSessions, maxPorts int32) {
 	return h.st.limits.maxSessions.Load(), h.st.limits.maxPorts.Load()
 }
 
-// CGRefusals counts session creations refused, by cause.
+// CGRefusals counts attempts to make a session that were refused, by cause. It does not
+// count dropped packets: one whose attempt was refused can go with the session that another
+// worker has made of its conversation at the same moment (findMade).
 //
 // A struct rather than a list of bare uint64 returns: the reasons are counted
 // apart precisely because each has a DIFFERENT remedy, and a caller that has to

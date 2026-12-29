@@ -73,10 +73,8 @@ type cgWheel struct {
 	pending [cgWheelSlots / 64]uint64
 
 	// Parts of the bookkeeping's two counts, for they are changed under this lock (see
-	// booksBegun). begun is the reclaims that began here, one for each session claimed.
-	// done is the creations that are done, one for each session published. They are not
-	// two counts of the same thing.
-	begun, done uint64
+	// booksBegun): one for each session claimed here, and one for each published.
+	reclaimsBegun, createsDone uint64
 }
 
 func (w *cgWheel) markPending(slot uint32)  { w.pending[slot/64] |= 1 << (slot % 64) }

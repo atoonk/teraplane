@@ -14,6 +14,11 @@ package dataplane
 // first second: walk the structures, compare them against each other, and
 // report every disagreement with the index it happened at.
 //
+// What it looks at: the session index, the expiry wheel and the free list of the sessions,
+// and, if no bookkeeping was in progress, how the counts of the mappings, the subscribers
+// and the protocols agree with the sessions. It does not look at the indexes of the
+// mappings and of the subscribers, nor at which external ports are taken.
+//
 // It is a control-plane operation, never on the packet path, and it runs only when
 // somebody asks for it (`show nat consistency`): nothing may call it periodically, not
 // metrics, not the web UI, not a health check. It takes every
@@ -30,7 +35,8 @@ package dataplane
 // at it cannot be used on the box it is meant to watch.
 //
 // So every structure below is a flat slice sized once, and nothing allocates
-// per session or per wheel slot. Keep it that way. A check makes one walk.
+// per session or per wheel slot in a sound store. Keep it that way. What is wrong is
+// kept only as far as the report shows it. A check makes one walk.
 
 import (
 	"fmt"
@@ -59,6 +65,16 @@ func (v CGViolation) String() string {
 // from 64 sessions, and at a carrier-scale table the same fault would produce
 // millions. The first few hundred say everything the next million would.
 const cgVerifyMaxViolations = 256
+
+// cgKeep appends a finding that is judged later, but no more than a report shows and one:
+// that one says that there are more. The packets wait for the walk, so it must not spend
+// its time on a list that nobody reads.
+func cgKeep[T any](l []T, f T) []T {
+	if len(l) > cgVerifyMaxViolations {
+		return l
+	}
+	return append(l, f)
+}
 
 // CGCounts says what became of the counts in a check.
 type CGCounts uint8
@@ -381,7 +397,7 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 		liveN++
 		seen := is[i]&isSeen != 0
 		if !seen && entries[i] == [2]uint8{} {
-			unfiled = append(unfiled, i)
+			unfiled = cgKeep(unfiled, i)
 			continue
 		}
 		se := st.sessions.at(i)
@@ -404,7 +420,7 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 				}
 			}
 		} else if dying {
-			claimed = append(claimed, i)
+			claimed = cgKeep(claimed, i)
 			// The reverse entry may still be there for a moment.
 			if entries[i][cgFwd] != 0 {
 				add("index-claimed", i, "is claimed and still has its forward entry: that goes under the "+
@@ -462,7 +478,7 @@ func (st *cgStore) verify() (v []CGViolation, counted bool) {
 	var differ []account
 	compare := func(check string, idx uint32, got, want int64, format string) {
 		if got != want {
-			differ = append(differ, account{check, idx, got, want, format})
+			differ = cgKeep(differ, account{check, idx, got, want, format})
 		}
 	}
 	checkGauge := func(name string, gauge int64, walked int64) {

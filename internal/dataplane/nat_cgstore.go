@@ -390,9 +390,13 @@ func (st *cgStore) install(mapIdx, subIdx uint32, m mappingSnapshot, remAddr uin
 
 // findMade is the one look for a session after newSession or acceptInbound. The session
 // is the one made there or, whatever has kept this worker from it, another worker's of
-// the same moment. It can also have gone again, and its key can have a new owner. So only
-// a session of the mapping m is taken, if the creation got as far as a mapping. If its key
-// was another conversation's (cgSessTaken), there is nothing to look for.
+// the same moment, if that is published by now: nobody waits for one that is not. It can
+// also have gone again, and its key can have a new owner. So only a session of the
+// mapping m is taken, if the creation got as far as a mapping. If its key was another
+// conversation's (cgSessTaken), there is nothing to look for.
+//
+// A refusal that was counted stays counted if another worker's session is found here:
+// CGRefusals is about attempts to make a session, not about packets.
 func (st *cgStore) findMade(k cgKey, dir cgDir, m mappingSnapshot, got cgPublished) (*cgSession, uint32, *cgIndexShard, bool) {
 	if testHookSessRace != nil {
 		testHookSessRace()
@@ -401,14 +405,15 @@ func (st *cgStore) findMade(k cgKey, dir cgDir, m mappingSnapshot, got cgPublish
 		return nil, 0, nil, false
 	}
 	se, idx, sh, ok := st.find(k, dir)
-	if ok && m != (mappingSnapshot{}) && !m.owns(se) {
+	if ok && m != (mappingSnapshot{}) && !m.owns(se) { // m is empty if there was no mapping
 		release(sh)
 		return nil, 0, nil, false
 	}
 	return se, idx, sh, ok
 }
 
-// owns reports whether a session with the mapping's protocol belongs to it.
+// owns reports whether a session belongs to the mapping. It does not compare the protocol:
+// the caller has found the session by a key that has the mapping's.
 func (m *mappingSnapshot) owns(se *cgSession) bool {
 	return se.inAddr == m.inAddr && se.vrf == m.vrf && se.inPort == m.inPort &&
 		se.extAddr == m.extAddr && se.extPort == m.extPort
@@ -418,7 +423,7 @@ func (m *mappingSnapshot) owns(se *cgSession) bool {
 // bookkeeping: each takes or gives back references to a mapping and a subscriber, and in
 // the middle of it these do not agree with the sessions. Verify has to know whether any is
 // in progress, so all are counted when they begin and when they are done. (An inbound
-// creation counts itself twice, which does no harm.) So every way out of one has to count
+// creation is counted twice, see acceptInbound.) So every way out of one has to count
 // it as done, once: after one that does not, Verify never compares its counts again.
 //
 // The common ones are counted under a lock that they hold anyway: a creation begins in
@@ -434,7 +439,7 @@ func (st *cgStore) booksBegun() uint64 {
 		lk.Unlock()
 	}
 	for i := range st.wheels {
-		n += st.wheels[i].begun
+		n += st.wheels[i].reclaimsBegun
 	}
 	return n
 }
@@ -442,7 +447,7 @@ func (st *cgStore) booksBegun() uint64 {
 func (st *cgStore) booksDone() uint64 {
 	n := st.bookDone.Load()
 	for i := range st.wheels {
-		n += st.wheels[i].done
+		n += st.wheels[i].createsDone
 	}
 	return n
 }
@@ -459,14 +464,14 @@ func (st *cgStore) books() cgBooks {
 	for i := range st.wheels {
 		mu := &st.index.shards[i].mu
 		mu.RLock()
-		b.done += st.wheels[i].done
+		b.done += st.wheels[i].createsDone
 		mu.RUnlock()
 	}
 	b.begun = st.bookBegun.Load()
 	for i := range st.wheels {
 		mu := &st.index.shards[i].mu
 		mu.RLock()
-		b.begun += st.wheels[i].begun
+		b.begun += st.wheels[i].reclaimsBegun
 		mu.RUnlock()
 	}
 	for i := range st.subLocks {
@@ -786,7 +791,7 @@ func (st *cgStore) sweepSlotN(shard, slot, nowSec, budget uint32, clear cgClearS
 	for _, idx := range dead {
 		sh.remove(st.sessions.at(idx).keyOf(cgFwd).hash(), idx, cgFwd)
 	}
-	w0.begun += uint64(len(dead))
+	w0.reclaimsBegun += uint64(len(dead))
 	sh.mu.Unlock()
 
 	// Reverse entries hash to other shards: take those locks separately, never
@@ -1317,8 +1322,7 @@ func (h *CGStoreHandle) Lookup(proto uint8, src uint32, sport uint16, dst uint32
 			"endpoint-independent filtering would admit this packet and create one"
 		return out
 	}
-	if idx, ok := st.mapLookup(st.mapFwd, mapFwdKey(proto, src, sport, vrf), cgFwd); ok {
-		m := st.mappings.at(idx)
+	if m, ok := st.mappingByInside(proto, src, sport, vrf); ok {
 		out.HasMapping = true
 		out.InAddr, out.InPort = m.inAddr, m.inPort
 		out.ExtAddr, out.ExtPort = m.extAddr, m.extPort

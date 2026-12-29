@@ -32,7 +32,9 @@ package dataplane
 //     measurement asking for them
 //
 // Expiry (the timer wheel) is nat_wheel.go; the port/block allocator is
-// nat_pba.go. This file is storage only.
+// nat_pba.go. This file is the storage, and the one step that makes a session in it: publish
+// puts the index entries in, files the session in the wheel and counts it, all under the
+// locks of its two shards.
 
 import (
 	"sync"
@@ -45,6 +47,10 @@ import (
 //
 // Field order is chosen for size, not aesthetics: the 32-bit addresses first,
 // then the 16-bit ports, leaves only four bytes unused, between pkts and bytes.
+//
+// A new field has to be set in install, before the session is published. One that comes
+// from the mapping belongs in mappingSnapshot (and in owns, if it tells two apart), and
+// one that `show nat sessions` shows in cgListed.
 type cgSession struct {
 	inAddr  uint32 // inside (subscriber) address
 	remAddr uint32 // remote peer
@@ -426,7 +432,9 @@ func cgSlotDir(dir cgDir) uint32 {
 
 // place finds the slot for a new entry, and returns it with what it holds. That is the
 // slot that has this key in this direction, or else an empty one: the first on the way,
-// or with skip 1 the second, if another new entry takes the first. At least one slot of a
+// or with skip 1 the second, if another new entry takes the first. (Both entries of a
+// session can be in one shard, and their searches can end at the same empty slot: then the
+// forward one has it, and the reverse one has the next.) At least one slot of a
 // shard is empty (publish). If it is the only one, skip 1 returns it as well, and publish
 // finds that there is no room. The caller holds the shard's write lock.
 func (st *cgStore) place(sh *cgIndexShard, k cgKey, h uint32, dir cgDir, skip int) (*cgSlot, uint32) {
@@ -454,7 +462,7 @@ const (
 	cgSessTwin                // another worker has made a session of this conversation
 	cgSessTaken               // another conversation's session has one of the keys
 	cgSessFull                // no record or no slot is left
-	cgSessRefused             // a limit of the subscriber, or no external port
+	cgSessRefused             // nothing was made: a limit, no port, no record, or a mapping about to go
 )
 
 // publish puts a session in the index, with both entries, and in the wheel, or does
@@ -489,6 +497,7 @@ func (st *cgStore) publish(idx, state, nowSec uint32) cgPublished {
 	}
 	flive, rlive := st.live(fsess), st.live(rsess)
 	if flive || rlive {
+		// A forward entry is the bare number of the session; the reverse bit is masked off.
 		if flive && rlive && fsess == rsess&cgSlotIdxMask && st.sessions.at(fsess).mapIdx == se.mapIdx {
 			return cgSessTwin
 		}
@@ -514,7 +523,7 @@ func (st *cgStore) publish(idx, state, nowSec uint32) cgPublished {
 	fslot.store(fh, idx)
 	rslot.store(rh, idx|cgSlotRevBit)
 	st.wheelInsertLocked(fh>>24, idx, nowSec)
-	st.wheels[fh>>24].done++ // all that the creation reserved is the session's now
+	st.wheels[fh>>24].createsDone++ // all that the creation reserved is the session's now
 	st.created.Add(1)
 	st.countProto(cgProtoOf(state), +1)
 	return cgSessNew

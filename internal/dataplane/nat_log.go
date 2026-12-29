@@ -674,7 +674,7 @@ func (h *CGStoreHandle) AllocPortsForTest(inAddr uint32, n int) int {
 			st.giveUp(idx)
 			break
 		}
-		st.bookDone.Add(1)
+		st.bookDone.Add(1) // of subscriberAcquire: the reservation is kept
 		if sub.pairAddr.Load() == 0 {
 			sub.pairAddr.CompareAndSwap(0, sub.blkAddr.Load())
 		}

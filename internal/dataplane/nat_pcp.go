@@ -161,7 +161,7 @@ func (h *CGStoreHandle) PinMapping(req CGPinReq) (CGPinResult, CGPinStatus) {
 		return CGPinResult{}, CGPinAlreadyPinned
 	}
 	st.pcpPinned.Add(1)
-	st.bookDone.Add(1)
+	st.bookDone.Add(1) // of subscriberAcquire: the lease keeps the reservation
 	return CGPinResult{
 		ExtAddr: m.extAddr, ExtPort: m.extPort,
 		MapIdx: mapIdx, SubIdx: subIdx, Created: created,
