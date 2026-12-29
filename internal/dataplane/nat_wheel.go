@@ -214,11 +214,43 @@ func (t *cgTimeouts) forState(state uint32) uint32 {
 // that the cursor has passed (cgFileSlot), whatever the clock reading it is filed
 // with.
 //
-// The clock is the wall clock. If it is set back, the schedule waits until the
-// clock has caught up with the cursor. A session that is filed in that time goes to
-// the first position the cursor has not passed and is looked at when the schedule
-// goes on. If it is set forward, the schedule is behind by the size of the step and
-// makes up for it at cgCPSweepBudget positions a second.
+// The clock is the wall clock, and it can be set.
+//
+// Set back, the schedule waits until the clock has caught up with the cursor. No
+// position is visited by it meanwhile, so sessions do not end at their timeout,
+// and the store says so (NATSweepStats.WaitSec). Positions with work left are
+// still gone on with, and a session there that is past its timeout by the clock
+// as it is now ends. A session that is filed in that time goes to the first slot
+// in which the cursor has not passed its shard, or to the slot of its own deadline
+// if that is later, and is looked at when the schedule comes there.
+// Sessions that were last used by the clock before the step live longer by the
+// size of the step.
+//
+// Set forward, or after the machine was paused, the schedule is behind by the size
+// of the step, and sessions that were idle are past their timeout by the new clock:
+// they end. The cursor makes up for it at up to cgCPSweepBudget positions a second,
+// a quarter of the wheel, and leaves out whole turns of the wheel if it is more
+// than one behind. So it is on time again within about four seconds, or as soon as
+// it has looked at the sessions that the step ended, of which a tick may look at
+// its part of cgCPSweepExamBudget and takes the time that takes.
+// Until then the store reports the lag, and a session that is made in that time
+// may be looked at late by as much.
+//
+// One case is not within a slot even when the sweep has made up for the step. After
+// a step of about a turn of the wheel or more, the cursor comes by every slot of
+// the wheel on its way, also the one a session made just after the step is filed
+// in for the turn to come. A visit moves what it keeps out of the slot it empties,
+// so that session goes one slot on. If the position still holds more of the turn
+// before than a visit looks at, the session can be met there again and moved again
+// after the cursor has passed both slots, and it then ends up to two slots after
+// its timeout, 17 s, not one.
+//
+// The two do not undo each other. A clock that is set forward by mistake and set
+// back when the mistake is seen leaves the cursor where the sweep had taken it by
+// then, and the schedule waits for that: up to the whole of the step, if the sweep
+// had made up for it, and less if the clock was set back before it had.
+//
+// A clock that cannot be set is not used yet.
 type wheelSched struct {
 	cursor atomic.Uint64 // the next position to visit; everything before it is done
 }
@@ -234,6 +266,14 @@ func (s *wheelSched) claim(nowTick, budget uint64) (uint64, uint64) {
 		cur := s.cursor.Load()
 		if cur >= target {
 			return 0, 0 // at the clock, or ahead of a clock that was set back
+		}
+		// More than a turn of the wheel behind: the clock was set forward by more
+		// than 8192 s. Every position is due then, and one turn visits every one
+		// of them, so the turns before the last are left out.
+		const turn = cgIndexShards * cgWheelSlots
+		if target-cur > turn {
+			s.cursor.CompareAndSwap(cur, target-turn)
+			continue
 		}
 		n := min(target-cur, budget)
 		if s.cursor.CompareAndSwap(cur, cur+n) {

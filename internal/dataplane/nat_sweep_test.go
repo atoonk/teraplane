@@ -854,6 +854,43 @@ func TestSweepStatsShowTheLag(t *testing.T) {
 	}
 }
 
+// The numbers after the clock was set back. A position that owes work and lies ahead of
+// the clock is not late: it was taken for one of the wheel's last turn, and a step back of
+// three seconds read as a lag of 8182 s. And the wait itself shows: the schedule visits nothing until
+// the clock is back where the cursor is, which read as no lag at all.
+func TestSweepStatsAfterTheClockWasSetBack(t *testing.T) {
+	const timeout, shard = 30, 9
+	r := newSweepRig(t, 1<<16, 130, NATTimeoutSet{UDP: timeout})
+	at := func(sec uint32) NATSweepStats { return r.st.sweepStats(cgLastTick(sec)) }
+	r.markOwing(shard, 16) // the slot of second 130
+	if got := at(130); got.Owing != 1 || got.LagSec != 0 || got.WaitSec != 0 {
+		t.Fatalf("at second 130, a position of the clock's slot owes work: %+v, want no lag and no wait", got)
+	}
+	// Back to 127: the clock is 3 s behind the cursor, and the position is ahead of it.
+	if got := at(127); got.Owing != 1 || got.WaitSec != 3 || got.LagSec != 3 {
+		t.Errorf("the clock set back by 3 s: %+v, want a wait of 3 s and a lag of 3 s", got)
+	}
+	// Back by much more than a turn of the wheel would hide.
+	if got := at(10); got.WaitSec != 120 || got.LagSec != 120 {
+		t.Errorf("the clock set back by 120 s: %+v, want a wait of 120 s and a lag of 120 s", got)
+	}
+	// A part of a second is a wait too, and counts as a whole one.
+	if got := r.st.sweepStats(cgLastTick(130) - 3); got.WaitSec != 1 || got.LagSec != 1 {
+		t.Errorf("the clock three ticks behind the cursor: %+v, want a wait of 1 s", got)
+	}
+	// The clock has caught up, the position is done.
+	r.st.sweepPending(130, cgPendingBudget)
+	if got := at(131); got.Owing != 0 || got.WaitSec != 0 || got.LagSec != 1 {
+		t.Errorf("the clock is past the cursor again by a second: %+v, want no wait and a lag of 1 s", got)
+	}
+	// A position that is late and one that is ahead of the clock: the late one counts.
+	r.markOwing(shard, 3)  // seconds 24 to 31
+	r.markOwing(shard, 16) // ahead of second 125
+	if got := at(125); got.Owing != 2 || got.WaitSec != 5 || got.LagSec != 125-33 {
+		t.Errorf("one position late since second 33 and one ahead of the clock, at second 125: %+v, want a lag of %d s", got, 125-33)
+	}
+}
+
 // The lag of positions that owe work is that of the oldest, also when the wheel has turned
 // and the oldest has the higher number.
 func TestSweepLagIsOfTheOldestPositionAcrossTheWheelsEnd(t *testing.T) {
@@ -894,4 +931,67 @@ func TestPassGivesOnePositionAVisitsWorthAtATime(t *testing.T) {
 	}
 	testHookSweepHold = nil
 	r.atRest()
+}
+
+// The wait is from the clock as it is to the time the cursor stands for, rounded up once,
+// also when the clock is set back to before the store was made: a session's time is the
+// store's beginning then, the wait is not. Worked out from the clamped clock, a step of
+// 2.65 s on a store of 1.75 s read as no wait at all.
+func TestWaitForAClockThatWasSetBackIsExact(t *testing.T) {
+	const tick = int64(time.Second / cgSweepHz)
+	st := newTestStore(t, 1<<12)
+	st.epoch = 1_000_000 * int64(time.Second) // a fixed beginning
+	for _, c := range []struct {
+		name   string
+		swept  uint64 // the last tick the sweep did
+		nowNs  int64  // the clock after that, from the store's beginning
+		want   uint32
+		behind uint32 // the lag the schedule has by itself
+	}{
+		{"the clock where the sweep left it", 80, 80 * tick, 0, 0},
+		{"a moment later", 80, 80*tick + 5, 0, 0},
+		{"a nanosecond short", 80, 80*tick - 1, 1, 0},
+		{"a second short", 80, 72 * tick, 1, 0},
+		{"a second and a nanosecond", 80, 72*tick - 1, 2, 0},
+		{"2.65 s back on a store of 1.75 s: before its beginning", 14, -900 * int64(time.Millisecond), 3, 0},
+		{"3599.1 s back on a store of 10 s", 80, -35891 * int64(time.Second) / 10, 3600, 0},
+		{"an hour back to the store's beginning exactly", 8 * 3600, 0, 3600, 0},
+		{"the clock ahead by 20 s: no wait, a lag", 80, (80 + 160) * tick, 0, 20},
+	} {
+		// The cursor of a sweep that did that tick and was on time.
+		cursor := (c.swept - cgSweepTrail) * cgSweepPerTick
+		st.sched.cursor.Store(cursor)
+		got := st.sweepStatsAt(st.epoch+c.nowNs, cursor)
+		lag := c.behind
+		if c.want > lag {
+			lag = c.want
+		}
+		if got.WaitSec != c.want || got.LagSec != lag {
+			t.Errorf("%s: a wait of %d s and a lag of %d s, want %d and %d", c.name, got.WaitSec, got.LagSec, c.want, lag)
+		}
+	}
+}
+
+// A store that was just made is not waiting for the clock. Its cursor has not moved and
+// stands for the store's beginning, not for the ticks the schedule trails by, which the
+// clock has yet to go through: for its first 875 ms a new store said that it waited a
+// second for a clock that was set back, after every commit that makes a store. A clock
+// before the store's beginning is still a wait, the whole of it.
+func TestNewStoreDoesNotWaitForTheClock(t *testing.T) {
+	st := newTestStore(t, 1<<12)
+	st.epoch = 1_000_000 * int64(time.Second)
+	ms := int64(time.Millisecond)
+	for _, c := range []struct {
+		nowNs int64 // from the store's beginning
+		want  uint32
+	}{{0, 0}, {100 * ms, 0}, {500 * ms, 0}, {874 * ms, 0}, {875 * ms, 0}, {3000 * ms, 0},
+		{-1, 1}, {-2500 * ms, 3}, {-3600 * 1000 * ms, 3600}} {
+		if got := st.sweepStatsAt(st.epoch+c.nowNs, 0); got.WaitSec != c.want || (c.want > 0 && got.LagSec != c.want) {
+			t.Errorf("a new store with the clock %d ms from its beginning: a wait of %d s and a lag of %d s, want a wait of %d",
+				c.nowNs/ms, got.WaitSec, got.LagSec, c.want)
+		}
+	}
+	if got := (&CGStoreHandle{st: newTestStore(t, 1<<12)}).Stats().Sweep; got.WaitSec != 0 || got.LagSec != 0 {
+		t.Errorf("a store that was just made: %+v, want no wait and no lag", got)
+	}
 }

@@ -108,11 +108,17 @@ type NATSweepStats struct {
 	// while a tick takes longer than that or waits for a clear.
 	Passes uint64
 	// LagSec is how far the sweep is behind, in seconds: how far its schedule is
-	// behind the clock, or how long ago the visits of the oldest position that
-	// owes work were due, whichever is more. It is zero when the sweep keeps up.
+	// behind the clock, how long ago the visits of the oldest position that owes
+	// work were due, or how long the schedule waits for a clock that was set back
+	// (WaitSec), whichever is most. It is zero when the sweep keeps up.
 	// The age of a position is known within one turn of the wheel, 8192 s: one
 	// that has owed work for longer reads as that much less.
 	LagSec uint32
+	// WaitSec is not zero after the clock was set back: the sweep's schedule is
+	// ahead of the clock by so many seconds, rounded up, and waits for it. Until
+	// then it visits nothing, so idle sessions may stay longer. Positions with
+	// work left are still gone on with. It counts into LagSec.
+	WaitSec uint32
 }
 
 // NATPortStat is one external address's occupancy, in BOTH resources it can run

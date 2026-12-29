@@ -709,10 +709,21 @@ func (st *cgStore) wheelUnlinkLocked(shard, idx uint32) bool {
 // of each (sweepSessions).
 const (
 	// cgCPSweepBudget is how many positions the schedule may take in a second.
-	// The clock owes cgIndexShards/cgTickSec = 32, so 32 keeps pace exactly and
-	// 256 also catches up at eight times real time, which is what a sweep that
-	// was held up needs. What bounds a tick's work is cgCPSweepExamBudget.
-	cgCPSweepBudget = 256
+	// The clock owes cgIndexShards/cgTickSec = 32, and that is all a sweep that
+	// is on time takes. The rest is for one that is behind: the clock was set
+	// forward, the machine was paused, or the sweep was held up. 65,536 positions
+	// are a quarter of the wheel, 2,048 s of the schedule, so the whole wheel is
+	// gone round in four seconds, if the positions are as good as empty. That
+	// they are, for most of a step: a position holds the sessions of one shard
+	// whose deadlines are in the same eight seconds, and the positions of an hour
+	// that nobody saw hold what was due in the minutes before the step and
+	// nothing else. What bounds a tick's work is cgCPSweepExamBudget, not this.
+	//
+	// It was 256, eight times real time, and with the workers' share gone that
+	// was the only cursor there is: a step of an hour took 514 s to make up, one
+	// of a day 3.4 hours, and all that time sessions made after the step were
+	// looked at up to a turn of the wheel late.
+	cgCPSweepBudget = 65536
 
 	// cgCPSweepExamBudget is how many sessions the visits that the schedule owes
 	// may look at in a second, all of them together. It is a budget: how many
@@ -1389,6 +1400,10 @@ func (st *cgStore) SetTimeouts(t NATTimeoutSet) {
 // Stats summarizes the table for `show nat` and /metrics.
 func (h *CGStoreHandle) Stats() NATStoreStats {
 	st := h.st
+	// The cursor before the clock: a tick of the sweep that comes in between
+	// leaves the clock at or past where that cursor stands, and not short of it,
+	// which would read as a wait for the clock.
+	cursor := st.sched.cursor.Load()
 	out := NATStoreStats{
 		Active: st.Active(),
 		TCP:    int(st.tcpN.Load()),
@@ -1396,19 +1411,50 @@ func (h *CGStoreHandle) Stats() NATStoreStats {
 		ICMP:   int(st.icmpN.Load()),
 		Other:  int(st.otherN.Load()),
 		Ports:  st.ports.used(),
-		Sweep:  st.sweepStats(st.nowTick(time.Now().UnixNano())),
+		Sweep:  st.sweepStatsAt(time.Now().UnixNano(), cursor),
 	}
 	return out
 }
 
-// sweepStats says how the expiry sweep is doing at nowTick. It costs the packets
-// nothing: a few counters, and only if positions owe work one read lock a shard.
+// sweepStats is sweepStatsAt at the beginning of a tick of the store's clock, with
+// the cursor as it is.
 func (st *cgStore) sweepStats(nowTick uint64) NATSweepStats {
+	return st.sweepStatsAt(st.epoch+int64(nowTick)*int64(time.Second/cgSweepHz), st.sched.cursor.Load())
+}
+
+// sweepStatsAt says how the expiry sweep is doing at nowNs by the wall clock, with
+// its cursor at the given position. It costs the packets nothing: a few counters,
+// and only if positions owe work one read lock a shard.
+func (st *cgStore) sweepStatsAt(nowNs int64, cursor uint64) NATSweepStats {
+	nowTick := st.nowTick(nowNs)
 	out := NATSweepStats{
 		Passes:   st.passes.Load(),
 		Examined: st.examined.Load(),
 		Owing:    int(st.pendingN.Load()),
 		LagSec:   uint32(st.sched.behind(nowTick) / (cgIndexShards / cgTickSec)),
+	}
+	// The cursor ahead of the clock: the clock was set back, and the schedule
+	// waits for it. The cursor stands for a time, the tick at which the clock had
+	// brought it there: its positions at cgSweepPerTick a tick, and the ticks the
+	// schedule trails by. The wait is from the clock to that time, in whole
+	// seconds, rounded up once. The clock is not clamped for this as it is for a
+	// session's time (nowSec): set back to before the store was made, it is still
+	// the whole of the step that the schedule waits for. It visits nothing until
+	// then, so the wait is lag as well.
+	//
+	// A cursor that has not moved stands for the store's beginning: the ticks of
+	// the trail are yet to come for a store that was just made, and it does not
+	// wait for a clock that was set back.
+	const tickNs = int64(time.Second / cgSweepHz)
+	var stands int64
+	if cursor != 0 {
+		stands = (int64(cursor/cgSweepPerTick) + cgSweepTrail) * tickNs
+	}
+	if wait := stands - (nowNs - st.epoch); wait > 0 {
+		out.WaitSec = uint32((wait + int64(time.Second) - 1) / int64(time.Second))
+		if out.WaitSec > out.LagSec {
+			out.LagSec = out.WaitSec
+		}
 	}
 	if out.Owing == 0 {
 		return out

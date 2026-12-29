@@ -104,12 +104,12 @@ func TestCGNATRaceSoak(t *testing.T) {
 	}
 
 	// The sweep's clock, see below. It is far ahead of the store's, and the sweep's
-	// cursor takes a slot a call on its way there. New sessions are filed some
-	// forty slots on (a timeout of 300 s), or where the cursor is once it is
-	// further. A clear and a tick of the sweep take turns, and under the race
-	// detector a clear is so much the longer one that the sweep gets about one tick
-	// for each clear. Without this head start, before anything else runs, the
-	// clears would have taken every session before the cursor came to the first.
+	// cursor has to make up for that first: a turn of the wheel, a quarter of it
+	// a call. New sessions are filed where the cursor is. A clear and a tick of the
+	// sweep take turns, and under the race detector a clear is so much the longer
+	// one that the sweep gets about one tick for each clear. Without this head
+	// start, before anything else runs, the sweep would spend those ticks on the
+	// way, and the clears would have taken every session before it was on time.
 	simBase := uint32(time.Now().Unix())
 	for range 64 {
 		h.SweepSessionsAt(simBase)
@@ -142,7 +142,10 @@ func TestCGNATRaceSoak(t *testing.T) {
 	// while four forwarders insert into the same slots.
 	//
 	// A slot of the wheel a call: a new session is filed where the sweep's cursor
-	// is, so each call comes to what was made since the last but one.
+	// is, so each call comes to what was made since the last but one. With a clock
+	// that moved a tenth of a second a call the cursor took eighty calls for a
+	// slot, and whether the sweep ended anything before the clears had taken it
+	// all was a matter of which actor ran first.
 	actor(func() {
 		for i := 0; i < iters && !stop.Load(); i++ {
 			at := simBase + uint32(i)*cgTickSec
