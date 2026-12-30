@@ -194,13 +194,19 @@ func TestNATSweeperTicksAtTheStoresInterval(t *testing.T) {
 }
 `))
 	t.Cleanup(r.stopNATBlockSweep)
-	from := r.natStore().Stats().Sweep.Passes
+	from, paced := r.natStore().Stats().Sweep.Passes, r.natStore().Stats().Sweep.Paced
 	const wait = 3 * time.Second
 	time.Sleep(wait)
 	got := r.natStore().Stats().Sweep.Passes - from
 	// 24 on an idle machine. A busy one loses some, never more than there are.
 	if want := uint64(wait / dataplane.CGSweepInterval); got < want/2 || got > want+2 {
 		t.Errorf("%d ticks of the sweep in %v, want about %d", got, wait, want)
+	}
+	// And they are the ticks that pause between their chunks when there are any
+	// (the store's own tests hold that they do): without pauses the ticks slow the
+	// packet workers. Only a tick that is late has none.
+	if paced := r.natStore().Stats().Sweep.Paced - paced; paced < got/2 {
+		t.Errorf("%d of %d ticks of the sweep were paced, want nearly all", paced, got)
 	}
 }
 

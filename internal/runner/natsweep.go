@@ -80,8 +80,11 @@ func (r *Runner) startNATBlockSweep() {
 		// running promptly against a session table that has stopped expiring
 		// reclaims nothing. Blocks: returns on a single atomic load when port
 		// blocks are off, so this costs nothing on a plain masquerade box.
+		// Both pause between their pieces of work, so that the packet workers
+		// are not slowed by a tick's worth in a row, and both stop pausing when
+		// the sweeper is stopped.
 		natSweepLoop(sw.stop, sessions.C, blocks.C,
-			func() { store.SweepSessions() }, func() { store.SweepBlocks() })
+			func() { store.SweepSessionsPaced(sw.stop) }, func() { store.SweepBlocksPaced(sw.stop) })
 	}()
 }
 

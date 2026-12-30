@@ -107,6 +107,9 @@ type NATSweepStats struct {
 	// while the store's owner sweeps it as it should (CGSweepInterval), by fewer
 	// while a tick takes longer than that or waits for a clear.
 	Passes uint64
+	// Paced is how many of the Passes were on time and so pause after each of
+	// their chunks (SweepSessionsPaced).
+	Paced uint64
 	// LagSec is how far the sweep is behind, in seconds: how far its schedule is
 	// behind the clock, how long ago the visits of the oldest position that owes
 	// work were due, or how long the schedule waits for a clock that was set back

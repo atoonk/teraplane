@@ -72,6 +72,8 @@ type cgStore struct {
 	// examined is how many sessions the expiry sweep has looked at, and passes
 	// how many ticks it has done.
 	examined, passes atomic.Uint64
+	// paced is how many of the passes were on time and made pauses.
+	paced atomic.Uint64
 	// pendingN is how many positions of the wheels are marked as owing work
 	// (cgWheel.pending). pendingShard is the shard the sweep goes on with them
 	// from next (sweepPending).
@@ -147,7 +149,10 @@ type cgStore struct {
 	//
 	// A clear waits for the tick of the sweep that is under way, and for a whole
 	// other clear if one is under way (0.2 s for one host among 765,000 sessions).
-	// A tick of a sweep that is on time is short. One of a sweep that is behind
+	// A tick of a sweep that is on time is short in work, and its pauses between
+	// the chunks (nat_pace.go) end when a clear says that it waits (walkWant): the
+	// clear then waits for the rest of the tick's work and at most one pause, a
+	// fraction of a millisecond. One of a sweep that is behind
 	// looks at up to a tick's part of the sessions (cgCPSweepExamBudget,
 	// cgPendingBudget, 262,144 together) and holds this for all of it: about
 	// 0.3 s on a quiet core by estimate, 0.8 to 2.2 s measured on a loaded
@@ -157,6 +162,15 @@ type cgStore struct {
 	// and nothing that holds another lock of the store waits for it. No packet
 	// takes it.
 	walkMu sync.Mutex
+
+	// walkWant is how many clears wait for walkMu or hold it. A tick of the sweep
+	// that sees it makes no more pauses.
+	walkWant atomic.Int32
+
+	// pace makes the pauses of the expiry sweep's tick. It is the tick's while
+	// it holds walkMu, and on only in a tick that the runner's ticker drives
+	// (sweepSessionsPaced).
+	pace cgPacer
 
 	// clearing is set while a clear walks. A packet moves a session by itself in
 	// one case, a reset or a second FIN, which takes the closed session to the slot
@@ -759,6 +773,44 @@ const (
 func (st *cgStore) sweepSessions(nowTick uint64, parts int) int {
 	st.walkMu.Lock()
 	defer st.walkMu.Unlock()
+	return st.sweepTick(nowTick, parts)
+}
+
+// sweepSessionsPaced is sweepSessions with a pause after each chunk while the
+// sweep is on time (nat_pace.go): what the runner's ticker calls. It does the
+// same work in the same order. stop ends the pauses when it is closed.
+//
+// clock is read with the lock held: a clear can have had it for many ticks, and by
+// a time from before that the sweep would take itself to be on time.
+func (st *cgStore) sweepSessionsPaced(clock func() uint64, parts int, stop <-chan struct{}) int {
+	st.walkMu.Lock()
+	defer st.walkMu.Unlock()
+	select {
+	case <-stop:
+		// Stopped while it waited for the lock: whoever stopped it waits for it,
+		// and the work that has come due meanwhile is not wanted any more.
+		return 0
+	default:
+	}
+	nowTick := clock()
+	onTime := st.sweepOnTime(nowTick)
+	if onTime {
+		st.paced.Add(1)
+	}
+	st.pace.begin(onTime, stop, &st.walkWant)
+	defer st.pace.end()
+	return st.sweepTick(nowTick, parts)
+}
+
+// sweepOnTime says that the sweep may pause: no more is due than the positions of
+// one tick, and no position has work left over from the tick before. Anything else
+// is a sweep that is behind.
+func (st *cgStore) sweepOnTime(nowTick uint64) bool {
+	return st.sched.behind(nowTick) <= cgSweepPerTick && st.pendingN.Load() == 0
+}
+
+// sweepTick is one tick of the sweep. The caller holds walkMu.
+func (st *cgStore) sweepTick(nowTick uint64, parts int) int {
 	st.passes.Add(1)
 	nowSec := uint32(nowTick / cgSweepHz)
 	return st.sweepScheduled(nowTick, nowSec, parts) + st.sweepPending(nowSec, cgPendingBudget/parts)
@@ -826,6 +878,8 @@ func (st *cgStore) sweepPosition(shard, slot, nowSec uint32, budget int) (examin
 		e, d, m := st.sweepSlotChunk(shard, slot, nowSec, chunk, cgClearSpec{}, swept, last)
 		examined, dead, more = examined+e, dead+d, m
 		budget -= e
+		// No lock of a shard is held here: the place for the pause.
+		st.pace.chunk()
 		if !m || e == 0 {
 			break
 		}
@@ -1223,6 +1277,10 @@ func (st *cgStore) clearExternal(pairs [][2]uint32, nowSec uint32) int {
 }
 
 func (st *cgStore) clearMatching(spec cgClearSpec, nowSec uint32) int {
+	// Said before the lock is asked for, so that a tick of the sweep that holds
+	// it stops pausing (walkWant).
+	st.walkWant.Add(1)
+	defer st.walkWant.Add(-1)
 	st.walkMu.Lock()
 	defer st.walkMu.Unlock()
 	st.clearing.Store(true)
@@ -1429,6 +1487,7 @@ func (st *cgStore) sweepStatsAt(nowNs int64, cursor uint64) NATSweepStats {
 	nowTick := st.nowTick(nowNs)
 	out := NATSweepStats{
 		Passes:   st.passes.Load(),
+		Paced:    st.paced.Load(),
 		Examined: st.examined.Load(),
 		Owing:    int(st.pendingN.Load()),
 		LagSec:   uint32(st.sched.behind(nowTick) / (cgIndexShards / cgTickSec)),

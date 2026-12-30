@@ -609,7 +609,13 @@ func (st *cgStore) releaseBlocksLocked(sub *cgSubscriber, nowSec uint32) int {
 //
 // This walk is also what interim re-logging reuses: same iterator, different
 // predicate.
-func (st *cgStore) sweepBlocks(nowSec uint32) {
+func (st *cgStore) sweepBlocks(nowSec uint32) { st.sweepBlocksPaced(nowSec, nil) }
+
+// sweepBlocksPaced is the walk with pauses: it reads three counters of every
+// subscriber, which the packet workers write when a session begins and ends, so
+// a long walk in one go pulls those lines away from them as the session sweep's
+// chunks do (nat_pace.go). pace nil is a walk without pauses.
+func (st *cgStore) sweepBlocksPaced(nowSec uint32, pace *cgPacer) {
 	if !st.blocks.on() {
 		return
 	}
@@ -637,7 +643,11 @@ func (st *cgStore) sweepBlocks(nowSec uint32) {
 		budget = cgBlockSweepBudget
 	}
 	pos := st.blkCursor.Load()
+	every := cgBlockPauseEvery(budget)
 	for i := 0; i < budget; i++ {
+		if pace != nil && i%every == every-1 && i != budget-1 {
+			pace.pause()
+		}
 		if pos >= limit {
 			pos = 0
 		}
@@ -717,6 +727,25 @@ func (h *CGStoreHandle) SweepBlocks() int {
 	return 0
 }
 
+// SweepBlocksPaced is SweepBlocks with short pauses in a long walk, for the
+// runner's ticker. stop ends the pauses when it is closed; the walk itself is
+// short and goes on to its end.
+func (h *CGStoreHandle) SweepBlocksPaced(stop <-chan struct{}) int {
+	if h == nil || h.st == nil {
+		return 0
+	}
+	st := h.st
+	before := st.blkLive.Load()
+	var pace cgPacer
+	// A session sweep that is behind waits for this walk: no pauses then.
+	pace.begin(st.sweepOnTime(st.nowTick(time.Now().UnixNano())), stop, nil)
+	st.sweepBlocksPaced(st.nowSec(time.Now().UnixNano()), &pace)
+	if n := before - st.blkLive.Load(); n > 0 {
+		return int(n)
+	}
+	return 0
+}
+
 // SweepBlocksAt is SweepBlocks at a caller-supplied store-second, for tests that
 // drive simulated time rather than waiting on a wall clock.
 func (h *CGStoreHandle) SweepBlocksAt(nowSec uint32) int {
@@ -744,12 +773,25 @@ const CGSweepInterval = time.Second / cgSweepHz
 //
 // One call does an eighth of a second's work: the positions of the wheel that
 // have fallen due since the last, and a share of those left over. It holds a
-// shard's lock for cgSweepChunk sessions at a time.
+// shard's lock for cgSweepChunk sessions at a time, without a pause
+// between them.
 func (h *CGStoreHandle) SweepSessions() int {
 	if h == nil || h.st == nil {
 		return 0
 	}
 	return h.st.sweepSessions(h.st.nowTick(time.Now().UnixNano()), cgSweepHz)
+}
+
+// SweepSessionsPaced is SweepSessions with a pause after each of those holds while
+// the sweep is on time, so that the packet workers are not slowed by a tick's
+// work in a row (nat_pace.go). It is the one for a ticker beside running
+// workers. stop ends the pauses when it is closed: the tick then ends as fast
+// as one without them.
+func (h *CGStoreHandle) SweepSessionsPaced(stop <-chan struct{}) int {
+	if h == nil || h.st == nil {
+		return 0
+	}
+	return h.st.sweepSessionsPaced(func() uint64 { return h.st.nowTick(time.Now().UnixNano()) }, cgSweepHz, stop)
 }
 
 // SweepSessionsAt is SweepSessions at a caller-supplied store-second, for tests
