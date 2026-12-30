@@ -52,7 +52,9 @@ type Worker struct {
 	io   ioPort
 	stop chan struct{}
 	done chan struct{}
-	core int // -1 = unpinned
+	core int // the CPU of the `cores` list, -1 = none
+	// unplaced is set when the kernel refused to put the worker there.
+	unplaced atomic.Bool
 	// queues names the hardware queues this worker owns ("eno2:q0"), for `show
 	// workers`. Empty on shapes where a worker's queues are not a property
 	// worth stating (one worker over every port). Set once at construction,
@@ -1724,11 +1726,7 @@ func start(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, 
 			return nil, err
 		}
 		dp.Sink = r.wrapSink(cfg, iop)
-		core := -1
-		if ifc, ok := cfg.Interfaces[single]; ok && len(ifc.Cores) > 0 {
-			core = ifc.Cores[0]
-		}
-		r.Workers = append(r.Workers, newWorker(0, dp, r.wrapSource(cfg, iop, 0), core))
+		r.Workers = append(r.Workers, newWorker(0, dp, r.wrapSource(cfg, iop, 0), onlyWorkerCore(cfg, ifNames)))
 	}
 
 	// Every socket is bound now, so confirm the kernel ifindexes published
@@ -3210,7 +3208,7 @@ type WorkerStats struct {
 func (r *Runner) Stats() []WorkerStats {
 	out := make([]WorkerStats, len(r.Workers))
 	r.ExecEach(func(i int, dp *dataplane.Dataplane) {
-		s := WorkerStats{ID: r.Workers[i].ID, Core: r.Workers[i].core,
+		s := WorkerStats{ID: r.Workers[i].ID, Core: r.Workers[i].placedOn(),
 			Queues:    append([]string(nil), r.Workers[i].queues...),
 			Polls:     r.Workers[i].idlePolls(),
 			RxPackets: dp.RxPackets, RxBytes: dp.RxBytes,
@@ -4632,14 +4630,72 @@ func SetAdaptivePoll(on bool) (prev bool) { return adaptivePoll.Swap(on) }
 // it high, turning a lost wakeup into a visible hang instead of a 1ms mask).
 var idleSleepTimeoutMs = 1
 
+// place puts the calling thread on the worker's CPU. Without that CPU a worker still
+// forwards, wherever the kernel runs it.
+func (w *Worker) place() {
+	if w.core < 0 {
+		return
+	}
+	var set unix.CPUSet
+	set.Set(w.core)
+	if err := unix.SchedSetaffinity(0, &set); err != nil {
+		w.unplaced.Store(true)
+		slog.Warn("a worker is not on the CPU that `cores` gives it: this process may not use it, or there is none",
+			"worker", w.ID, "cpu", w.core, "err", err)
+	}
+}
+
+// onlyWorkerCore is the CPU for the one worker of all these interfaces, or -1: that of the
+// first interface with a `cores` list. The others may have none, or another one.
+func onlyWorkerCore(cfg *config.Config, ifNames []string) int {
+	core, from := -1, ""
+	for _, n := range ifNames {
+		switch cores := cfg.Interfaces[n].Cores; {
+		case len(cores) == 0:
+		case core < 0:
+			core, from = cores[0], n
+		case cores[0] != core:
+			slog.Warn("one worker serves all interfaces, and their `cores` do not agree: the first one counts",
+				"interface", from, "cpu", core, "not_used", n, "its_cpu", cores[0])
+		}
+	}
+	return core
+}
+
+// checkCores returns an error if the process cannot run on one of the CPUs. It tries them: the
+// CPUs a thread has now are not all it may have, for example with isolcpus or under taskset.
+func checkCores(cores []int) error {
+	if len(cores) == 0 {
+		return nil
+	}
+	bad := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread() // and no unlock, so that the thread ends here
+		for _, c := range cores {
+			var set unix.CPUSet
+			set.Set(c)
+			if err := unix.SchedSetaffinity(0, &set); err != nil {
+				bad <- fmt.Errorf("cores: this process may not run on CPU %d, or there is none (%w)", c, err)
+				return
+			}
+		}
+		bad <- nil
+	}()
+	return <-bad
+}
+
+// placedOn is the CPU the worker is held on, or -1.
+func (w *Worker) placedOn() int {
+	if w.unplaced.Load() {
+		return -1
+	}
+	return w.core
+}
+
 func (w *Worker) run(frameSize int) {
 	defer close(w.done)
 	runtime.LockOSThread()
-	if w.core >= 0 {
-		var set unix.CPUSet
-		set.Set(w.core)
-		_ = unix.SchedSetaffinity(0, &set)
-	}
+	w.place()
 	// Claim the owned queues' placement before the first sweep, so a
 	// backend that places the first goroutine to touch a queue places
 	// this one and not a worker that merely transmits there.

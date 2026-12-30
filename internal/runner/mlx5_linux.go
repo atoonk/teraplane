@@ -129,6 +129,12 @@ func (r *Runner) openMlx5Device(cfg *config.Config, name string, rx, tx int) (*p
 		// cutting a tagged packet mid-header.
 		opts = append(opts, pktmlx5.WithEthernetHeaderLen(18))
 	}
+	if config.AnyCores(cfg) {
+		// Worker.run puts the workers there. packetio would move them to CPUs of its
+		// own choice as soon as they use a queue, also one of an interface that has no
+		// list itself.
+		opts = append(opts, pktmlx5.WithoutAffinity())
+	}
 	dev, err := pktmlx5.Open(name, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("mlx5 %s: %w", name, err)
