@@ -395,14 +395,18 @@ between "r2 is Active on $I, milliseconds after the switch's last LACPDU (3 s, t
 # machine. r1 advertises once a second for as long as it has its bundle. r2 is
 # Active 3.61 s after the last advertisement that reached it (its Active Down
 # Interval: three advertisement intervals and its skew time of 0.609 s). That
-# advertisement left r1 between a whole interval and no time at all before the
-# bundle went, so the cut is from 3.61 - 1.00 = 2.61 s to 3.61 s. The low bound
-# is 2.61 s less a tenth of a second, for an advertisement that left late on a
-# busy machine.
-# It was 120 pings, taken for 2.4 s: a cut of the least length read as 116 to
-# 129 pings where ping was slow, and failed about three runs in a hundred.
+# advertisement left r1 up to a whole interval before the bundle went: 1.00 s.
+# And the bundle does not go at once. Each member times out 3 s after its own
+# last LACPDU, and those of the two members are up to a second apart. The
+# advertisements all go by one member. When the switch drops that one first, a
+# ping by the other is still answered for as long: another 1.00 s. So the cut
+# is from 1.61 s to 3.61 s. (Seen with the switch's own member states recorded:
+# three cuts of 2.41 to 2.48 s, each with pings answered for 0.2 to 0.4 s after
+# the advertisements' member had gone.) The low bound is a tenth of a second
+# less. It is still far above the 0.6 s after which r2 takes
+# over when r1 says goodbye.
 # The high bound is as it was, 260 pings at 20 ms: 3.61 s and r2's takeover.
-outage "over the failure (host -> server)" 2510 5200
+outage "over the failure (host -> server)" 1510 5200
 sleep 1.5
 kill $C_a0 $C_a1 $C_a2 $C_b2 $D_a0 $D_a1 2>/dev/null; wait $C_a0 $C_a1 $C_a2 $C_b2 $D_a0 $D_a1 2>/dev/null
 n=$(tcpdump -n -r "$RUNDIR/cut.a2.pcap" 2>/dev/null | grep -c "vrid 20, prio 0,")
