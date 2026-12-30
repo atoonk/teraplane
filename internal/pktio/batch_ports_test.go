@@ -63,6 +63,9 @@ func steady(n int) ringLoad { return func(int, *rand.Rand) int { return n } }
 // whether its driver stops at 32 or fills the vector, and whatever the drivers of the
 // others do.
 func TestTheTurnsOfSeveralPortsLoseNothing(t *testing.T) {
+	// It is about turns, over very many sweeps. With gaps between the buffers and the
+	// checks that go with them it takes eight minutes and finds nothing more.
+	t.Setenv("TERAPLANE_POOL_GAP", "")
 	loads := map[string]func(port, ports int) ringLoad{
 		// The last port begins with exactly 32. Later the others leave room for no more when
 		// they come first, and with five ports every 65th sweep has the same order.

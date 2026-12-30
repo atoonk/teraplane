@@ -580,7 +580,10 @@ func (p *Port) UmemPool() *dataplane.BufferPool {
 	}
 	if p.zcPool == nil {
 		// reg.Bytes() is the socket's UMEM (packetio's afxdp Region aliases
-		// it, no copy), so BufferID = Addr/FrameSize arithmetic below holds.
+		// it, no copy), so BufferID = Addr/Stride arithmetic below holds.
+		// FrameSize is how far apart the frames lie. An AF_XDP chunk also holds
+		// that much. With another backend a frame may hold less, and then its
+		// capacity is that and not FrameSize: nothing would notice the mistake.
 		pool, err := dataplane.NewExternalPool(p.reg.Bytes(), p.reg.FrameSize(), p.reg.FrameSize())
 		if err != nil {
 			panic("afxdp: " + err.Error()) // the socket is open: its region has frames

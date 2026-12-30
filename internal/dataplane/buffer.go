@@ -449,8 +449,9 @@ func (p *BufferPool) Data(id BufferID) []byte {
 // of Data does with the buffer: what is behind a packet is not the packet's.
 //
 // It does not check that they end inside the buffer. That is up to whoever writes DataOff
-// and Length: an arrival that does not fit is refused, and whatever changes a header moves
-// the start of a packet and not its end. checkPacket looks at it in tests.
+// and Length: a driver, which must not give a length its buffer has no room for, and
+// whatever changes a header, which moves the start of a packet and not its end. checkPacket
+// looks at it in tests.
 func (p *BufferPool) Bytes(id BufferID, m *PacketBuffer) []byte {
 	off := int(id)*p.stride + int(m.DataOff)
 	end := off + int(m.Length)
