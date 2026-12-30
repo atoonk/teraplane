@@ -30,6 +30,17 @@ type DpdkPortInfo struct {
 	OutErrors uint64
 }
 
+// Lost is how many packets found no buffer in the card's receive rings, as far as its
+// driver says. Packets with receive errors are not in it. mlx5 counts in NoBuffer the
+// buffers of every refill that failed, hundreds at a time, also when it gets them a moment
+// later and nothing is lost. What is lost is in Missed there.
+func (i DpdkPortInfo) Lost() uint64 {
+	if i.Driver == "mlx5_pci" {
+		return i.Missed
+	}
+	return i.Missed + i.NoBuffer
+}
+
 // dpdkDeviceString resolves what to hand dpdk.Open: the `dpdk { device }`
 // string when written, else the interface name (a kernel netdev the backend
 // maps to its PCI address). A net_af_packet vdev opens ONE queue pair

@@ -175,3 +175,12 @@ func TestDpdkFrameCarriesTierMTU(t *testing.T) {
 		}
 	}
 }
+
+// A refill that failed is no lost packet on a Mellanox card.
+func TestDpdkLostPackets(t *testing.T) {
+	for driver, want := range map[string]uint64{"mlx5_pci": 3, "net_ixgbe": 1023, "net_ena": 1023, "": 1023} {
+		if got := (DpdkPortInfo{Driver: driver, Missed: 3, NoBuffer: 1020, InErrors: 7}).Lost(); got != want {
+			t.Errorf("%q: %d lost, want %d", driver, got, want)
+		}
+	}
+}
