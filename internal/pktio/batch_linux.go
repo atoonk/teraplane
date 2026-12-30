@@ -13,7 +13,7 @@ import (
 // none to hand back. A driver may do this for one direction only.
 
 // lightTurn is how many packets a turn must bring for the next one to go this way.
-// Describing 64 buffers of which few are used costs more than the copy in C saves.
+// Describing buffers of which few are used costs more than the copy in C saves.
 const lightTurn = 16
 
 // recheckTurns is how many turns go this way, at most, before the port has to see again
@@ -24,9 +24,9 @@ const recheckTurns = 64
 // packetio asks a DPDK driver for a multiple of eight.
 const seesMore = driverBurst + 8
 
-// ReceiveInto takes 64 packets at most, as many as two calls to a driver that stops at
-// 32. Others, such as mlx5, fill the whole vector in one call and must go on doing so. No
-// driver says which kind it is, so the port has to see it, in an ordinary turn:
+// ReceiveInto calls a driver that stops at 32 packets as often as it takes. Others, such as
+// mlx5, fill the whole vector in one call of Receive and must go on doing so. No driver says
+// which kind it is, so the port has to see it, in an ordinary turn:
 //
 //   - More than 32 packets from one call: the port stays with Receive for good.
 //   - Exactly 32 when asked for more, and others from a second call: the driver stops there.
@@ -57,12 +57,39 @@ func (p *Port) watch(asked, taken, more int) {
 		p.intoLeft = p.trust
 	}
 	p.light = p.intoLeft == 0 || taken < lightTurn
+	if taken < lightTurn {
+		p.ask = rxVector
+	}
 }
 
-// readInto is readBatch with ReceiveInto. It takes as many packets as readBatch does
-// with a driver that gives 32 a call.
+// nextAsk is how many packets a turn may ask ReceiveInto for after one that asked for asked
+// and took so many out of the ring: twice as many if it was full, half if it was no more than
+// half full, and rxVector to start with and after a light one. So a port with little traffic
+// seldom prepares many buffers for a few packets.
+func nextAsk(asked, took int) int {
+	next := asked
+	switch {
+	case took < lightTurn:
+		return rxVector
+	case took >= asked:
+		next = 2 * asked
+	case took <= asked/2:
+		next = asked / 2
+	}
+	return min(max(next, rxVector), dataplane.MaxFrame)
+}
+
+// readInto is readBatch with ReceiveInto. It asks for what nextAsk says, up to the port's
+// part of the vector.
 func (p *Port) readInto(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
-	want := min(max, dataplane.MaxFrame-f.N, rxVector)
+	// max is the room that is left, so f.N+max is the size of this vector. The last one of a
+	// worker's round may be smaller.
+	want := min(max, dataplane.MaxFrame-f.N, p.ask, p.part(min(f.N+max, dataplane.MaxFrame)))
+	if want > rxVector {
+		// Whole bursts. DPDK is asked for a multiple of eight, so of 71 it would leave 7 empty,
+		// as if no more packets waited, and the port would never ask for more.
+		want -= want % driverBurst
+	}
 	if want > driverBurst && (p.oneCall || !p.mayTakeMore(dp, f)) {
 		want = driverBurst
 	}
@@ -88,6 +115,7 @@ func (p *Port) readInto(dp *dataplane.Dataplane, f *dataplane.Frame, max int) in
 	}
 	p.intoLeft--
 	p.light = p.intoLeft == 0 || n+tooLong < lightTurn
+	p.ask = nextAsk(want, n+tooLong)
 	bytes := arrived(pool.Metas(), ids[:n], into, p.Port)
 	pool.Unalloc(ids[n:])
 	f.N += n

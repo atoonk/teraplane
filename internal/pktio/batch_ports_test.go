@@ -2,7 +2,10 @@ package pktio
 
 import (
 	"math/rand"
+	"slices"
 	"testing"
+
+	"github.com/atoonk/packetio"
 
 	"github.com/atoonk/teraplane/internal/dataplane"
 )
@@ -59,13 +62,14 @@ func ringSim(ports, depth, sweeps int, burst func(port, sweep int) int, load fun
 
 func steady(n int) ringLoad { return func(int, *rand.Rand) int { return n } }
 
-// TestTheTurnsOfSeveralPortsLoseNothing: no port loses more than with ordinary turns only,
-// whether its driver stops at 32 or fills the vector, and whatever the drivers of the
-// others do.
+// TestTheTurnsOfSeveralPortsLoseNothing: together the ports lose no more than with ordinary
+// turns only, whether their drivers stop at 32 or fill the vector. A port may lose more only
+// if it got more than its part of the vector all the same: another then gets its own.
 func TestTheTurnsOfSeveralPortsLoseNothing(t *testing.T) {
 	// It is about turns, over very many sweeps. With gaps between the buffers and the
 	// checks that go with them it takes eight minutes and finds nothing more.
 	t.Setenv("TERAPLANE_POOL_GAP", "")
+	const sweeps = 6500
 	loads := map[string]func(port, ports int) ringLoad{
 		// The last port begins with exactly 32. Later the others leave room for no more when
 		// they come first, and with five ports every 65th sweep has the same order.
@@ -146,18 +150,117 @@ func TestTheTurnsOfSeveralPortsLoseNothing(t *testing.T) {
 				"limit 32, every other one": func(port, _ int) int { return 32 * (port % 2) },
 			} {
 				run := func(copies bool) ([]int, []int, []*intoRx) {
-					return ringSim(ports, 256, 6500, burst, func(port int) ringLoad { return load(port, ports) }, copies, long)
+					return ringSim(ports, 256, sweeps, burst, func(port int) ringLoad { return load(port, ports) }, copies, long)
 				}
 				got, lost, _ := run(true)
 				want, wantLost, _ := run(false)
+				sum, wantSum := 0, 0
+				for i := range got {
+					sum, wantSum = sum+lost[i], wantSum+wantLost[i]
+				}
 				for i := range got {
 					// What one got more early on another may still have in its ring at the end.
-					if lost[i] > wantLost[i] {
+					if lost[i] > wantLost[i] && (sum > wantSum || got[i] <= sweeps*dataplane.MaxFrame/ports) {
 						t.Errorf("%s, %d ports, long %v, %s: port %d got %d and lost %d, with ordinary turns only %d and %d",
 							name, ports, long, drivers, i, got[i], lost[i], want[i], wantLost[i])
 					}
 				}
 			}
+		}
+	}
+}
+
+// TestAPortsPartFollowsTheOthers: a busy port has its part of the vector as soon as its worker
+// reads another one too, and more again without it.
+func TestAPortsPartFollowsTheOthers(t *testing.T) {
+	g, in := newIntoRig(1, 700, 2048)
+	p, q := g.ports[0], g.rx[0]
+	q.burst, q.next, p.intoLeft, p.light, p.ask = 32, waiting(1500, 60), recheckTurns, false, 256
+	for _, ports := range []int{1, 2, 3, 1, 1} {
+		p.SharesWorker(ports)
+		f := &dataplane.Frame{}
+		p.readBatch(g.dp, f, 256)
+		g.dp.Pool.FreeN(f.Buffers[:f.N])
+	}
+	if want := []int{256, 128, 64, 128, 256}; !slices.Equal(in[0].offers, want) {
+		t.Errorf("offered %v, want %v", in[0].offers, want)
+	}
+}
+
+// TestAPortGrowsAgainAfterATightTurn: a busy port that once had little room beside another
+// asks for its whole part again as soon as there is room. A driver is asked for a multiple of
+// eight, so it never fills an odd number of buffers.
+func TestAPortGrowsAgainAfterATightTurn(t *testing.T) {
+	for room, first := range map[int]int{1: 1, 7: 7, 40: 40, 63: 63, 65: 64, 71: 64, 100: 96, 127: 96} {
+		g, in := newIntoRig(1, 1200, 2048)
+		p, q := g.ports[0], g.rx[0]
+		q.burst, in[0].groups, q.next = 32, true, waiting(1000, 60)
+		p.intoLeft, p.trust, p.light, p.ask = recheckTurns, recheckTurns, false, 128
+		p.SharesWorker(2)
+		f := &dataplane.Frame{N: 256 - room}
+		p.readBatch(g.dp, f, room)
+		g.dp.Pool.FreeN(f.Buffers[256-room : f.N])
+		for range 3 { // after fewer than 16 packets it starts over
+			f = &dataplane.Frame{}
+			p.readBatch(g.dp, f, 256)
+			g.dp.Pool.FreeN(f.Buffers[:f.N])
+		}
+		if o := in[0].offers; o[0] != first || o[len(o)-1] != 128 {
+			t.Errorf("room for %d: offered %v, want %d at first and 128 in the end", room, o, first)
+		}
+	}
+}
+
+// TestTwoBusyPortsFillTheVector: each gets half of it, but for the few turns in which a port
+// looks how its driver receives. So it is with a smaller vector, too, and then also if the
+// driver of the other gives 64 a call.
+func TestTwoBusyPortsFillTheVector(t *testing.T) {
+	const sweeps = 5000
+	for _, vector := range []int{128, 256} {
+		for _, second := range []int{32, 64} {
+			if vector == 256 && second == 64 {
+				continue // it takes 64 in every turn, as it always has, and the first one 128
+			}
+			g, _ := newIntoRig(2, 1200, 2048)
+			mp := &MultiPort{Ports: g.ports, RX: g.ports}
+			mp.refresh()
+			g.rx[0].burst, g.rx[1].burst = 32, second
+			got, none := make([]int, 2), make([]int, 2)
+			for range sweeps {
+				for _, q := range g.rx {
+					q.next, q.recycled = waiting(300, 60), q.recycled[:0]
+				}
+				f, now := &dataplane.Frame{}, make([]int, 2)
+				mp.sweep(g.dp, f, vector)
+				for _, id := range f.Buffers[:f.N] {
+					now[g.dp.Pool.Meta(id).InputIf-1]++
+				}
+				g.dp.Pool.FreeN(f.Buffers[:f.N])
+				for i, n := range now {
+					if got[i] += n; n == 0 {
+						none[i]++
+					}
+				}
+			}
+			for i, n := range got {
+				if part := sweeps * vector / 2; n < part*97/100 || none[i] > 0 {
+					t.Errorf("vector of %d, second driver %d a call: port %d got %d packets of its part of %d, and none in %d sweeps",
+						vector, second, i, n, part, none[i])
+				}
+			}
+		}
+	}
+}
+
+func TestAPortsPartOfTheVector(t *testing.T) {
+	p := NewPort("nic0", newFakeDevice(1, packetio.Capabilities{Backend: "fake", MaxFrameSize: 128}))
+	if n := p.part(256); n != 256 {
+		t.Errorf("a port on its own takes %d packets a turn, want 256", n)
+	}
+	for _, c := range [][3]int{{0, 256, 256}, {1, 256, 256}, {2, 256, 128}, {3, 256, 64}, {4, 256, 64}, {100, 256, 64},
+		{1, 128, 128}, {2, 128, 64}, {1, 200, 192}, {1, 32, 64}} {
+		if p.SharesWorker(c[0]); p.part(c[1]) != c[2] {
+			t.Errorf("one of %d ports takes %d packets of %d a turn, want %d", c[0], p.part(c[1]), c[1], c[2])
 		}
 	}
 }

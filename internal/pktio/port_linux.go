@@ -177,10 +177,11 @@ type Port struct {
 	// see batch_linux.go. light: the next turn is an ordinary one, because the
 	// last brought little, or the port has to see how its driver receives.
 	into      packetio.BatchReceiver
-	intoDescs [rxVector]packetio.Desc
+	intoDescs [dataplane.MaxFrame]packetio.Desc
 	light     bool
 	intoLeft  int // turns with into until the port has to look again
 	trust     int // how many the last look was good for
+	ask       int // what the next turn with into asks for, if its part of the vector allows
 	// from is set when the driver copies packets out of them, too.
 	from      packetio.BatchTransmitter
 	fromDescs [dataplane.MaxFrame]packetio.Desc
@@ -192,6 +193,7 @@ type Port struct {
 	hold rxHold
 	// oneCall: the worker reads so many ports that each gets one call a turn.
 	oneCall bool
+	sharers int  // how many ports the worker reads
 	last    bool // no other port is read after this one in this sweep; see ReadLast
 	// sockEv answers for what poll reports on fd besides readable data; nil
 	// when the backend has no such method.
@@ -225,7 +227,7 @@ func NewPortOnQueue(ifName string, dev Device, q int) *Port {
 }
 
 func newPort(ifName string, dev Device, q int, owns bool) *Port {
-	p := &Port{dev: dev, ifName: ifName, queue: q, caps: dev.Capabilities(), fd: -1, ownsDev: owns}
+	p := &Port{dev: dev, ifName: ifName, queue: q, caps: dev.Capabilities(), fd: -1, ownsDev: owns, sharers: 1, ask: rxVector}
 	p.maxFrame = p.caps.MaxFrameSize
 	p.txq = dev.TxQueue(q)
 	p.rxq = dev.RxQueue(q)
@@ -448,12 +450,9 @@ func (e forOperator) Error() string {
 // many packets wait.
 const driverBurst = 32
 
-// rxVector is how many packets a port with such a driver takes in its turn. On
-// an X550 (64 bytes, one worker) at a fixed 1.78 GHz, 64 saved 22 of 413 cycles
-// a packet without NAT and 31 of 795 with it. Larger turns may gain more at full
-// clock speed; that is left for later, because two busy ports would then fill a
-// whole vector. Receive is called at most once more, so there raising this alone
-// does nothing for a driver that gives 32; ReceiveInto is asked for this many.
+// rxVector is how many packets a port with such a driver takes in an ordinary turn,
+// in two calls. A turn with ReceiveInto that may take more than one burst asks for as many
+// at least, if there is room, and for more if the port is busy: see part.
 const rxVector = 64
 
 // moreCallPorts is up to how many ports a worker makes that call. With more of
@@ -467,7 +466,22 @@ const askTurns = 1024
 
 // SharesWorker tells the port how many ports its worker reads, itself included.
 // Called where such a set is built or changed; a port on its own needs no call.
-func (p *Port) SharesWorker(ports int) { p.oneCall = ports > moreCallPorts }
+func (p *Port) SharesWorker(ports int) {
+	p.oneCall, p.sharers = ports > moreCallPorts, max(1, ports)
+}
+
+// part is the most that a busy port takes of a vector in one turn with ReceiveInto, in whole
+// bursts: of 256 packets all on its own, 128 beside another port, and 64 with three or four.
+// More packets then share what each node of the graph costs per vector. An early version of this saved 17
+// of 218 cycles a packet against turns of 64 on an X550 (64 bytes, one worker, 1.78 GHz),
+// and a quiet port beside a flooded one waited 17 instead of 9 microseconds in the median.
+// VPP takes up to 256 from each queue.
+//
+// A small vector may not have room for rxVector packets of each port. Then the first ones
+// of a sweep fill it, and the sweeps begin with another port each time.
+func (p *Port) part(vector int) int {
+	return max(rxVector, vector/p.sharers/driverBurst*driverBurst)
+}
 
 // ReadLast tells the port, before its turn, that the worker reads no other after it in this
 // sweep. Only one of more than moreCallPorts ports has a use for it.

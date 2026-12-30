@@ -18,6 +18,7 @@ import (
 type intoRx struct {
 	*loopRx
 	offers []int // how many buffers each call had
+	groups bool  // asks the driver for a multiple of eight, as packetio does with DPDK
 	err    error // what every call returns with its packets
 }
 
@@ -28,7 +29,11 @@ func (q *intoRx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, 
 			return 0, 0, packetio.ErrBadLength
 		}
 	}
-	for left := len(into); left > 0; {
+	left := len(into)
+	if q.groups && left > 8 {
+		left -= left % 8
+	}
+	for left > 0 {
 		want := min(left, 32)
 		got := q.Receive(want)
 		for _, d := range got {
@@ -136,6 +141,7 @@ func TestReceiveIntoMatchesReceive(t *testing.T) {
 			copy(want.rx[i].reg.mem, got.rx[i].reg.mem)
 			got.ports[i].SharesWorker(ports)
 			want.ports[i].SharesWorker(ports)
+			got.ports[i].sharers = moreCallPorts // so it takes what an ordinary turn does
 			if ports > moreCallPorts {
 				got.ports[i].intoLeft = recheckTurns // a look takes more packets than such a port gets otherwise
 			}
@@ -205,6 +211,69 @@ func TestReceiveIntoMatchesReceive(t *testing.T) {
 	}
 }
 
+// TestAFullTurnMatchesReceive: 256 packets in one turn arrive as they do from a driver that
+// fills the vector, also with some that are too long for a buffer.
+func TestAFullTurnMatchesReceive(t *testing.T) {
+	for _, long := range []int{0, 1, 40} {
+		r := rand.New(rand.NewSource(int64(long)))
+		got, in := newIntoRig(1, 700, 2048)
+		want := newLoopRig(1, 700, 2048)
+		r.Read(got.rx[0].reg.mem)
+		copy(want.rx[0].reg.mem, got.rx[0].reg.mem)
+		descs := waiting(256, 60)
+		for i := range descs {
+			descs[i].Len = uint32(14 + r.Intn(1500))
+		}
+		for _, i := range r.Perm(256)[:long] {
+			descs[i].Len = 3000
+		}
+		got.rx[0].next, got.rx[0].burst, want.rx[0].next = descs, 32, slices.Clone(descs)
+		p := got.ports[0]
+		p.ask, p.intoLeft, p.light = 256, recheckTurns, false
+		f := []*dataplane.Frame{{}, {}}
+		a, b := p.readBatch(got.dp, f[0], 256), want.ports[0].readBatch(want.dp, f[1], 256)
+		if a != 256-long || a != b || !slices.Equal(in[0].offers, []int{256}) {
+			t.Fatalf("%d too long: received %d, want %d; offered %v", long, a, b, in[0].offers)
+		}
+		if a, b := intoState(got, f[0]), intoState(want, f[1]); a != b {
+			t.Fatalf("%d too long:\n%s", long, firstDiff(a, b))
+		}
+		if p.ask != 256 {
+			t.Errorf("%d too long: the next turn asks for %d, but this one was full", long, p.ask)
+		}
+	}
+}
+
+func TestNextAsk(t *testing.T) {
+	for _, c := range [][3]int{ // asked, took, next
+		{64, 0, 64}, {64, 16, 64}, {64, 32, 64}, {64, 63, 64}, {64, 64, 128},
+		{128, 15, 64}, {128, 16, 64}, {128, 64, 64}, {128, 65, 128}, {128, 127, 128}, {128, 128, 256},
+		{256, 0, 64}, {256, 15, 64}, {256, 16, 128}, {256, 128, 128}, {256, 129, 256}, {256, 255, 256}, {256, 256, 256},
+		{32, 32, 64}, {56, 56, 112}, {96, 56, 96}, // as much as there was room or buffers for
+	} {
+		if n := nextAsk(c[0], c[1]); n != c[2] {
+			t.Errorf("asked for %d and got %d: the next turn asks for %d, want %d", c[0], c[1], n, c[2])
+		}
+	}
+}
+
+// TestAQuietLookStartsOver: a port that finds nothing in an ordinary turn asks for few
+// packets again, too.
+func TestAQuietLookStartsOver(t *testing.T) {
+	g, in := newIntoRig(1, 700, 2048)
+	p, q := g.ports[0], g.rx[0]
+	q.burst, p.ask, p.light, p.trust = 32, 256, true, 1
+	for _, n := range []int{lightTurn - 1, 100, 40} {
+		q.next = append(q.next, waiting(n, 60)...)
+		f := &dataplane.Frame{}
+		p.readBatch(g.dp, f, 256)
+		g.dp.Pool.FreeN(f.Buffers[:f.N])
+	}
+	if want := []int{64}; !slices.Equal(in[0].offers, want) {
+		t.Errorf("offered %v, want %v", in[0].offers, want)
+	}
+}
+
 // TestReceiveIntoOffers: how many buffers a port offers in its turns.
 func TestReceiveIntoOffers(t *testing.T) {
 	for _, c := range []struct {
@@ -214,7 +283,15 @@ func TestReceiveIntoOffers(t *testing.T) {
 		buffers       int
 		waiting, want []int // packets that arrive before each turn, and what is offered in it
 	}{
-		{"busy", 1, 0, false, false, 700, []int{100, 100, 100, 100, 100, 100, 100, 100}, []int{64, 64, 64, 64, 64}},
+		{"busy", 1, 0, false, false, 700, []int{100, 100, 100, 100, 100, 100, 100, 100}, []int{64, 128, 256, 256, 256}},
+		// The first turn is always an ordinary one, which takes 64.
+		{"very busy", 1, 0, true, false, 700, []int{1000, 500, 500, 500, 500}, []int{64, 128, 256, 256}},
+		{"busy beside another", 2, 0, true, false, 700, []int{1000, 500, 500, 500}, []int{64, 128, 128}},
+		{"busy, one of three", 3, 0, true, false, 700, []int{1000, 500, 500, 500}, []int{64, 64, 64}},
+		{"busy, then less", 1, 0, true, false, 700, []int{100, 28, 128, 129, 100, 64, 40}, []int{64, 128, 256, 256, 128, 64}},
+		{"quiet starts over", 1, 0, true, false, 700, []int{100, 28, 128, 3, 40, 40}, []int{64, 128, 256, 64}},
+		{"too long ones make a turn full", 1, 0, true, false, 700, []int{100, 28, -128, 200}, []int{64, 128, 256}},
+		{"busy, then half as much", 1, 0, true, false, 700, []int{100, 28, 128, 128, 40}, []int{64, 128, 256, 128}},
 		{"exactly 32", 1, 0, false, false, 700, []int{32, 32, 32}, nil},
 		{"32 and one", 1, 0, false, false, 700, []int{33, 0}, []int{64}},
 		{"many ports, busy", 5, 0, false, false, 700, []int{100, 100, 100, 100, 100}, []int{32, 32, 32}},
@@ -235,7 +312,7 @@ func TestReceiveIntoOffers(t *testing.T) {
 		p, q := g.ports[0], g.rx[0]
 		p.SharesWorker(c.ports)
 		if c.seen {
-			p.intoLeft = recheckTurns
+			p.intoLeft, p.trust = recheckTurns, recheckTurns
 		}
 		if c.held {
 			p.hold.waiter = loopWaiter{}
@@ -345,7 +422,7 @@ func TestTurnsStayAsLarge(t *testing.T) {
 		{"no limit", 0, 1000, 0, 0},
 		{"no limit, 32 at first", 0, 32, 1, 0},
 		{"64 a call", 64, 1000, 1000, 0},
-		{"32 a call", 32, 1000, 1000, 979},
+		{"32 a call", 32, 1000, 23, 979},
 	} {
 		g, in := newIntoRig(1, 700, 2048)
 		p, q := g.ports[0], g.rx[0]
