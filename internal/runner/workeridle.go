@@ -110,8 +110,8 @@ func (r *Runner) logWorkerIdle(cfg *config.Config, polling []bool, limits cpuLim
 		}
 		n++
 		core := "unpinned"
-		if w.core >= 0 {
-			core = strconv.Itoa(w.core)
+		if c := w.placedOn(); c >= 0 {
+			core = strconv.Itoa(c)
 		}
 		slog.Info("worker-idle: the worker polls and uses a whole CPU", "setting", setting, "why", why,
 			"worker", w.ID, "core", core, "receive_queues", w.rxQueueNames())

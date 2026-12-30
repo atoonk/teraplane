@@ -3284,6 +3284,17 @@ func isVirtualIf(name string, ifc *Interface) bool {
 		ifc.Bond != nil || ifc.Tailscale != nil || ifc.Wireguard != nil
 }
 
+// AnyCores reports whether an interface that has a packet source has a `cores` list. One on
+// a bond or a tunnel places no worker.
+func AnyCores(c *Config) bool {
+	for name, ifc := range c.Interfaces {
+		if !isVirtualIf(name, ifc) && len(ifc.Cores) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // anyLinuxCP reports whether any interface (or VLAN subinterface) is mirrored
 // into Linux. Without one there is no TAP, so no routing daemon can run and
 // nothing can learn EVPN routes.

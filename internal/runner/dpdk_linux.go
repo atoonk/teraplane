@@ -124,17 +124,16 @@ func (r *Runner) openDpdkDevice(cfg *config.Config, name string, rx, tx int) (*p
 		pktdpdk.WithSteering(packetio.SteeringFilter{Promiscuous: true}),
 		pktdpdk.WithFrameSize(dpdkFrameSizeFor(r.poolBufSize)),
 		pktdpdk.WithMTU(r.PoolMTUCeiling()),
+		// `cores` says which worker runs where, and Worker.run does it. packetio
+		// would hand the same CPUs out again, for each device in the order in which
+		// the workers come to it: with two devices, two workers on one CPU.
+		pktdpdk.WithoutAffinity(),
 	}
 	if devargs != "" {
 		opts = append(opts, pktdpdk.WithDevArgs(devargs))
 	}
-	if len(ifc.Cores) > 0 {
-		// A `cores` list is a worker list and the runner pins workers itself;
-		// handing it to the backend keeps its own placement heuristic from
-		// deciding differently.
-		opts = append(opts, pktdpdk.WithAffinity(ifc.Cores...))
-	} else {
-		opts = append(opts, pktdpdk.WithoutAffinity())
+	if err := checkCores(ifc.Cores); err != nil {
+		return nil, fmt.Errorf("dpdk %s: %w", name, err)
 	}
 	opts = append(opts, dpdkEALOptions(cfg)...)
 
