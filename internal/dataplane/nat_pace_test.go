@@ -382,9 +382,11 @@ func TestPacedSweepKeepsUpInItsOwnTime(t *testing.T) {
 	var ns, slept int64
 	r.st.pace.now = func() int64 { return ns }
 	r.st.pace.sleep = func(ask int64) { ns += ask + paceTestSlackNs; slept++ }
+	testHookSweepHold = func(_, _ uint32, _ int, _ bool) { ns += chunkNs }
+	t.Cleanup(func() { testHookSweepHold = nil })
 	tickNs := int64(CGSweepInterval)
-	made := map[uint32]int{} // sessions by the second they were made in
-	var loaded int64         // ticks whose load has come
+	made := map[uint32][]cgKey{} // sessions by the second they were made in
+	var loaded int64             // ticks whose load has come
 	worstLate, late := int64(0), 0
 	for next := tickNs; next < 90*int64(time.Second); {
 		if ns < next {
@@ -401,22 +403,18 @@ func TestPacedSweepKeepsUpInItsOwnTime(t *testing.T) {
 			if sec := loaded / cgSweepHz; sec >= 40 && sec < 42 {
 				n = burst
 			}
-			r.add(n, -1)
-			made[r.now] += n
+			made[r.now] = append(made[r.now], r.add(n, -1)...)
 		}
 		r.st.sweepSessionsPaced(func() uint64 { return start*cgSweepHz + uint64(ns/tickNs) }, cgSweepHz, nil)
-		ns += int64(r.st.pace.chunks) * chunkNs
 		sec := start + uint32(ns/int64(time.Second))
-		live := 0
-		for s, n := range made {
+		for s, keys := range made {
 			if s+timeout+cgTickSec+2 >= sec {
-				live += n
-			} else {
-				delete(made, s)
+				continue
 			}
-		}
-		if n := r.st.Active(); n > live {
-			t.Fatalf("second %d: %d sessions are live, but only %d were made in the last %d s", sec, n, live, timeout+cgTickSec+2)
+			if n := r.live(keys); n != 0 {
+				t.Fatalf("second %d: %d of the %d sessions made in second %d are still live", sec, n, len(keys), s)
+			}
+			delete(made, s)
 		}
 		for next += tickNs; next <= ns-tickNs; next += tickNs {
 			// A ticker holds one tick, and drops the others.
@@ -522,8 +520,9 @@ func TestPaceSleepIsShort(t *testing.T) {
 		}
 	}
 	t.Logf("a pause of %d ns asked: %v on average, %v at worst", cgPaceMinNs, sum/n, worst)
-	// A loaded machine can be late; a millisecond every time is the timer.
-	if sum/n > 700*time.Microsecond {
+	// A loaded machine can be late; a millisecond every time is the timer, which is
+	// all there is on other systems.
+	if runtime.GOOS == "linux" && sum/n > 700*time.Microsecond {
 		t.Errorf("a pause of %d ns asked takes %v on average: that is a timer, not a nanosleep", cgPaceMinNs, sum/n)
 	}
 }
