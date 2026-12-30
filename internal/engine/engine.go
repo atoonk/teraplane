@@ -806,6 +806,9 @@ func newFilterWarnings(prev, cfg *config.Config) []string {
 	return slices.DeleteFunc(now, func(w string) bool { return had[w] })
 }
 
+// Validate plans the candidate: what the diff shows. It asks what the candidate
+// is, not whether a commit of it would go through now, so a commit that waits to
+// be confirmed does not make it fail (CheckCandidate asks that).
 func (e *Engine) Validate() ([]config.Change, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -815,6 +818,92 @@ func (e *Engine) Validate() ([]config.Change, error) {
 func (e *Engine) validateLocked() ([]config.Change, error) {
 	changes, _, err := e.planLocked(false)
 	return changes, err
+}
+
+// CandidateCheck is what a commit of the candidate would do, as far as that is
+// known without applying anything: one answer, read under one lock.
+type CandidateCheck struct {
+	Changes  []config.Change
+	Warnings []string // CandidateWarnings
+	// Publishes: the commit would make a new generation. True with no Changes
+	// when the candidate differs from what runs only in parts that are inactive
+	// or in comments.
+	Publishes bool
+	// ConfirmPending is the generation of the commit that waits to be confirmed,
+	// or 0. A commit that publishes makes it permanent.
+	ConfirmPending uint64
+}
+
+// CheckCandidate is the check of the candidate: every refusal a commit makes
+// before it applies anything (checkLocked), and nothing is changed.
+func (e *Engine) CheckCandidate() (CandidateCheck, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c, err := e.checkLocked(false)
+	if err != nil {
+		return CandidateCheck{}, err
+	}
+	eff := c.eff
+	if eff == nil {
+		eff = e.candidate.Effective()
+	}
+	out := CandidateCheck{Changes: c.changes, Publishes: c.publishes,
+		Warnings: append(warningsFor(eff), config.FilterWarnings(eff)...)}
+	if e.confirm.timer != nil {
+		out.ConfirmPending = e.confirm.generation
+	}
+	return out, nil
+}
+
+// commitCheck is what checkLocked found: the plan, and what commitLocked goes on
+// with if nothing was refused.
+type commitCheck struct {
+	changes   []config.Change
+	tolerated []string       // what a restore tolerates (planLocked)
+	text      string         // the candidate as the commit would write it
+	eff       *config.Config // the candidate as it would run; nil if !publishes
+	publishes bool           // there is something to apply or to record
+}
+
+// checkLocked is every refusal a commit makes before it applies anything, in the
+// commit's order, and nothing else: it changes nothing. A commit goes through it
+// (commitLocked), and so does the check of the candidate (CheckCandidate), so that the
+// check cannot say "in order" of a candidate the commit then refuses. What a
+// commit refuses only for a confirmation of its own (rollbackBlockerLocked) is
+// not here: that depends on how it is committed.
+func (e *Engine) checkLocked(restore bool) (commitCheck, error) {
+	// validate everything before mutating anything
+	changes, tolerated, err := e.planLocked(restore)
+	if err != nil {
+		return commitCheck{}, err
+	}
+	c := commitCheck{changes: changes, tolerated: tolerated, text: config.Print(e.candidate)}
+	// Nothing to apply AND nothing to record: such a commit returns without
+	// bumping the generation, and nothing below is asked of it (commitLocked).
+	// The text comparison is what makes it safe: a candidate that differs only in
+	// comments or an `inactive` marking produces no Change but must still be
+	// published.
+	if c.publishes = len(changes) != 0 || c.text != e.active.Load().Text; !c.publishes {
+		return c, nil
+	}
+	// The text this commit will write to the config file must read back as this
+	// configuration, or the daemon runs on a config it cannot boot from. It
+	// costs one parse and one print.
+	if err := config.ReadsBack(c.text); err != nil {
+		return commitCheck{}, err
+	}
+	// eff is the post-commit world, one copy: the check below and every step
+	// of the apply read it, and nothing re-reads a candidate that should not
+	// be moving underneath. (planLocked validated a copy of its own.)
+	// Effective() deep-copies the whole tree, so it is not taken per change.
+	c.eff = e.candidate.Effective()
+	// A commit that is waiting to be confirmed has a rollback owed to it,
+	// and this commit, whatever its kind, must not leave that rollback
+	// impossible if it fails (pendingRollbackBlockerLocked).
+	if err := e.pendingRollbackBlockerLocked(c.eff, changes); err != nil {
+		return commitCheck{}, err
+	}
+	return c, nil
 }
 
 // planLocked validates the candidate and plans the changes that lead to it.
@@ -979,21 +1068,19 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 	if err := e.checkGenLocked(opts.Expect); err != nil {
 		return Result{}, err
 	}
-	// prepare: validate everything before mutating anything
-	changes, tolerated, err := e.planLocked(opts.restore)
+	// prepare: every refusal that needs nothing applied (checkLocked), which is
+	// also what the check of the candidate runs.
+	chk, err := e.checkLocked(opts.restore)
 	if err != nil {
 		return Result{}, err
 	}
+	changes, tolerated, text := chk.changes, chk.tolerated, chk.text
 	// Nothing to apply AND nothing to record: return without bumping the
 	// generation or writing a rollback-ring entry. Imperative endpoints commit
 	// on every call, so without this a routing daemon withdrawing a route it
 	// never had evicts real commits from the ring within seconds, and every
-	// no-op moves the generation an If-Match holder is waiting on. The text
-	// comparison is what makes it safe: a candidate that differs only in
-	// comments or an `inactive` marking produces no Change but must still be
-	// published, so it does not take this path.
-	text := config.Print(e.candidate)
-	if len(changes) == 0 && text == e.active.Load().Text {
+	// no-op moves the generation an If-Match holder is waiting on.
+	if !chk.publishes {
 		a := e.active.Load()
 		res := Result{Generation: a.Generation, Persisted: true}
 		// Nothing to apply, and possibly something to save: an earlier commit
@@ -1019,29 +1106,9 @@ func (e *Engine) commitLocked(opts CommitOpts, evType api.EventType) (Result, er
 		res.Warnings = e.hostAddrsFollowLocked(a.Effective)
 		return res, nil
 	}
-	// Still before anything is applied: the text this commit will write to the
-	// config file must read back as this configuration, or the daemon runs on
-	// a config it cannot boot from. It costs one parse and one print, and a
-	// commit that changes nothing has already returned.
-	if err := config.ReadsBack(text); err != nil {
-		return Result{}, err
-	}
-
-	// eff is the post-commit world, one copy: the checks below and every
-	// step of the apply read it, and nothing re-reads a candidate that
-	// should not be moving underneath. (planLocked validated a copy of its
-	// own.) Effective() deep-copies the whole tree, so it is not taken per
-	// change.
-	eff := e.candidate.Effective()
+	eff := chk.eff
 	prev := e.active.Load()
 	old := prev.Effective
-
-	// A commit that is waiting to be confirmed has a rollback owed to it,
-	// and this commit, whatever its kind, must not leave that rollback
-	// impossible if it fails (pendingRollbackBlockerLocked).
-	if err := e.pendingRollbackBlockerLocked(eff, changes); err != nil {
-		return Result{}, err
-	}
 
 	// What the timer of this commit would restore (rollbackTargetLocked),
 	// read before the commit is published. The timer puts it back as a boot
