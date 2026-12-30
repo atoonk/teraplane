@@ -41,6 +41,41 @@ func (q *fullRx) Receive(max int) []packetio.Desc {
 	return d
 }
 
+// ReceiveInto makes it a queue that a port watches, to see how its driver receives.
+func (q *fullIntoRx) ReceiveInto([]byte, []packetio.Desc) (int, int, error) { return 0, 0, nil }
+
+type fullIntoRx struct{ fullRx }
+
+type fullIntoDev struct{ fullDev }
+
+func (d *fullIntoDev) RxQueue(int) packetio.RxQueue {
+	return &fullIntoRx{fullRx{idleRx{d: &d.idleDev}, &d.fullDev}}
+}
+
+// TestOnlyTheLastPortLooks: a worker with more than four receive queues asks a queue twice
+// only when no other comes after it in that sweep. Each is last in its turn.
+func TestOnlyTheLastPortLooks(t *testing.T) {
+	const ports = 5
+	var rx []queueMember
+	var devs []*fullIntoDev
+	for range ports {
+		d := &fullIntoDev{fullDev{idleDev{caps: nicCaps}, make(fullRegion, 2048)}}
+		devs, rx = append(devs, d), append(rx, pktioMember{pktio.NewPort("full", d)})
+	}
+	wp := newWorkerPort(rx, rx)
+	dp := dataplane.NewForwarder(dataplane.Config{Routes: 1, Outputs: 1})
+	wp.Sweep(dp, dp.GetFrame(), dataplane.MaxFrame)
+	for i, d := range devs {
+		want := int64(1)
+		if i == ports-1 {
+			want = 2
+		}
+		if n := d.looks.Load(); n != want {
+			t.Errorf("port %d was asked %d times in the first sweep, want %d", i, n, want)
+		}
+	}
+}
+
 // TestWorkerPortReceiveCalls: a worker with up to four receive queues, of
 // whatever drivers, asks a full NIC twice a turn, one with more asks once.
 func TestWorkerPortReceiveCalls(t *testing.T) {

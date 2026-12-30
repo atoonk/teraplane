@@ -159,7 +159,9 @@ type loopRx struct {
 	next     []packetio.Desc
 	recycled []packetio.Desc
 	fills    int
-	burst    int // 0: no cap
+	burst    int  // 0: no cap
+	eights   bool // see Receive
+	stash    []packetio.Desc
 	dead     int
 	calls    int
 	last     int             // what the last call gave
@@ -168,8 +170,27 @@ type loopRx struct {
 
 func (q *loopRx) Region() packetio.Region { return q.reg }
 func (q *loopRx) Fill(int) int            { q.fills++; return 0 }
+
+// Receive with eights asks the driver as packetio does with DPDK: for a multiple of eight, and
+// when fewer are wanted for eight, of which the rest waits for the next call.
 func (q *loopRx) Receive(max int) []packetio.Desc {
+	if q.eights && max > 0 && (max < 8 || len(q.stash) > 0) {
+		if len(q.stash) == 0 {
+			q.stash = q.take(8)
+		}
+		n := min(max, len(q.stash))
+		d := q.stash[:n]
+		q.stash = q.stash[n:]
+		return d
+	}
+	return q.take(max)
+}
+
+func (q *loopRx) take(max int) []packetio.Desc {
 	q.calls++
+	if q.eights && max > 8 {
+		max -= max % 8
+	}
 	n := min(max, len(q.next))
 	if q.burst != 0 {
 		n = min(n, q.burst)
@@ -191,6 +212,7 @@ type loopTx struct {
 	reg   *loopRegion
 	take  []int
 	fail  int // the call that returns an error, counted from 1
+	why   error
 	calls int
 	busy  int // frames that the ring still holds
 	keep  bool
@@ -208,7 +230,9 @@ func (q *loopTx) SendFunc(count int, build func(int, []byte) int) (int, error) {
 	q.calls++
 	var err error
 	if q.calls == q.fail {
-		err = errors.New("the queue is closed")
+		if err = q.why; err == nil {
+			err = errors.New("the queue is closed")
+		}
 	}
 	for i := 0; i < n; i++ {
 		frame := q.reg.mem[i*q.reg.stride:][:q.room]
@@ -257,8 +281,21 @@ func newLoopRig(ports, buffers, maxFrame int) *loopRig {
 	return g
 }
 
+// counters are all that a port counts: every exported number it has, so that a new one
+// is compared too.
+func counters(p *Port) string {
+	var b bytes.Buffer
+	v := reflect.ValueOf(p).Elem()
+	for i := range v.NumField() {
+		if f := v.Type().Field(i); f.IsExported() && (f.Type.Kind() == reflect.Uint64 || f.Name == "TxRetry") {
+			fmt.Fprint(&b, f.Name, " ", v.Field(i), " ")
+		}
+	}
+	return b.String()
+}
+
 // state is everything the loops can have changed, but not what is in buffers
-// that are free. Add new Port counters here.
+// that are free.
 func (g *loopRig) state(f *dataplane.Frame) string {
 	var b bytes.Buffer
 	pool := g.dp.Pool
@@ -267,8 +304,7 @@ func (g *loopRig) state(f *dataplane.Frame) string {
 		fmt.Fprintf(&b, "%d %+v %x\n", id, *m, pool.Bytes(id, m))
 	}
 	for i, p := range g.ports {
-		fmt.Fprintln(&b, i, p.Sweeps, p.RxPackets, p.RxBytes, p.RxNoBuffer, p.RxOversize, p.TxPackets, p.TxBytes, p.TxErrors, p.TxDropped,
-			p.TxRingFull, p.TxOversize, p.TxRetry, g.rx[i].recycled, g.rx[i].next, g.rx[i].fills, g.rx[i].calls, g.tx[i].calls)
+		fmt.Fprintln(&b, i, counters(p), g.rx[i].recycled, g.rx[i].next, g.rx[i].fills, g.rx[i].calls, g.tx[i].calls)
 		for _, w := range g.tx[i].wire {
 			fmt.Fprintf(&b, "%x\n", w)
 		}

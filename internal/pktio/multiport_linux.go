@@ -193,6 +193,9 @@ func (mp *MultiPort) sweep(dp *dataplane.Dataplane, f *dataplane.Frame, max int)
 		if p == nil {
 			continue
 		}
+		if i == np-1 && np > moreCallPorts {
+			p.ReadLast()
+		}
 		if !holding || p.hold.waiter == nil {
 			total += p.readBatch(dp, f, max-total)
 			continue
@@ -283,10 +286,8 @@ func (mp *MultiPort) spinThenPark(d time.Duration) bool {
 	deadline := time.Now().Add(min(d, spinBudget))
 	for time.Now().Before(deadline) {
 		for _, p := range mp.RX {
-			if p != nil && p.rxq != nil {
-				if n, _ := p.rxq.Poll(0); n > 0 {
-					return true
-				}
+			if p != nil && p.Pending() {
+				return true
 			}
 		}
 	}

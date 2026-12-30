@@ -361,6 +361,7 @@ func (g *Generator) Run(ctx context.Context) error {
 		for off := 0; off < bn; {
 			select {
 			case <-ctx.Done():
+				g.count(batch[:off])
 				return nil
 			default:
 			}
@@ -368,8 +369,9 @@ func (g *Generator) Run(ctx context.Context) error {
 			if err != nil {
 				// Permanent failure (the socket is closed), NOT backpressure.
 				// Retrying would spin this loop at 100% CPU forever, so stop
-				// and let the caller report what was actually sent.
-				atomic.AddUint64(&g.sent, uint64(off))
+				// and let the caller report what was actually sent: the n
+				// frames that come with the error too.
+				g.count(batch[:off+n])
 				return err
 			}
 			if n == 0 {
@@ -384,6 +386,14 @@ func (g *Generator) Run(ctx context.Context) error {
 		if replay && !c.Loop && fidx >= nframes {
 			return nil
 		}
+	}
+}
+
+// count adds the frames that went out of a batch that was not sent whole.
+func (g *Generator) count(sent [][]byte) {
+	atomic.AddUint64(&g.sent, uint64(len(sent)))
+	for _, f := range sent {
+		atomic.AddUint64(&g.bytes, uint64(len(f)))
 	}
 }
 

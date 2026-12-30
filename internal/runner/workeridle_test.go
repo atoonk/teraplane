@@ -48,6 +48,7 @@ type idleRx struct {
 }
 
 func (q *idleRx) Region() packetio.Region          { return nil }
+func (q *idleRx) Err() error                       { return nil }
 func (q *idleRx) Fill(int) int                     { return 0 }
 func (q *idleRx) NumFreeFillSlots() int            { return 0 }
 func (q *idleRx) Receive(int) []packetio.Desc      { q.d.looks.Add(1); return nil }

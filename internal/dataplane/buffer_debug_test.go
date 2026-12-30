@@ -1,6 +1,9 @@
 package dataplane
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 // The debug facility exists because the free list is a bare LIFO: a
 // double-free puts the same id on the stack twice and two packets later share
@@ -119,5 +122,31 @@ func TestPoolDebugOffHasNoChecks(t *testing.T) {
 	p.Free(id) // no panic
 	if p.Owned(id) {
 		t.Fatal("Owned must be false with debug off")
+	}
+}
+
+// TestUnallocUndoesAllocN: whatever part of a batch comes back unused, the free list
+// is as if those buffers had never been given out.
+func TestUnallocUndoesAllocN(t *testing.T) {
+	for _, debug := range []bool{false, true} {
+		for used := 0; used <= 6; used++ {
+			a, b := NewBufferPool(9, 256), NewBufferPool(9, 256)
+			if debug {
+				a.EnableDebug()
+				b.EnableDebug()
+			}
+			ids, want := make([]BufferID, 6), make([]BufferID, used)
+			a.AllocN(ids)
+			a.Unalloc(ids[used:])
+			b.AllocN(want)
+			if !slices.Equal(a.free, b.free) || !slices.Equal(ids[:used], want) {
+				t.Errorf("%d of 6 used: free %v, want %v", used, a.free, b.free)
+			}
+			a.FreeN(ids[:used]) // debug mode panics here if a buffer is not in use
+			rest := make([]BufferID, 9)
+			if n := a.AllocN(rest); n != 9 {
+				t.Errorf("%d buffers, want 9", n)
+			}
+		}
 	}
 }

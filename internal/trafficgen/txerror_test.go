@@ -84,3 +84,47 @@ func TestSendRetriesOnBackpressure(t *testing.T) {
 		t.Fatal("generator did not honour context cancellation")
 	}
 }
+
+// partTx takes some frames of its second batch. Then it fails for good, as a DPDK queue
+// does, or the run is over.
+type partTx struct {
+	calls, packets, bytes int
+	over                  func() // instead of an error
+}
+
+func (p *partTx) SendBatch(fr [][]byte) (int, error) {
+	p.calls++
+	var err error
+	if p.calls == 2 {
+		if fr = fr[:7]; p.over != nil {
+			p.over()
+		} else {
+			err = net.ErrClosed
+		}
+	}
+	for _, f := range fr {
+		p.packets++
+		p.bytes += len(f)
+	}
+	return len(fr), err
+}
+func (p *partTx) Close() error { return nil }
+
+// What went out of a batch before an error or the end of the run was sent, and is counted.
+func TestSendCountsAPartOfABatch(t *testing.T) {
+	for _, fails := range []bool{true, false} {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		tx := &partTx{}
+		if !fails {
+			tx.over = cancel
+		}
+		g := NewGenerator(txTestConfig(), tx)
+		if err := g.Run(ctx); (err != nil) != fails {
+			t.Errorf("Run said %v", err)
+		}
+		if g.Sent() != 16+7 || int(g.Sent()) != tx.packets || int(g.Bytes()) != tx.bytes {
+			t.Errorf("fails %v: counted %d packets and %d bytes, want %d and %d", fails, g.Sent(), g.Bytes(), tx.packets, tx.bytes)
+		}
+	}
+}
