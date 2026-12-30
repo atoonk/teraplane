@@ -222,3 +222,57 @@ func TestPassthroughDropFreesChain(t *testing.T) {
 		t.Fatalf("chain leak: free=%d, want %d", dp.Pool.NumFree(), full)
 	}
 }
+
+// TestPassthroughKeepsOrder: ordinary frames and super-frames of one batch, which
+// can be of one flow, reach the guest in the order in which they were sent.
+func TestPassthroughKeepsOrder(t *testing.T) {
+	defer SetGSOPassthrough(SetGSOPassthrough(true))
+	s := serve(t)
+	f, err := Connect(s.Socket(), FrontendConfig{BufSize: 1 << 16})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(f.Close)
+	waitReady(t, s)
+	p := s.QueuePort(0)
+	dp := &dataplane.Dataplane{Pool: dataplane.NewBufferPool(256, 2048)}
+	full := dp.Pool.NumFree()
+
+	var all dataplane.Frame
+	var want [][]byte
+	for i, super := range []bool{false, true, false, false, true, true, false} {
+		var pkt []byte
+		if super {
+			var hdrLen, csumStart int
+			pkt, hdrLen, csumStart = buildTCP4(4000+i, 0x1000, tcpFlagACK)
+			err = f.InjectQGSO(0, pkt, virtioNetHdrGSOTCPV4, 1448, hdrLen, csumStart)
+		} else {
+			pkt = ethFrame(byte(i), 100+i)
+			err = f.InjectQ(0, pkt)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var one dataplane.Frame
+		readOne(t, p, dp, &one)
+		all.Buffers[all.N] = one.Buffers[0]
+		all.N++
+		want = append(want, pkt)
+	}
+	p.Write(dp, &all)
+	var got [][]byte
+	for end := time.Now().Add(2 * time.Second); len(got) < len(want) && time.Now().Before(end); {
+		got = append(got, f.Recv(end)...)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("the guest got %d frames of %d", len(got), len(want))
+	}
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Errorf("frame %d has %d bytes, want the one of %d", i, len(got[i]), len(want[i]))
+		}
+	}
+	if n := dp.Pool.NumFree(); n != full || p.GSOStats().PassObjects != 3 {
+		t.Errorf("%d of %d buffers are free, %d super-frames counted", n, full, p.GSOStats().PassObjects)
+	}
+}

@@ -257,7 +257,7 @@ func (dp *Dataplane) RunScalar(src Source, frameSize, maxPackets int) int {
 			dp.RunPending() // locally generated packets (ARP requests)
 		}
 		if txf != nil && txf.N > 0 {
-			dp.Sink.Write(dp, txf)
+			dp.writeSink(txf)
 			txf.N = 0
 		}
 		if dp.tracing {

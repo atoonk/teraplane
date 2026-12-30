@@ -218,19 +218,22 @@ func TestRxFaultInSuperFrame(t *testing.T) {
 // the guest's memory gone at different points of it. Every head is freed once
 // with its chain, and every frame the guest was not shown is a drop.
 func TestTxFaultMixedBatch(t *testing.T) {
-	// Super-frames go first, each over five of the guest's 2 KiB buffers:
-	// buffers 0-4 and 5-9, then one for each ordinary frame.
+	// One ordinary frame, a super-frame, four, a super-frame, one. A super-frame
+	// takes five of the guest's 2 KiB buffers: that is buffer 0, 1-5, 6-9, 10-14
+	// and 15. Ordinary frames that follow each other are shown to it together.
 	for name, tc := range map[string]struct {
 		buffers int // how many of the guest's receive buffers stay
 		pass    uint64
 		drops   uint64
 	}{
-		"in the first super-frame":   {2, 0, 8},
-		"in the second super-frame":  {7, 1, 7},
-		"in the ordinary frames":     {14, 2, 6},
-		"everything but the ring":    {0, 0, 8},
-		"nothing the batch gets to":  {200, 2, 0},
-		"at the start of the second": {5, 1, 7},
+		"everything but the ring":          {0, 0, 8},
+		"at the start of the first":        {1, 0, 7},
+		"in the first super-frame":         {3, 0, 7},
+		"in the ordinary frames":           {8, 1, 6},
+		"at the start of the second":       {10, 1, 2},
+		"in the second super-frame":        {12, 1, 2},
+		"in the ordinary frame at the end": {15, 2, 1},
+		"nothing the batch gets to":        {200, 2, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			log := captureLog(t)

@@ -401,13 +401,13 @@ func (m *recordMember) Write(dp *dataplane.Dataplane, f *dataplane.Frame) {
 	f.N = 0
 }
 
-// TestWorkerPortMixedFrameOneWritePerPort: a frame whose packets alternate
-// between two ports reaches each port in ONE Write, with that port's packets
-// in their original order, and a packet for no port is dropped without
-// splitting the others. Writing per run of same-port packets made this frame
-// eight writes of one packet each, and every write on a shared queue is a
-// lock and, on memif, a kick syscall: 16 workers feeding two memif sinks moved
-// 3.5 Mpps against 35 into one.
+// TestWorkerPortMixedFrameOneWritePerPort: a frame for two ports reaches each
+// port in ONE Write, with that port's packets in their original order, and a
+// packet for no port is dropped. Packets that alternate between the ports are
+// grouped by the graph before that. A write for each run of them would be a
+// write for each packet, and every write on a shared queue is a lock and, on
+// memif, a kick syscall: 16 workers feeding two memif sinks moved 3.5 Mpps
+// against 35 into one.
 func TestWorkerPortMixedFrameOneWritePerPort(t *testing.T) {
 	dp := dataplane.NewForwarder(dataplane.Config{Routes: -1})
 	a := &recordMember{fakeMember: fakeMember{name: "a", fd: -1}}
@@ -415,7 +415,7 @@ func TestWorkerPortMixedFrameOneWritePerPort(t *testing.T) {
 	wp := newWorkerPort([]queueMember{a, b}, nil)
 
 	f := dp.GetFrame()
-	outs := []uint16{0, 1, 0, 1, 7, 0, 1, 0, 1} // 7 names no port
+	outs := []uint16{0, 0, 0, 0, 7, 1, 1, 1, 1} // as the graph groups them; 7 names no port
 	var wantA, wantB []dataplane.BufferID
 	for _, o := range outs {
 		id, ok := dp.Pool.Alloc()
@@ -458,7 +458,18 @@ func TestWorkerPortMixedFrameOneWritePerPort(t *testing.T) {
 	if f.N != 0 || dp.Pool.NumFree() != dp.Pool.Cap() {
 		t.Fatalf("f.N %d, free %d/%d: every buffer must be handed on or freed", f.N, dp.Pool.NumFree(), dp.Pool.Cap())
 	}
-	// A second mixed frame reuses the scratch and starts clean.
+	// Alternating packets, by way of the graph.
+	dp.Sink = wp
+	var raw []dataplane.RawFrame
+	for i := range 8 {
+		raw = append(raw, dataplane.RawFrame{Port: uint16(i & 1), Data: make([]byte, 60)})
+	}
+	dp.TxRawBatch(raw)
+	if len(a.calls) != 2 || len(a.calls[1]) != 4 || len(b.calls) != 2 || len(b.calls[1]) != 4 {
+		t.Fatalf("alternating packets: a=%v b=%v, want one more write of four each", a.calls, b.calls)
+	}
+	a.calls, b.calls = a.calls[:1], b.calls[:1]
+	// A second mixed frame starts clean.
 	for _, o := range []uint16{1, 0} {
 		id, _ := dp.Pool.Alloc()
 		dp.Pool.Meta(id).Reset(dataplane.Headroom, 64, 0)

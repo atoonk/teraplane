@@ -48,7 +48,7 @@ func (s *portSink) Write(dp *Dataplane, f *Frame) {
 
 // TestTxRawBatchOneSinkWrite: a batch of injected frames is one sink write
 // (that is the point of batching -- one port TX call per drained backlog),
-// each buffer addressed to its own port, a runt dropped and counted without
+// each buffer addressed to its own port and those of a port together, a runt dropped and counted without
 // disturbing its neighbours, and a batch past MaxFrame split at the boundary.
 func TestTxRawBatchOneSinkWrite(t *testing.T) {
 	dp := NewForwarder(Config{Routes: -1, PoolSize: 1024, Outputs: 3})
@@ -70,7 +70,7 @@ func TestTxRawBatchOneSinkWrite(t *testing.T) {
 	if len(sink.writes) != 1 {
 		t.Fatalf("sink written %d times, want 1: %v", len(sink.writes), sink.writes)
 	}
-	if got, want := sink.writes[0], []uint16{1, 2, 1}; len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+	if got, want := sink.writes[0], []uint16{1, 1, 2}; len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
 		t.Fatalf("ports in the write: %v, want %v", got, want)
 	}
 	if dp.Drops[ErrBadLength] != 1 || dp.TxPackets != 3 || dp.TxBytes != 600 {
