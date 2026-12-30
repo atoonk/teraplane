@@ -67,6 +67,9 @@ func dhBoot(t *testing.T, text string) *acRig {
 			sent = nil
 			mu.Unlock()
 			for _, f := range frames {
+				if dhIsRelease(f.Data) {
+					g.releases.Add(1)
+				}
 				// A frame out of an irb unit's gateway is answered as a
 				// host on interface a, a member of the unit's domain.
 				port, lease := f.Port, leases[f.Port]
@@ -86,6 +89,15 @@ func dhBoot(t *testing.T, text string) *acRig {
 	}()
 	t.Cleanup(func() { close(done); <-ended })
 	return g
+}
+
+// dhIsRelease reports whether a frame the router sent is a DHCPRELEASE.
+func dhIsRelease(frame []byte) bool {
+	if len(frame) < 14+28 || binary.BigEndian.Uint16(frame[12:]) != 0x0800 {
+		return false
+	}
+	m, err := dhcpv4.FromBytes(frame[14+28:])
+	return err == nil && m.MessageType() == dhcpv4.MessageTypeRelease
 }
 
 // dhAnswer is the server's answer to a frame the router sent: an OFFER for a

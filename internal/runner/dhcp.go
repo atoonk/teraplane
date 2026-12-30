@@ -36,6 +36,11 @@ package runner
 // where it was. Across a port restart the runner that starts decides, for the
 // same reason. A RELEASE that cannot leave yet (a bond with no member in the
 // bundle, a link that is down) waits for the link, dhcpReleaseFor at most.
+//
+// Stopping is not that: the daemon that stops hands its leases to the next
+// start, which asks for each address again (INIT-REBOOT, dhcp_saved.go), when
+// it has them on disk (SetDHCPKeep). Only then is a lease not given back at a
+// stop; with none on disk the stop gives every lease back, as it always did.
 
 import (
 	"cmp"
@@ -127,6 +132,13 @@ type dhcpIf struct {
 	id      dhcpID
 	table   string // the table the interface is bound to
 	c       *dhcp.Client
+	// reuse: `reuse-lease-if-silent`. It is no part of the client's identity
+	// (dhcpOpts): a change of it keeps the client, and dhcp.Client.SetReuse
+	// says what it does to a client that lives.
+	reuse bool
+	// optionOff: the option was just taken away from a client that used a
+	// lease nobody confirmed; dhcpDecide says so, and clears it.
+	optionOff bool
 	// held is a renewal waiting for its next hop's MAC, until heldUntil.
 	held      []byte
 	heldUntil time.Time
@@ -244,6 +256,15 @@ type dhcpState struct {
 	// SetDHCP: what a lease must not collide with.
 	static []dhcpAddrOf
 	sinkOn bool // the workers have the sink
+	// saved is the leases the daemon before this one kept (CarrySavedDHCP),
+	// until the first SetDHCP has used them.
+	saved map[config.LogicalIf]DHCPRecord
+	// changed and last are the daemon's side of keeping leases (SetDHCPKeep);
+	// told is what changed was last told, if toldSet.
+	changed func([]DHCPRecord)
+	last    func([]DHCPRecord) bool
+	told    []DHCPRecord
+	toldSet bool
 }
 
 func dhcpName(lif config.LogicalIf) string {
@@ -425,7 +446,7 @@ func (r *Runner) dhcpWanted(cfg *config.Config) []*dhcpIf {
 			o.VLAN, opts.vlan = 0, 0 // its frames go into the domain untagged
 		}
 		out = append(out, &dhcpIf{lif: lif, ifID: ifID, port: at.port, links: at.links, members: at.members,
-			seen: dhcp.Init, id: dhcpID{at.mac, opts}, table: dhcpTable(cfg, lif), c: dhcp.New(o)})
+			seen: dhcp.Init, id: dhcpID{at.mac, opts}, table: dhcpTable(cfg, lif), c: dhcp.New(o), reuse: d.ReuseLeaseIfSilent})
 	}
 	slices.SortFunc(out, func(a, b *dhcpIf) int {
 		return cmp.Or(cmp.Compare(a.lif.Device, b.lif.Device), cmp.Compare(a.lif.VLAN, b.lif.VLAN))
@@ -523,6 +544,7 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 	static := dhcpAddrs(cfg)
 	r.dhcpMu.Lock()
 	defer r.dhcpMu.Unlock()
+	defer r.dhcpPublish() // before the unlock
 	st := &r.dhcp
 	if st.stopped {
 		return
@@ -553,6 +575,11 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 		if d := old[w.lif]; d != nil && d.same(w) && !(d.unstarted && p != nil) {
 			d.table = w.table // a commit may have moved the interface (Rebind)
 			d.links = w.links
+			if !stage && d.reuse != w.reuse { // not in a step: an undo could not give the address back
+				d.reuse = w.reuse
+				d.optionOff = !w.reuse && d.c.State() == dhcp.Unconfirmed
+				d.c.SetReuse(w.reuse, now)
+			}
 			if !stage {
 				// The members it has when the commit stands. Not in a
 				// step: an undo must find the client as it was.
@@ -602,8 +629,10 @@ func (r *Runner) setDHCP(cfg *config.Config, stage bool) {
 			g.release(now, nil)
 			gone = append(gone, g)
 		}
+		st.dhcpResume(w)
 		fresh = append(fresh, w)
 	}
+	st.dhcpUnclaimed()
 	for lif, c := range st.carry {
 		// `dhcp` went with the restart: the lease is given back from the
 		// interface, to the next hop the old runner sent by. With a VLAN that
@@ -1006,7 +1035,8 @@ func (r *Runner) dhcpUnicast(d *dhcpIf, now time.Time) []dataplane.RawFrame {
 // the renewal speaks for is not the lease's any more.
 func (d *dhcpIf) heldStale() bool {
 	l, ok := d.c.Lease()
-	return !ok || d.c.State() != dhcp.Renewing || netip.AddrFrom4([4]byte(d.held[12:16])) != l.Addr.Addr()
+	st := d.c.State()
+	return !ok || st != dhcp.Renewing || netip.AddrFrom4([4]byte(d.held[12:16])) != l.Addr.Addr()
 }
 
 // dhcpHeld tries the renewals that wait for a neighbor again. Under dhcpMu.
@@ -1248,6 +1278,29 @@ func (r *Runner) dhcpDecide(clients []*dhcpIf) (again bool) {
 		}
 		if state != d.seen {
 			switch {
+			case d.seen == dhcp.Rebooting && state == dhcp.Unconfirmed && addr.IsValid():
+				slog.Info("dhcp: no server answered; the lease of before the restart is used until a server answers",
+					"interface", dhcpName(d.lif), "address", addr)
+			case d.seen == dhcp.Rebooting && state == dhcp.Unconfirmed:
+				slog.Info("dhcp: no server answered; the lease of before the restart is kept, and not used",
+					"interface", dhcpName(d.lif), "because", conflict)
+			case d.seen == dhcp.Rebooting && (state == dhcp.Init || state == dhcp.Selecting) && !d.leaving:
+				why := "no answer"
+				if d.c.Refused() {
+					why = "the server refused (DHCPNAK)"
+				}
+				slog.Info("dhcp: the lease of before the restart is not confirmed; asking for a new one",
+					"interface", dhcpName(d.lif), "because", why)
+			case d.seen == dhcp.Unconfirmed && d.optionOff:
+				slog.Info("dhcp: reuse-lease-if-silent was removed; the lease of before the restart is no longer used, and its address is withdrawn",
+					"interface", dhcpName(d.lif), "address", d.addr)
+			case d.seen == dhcp.Unconfirmed && (state == dhcp.Init || state == dhcp.Selecting) && !d.leaving:
+				why := "it expired"
+				if d.c.Refused() {
+					why = "the server refused it (DHCPNAK)"
+				}
+				slog.Warn("dhcp: the lease of before the restart ended; its address is withdrawn",
+					"interface", dhcpName(d.lif), "address", d.addr, "because", why)
 			case state == dhcp.Init && d.seen == dhcp.Rebinding:
 				slog.Warn("dhcp: the lease expired; its address is withdrawn", "interface", dhcpName(d.lif), "address", d.addr)
 			case state == dhcp.Init && !d.leaving && d.seen != dhcp.Selecting:
@@ -1256,7 +1309,7 @@ func (r *Runner) dhcpDecide(clients []*dhcpIf) (again bool) {
 		}
 		slog.Info("dhcp", "interface", dhcpName(d.lif), "from", d.seen, "to", state, "address", addr, "router", router)
 		r.note(DHCPChange{If: d.lif, From: d.seen, To: state, Addr: addr, Router: router})
-		d.seen = state
+		d.seen, d.optionOff = state, false
 		if addr == d.addr && router == d.router {
 			continue
 		}
@@ -1285,6 +1338,7 @@ func (r *Runner) dhcpTurn(pkts []dhcpPkt) {
 	now := r.vrrpNow()
 	r.dhcpMu.Lock()
 	defer r.dhcpMu.Unlock()
+	defer r.dhcpPublish() // before the unlock
 	if r.dhcp.stopped {
 		return
 	}
@@ -1373,12 +1427,28 @@ func (r *Runner) dhcpEnd() (clients, pending []*dhcpIf, wait func()) {
 	}
 }
 
-// dhcpStop gives every lease back and ends the monitor for good (Stop).
+// dhcpStop ends the monitor for good (Stop) and gives every lease back,
+// except the ones the daemon says are on disk for the next start (SetDHCPKeep):
+// a RELEASE ends the lease at the server, and the next start asks for it.
 // Before the workers stop: the RELEASEs need one to leave by.
 func (r *Runner) dhcpStop() {
 	r.dhcpMu.Lock()
 	now := r.vrrpNow()
+	kept, n := r.dhcpKeepAtStop() // before dhcpEnd: the daemon sees the leases as they are
 	clients, pending, wait := r.dhcpEnd()
+	if kept {
+		// The leases are on disk, and the next start asks for them: they are
+		// not given back. A RELEASE that waited for its link still leaves,
+		// unless a client alive holds that binding.
+		if n > 0 {
+			slog.Info("dhcp: the leases are kept for the next start", "leases", n)
+		}
+		pending = slices.DeleteFunc(pending, func(p *dhcpIf) bool { return r.dhcpHeldAgain(p, clients) })
+		r.dhcpSend(pending, true)
+		r.dhcpMu.Unlock()
+		wait()
+		return
+	}
 	// Every lease is given back now, and a RELEASE that waited for its link
 	// leaves now, link or none: there is no later. All in one decision: of
 	// the clients that give one binding back, waiting or not, one sends, on a
@@ -1427,6 +1497,8 @@ type DHCPCarry struct {
 	// pending is the RELEASEs that wait for their link: the next runner
 	// sends them, on the port it has for the device.
 	pending []*dhcpIf
+	// saved is the leases a daemon kept across its restart (CarrySavedDHCP).
+	saved map[config.LogicalIf]DHCPRecord
 }
 
 // DHCPHandOver ends this runner's part in DHCP ahead of a port restart, and
