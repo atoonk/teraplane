@@ -592,8 +592,8 @@ func (st *cgStore) releaseBlocksLocked(sub *cgSubscriber, nowSec uint32) int {
 // on the packet path.
 //
 // It used to ride the session wheel's claim, and the arithmetic there did not
-// work. wheelSched.claim grants at most cgSweepSlotBudget = 2 slot-visits per
-// call and demands cgIndexShards/cgTickSec = 32 a second, so at most ~16 calls a
+// work. The claim of that time granted at most two slot-visits per call and
+// demanded cgIndexShards/cgTickSec = 32 a second, so at most ~16 calls a
 // second reached this walk however many packets arrived or cores were running.
 // At cgBlockSweepBudget = 64 slots each, that is 1024 subscriber slots a second
 // for the whole box, and a subscriber needs TWO visits to be released: one to
@@ -609,7 +609,13 @@ func (st *cgStore) releaseBlocksLocked(sub *cgSubscriber, nowSec uint32) int {
 //
 // This walk is also what interim re-logging reuses: same iterator, different
 // predicate.
-func (st *cgStore) sweepBlocks(nowSec uint32) {
+func (st *cgStore) sweepBlocks(nowSec uint32) { st.sweepBlocksPaced(nowSec, nil) }
+
+// sweepBlocksPaced is the walk with pauses: it reads three counters of every
+// subscriber, which the packet workers write when a session begins and ends, so
+// a long walk in one go pulls those lines away from them as the session sweep's
+// chunks do (nat_pace.go). pace nil is a walk without pauses.
+func (st *cgStore) sweepBlocksPaced(nowSec uint32, pace *cgPacer) {
 	if !st.blocks.on() {
 		return
 	}
@@ -637,7 +643,11 @@ func (st *cgStore) sweepBlocks(nowSec uint32) {
 		budget = cgBlockSweepBudget
 	}
 	pos := st.blkCursor.Load()
+	every := cgBlockPauseEvery(budget)
 	for i := 0; i < budget; i++ {
+		if pace != nil && i%every == every-1 && i != budget-1 {
+			pace.pause()
+		}
 		if pos >= limit {
 			pos = 0
 		}
@@ -717,6 +727,25 @@ func (h *CGStoreHandle) SweepBlocks() int {
 	return 0
 }
 
+// SweepBlocksPaced is SweepBlocks with short pauses in a long walk, for the
+// runner's ticker. stop ends the pauses when it is closed; the walk itself is
+// short and goes on to its end.
+func (h *CGStoreHandle) SweepBlocksPaced(stop <-chan struct{}) int {
+	if h == nil || h.st == nil {
+		return 0
+	}
+	st := h.st
+	before := st.blkLive.Load()
+	var pace cgPacer
+	// A session sweep that is behind waits for this walk: no pauses then.
+	pace.begin(st.sweepOnTime(st.nowTick(time.Now().UnixNano())), stop, nil)
+	st.sweepBlocksPaced(st.nowSec(time.Now().UnixNano()), &pace)
+	if n := before - st.blkLive.Load(); n > 0 {
+		return int(n)
+	}
+	return 0
+}
+
 // SweepBlocksAt is SweepBlocks at a caller-supplied store-second, for tests that
 // drive simulated time rather than waiting on a wall clock.
 func (h *CGStoreHandle) SweepBlocksAt(nowSec uint32) int {
@@ -731,98 +760,49 @@ func (h *CGStoreHandle) SweepBlocksAt(nowSec uint32) int {
 	return 0
 }
 
-// cgCPSweepBudget is the control-plane ticker's slot budget per call.
-//
-// The clock owes cgIndexShards/cgTickSec = 32 slot visits a second, so 32 keeps
-// pace exactly and 256 also clears a backlog at eight times real time — which is
-// what a box that has just come off a period of no traffic needs.
-const cgCPSweepBudget = 256
+// CGSweepInterval is how often the owner of a store calls SweepSessions.
+const CGSweepInterval = time.Second / cgSweepHz
 
-// cgCPSweepSessionBudget is how many sessions the control-plane sweep may
-// reclaim from ONE slot per visit.
+// SweepSessions does the session expiry that the clock owes, and reports how many
+// sessions ended. The owner of the store calls it every CGSweepInterval, off the
+// packet path. It is ALL of the scheduled expiry: a packet worker does none, so
+// in a store that nobody sweeps no session ends, and no port or port block comes
+// back. The runner starts a ticker with every store it makes (startNATBlockSweep).
+// A store that a Dataplane makes for itself, with no runner, has none: its owner
+// sweeps it, or its sessions stay (a test, a benchmark).
 //
-// The datapath keeps cgSweepSessionBudget so no single frame pays for a long
-// chain. This one is sized against creation rate instead: a slot holds
-// cgTickSec seconds' worth of deadlines spread over cgIndexShards shards, so at
-// C new sessions a second a (shard, slot) position holds about
-// C * cgTickSec / cgIndexShards of them — 875 at 28,000/s, which is what the
-// soak's dry run offered. Anything smaller leaves a remainder every visit and
-// the table grows without bound.
-//
-// 4096 covers ~131,000 sessions a second at the same arithmetic, which is well
-// past what the generator can produce, and the work is bounded: it happens once
-// a second on the control plane, and only for slots the clock says are due.
-const cgCPSweepSessionBudget = 4096
-
-// SweepSessions does the session-expiry work the clock says is owed, from the
-// control plane, and reports how many sessions were reclaimed.
-//
-// This is a BACKSTOP, not a replacement: the packet path still sweeps as it
-// forwards, and on a loaded box this call usually finds the clock already
-// satisfied and returns immediately.
-//
-// It exists because the packet path alone cannot satisfy it. wheelSched.claim
-// demands 32 slot visits a second and one datapath call supplies at most
-// cgSweepSlotBudget = 2, so below roughly 16 vectors a second the sweep falls
-// behind the clock permanently and the lag grows with uptime. On a quiet box
-// sessions stop expiring, their ports are never returned, their subscribers
-// never look drained, and the port-block hold-down — however promptly IT runs —
-// has nothing it is allowed to release. Reclaiming blocks on a clock is only
-// worth anything if the sessions holding them expire on one too.
-//
-// The datapath's own budget is untouched, so this costs the hot path nothing.
+// One call does an eighth of a second's work: the positions of the wheel that
+// have fallen due since the last, and a share of those left over. It holds a
+// shard's lock for cgSweepChunk sessions at a time, without a pause
+// between them.
 func (h *CGStoreHandle) SweepSessions() int {
 	if h == nil || h.st == nil {
 		return 0
 	}
-	now := h.st.nowSec(time.Now().UnixNano())
-	n := h.st.sweepSlotsFrom(now, cgCPSweepBudget, cgCPSweepSessionBudget, true)
-	return n + h.st.sweepBacklog(now, cgBacklogPositions, cgCPSweepSessionBudget)
+	return h.st.sweepSessions(h.st.nowTick(time.Now().UnixNano()), cgSweepHz)
 }
 
-// cgBacklogPositions bounds how many owing positions one control-plane tick
-// drains, so the work per iteration stays bounded however deep the backlog is.
-//
-// At this many positions per second with cgCPSweepSessionBudget entries each,
-// a burst of N expired sessions clears in about N/(positions x budget) seconds —
-// a few seconds for the millions a synchronised burst can produce — and the
-// bound has nothing to do with the wheel revolution.
-const cgBacklogPositions = 256
-
-// sweepBacklog drains positions a previous budget-limited visit could not
-// finish. Returns the number of sessions reclaimed.
-//
-// This is the half that makes reclaim depend on outstanding WORK rather than on
-// cursor position. The scheduled sweep visits each position once per revolution;
-// the backlog revisits the ones that still owe, every tick, until they are
-// empty.
-func (st *cgStore) sweepBacklog(nowSec uint32, positions int, perSlot uint32) int {
-	reclaimed, visited := 0, 0
-	for shard := uint32(0); shard < cgIndexShards && visited < positions; shard++ {
-		for visited < positions {
-			sh := &st.index.shards[shard]
-			sh.mu.Lock()
-			slot, ok := st.wheels[shard].nextPending(0)
-			sh.mu.Unlock()
-			if !ok {
-				break // this shard owes nothing
-			}
-			reclaimed += st.sweepSlotN(shard, slot, nowSec, perSlot, cgClearSpec{})
-			visited++
-		}
+// SweepSessionsPaced is SweepSessions with a pause after each of those holds while
+// the sweep is on time, so that the packet workers are not slowed by a tick's
+// work in a row (nat_pace.go). It is the one for a ticker beside running
+// workers. stop ends the pauses when it is closed: the tick then ends as fast
+// as one without them.
+func (h *CGStoreHandle) SweepSessionsPaced(stop <-chan struct{}) int {
+	if h == nil || h.st == nil {
+		return 0
 	}
-	if reclaimed > 0 {
-		st.expired.Add(uint64(reclaimed))
-	}
-	return reclaimed
+	return h.st.sweepSessionsPaced(func() uint64 { return h.st.nowTick(time.Now().UnixNano()) }, cgSweepHz, stop)
 }
 
 // SweepSessionsAt is SweepSessions at a caller-supplied store-second, for tests
-// driving simulated time.
+// driving simulated time. It does the work of a whole second, for a caller that
+// comes once a second: all that the schedule owes by the end of that second.
 func (h *CGStoreHandle) SweepSessionsAt(nowSec uint32) int {
 	if h == nil || h.st == nil {
 		return 0
 	}
-	n := h.st.sweepSlotsFrom(nowSec, cgCPSweepBudget, cgCPSweepSessionBudget, true)
-	return n + h.st.sweepBacklog(nowSec, cgBacklogPositions, cgCPSweepSessionBudget)
+	return h.st.sweepSessions(cgLastTick(nowSec), 1)
 }
+
+// cgLastTick is the last tick of a store-second.
+func cgLastTick(nowSec uint32) uint64 { return uint64(nowSec)*cgSweepHz + cgSweepHz - 1 }

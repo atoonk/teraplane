@@ -85,6 +85,43 @@ type NATStoreStats struct {
 	// with different capacities and a single store-wide cap would misreport
 	// utilization on every one of them.
 	Ports map[uint32]NATPortStat
+	Sweep NATSweepStats
+}
+
+// NATSweepStats says how the expiry sweep is doing: how far its schedule has come and
+// how much work it has left over. It says nothing about one session. A session ends
+// up to a slot or two after its timeout with a sweep that is on time (cgFileSlot),
+// and a sweep that is behind is late for the positions it has not come to, not for
+// every session.
+type NATSweepStats struct {
+	// Examined is how many sessions the sweep has looked at since the store was
+	// made: those that ended and those it found alive and filed again.
+	Examined uint64
+	// Owing is how many positions of the wheel a visit ended in with sessions it
+	// had not looked at, and the sweep has yet to go on with. A visit that is
+	// under way does not count. The sweep goes on with them in the same tick or
+	// the next, so between two ticks a few are normal at a high rate of new
+	// sessions (1 to 4 at 200,000 a second). It matters when it grows.
+	Owing int
+	// Passes is how many ticks the sweep has done. It grows by cgSweepHz a second
+	// while the store's owner sweeps it as it should (CGSweepInterval), by fewer
+	// while a tick takes longer than that or waits for a clear.
+	Passes uint64
+	// Paced is how many of the Passes were on time and so pause after each of
+	// their chunks (SweepSessionsPaced).
+	Paced uint64
+	// LagSec is how far the sweep is behind, in seconds: how far its schedule is
+	// behind the clock, how long ago the visits of the oldest position that owes
+	// work were due, or how long the schedule waits for a clock that was set back
+	// (WaitSec), whichever is most. It is zero when the sweep keeps up.
+	// The age of a position is known within one turn of the wheel, 8192 s: one
+	// that has owed work for longer reads as that much less.
+	LagSec uint32
+	// WaitSec is not zero after the clock was set back: the sweep's schedule is
+	// ahead of the clock by so many seconds, rounded up, and waits for it. Until
+	// then it visits nothing, so idle sessions may stay longer. Positions with
+	// work left are still gone on with. It counts into LagSec.
+	WaitSec uint32
 }
 
 // NATPortStat is one external address's occupancy, in BOTH resources it can run

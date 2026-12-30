@@ -165,7 +165,7 @@ type NatStats struct {
 	DNAT        uint64 // destination rewrites (outside)
 	Passthrough uint64 // entered NAT (role set) but matched no rule
 	SessCreated uint64 // PAT sessions created
-	SessExpired uint64 // PAT sessions reaped by the idle sweep
+	SessExpired uint64 // PAT sessions ended by the idle sweep; no worker counts it, see CGStoreHandle.Counters
 	OutOfPorts  uint64 // no external port was free (the pool is exhausted) → drop
 	// TableFull is a session that could not be created because the session
 	// table is at its configured maximum. It is a different problem with a
@@ -479,7 +479,8 @@ func (dp *Dataplane) SetNAT(c NATConfig) {
 	// Masquerade / PAT: compile the per-worker rule list and attach the shared
 	// CGNAT store. The store is created by the runner (shared across workers);
 	// if none was supplied, build a private one so a standalone Dataplane
-	// (tests, examples) still works — correct, just not shared.
+	// (tests, examples) still works: correct, just not shared. Nobody sweeps a
+	// private one, so its sessions do not expire by themselves (SweepSessions).
 	if len(c.Masquerade) > 0 {
 		for _, r := range c.Masquerade {
 			ri := len(t.rules)
@@ -581,17 +582,13 @@ func (dp *Dataplane) nat44(n *Node, in *Frame, short bool) {
 	t := dp.nat
 	roles := dp.natRole
 	// Stateful PAT needs a clock for session aging; read it once per vector
-	// (not per packet). The idle sweep is CAS-guarded inside the shared store,
-	// so calling it from every worker is safe — only one actually sweeps.
+	// (not per packet). That is all a vector does about expiry: the sessions
+	// that are due are swept by the control plane (CGStoreHandle.SweepSessions).
 	var now int64
 	var nowSec uint32
 	if t != nil && t.cg != nil {
-		// The CGNAT store's expiry is budgeted per call rather than a full-table
-		// scan, so every worker doing this every frame is the design rather than
-		// a waste (docs/DESIGN-CGNAT.md §4.6).
 		now = time.Now().UnixNano()
 		nowSec = t.cg.nowSec(now)
-		dp.Nat.SessExpired += uint64(t.cg.sweepBudget(nowSec))
 	}
 	var ahead []natAhead // the packets that may take the short path (nat_ahead.go)
 	if short && t != nil && t.cg != nil && dp.natWorthLooking(in, t) {

@@ -2,13 +2,13 @@ package dataplane
 
 // Session expiry for the CGNAT store (M1, docs/DESIGN-CGNAT.md §4.6).
 //
-// The NAT-4 store expires sessions by scanning the entire table once a second,
-// inline on whichever packet worker wins a CAS. Measured
+// The NAT-4 store expired sessions by scanning the entire table once a second,
+// inline on whichever packet worker won a CAS. Measured
 // (TestNATSweepLatency): 10 ms at 100k sessions, 69 ms at 500k, and it grows
 // superlinearly as the table leaves cache. A 69 ms stall on a worker at 100
 // GbE is millions of dropped packets, once a second, forever.
 //
-// The replacement is a per-shard timer wheel with a strict per-call budget:
+// The replacement is a per-shard timer wheel:
 //
 //   - each session sits in exactly one wheel slot, in the wheel belonging to
 //     the shard that owns its forward key, so wheel work and index removal
@@ -17,13 +17,24 @@ package dataplane
 //     and nothing else; the sweeper recomputes the deadline when it visits.
 //     This is what makes the wheel compatible with a store shared by 48
 //     workers: the hot path takes no wheel lock at all.
-//   - a session found to be alive is re-inserted at min(deadline, now+cgRevisit),
+//   - a session found to be alive is filed again for its deadline, its last use
+//     plus its timeout, and at most cgRevisitSec ahead (the rule is cgFileSlot),
 //     so a long TCP timeout does not mean a session is invisible for two hours
 //     after its state changes
-//   - workers claim slots from one atomic cursor, paced by the wall clock, and
-//     stop at a budget. Expiry cost per frame is bounded by construction.
+//   - a packet worker does none of the scheduled work. The control plane walks
+//     the wheel, paced by the wall clock (SweepSessions), and holds a shard's
+//     lock for cgSweepChunk sessions at a time.
+//
+// The workers used to do a share of it: two positions of the wheel a batch,
+// 128 sessions each. The clock counted whole seconds, so the 32 positions of
+// a second fell due together and a worker did its share in 16 batches in a
+// row: 2 to 4 ms without a packet handled in between, once a second, while a
+// 10G port's queue overflowed (1.2 million of 1.4 billion packets missed at
+// 20,000 new sessions a second). That share was 4,096 sessions a second at
+// most. The control plane did the rest all along, and now does all of it.
 
 import (
+	"math/bits"
 	"sync/atomic"
 )
 
@@ -34,17 +45,43 @@ const (
 	cgTickSec    = 8
 	cgWheelMask  = cgWheelSlots - 1
 
-	// cgRevisitSec caps how long a session can sit unexamined. A session whose
-	// TCP state changes (FIN, RST) gets a much shorter timeout than the one it
-	// was scheduled under; the revisit cap bounds how long that takes to
-	// notice, for the cases expedite() misses.
+	// cgRevisitSec is how far ahead of now a session is filed at most (a slot
+	// further if its deadline is there, see cgFileSlot). A session
+	// whose TCP state changes (FIN, RST) gets a much shorter timeout than the one
+	// it was scheduled under; this bounds how long that takes to notice, for the
+	// cases expedite() misses. It is not the longest time between two looks at a
+	// session: the slot filed in is visited up to a slot later, and later still
+	// if the sweep is behind.
 	cgRevisitSec = 512
 
-	// cgSweepSlotBudget / cgSweepSessionBudget bound one call. Steady state
-	// needs 256 shards / 8 s = 32 slot visits per second across the box, so
-	// this is generous by three orders of magnitude and still bounded.
-	cgSweepSlotBudget    = 2
-	cgSweepSessionBudget = 128
+	// cgSweepChunk is how many sessions the sweep looks at under one hold of a
+	// shard's lock. Every packet of a session in that shard waits meanwhile, and
+	// so does a creation there, so this is what a packet can lose to the sweep at
+	// a time: at about a microsecond a session, well under 0.1 ms.
+	cgSweepChunk = 64
+
+	// cgSweepHz is how many times a second the control plane's session pass runs
+	// (CGSweepInterval), and so the unit the schedule counts in. The wheel owes
+	// cgIndexShards/cgTickSec = 32 positions a second, which is cgSweepPerTick a
+	// tick: the work of a second comes in eight pieces and not in one.
+	cgSweepHz      = 8
+	cgSweepPerTick = cgIndexShards / cgTickSec / cgSweepHz
+
+	// cgSweepTrail is how many ticks the schedule stays behind the clock: the
+	// first shards of a slot are visited one second after the slot's eight
+	// seconds began, and its last shards as the ninth ends. It is the second
+	// that the schedule had when it counted in whole seconds, and it keeps the
+	// visits where they were. Nothing depends on it for being right: a session
+	// is filed by where the cursor is (cgFileSlot), not by this margin.
+	cgSweepTrail = cgSweepHz - 1
+)
+
+// The ticks of a slot's eight seconds take all the shards between them, no more and
+// no fewer: at a rate that does not divide them, cgSweepPerTick rounds down, to
+// nothing at 64 Hz, and the schedule never comes round. These do not compile then.
+var (
+	_ [cgSweepPerTick*cgSweepHz*cgTickSec - cgIndexShards]struct{}
+	_ [cgIndexShards - cgSweepPerTick*cgSweepHz*cgTickSec]struct{}
 )
 
 // cgWheel is one shard's timer wheel. It is guarded by the owning index
@@ -64,10 +101,10 @@ type cgWheel struct {
 	// overflow expired-but-unreclaimed for over two hours.
 	//
 	// The bit is the continuation state. A position that still owes work stays
-	// marked until it is genuinely empty, and the sweep drains marked positions
-	// with priority, so reclaim depends on how much work is outstanding rather
-	// than on where the cursor happens to be. Work per call stays bounded: the
-	// same per-slot budget, over a capped number of positions.
+	// marked until a visit has looked at all of it, and the sweep goes on with
+	// marked positions every tick (sweepPending), so reclaim depends on how much
+	// work is outstanding rather than on where the cursor happens to be. The store
+	// counts the marked positions (cgStore.pendingN).
 	//
 	// One bit per slot, guarded by the owning index shard's lock like slots.
 	pending [cgWheelSlots / 64]uint64
@@ -77,22 +114,28 @@ type cgWheel struct {
 	reclaimsBegun, createsDone uint64
 }
 
-func (w *cgWheel) markPending(slot uint32)  { w.pending[slot/64] |= 1 << (slot % 64) }
-func (w *cgWheel) clearPending(slot uint32) { w.pending[slot/64] &^= 1 << (slot % 64) }
+func (w *cgWheel) markPending(slot uint32)    { w.pending[slot/64] |= 1 << (slot % 64) }
+func (w *cgWheel) clearPending(slot uint32)   { w.pending[slot/64] &^= 1 << (slot % 64) }
+func (w *cgWheel) isPending(slot uint32) bool { return w.pending[slot/64]&(1<<(slot%64)) != 0 }
 
-// nextPending returns the first marked slot at or after `from`, and whether one
-// was found. Callers hold the shard lock.
+// nextPending returns the first marked slot at or after `from`, going round the
+// wheel, and whether there is one. Callers hold the shard lock.
 func (w *cgWheel) nextPending(from uint32) (uint32, bool) {
-	for i := 0; i < cgWheelSlots/64; i++ {
-		word := (from/64 + uint32(i)) % (cgWheelSlots / 64)
-		v := w.pending[word]
-		if v == 0 {
-			continue
+	const words = cgWheelSlots / 64
+	from &= cgWheelMask
+	word, bit := from/64, from%64
+	// The first word is looked at twice: above `from` first, and below it last.
+	if v := w.pending[word] &^ (1<<bit - 1); v != 0 {
+		return word*64 + uint32(bits.TrailingZeros64(v)), true
+	}
+	for i := uint32(1); i <= words; i++ {
+		at := (word + i) % words
+		v := w.pending[at]
+		if i == words {
+			v &= 1<<bit - 1
 		}
-		for b := 0; b < 64; b++ {
-			if v&(1<<uint(b)) != 0 {
-				return word*64 + uint32(b), true
-			}
+		if v != 0 {
+			return at*64 + uint32(bits.TrailingZeros64(v)), true
 		}
 	}
 	return 0, false
@@ -155,130 +198,110 @@ func (t *cgTimeouts) forState(state uint32) uint32 {
 
 // --- scheduling -------------------------------------------------------------
 
-// wheelSched paces sweeping across workers. Slots are claimed from one atomic
-// cursor so no two workers sweep the same slot, and the cursor only advances
-// as fast as wall-clock time says it should.
-type wheelSched struct {
-	cursor atomic.Uint64 // next (shard*cgWheelSlots + slot) to visit
-	epoch  int64         // nanosecond wall clock at store creation
-	// startSec is when sweeping began, in store-relative seconds. It is what
-	// makes the schedule rebaseable after a backward clock step.
-	startSec atomic.Uint32
-
-	// cpCursor is the CONTROL PLANE's own position in the same wheel.
-	//
-	// One shared cursor cannot serve both callers. The datapath sweeps once per
-	// frame on every worker, so at any real packet rate it claims the visits the
-	// clock owes within milliseconds — and it claims them with the small
-	// per-slot session budget that bounds per-frame latency. The control-plane
-	// tick then finds nothing owed, and its large budget, the one sized to keep
-	// expiry up with creation, is only ever spendable on an idle box. Measured
-	// on the rig: expiry sat at 6,874 sessions/s against a 131,072/s ceiling.
-	//
-	// Two cursors, one schedule. Both advance at cgIndexShards/cgTickSec, so
-	// each covers the whole wheel on time; the datapath's pass is opportunistic
-	// and cheap, the control plane's is guaranteed and thorough. They overlap,
-	// and that costs a second walk of a chain the first pass already shortened —
-	// far cheaper than the table growing without bound.
-	cpCursor   atomic.Uint64
-	cpStartSec atomic.Uint32
-}
-
-// rebase re-anchors the schedule so that `nowSec` corresponds to the cursor's
-// current position: the clock resumes from where the sweep actually is, rather
-// than owing (or being owed) the size of the step.
-func (s *wheelSched) rebase(nowSec uint32) {
-	cur := s.cursor.Load()
-	const visitsPerSec = cgIndexShards / cgTickSec
-	back := uint32(cur / visitsPerSec)
-	if back > nowSec {
-		back = nowSec
-	}
-	s.startSec.Store(nowSec - back)
-}
-
-// claimCP is claim for the control plane, on its own cursor. Same schedule, same
-// rebasing, independent accounting — see cpCursor.
-func (s *wheelSched) claimCP(nowSec uint32, budget uint64) (uint64, uint64) {
-	const visitsPerSec = cgIndexShards / cgTickSec
-	start := s.cpStartSec.Load()
-	if nowSec < start {
-		s.rebaseCP(nowSec)
-		return 0, 0
-	}
-	target := uint64(nowSec-start) * visitsPerSec
-	for {
-		cur := s.cpCursor.Load()
-		if cur >= target {
-			if cur > target+visitsPerSec*cgTickSec {
-				s.rebaseCP(nowSec)
-			}
-			return 0, 0
-		}
-		n := target - cur
-		if n > budget {
-			n = budget
-		}
-		if s.cpCursor.CompareAndSwap(cur, cur+n) {
-			return cur, n
-		}
-	}
-}
-
-func (s *wheelSched) rebaseCP(nowSec uint32) {
-	cur := s.cpCursor.Load()
-	const visitsPerSec = cgIndexShards / cgTickSec
-	back := uint32(cur / visitsPerSec)
-	if back > nowSec {
-		back = nowSec
-	}
-	s.cpStartSec.Store(nowSec - back)
-}
-
-// due reports how many slot visits the clock says are owed, and claims up to
-// budget of them. Returns the first claimed position and the count.
+// wheelSched paces the sweep: the cursor goes on only as fast as the clock says it
+// should. Only the control plane sweeps by it (cgStore.sweepSessions).
 //
-// The whole table must be visited once per cgTickSec, which is
-// cgIndexShards*cgWheelSlots visits per (cgWheelSlots*cgTickSec) seconds =
-// cgIndexShards/cgTickSec visits per second: 32/s for 256 shards on an 8 s
-// tick.
-func (s *wheelSched) claim(nowSec uint32, budget uint64) (uint64, uint64) {
-	const visitsPerSec = cgIndexShards / cgTickSec
-	start := s.startSec.Load()
-	if nowSec < start {
-		// The clock stepped backward past where sweeping began. Rebase rather
-		// than compute a target from an underflowed subtraction.
-		s.rebase(nowSec)
+// A position is a slot of one shard's wheel, numbered slot*cgIndexShards + shard:
+// all shards of a slot come before the next slot. The numbers go on past the wheel's
+// end, so position p is in slot p/cgIndexShards counted from the store's beginning,
+// the same count as a store-second divided by cgTickSec. The clock is counted in
+// ticks of 1/cgSweepHz s since the store was made. A tick owes cgSweepPerTick
+// positions, and the schedule trails the clock by cgSweepTrail ticks. So the cursor
+// is never past the clock: the visits of slot S are from second 8S+1 to the end of
+// second 8S+8.
+//
+// The cursor is also what filing goes by: a session is never filed in a position
+// that the cursor has passed (cgFileSlot), whatever the clock reading it is filed
+// with.
+//
+// The clock is the wall clock, and it can be set.
+//
+// Set back, the schedule waits until the clock has caught up with the cursor. No
+// position is visited by it meanwhile, so sessions do not end at their timeout,
+// and the store says so (NATSweepStats.WaitSec). Positions with work left are
+// still gone on with, and a session there that is past its timeout by the clock
+// as it is now ends. A session that is filed in that time goes to the first slot
+// in which the cursor has not passed its shard, or to the slot of its own deadline
+// if that is later, and is looked at when the schedule comes there.
+// Sessions that were last used by the clock before the step live longer by the
+// size of the step.
+//
+// Set forward, or after the machine was paused, the schedule is behind by the size
+// of the step, and sessions that were idle are past their timeout by the new clock:
+// they end. The cursor makes up for it at up to cgCPSweepBudget positions a second,
+// a quarter of the wheel, and leaves out whole turns of the wheel if it is more
+// than one behind. So it is on time again within about four seconds, or as soon as
+// it has looked at the sessions that the step ended, of which a tick may look at
+// its part of cgCPSweepExamBudget and takes the time that takes.
+// Until then the store reports the lag, and a session that is made in that time
+// may be looked at late by as much.
+//
+// One case is not within a slot even when the sweep has made up for the step. After
+// a step of about a turn of the wheel or more, the cursor comes by every slot of
+// the wheel on its way, also the one a session made just after the step is filed
+// in for the turn to come. A visit moves what it keeps out of the slot it empties,
+// so that session goes one slot on. If the position still holds more of the turn
+// before than a visit looks at, the session can be met there again and moved again
+// after the cursor has passed both slots, and it then ends up to two slots after
+// its timeout, 17 s, not one.
+//
+// The two do not undo each other. A clock that is set forward by mistake and set
+// back when the mistake is seen leaves the cursor where the sweep had taken it by
+// then, and the schedule waits for that: up to the whole of the step, if the sweep
+// had made up for it, and less if the clock was set back before it had.
+//
+// A clock that cannot be set is not used yet.
+type wheelSched struct {
+	cursor atomic.Uint64 // the next position to visit; everything before it is done
+}
+
+// claim says which positions the clock owes at nowTick, and takes up to budget of
+// them: the first one and how many. The cursor only ever goes forward.
+func (s *wheelSched) claim(nowTick, budget uint64) (uint64, uint64) {
+	if nowTick < cgSweepTrail {
 		return 0, 0
 	}
-	target := uint64(nowSec-start) * visitsPerSec
+	target := (nowTick - cgSweepTrail) * cgSweepPerTick
 	for {
 		cur := s.cursor.Load()
 		if cur >= target {
-			// Ahead of the clock. Normally that just means the last claim took a
-			// chunk and nothing is owed yet.
-			//
-			// But `target` is derived from wall clock, so a BACKWARD step leaves
-			// the cursor stranded far ahead of it and this returns "nothing
-			// owed" for the whole size of the step. Sessions stop expiring for
-			// that long, and with them ports and port blocks stop coming back —
-			// a box booted with a fast clock and corrected once NTP settles
-			// could stop reclaiming for hours. startSec exists precisely to
-			// rebase this and was never written to.
-			//
-			// One tick's worth of slack, so an ordinary chunked claim is not
-			// mistaken for a clock step.
-			if cur > target+visitsPerSec*cgTickSec {
-				s.rebase(nowSec)
-			}
-			return 0, 0
+			return 0, 0 // at the clock, or ahead of a clock that was set back
 		}
-		n := target - cur
-		if n > budget {
-			n = budget
+		// More than a turn of the wheel behind: the clock was set forward by more
+		// than 8192 s. Every position is due then, and one turn visits every one
+		// of them, so the turns before the last are left out.
+		const turn = cgIndexShards * cgWheelSlots
+		if target-cur > turn {
+			s.cursor.CompareAndSwap(cur, target-turn)
+			continue
 		}
+		n := min(target-cur, budget)
 		if s.cursor.CompareAndSwap(cur, cur+n) {
 			return cur, n
 		}
 	}
+}
+
+// behind is how many positions the clock owes at nowTick that the cursor has not
+// reached: how late the sweep is, 32 positions to the second.
+func (s *wheelSched) behind(nowTick uint64) uint64 {
+	if nowTick < cgSweepTrail {
+		return 0
+	}
+	target, cur := (nowTick-cgSweepTrail)*cgSweepPerTick, s.cursor.Load()
+	if cur >= target {
+		return 0
+	}
+	return target - cur
+}
+
+// cgFirstUnswept is the first slot, counted from the store's beginning, in which the
+// sweep has not passed the shard's position. swept is the cursor: the next position
+// the sweep visits.
+//
+// With the cursor at 32,288, which is slot 126 and shard 32 (126*256 + 32): shards 0
+// to 31 of slot 126 are done, so for them the answer is 127. Shard 32 is the next to
+// be visited and shards 33 to 255 follow, so for them it is 126.
+func cgFirstUnswept(shard uint32, swept uint64) uint64 {
+	return (swept + cgIndexShards - 1 - uint64(shard)) / cgIndexShards
 }

@@ -8,12 +8,12 @@ package dataplane
 // failure this feature cannot have: a corrupted mapping misdelivers return
 // traffic, and a corrupted subscriber record bills it to the wrong customer.
 //
-// The surface under test is the one this round changed. The sweep now carries
-// continuation state -- cgWheel.pending, marked and cleared under the shard lock,
-// walked by sweepBacklog from the control plane while the datapath sweeps the
-// same wheels from its own cursor. Two cursors over shared slots with a bitmap
-// between them is the shape that hides a race, so it is driven as hard as the
-// iteration budget allows.
+// The surface under test is the sweep's continuation state -- cgWheel.pending,
+// marked and cleared under the shard lock, walked by sweepPending from the control
+// plane a chunk at a time, with the lock free in between, while the forwarders
+// create sessions in the same wheels and an operator clears them. Shared slots
+// with a bitmap between the visits is the shape that hides a race, so it is driven
+// as hard as the iteration budget allows.
 //
 // The concurrency model is production's, not a convenient one: N forwarders,
 // each single-threaded exactly as a worker is, all sharing ONE store. That is
@@ -103,6 +103,18 @@ func TestCGNATRaceSoak(t *testing.T) {
 		go func() { defer wg.Done(); fn() }()
 	}
 
+	// The sweep's clock, see below. It is far ahead of the store's, and the sweep's
+	// cursor has to make up for that first: a turn of the wheel, a quarter of it
+	// a call. New sessions are filed where the cursor is. A clear and a tick of the
+	// sweep take turns, and under the race detector a clear is so much the longer
+	// one that the sweep gets about one tick for each clear. Without this head
+	// start, before anything else runs, the sweep would spend those ticks on the
+	// way, and the clears would have taken every session before it was on time.
+	simBase := uint32(time.Now().Unix())
+	for range 64 {
+		h.SweepSessionsAt(simBase)
+	}
+
 	// The datapath: real packets through real forwarders, creating real sessions,
 	// subscribers and port blocks. Source ports advance so every packet is a new
 	// flow, which is what keeps the allocator and the wheel busy rather than
@@ -126,12 +138,17 @@ func TestCGNATRaceSoak(t *testing.T) {
 	// code this round changed, would never run at all. Driving it from a clock
 	// that runs ahead means sessions expire continuously while the datapath is
 	// still creating them, which is the contention this test exists to find:
-	// sweepSlotsFrom and sweepBacklog walking the wheels and the pending bitmap
+	// sweepSessions and sweepPending walking the wheels and the pending bitmap
 	// while four forwarders insert into the same slots.
-	simBase := uint32(time.Now().Unix())
+	//
+	// A slot of the wheel a call: a new session is filed where the sweep's cursor
+	// is, so each call comes to what was made since the last but one. With a clock
+	// that moved a tenth of a second a call the cursor took eighty calls for a
+	// slot, and whether the sweep ended anything before the clears had taken it
+	// all was a matter of which actor ran first.
 	actor(func() {
 		for i := 0; i < iters && !stop.Load(); i++ {
-			at := simBase + uint32(i/10)
+			at := simBase + uint32(i)*cgTickSec
 			sweeps.Add(int64(h.SweepSessionsAt(at)))
 			h.SweepBlocksAt(at)
 		}
@@ -215,7 +232,7 @@ func TestCGNATRaceSoak(t *testing.T) {
 	// test. Swept at a time past every timeout because the wall clock does not
 	// advance in a tight loop; bounded iterations, so a sweep that cannot make
 	// progress fails the test instead of hanging it.
-	future := uint32(time.Now().Unix()) + 3600
+	future := simBase + iters*cgTickSec + 3600 // past where the sweep's clock has come to
 	drained := false
 	for i := 0; i < 4000 && !drained; i++ {
 		h.SweepSessionsAt(future)

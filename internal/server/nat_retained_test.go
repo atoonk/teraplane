@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/atoonk/teraplane/api"
 	"github.com/atoonk/teraplane/internal/config"
@@ -168,5 +169,42 @@ func TestNATStateHasEveryCount(t *testing.T) {
 		if f := out.FieldByName(to); !f.IsValid() || f.Uint() != uint64(i+1) {
 			t.Errorf("%s is not in the NAT state as %s", name, to)
 		}
+	}
+}
+
+// What a runner's store says about its sweep is in the NAT state: the sweeper of the
+// store ticks, and the ticks are counted there.
+func TestNATStateHasTheSweepOfTheRunnersStore(t *testing.T) {
+	cfg, err := config.Parse("t", `interfaces {
+    a { driver afpacket; address 10.1.0.1/24; nat inside; }
+    b { driver afpacket; address 203.0.113.1/24; nat outside; }
+}
+nat {
+    max-sessions 1024;
+    pool p { prefix 198.51.100.1/32; }
+    cgnat c { from 10.1.0.0/29; pool p; }
+}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, stop := runner.NewTestRunner(dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 2,
+		IPv4Features: []dataplane.Feature{{Name: "nat44", Fn: dataplane.Nat44Fn}}}))
+	t.Cleanup(stop)
+	r.IfIDs = map[config.LogicalIf]uint16{{Device: "a"}: 0, {Device: "b"}: 1}
+	r.FibIDs = map[string]dataplane.FibID{"main": 0}
+	e := engine.New(cfg, r, "", t.TempDir())
+	t.Cleanup(e.Close)
+	s := New(e, "test", slog.New(slog.DiscardHandler))
+	r.SetNAT(cfg)
+	if _, ok := r.NATStoreStats(); !ok {
+		t.Fatal("the rules made no store")
+	}
+	// The sweeper comes eight times a second.
+	deadline := time.Now().Add(5 * time.Second)
+	for s.gatherNAT().SweepPasses == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if st := s.gatherNAT(); st.SweepPasses == 0 {
+		t.Errorf("no tick of the sweep in the NAT state after 5 s: %+v", st)
 	}
 }

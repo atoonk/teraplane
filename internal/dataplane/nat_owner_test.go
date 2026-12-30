@@ -930,10 +930,6 @@ func TestOneConversationAtOnce(t *testing.T) {
 				start := make(chan struct{})
 				hold := round%2 == 0
 				if hold {
-					// The workers have no sweep to do in the next seconds: it would
-					// wait for the lock too.
-					due := h.st.nowSec(time.Now().UnixNano()) + 5 - h.st.sched.startSec.Load()
-					h.st.sched.cursor.Store(uint64(due) * cgIndexShards / cgTickSec)
 					back.mu.Lock()
 				}
 				for i, r := range w {
@@ -3176,7 +3172,7 @@ func TestSessionsFromBothSidesWhileTheyEnd(t *testing.T) {
 					slot := se.wheelSlot
 					release(sh)
 					if i%5 == 0 && slot != cgNil {
-						st.sweepSlotN(k.hash()>>24, slot, 100, cgSweepSessionBudget, cgClearSpec{on: true})
+						st.sweepSlotN(k.hash()>>24, slot, 100, cgSweepChunk, cgClearSpec{on: true})
 					}
 					continue
 				}

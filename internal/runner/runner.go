@@ -4524,6 +4524,14 @@ func (r *Runner) close() {
 	// stopFlowSweep is idempotent, so Stop having already joined it is fine.
 	r.stopFlowSweep()
 	r.stopSessionExpiry()
+	// The NAT store is built early in Start, and with it its sweeper, its
+	// logging pipeline and the PCP service are started. A Start that failed later
+	// left all three running, and with them the store, however large: nothing
+	// else stops them. Stop has stopped them before it comes here. The store goes
+	// with the runner, so the logging is told that it is retiring.
+	r.stopNATBlockSweep()
+	r.endPCP(false)
+	r.stopNATLogging(true)
 	// nDPI detection modules are C memory the Go GC cannot reclaim: without
 	// this, every port restart leaks one per worker.
 	//

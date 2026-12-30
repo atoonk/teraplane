@@ -606,12 +606,9 @@ func (r *Runner) NATStats() NATStats {
 	// Creation and expiry come from the STORE and those before it (natTotals), not from the per-worker counters: a worker
 	// does not count a session that a packet from outside has opened.
 	//
-	// dp.Nat.SessExpired only counts what the datapath's own sweep reclaimed,
-	// and since the sweep moved to a control-plane ticker most of the work on a
-	// lightly loaded box happens there — the case the move was made for. Summing
-	// the workers left the number reading flat zero while sessions expired
-	// normally, which reads exactly like a dead timer wheel. The store counts
-	// both paths and is the only source that can be right.
+	// No worker ends a session: the control plane's sweep does, and the store
+	// counts it. Summing the workers reads flat zero while sessions expire
+	// normally, which reads exactly like a dead timer wheel.
 	n := r.natTotals()
 	agg.SessCreated, agg.SessExpired, agg.SessCleared = n.Created, n.Expired, n.Cleared
 	return agg

@@ -253,6 +253,22 @@ func renderNAT(b *strings.Builder, st api.NATState) {
 				"first fragment). Persistent nonzero means fragment reordering across workers.", st.FragDrops)
 	}
 	scalar(b, "teraplane_nat_sessions_active", "gauge", "Live stateful NAT sessions.", uint64(st.SessActive))
+	scalar(b, "teraplane_nat_sweep_examined_total", "counter",
+		"Sessions the expiry sweep has looked at: those that ended and those it found alive.", st.SweepExamined)
+	scalar(b, "teraplane_nat_sweep_owing_positions", "gauge",
+		"Positions of the expiry wheel whose visit ended with sessions it had not looked at. The sweep goes on with them as far as "+
+			"its budget of each tick allows, so a few are normal at a high rate of new sessions. It matters when it grows.", uint64(st.SweepOwing))
+	scalar(b, "teraplane_nat_sweep_passes_total", "counter",
+		"Ticks of the expiry sweep: eight a second while the sweeper runs and keeps up, fewer while a tick takes longer or waits for a clear.", st.SweepPasses)
+	scalar(b, "teraplane_nat_sweep_lag_seconds", "gauge",
+		"How far the expiry sweep is behind: its schedule against the clock, the age of the oldest position with work left "+
+			"(known up to 8192 s), or the wait for a clock that was set back, whichever is most. Zero when the sweep keeps up. "+
+			"Not the delay of any one session.",
+		uint64(st.SweepLagSec))
+	scalar(b, "teraplane_nat_sweep_clock_wait_seconds", "gauge",
+		"Not zero after the system clock was set back: the sweep's schedule waits this long for the clock to catch up, and idle sessions may stay longer until then. "+
+			"Positions with work left are still finished.",
+		uint64(st.SweepWaitSec))
 	if st.Mappings > 0 || st.EIFAccepted > 0 || st.Hairpin > 0 {
 		scalar(b, "teraplane_nat_mappings_active", "gauge",
 			"Live endpoint-independent mappings (one per inside socket; each owns an external port).",

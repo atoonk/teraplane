@@ -110,13 +110,21 @@ func (r *Runner) syncPCP(cfg *config.Config) {
 // (the review after d6ecb94 found all four reviewers on this one). When the
 // store is going away too, unpinning into it is wasted work and harmless.
 func (r *Runner) stopPCP() {
-	svc := r.pcp.Load()
+	r.endPCP(true)
+}
+
+// endPCP is stopPCP. unclaim says whether the workers are told to give the port
+// up. They are not when the runner is closed: its workers have stopped by then, or,
+// after a Start that failed, never ran, and one that never ran does not answer.
+func (r *Runner) endPCP(unclaim bool) {
+	svc := r.pcp.Swap(nil)
 	if svc == nil {
 		return
 	}
-	r.pcp.Store(nil)
 	r.noteUDPClaim(config.PCPPort, false)
-	r.Exec(func(dp *dataplane.Dataplane) { dp.ClaimUDPPort(config.PCPPort, nil) })
+	if unclaim {
+		r.Exec(func(dp *dataplane.Dataplane) { dp.ClaimUDPPort(config.PCPPort, nil) })
+	}
 	close(svc.stop)
 	svc.wg.Wait()
 	if n := svc.srv.Clear(netip.Addr{}, time.Now()); n != 0 {

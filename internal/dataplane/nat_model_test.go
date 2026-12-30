@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 type opKind int
@@ -97,6 +98,12 @@ func runOps(t *testing.T, ops []op) string {
 	dp := natRig(t, cfg)
 	st := h.st
 	now := uint32(1000)
+	// The store's own clock, by which the packets are stamped, reads what the sweeps
+	// and the resets are given. A reset files its session by the session's deadline,
+	// so with packets stamped at second 0 and a sweep at 1000 every session is
+	// overdue, is where the sweep comes next already, and no reset moves any.
+	clock := func() { st.epoch = time.Now().UnixNano() - int64(now)*int64(time.Second) }
+	clock()
 
 	fail := func(i int, format string, args ...any) string {
 		return fmt.Sprintf("step %d %v: %s", i, ops[i], fmt.Sprintf(format, args...))
@@ -122,10 +129,12 @@ func runOps(t *testing.T, ops []op) string {
 			}
 		case opSweep:
 			now += uint32(o.adv)
+			clock()
 			h.SweepSessionsAt(now)
 		case opSweepBurst:
 			for k := 0; k < 8; k++ {
 				now += uint32(o.adv)/8 + 1
+				clock()
 				h.SweepSessionsAt(now)
 			}
 		case opClearAll:
@@ -264,12 +273,16 @@ func TestCGNATModelSequencesActuallyExerciseTheStore(t *testing.T) {
 
 	before := st.expedited.Load()
 	now := uint32(1000)
+	// One clock for the packets and the sweeps, as in runOps.
+	clock := func() { st.epoch = time.Now().UnixNano() - int64(now)*int64(time.Second) }
+	clock()
 	peak := 0
 	for _, o := range genOps(rand.New(rand.NewSource(7)), 400) {
 		src := uint32(0x0a000001 + uint32(o.sub))
 		switch o.kind {
 		case opSweep, opSweepBurst:
 			now += uint32(o.adv)
+			clock()
 			h.SweepSessionsAt(now)
 		case opClearAll:
 			h.Clear(0, nil)

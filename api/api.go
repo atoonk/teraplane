@@ -1776,6 +1776,22 @@ type NATState struct {
 	// sessions in the old store are in neither.
 	SessCleared uint64 `json:"sessCleared,omitempty"`
 	SessActive  int    `json:"sessActive,omitempty"` // live PAT sessions
+	// The expiry sweep: sessions it has looked at, positions of its wheel in which
+	// a visit ended with sessions left, and how many seconds it is behind (its
+	// schedule against the clock, or the age of the oldest such position). The
+	// lag is zero when it keeps up. A few positions with work left are normal at
+	// a high rate of new sessions: that number matters when it grows. They say
+	// how the sweep is doing, not how late any one session ends. SweepPasses is
+	// the ticks of the sweep, eight a second while it runs and keeps up.
+	SweepPasses   uint64 `json:"sweepPasses,omitempty"`
+	SweepExamined uint64 `json:"sweepExamined,omitempty"`
+	SweepOwing    int    `json:"sweepOwing,omitempty"`
+	SweepLagSec   int    `json:"sweepLagSec,omitempty"`
+	// SweepWaitSec is not zero after the system clock was set back: the sweep's
+	// schedule waits so many seconds for the clock to catch up, and idle sessions
+	// may stay longer until then. Positions of the wheel with work left are still
+	// finished.
+	SweepWaitSec int `json:"sweepWaitSec,omitempty"`
 	// OutOfPorts is PAT drops because no port could be had: the pool is out of ports, or
 	// the subscriber's own ports are (its deterministic block, its port blocks, the address
 	// it keeps), or there is no room for another port block on its external address. Other

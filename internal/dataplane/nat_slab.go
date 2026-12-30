@@ -526,7 +526,7 @@ func (st *cgStore) publish(idx, state, nowSec uint32) cgPublished {
 	se.state.Store(state)
 	fslot.store(fh, idx)
 	rslot.store(rh, idx|cgSlotRevBit)
-	st.wheelInsertLocked(fh>>24, idx, nowSec)
+	st.wheelLinkLocked(fh>>24, cgFileSlot(nowSec, st.timeouts.forState(state), nowSec, cgNil, fh>>24, st.sched.cursor.Load()), idx)
 	st.wheels[fh>>24].createsDone++ // all that the creation reserved is the session's now
 	st.created.Add(1)
 	st.countProto(cgProtoOf(state), +1)

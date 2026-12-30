@@ -807,9 +807,9 @@ func natCompare(cfg natCmpConf, a, b *natCmpRig, g *natCmpGen, vectors int, befo
 		}
 		time.Sleep(time.Duration(d) * time.Second) // the bubble's clock, by which fragments are forgotten too
 		both(func(r *natCmpRig) {
-			if r.tick(d); d > 0 { // the workers' own share of the sweep is too small for such a clock
+			if r.tick(d); d > 0 { // the clock jumps: eight seconds' worth of the sweep's ticks, which catch up
 				for range 8 {
-					r.h.SweepSessions()
+					r.h.sweepASecond()
 				}
 			}
 			if cfg.every != nil {

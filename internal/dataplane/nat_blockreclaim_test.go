@@ -587,10 +587,14 @@ func TestSessionsOfTheBacklogAreCountedAsExpired(t *testing.T) {
 			t.Fatal("setup")
 		}
 	}
-	st.sweepSlotsFrom(late, cgIndexShards*cgWheelSlots, 1, true) // one of each position
+	for shard := range uint32(cgIndexShards) { // one of each position
+		for slot := range uint32(cgWheelSlots) {
+			st.sweepPosition(shard, slot, late, 1)
+		}
+	}
 	left := h.Active()
 	for range 100 {
-		st.sweepBacklog(late, cgBacklogPositions, cgCPSweepSessionBudget)
+		st.sweepPending(late, cgPendingBudget)
 	}
 	if left == 0 || left == n || h.Active() != 0 {
 		t.Fatalf("setup: %d of %d sessions were left for the backlog pass, and %d after it", left, n, h.Active())
