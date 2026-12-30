@@ -170,13 +170,14 @@ loss() {
 	lost_pings "$RUNDIR/ping6.$W"; between "  and to $W6" "$LOST" "$2" "$3"
 }
 # outage <what> <low ms> <high ms> : for how long those went unanswered, in
-# milliseconds: the pings lost, times the interval at which ping really sent
-# them (its run time by the number it sent). For a bound that stands for a
-# protocol time. A count of pings is not a time: "every 20 ms" is the pause
-# between two pings, and on a busy machine ping sends fewer than fifty a second.
+# milliseconds: the longest time between two answers, by ping's own time stamps
+# (pingloss asks for them). For a bound that stands for a protocol time. A count
+# of pings is not a time: "every 20 ms" is the pause between two pings, and on a
+# busy machine ping sends fewer than fifty a second. -1 with fewer than two
+# answers.
 outage_ms() {
-	awk '/packets transmitted/ { for (i = 1; i <= NF; i++) if ($i == "time") t = $(i + 1) + 0
-		if ($1 > 0 && t > 0) { printf "%d", ($1 - $4) * t / $1; found = 1 } } END { if (!found) printf "-1" }' "$1"
+	awk '/^\[[0-9.]+\] .*bytes from/ { t = substr($1, 2) + 0; if (n++ && t - last > max) max = t - last; last = t }
+		END { printf "%d", (n > 1) ? max * 1000 : -1 }' "$1"
 }
 outage() {
 	lost_pings "$RUNDIR/ping.$W"; between "$1, milliseconds without an answer from $W4 ($LOST pings lost)" "$(outage_ms "$RUNDIR/ping.$W")" "$2" "$3"
@@ -396,8 +397,8 @@ between "r2 is Active on $I, milliseconds after the switch's last LACPDU (3 s, t
 # Interval: three advertisement intervals and its skew time of 0.609 s). That
 # advertisement left r1 between a whole interval and no time at all before the
 # bundle went, so the cut is from 3.61 - 1.00 = 2.61 s to 3.61 s. The low bound
-# is 2.61 s less a tenth of a second: for the one ping at each end that the
-# count cannot split, and for an advertisement that left late on a busy machine.
+# is 2.61 s less a tenth of a second, for an advertisement that left late on a
+# busy machine.
 # It was 120 pings, taken for 2.4 s: a cut of the least length read as 116 to
 # 129 pings where ping was slow, and failed about three runs in a hundred.
 # The high bound is as it was, 260 pings at 20 ms: 3.61 s and r2's takeover.

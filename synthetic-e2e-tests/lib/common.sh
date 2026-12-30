@@ -430,8 +430,15 @@ stop_capture() { kill "$_CAP_PID" 2>/dev/null; wait "$_CAP_PID" 2>/dev/null; }
 # so that the file can be counted while the capture runs. For counting and for
 # reading headers, not for payloads.
 capture_burst() { CAPTURE_OPTS="-s 256 -U" capture "$@"; }
-# capture_count <pcap> : the packets in it so far.
-capture_count() { tcpdump -n -r "$1" 2>/dev/null | wc -l; }
+# capture_count <pcap> : the packets in it so far. -1 if it cannot be read at all:
+# a capture that did not run is not one that saw nothing, and a check for "none"
+# must not pass on it.
+capture_count() {
+	local n
+	n=$(set +o pipefail; tcpdump -n -r "$1" 2>/dev/null | wc -l)
+	[ "$n" -gt 0 ] || tcpdump -n -r "$1" >/dev/null 2>&1 || n=-1
+	echo "$n"
+}
 # capture_settle <want> <pcap>... : wait until each capture is finished: it has
 # <want> packets, or nothing new has come for half a second (a capture that is to
 # stay empty, or to get a part of the burst). Four seconds at most (CAPTURE_SETTLE).
@@ -439,7 +446,7 @@ capture_count() { tcpdump -n -r "$1" 2>/dev/null | wc -l; }
 capture_settle() {
 	local want="$1"; shift
 	local f n i all last=() quiet=() t=0 max=$(( ${CAPTURE_SETTLE:-4} * 10 ))
-	for f in "$@"; do last+=(-1); quiet+=(0); done
+	for f in "$@"; do last+=(none); quiet+=(0); done
 	while [ "$t" -lt "$max" ]; do
 		all=1; i=0
 		for f in "$@"; do
