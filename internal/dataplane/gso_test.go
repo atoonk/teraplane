@@ -363,16 +363,18 @@ func TestSegmentChainSegCap(t *testing.T) {
 		bufSize int
 		mtu     uint16
 		mss     int
-		maxSeg  int // largest allowed emitted frame
+		maxSeg  int // how long every emitted frame but the last is
 	}{
 		{"small-mtu-1000", 2048, 1000, 1400, 1014},
-		{"jumbo-clamped", 2048, 9000, 5000, 2048 - Headroom}, // buffer bound, not the MTU
-		{"jumbo-tier", 9344, 9000, 5000, 9014},               // the MTU bounds it: 5000-byte segments fit
+		{"jumbo-clamped", 2048, 9000, 9500, 2048 - Headroom}, // buffer bound, not the MTU
+		{"middle-clamped", 4096, 9000, 9500, 4096 - Headroom},
+		{"jumbo-tier", 9344, 9000, 9500, 9014}, // the MTU bounds it
+		{"jumbo-mss", 9344, 9000, 5000, 5054},  // neither does
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			dp := &Dataplane{Pool: newOwnPool(128, c.bufSize, c.bufSize+4160)} // no room is gained by the distance
-			frame, hdrLen, csumStart := gsoBuildTCP4(6000, 1, 0)
+			frame, hdrLen, csumStart := gsoBuildTCP4(20000, 1, 0)
 			id := gsoChainFixture(t, dp, frame, gsoTypeTCPv4, c.mss, hdrLen, csumStart)
 			m := dp.Pool.Meta(id)
 			var segs [gsoMaxOutSegs]BufferID
@@ -383,8 +385,8 @@ func TestSegmentChainSegCap(t *testing.T) {
 			var reassembled []byte
 			for i := 0; i < count; i++ {
 				seg := checkSegMeta(t, dp, segs[i], i)
-				if len(seg) > c.maxSeg {
-					t.Fatalf("seg %d: len=%d exceeds cap %d", i, len(seg), c.maxSeg)
+				if len(seg) > c.maxSeg || i < count-1 && len(seg) != c.maxSeg {
+					t.Fatalf("seg %d of %d: len=%d, want %d, or less in the last", i, count, len(seg), c.maxSeg)
 				}
 				if !gsoL4Valid(seg, true, csumStart, protoTCP) {
 					t.Fatalf("seg %d: TCP checksum invalid", i)

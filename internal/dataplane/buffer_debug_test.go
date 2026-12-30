@@ -1,6 +1,7 @@
 package dataplane
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -156,7 +157,11 @@ func TestUnallocUndoesAllocN(t *testing.T) {
 // Free with what comes back, in a chain each part.
 func TestDebugFindsPacketsLongerThanTheirBuffer(t *testing.T) {
 	said := func(f func()) (s string) {
-		defer func() { s, _ = recover().(string) }()
+		defer func() {
+			if r := recover(); r != nil {
+				s = fmt.Sprint(r) // a string of ours, or an error of Go's
+			}
+		}()
 		f()
 		return ""
 	}

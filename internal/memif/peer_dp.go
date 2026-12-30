@@ -34,7 +34,8 @@ func (p *Peer) Read(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
 			ln := int(q.m2s.descLength(slot))
 			off := int(q.m2s.descOffset(slot))
 			if ln > room {
-				// Dropped whole: a part of a packet would be forwarded as if it were all.
+				// Not cut to fit: a part of a packet would be forwarded as if it were all.
+				// (A packet in several slots is not put together here, dropped or not.)
 				p.rxDrops++
 				q.m2sTailSeen++
 				q.m2sHead++

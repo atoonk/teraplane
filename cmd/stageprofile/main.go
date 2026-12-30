@@ -88,6 +88,10 @@ func main() {
 	lbBackends := flag.Int("lb-backends", 8, "feature mode: LB backends behind the VIP")
 	flows := flag.Int("flows", 1024, "feature mode: distinct flows (NAT/conntrack session diversity)")
 	flag.Parse()
+	if most := dataplane.MinBufSize - dataplane.Headroom; *pktSize > most {
+		fmt.Fprintf(os.Stderr, "-pktsize %d is more than a buffer has room for, which is %d\n", *pktSize, most)
+		os.Exit(2)
+	}
 
 	if *features != "" {
 		var frames []int

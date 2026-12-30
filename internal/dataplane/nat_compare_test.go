@@ -21,6 +21,8 @@ import (
 	"testing/synctest"
 	"time"
 	"unsafe"
+
+	"github.com/atoonk/teraplane/internal/envknob"
 )
 
 // natCmpConf is one configuration of the two routers. Interface 0 is inside, 1
@@ -181,6 +183,9 @@ func newNATCmpRig(c natCmpConf, nat44 func(*Dataplane, *Node, *Frame)) *natCmpRi
 		IPv4OutputFeatures: []Feature{{Name: "acl-output", Fn: AclOutputFn}}})
 	if c.stride != 0 {
 		dp.Pool = newOwnPool(dp.Pool.Cap(), dp.Pool.Capacity(), c.stride)
+		if envknob.Get("POOL_GAP") == "64" {
+			dp.Pool.EnableDebug() // as the pool that this one replaces
+		}
 	}
 	r.dp = dp
 	for i := range uint16(3) {
