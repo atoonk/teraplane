@@ -805,7 +805,7 @@ func LinkOf(c *Config, name string) (bond, netdev string) {
 // guest ready), a dpdk port on a PCI device (its PMD) or on a virtual device
 // over a kernel interface (an `iface=` argument: the netdev under it). A
 // tunnel, a loopback and a dpdk virtual device with no interface under it
-// (net_null, net_ring) have nothing to read.
+// (net_null) have nothing to read.
 func LinkAt(c *Config, name string) Link {
 	bond, netdev := LinkOf(c, name)
 	l := Link{Bond: bond, Netdev: netdev}

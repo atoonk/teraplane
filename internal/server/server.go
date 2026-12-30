@@ -1747,13 +1747,15 @@ func (s *Server) configDiff(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) configValidate(w http.ResponseWriter, r *http.Request) {
-	changes, err := s.engine.Validate()
+	// One answer from the engine, read under one lock: the plan, the warnings
+	// and the waiting commit are of the same moment.
+	chk, err := s.engine.CheckCandidate()
 	if err != nil {
 		failFromErr(w, err)
 		return
 	}
-	respond(w, 200, api.DiffResult{Plan: config.RenderPlan(changes), Changes: toAPIChanges(changes),
-		Warnings: s.engine.CandidateWarnings()})
+	respond(w, 200, api.DiffResult{Plan: config.RenderPlan(chk.Changes), Changes: toAPIChanges(chk.Changes),
+		Warnings: chk.Warnings, Publishes: chk.Publishes, ConfirmPending: chk.ConfirmPending})
 }
 
 func (s *Server) configCommit(w http.ResponseWriter, r *http.Request) {

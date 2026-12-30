@@ -96,6 +96,19 @@ type DiffResult struct {
 	// before it is committed. Never a reason the check failed: a check that
 	// fails returns an error instead.
 	Warnings []string `json:"warnings,omitempty"`
+	// Publishes and ConfirmPending are what a commit of the candidate would do
+	// besides the changes: they are set by the check of the candidate
+	// (POST /v1/config/validate), not by the diff.
+	//
+	// Publishes is true when a commit would make a new generation. It can be true
+	// with no change planned: the candidate then differs from what runs only in
+	// parts that are inactive or in comments, and a commit of it is still a
+	// commit, with a new generation and an entry in the rollback ring.
+	Publishes bool `json:"publishes,omitempty"`
+	// ConfirmPending is the generation of a commit that waits to be confirmed, or
+	// 0. A commit that makes a new generation makes that one permanent: its timer
+	// is taken away, and it is not rolled back.
+	ConfirmPending uint64 `json:"confirmPending,omitempty"`
 }
 
 // Change mirrors config.Change for the wire.
@@ -190,6 +203,11 @@ type Route struct {
 	Iface    string         `json:"interface,omitempty"`
 	Resolved bool           `json:"resolved"`
 }
+
+// FailedQueueAdvice is what an operator reads about a failed queue, in the log, the metric
+// and `show interfaces`.
+const FailedQueueAdvice = "Restart Teraplane to use a failed queue again, unless its reason says that this does not help. " +
+	"A commit that restarts the ports does the same, but is refused while a net_ena port is open. Until then the queue's traffic is lost; other queues and ports go on."
 
 // Interface is one entry in GET /v1/state/interfaces.
 type Interface struct {
@@ -343,9 +361,7 @@ type Interface struct {
 
 	// FailedQueues is how many of the port's queues have failed and must not be
 	// relied on, receive and transmit counted separately, and QueueError why one
-	// of them did. Their traffic is lost until the port is opened again, by a
-	// commit that restarts the ports or a restart of Teraplane; other queues and
-	// ports go on. Drivers dpdk and mlx5.
+	// of them did. FailedQueueAdvice says what to do. Drivers dpdk and mlx5.
 	FailedQueues int    `json:"failedQueues,omitempty"`
 	QueueError   string `json:"queueError,omitempty"`
 

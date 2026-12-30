@@ -35,6 +35,7 @@ func TestRenderMetrics(t *testing.T) {
 	must(`teraplane_interface_tx_bytes_total{interface="eth1"} 192`)
 	must(`teraplane_interface_peer_memory_faults_total{interface="eth0"} 0`)
 	must(`teraplane_interface_peer_memory_faults_total{interface="eth1"} 2`)
+	must("# HELP teraplane_interface_failed_queues Failed queues of the interface, receive and transmit counted separately (expected 0). " + api.FailedQueueAdvice + " The reason is in show interfaces.\n")
 	must(`teraplane_interface_failed_queues{interface="eth0"} 0`)
 	must(`teraplane_interface_failed_queues{interface="eth1"} 3`)
 	// globals

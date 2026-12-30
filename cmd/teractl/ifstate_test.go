@@ -94,14 +94,24 @@ func TestQueuesFailed(t *testing.T) {
 	}
 	ifs := []api.Interface{{Name: "eth0"}, {Name: "eth1", FailedQueues: 2, QueueError: "receive queue 3: packetio: queue failed: x"}}
 	got := queuesFailed(ifs)
-	want := "Failed queues, receive and transmit counted separately. Their traffic is lost until the port is opened again,\n" +
-		"by a commit that restarts the ports or a restart of Teraplane; other queues and ports go on:\n" +
+	want := "Failed queues, receive and transmit counted separately. " + api.FailedQueueAdvice + "\n" +
 		"  eth1       2 failed; receive queue 3: packetio: queue failed: x\n"
 	if got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 	if out := showInterfacesText(t, ifs); !strings.Contains(out, "\n\n"+want) {
 		t.Errorf("`show interfaces` does not have it:\n%s", out)
+	}
+	// With a reason that no restart removes, the two do not contradict each other.
+	ifs[1].FailedQueues, ifs[1].QueueError = 1, "receive queue 0: packetio: queue failed: receive queue 0 of DPDK port 0 (mlx5_pci): "+
+		"the driver delivered a packet in other memory than the buffer it was given (for example an external or indirect mbuf), "+
+		"which is not supported. A restart does not help: the driver would do the same again. Look at the devargs of the interface"
+	want = "\n\nFailed queues, receive and transmit counted separately. Restart Teraplane to use a failed queue again, unless its reason " +
+		"says that this does not help. A commit that restarts the ports does the same, but is refused while a net_ena port is open. " +
+		"Until then the queue's traffic is lost; other queues and ports go on.\n" +
+		"  eth1       1 failed; " + ifs[1].QueueError + "\n"
+	if out := showInterfacesText(t, ifs); !strings.HasSuffix(out, want) {
+		t.Errorf("`show interfaces` with a driver that uses other memory:\n%s", out)
 	}
 	if out := showInterfacesText(t, ifs[:1]); strings.Contains(out, "Failed queues") {
 		t.Errorf("`show interfaces` with no failed queue:\n%s", out)

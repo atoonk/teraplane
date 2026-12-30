@@ -288,7 +288,13 @@ func (wp *workerPort) Sweep(dp *dataplane.Dataplane, f *dataplane.Frame, max int
 	total := 0
 	n := len(wp.rx)
 	for i := 0; i < n && total < max; i++ {
-		total += wp.rx[(wp.rr+i)%n].Sweep(dp, f, max-total)
+		m := wp.rx[(wp.rr+i)%n]
+		if i == n-1 {
+			if p, ok := m.(pktioMember); ok {
+				p.ReadLast()
+			}
+		}
+		total += m.Sweep(dp, f, max-total)
 	}
 	wp.rr++
 	return total

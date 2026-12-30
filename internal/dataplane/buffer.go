@@ -314,6 +314,12 @@ func (p *BufferPool) Arrival(id BufferID) []byte {
 	return p.data[off+Headroom : off+p.bufSize : off+p.bufSize]
 }
 
+// Arena is the memory of all buffers, BufSize apart in the order of their IDs, and
+// Metas the metadata in the same order. For the loops that describe a batch to a
+// driver, or a driver's batch to the graph.
+func (p *BufferPool) Arena() []byte         { return p.data }
+func (p *BufferPool) Metas() []PacketBuffer { return p.meta }
+
 // ip4Header is a packet's IPv4 header. For the nodes behind ip4-input, which
 // has checked that the header is inside the packet. (A view of constant size
 // takes one bounds check; Bytes and Data take several.)
@@ -355,6 +361,21 @@ func (p *BufferPool) AllocN(ids []BufferID) int {
 		}
 	}
 	return n
+}
+
+// Unalloc takes back the last of the buffers that AllocN has just given out, which
+// nothing has used, with no other call to the pool in between. They still lie above
+// the top of the free list, in their order.
+//
+// With debugging on all of them are poisoned again, written to or not. Receiving is about
+// a quarter slower in such a build.
+func (p *BufferPool) Unalloc(ids []BufferID) {
+	if p.dbg != nil {
+		for i := len(ids) - 1; i >= 0; i-- {
+			p.debugFree(ids[i])
+		}
+	}
+	p.free = p.free[:len(p.free)+len(ids)]
 }
 
 // Free returns one buffer to the pool.
