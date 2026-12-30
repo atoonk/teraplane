@@ -97,15 +97,18 @@ for sport in range(base, base + 64):
 PY
 }
 # raw_to_gen <member> <src ip> <vid|0> <port> : send raw, print how many of the
-# 192 reached gen.
+# 192 reached gen. The capture is one that counts a burst (capture_burst in
+# lib/common.sh): it waits for all 192, or until nothing more comes.
+# gen_totals : that capture's own totals, for a count that is wrong.
 raw_to_gen() {
 	rm -f "$RUNDIR/gen.pcap"
-	capture $T-g eth0 "udp and dst port 9000 and src host $2" "$RUNDIR/gen.pcap" >/dev/null; local c=$_CAP_PID
+	capture_burst $T-g eth0 "udp and dst port 9000 and src host $2" "$RUNDIR/gen.pcap" >/dev/null; local c=$_CAP_PID
 	raw "$@"
-	sleep 0.5
-	kill "$c" 2>/dev/null; wait "$c" 2>/dev/null
-	tcpdump -n -r "$RUNDIR/gen.pcap" 2>/dev/null | wc -l
+	capture_settle 192 "$RUNDIR/gen.pcap"
+	capture_end "$c"
+	capture_count "$RUNDIR/gen.pcap"
 }
+gen_totals() { echo "the capture at gen: $(capture_totals "$RUNDIR/gen.pcap")"; }
 conf() { # <file> [extra vlan lines]
 	cat >"$1" <<CONF
 system {
@@ -207,23 +210,23 @@ section "the partner's own traffic arrives on both workers"
 # The kernel hashes these over its two members; each member has two queues.
 W0=$(wrx)
 rm -f "$RUNDIR/gen.pcap"
-capture $T-g eth0 "udp and dst port 9000" "$RUNDIR/gen.pcap"; G=$_CAP_PID
+capture_burst $T-g eth0 "udp and dst port 9000" "$RUNDIR/gen.pcap"; G=$_CAP_PID
 udp_flows $T-s 10.49.100.10 10.49.0.10 22000
 udp_flows $T-s 10.49.9.10 10.49.0.10 23000
-sleep 0.5
-kill $G 2>/dev/null; wait $G 2>/dev/null
-n=$(tcpdump -n -r "$RUNDIR/gen.pcap" 2>/dev/null | wc -l)
-[ "$n" -eq 384 ] && pass "all 384 packets from the partner (192 on VLAN 100, 192 untagged) reached gen" || fail "$n of 384 packets from the partner reached gen"
+capture_settle 384 "$RUNDIR/gen.pcap"
+capture_end $G
+n=$(capture_count "$RUNDIR/gen.pcap")
+[ "$n" -eq 384 ] && pass "all 384 packets from the partner (192 on VLAN 100, 192 untagged) reached gen" || fail "$n of 384 packets from the partner reached gen ($(gen_totals))"
 both_workers "the partner -> gen" "$W0" "$(wrx)"
 
 section "frames put straight on one member, while it is in the bundle (the control for below)"
 W0=$(wrx)
 n=$(raw_to_gen m1 10.49.9.10 0 24000)
-[ "$n" -eq 192 ] && pass "192 of 192 untagged frames sent on m1 reached gen" || fail "$n of 192 untagged frames sent on m1 reached gen"
+[ "$n" -eq 192 ] && pass "192 of 192 untagged frames sent on m1 reached gen" || fail "$n of 192 untagged frames sent on m1 reached gen ($(gen_totals))"
 both_workers "untagged frames arriving on e499m1" "$W0" "$(wrx)"
 W0=$(wrx)
 n=$(raw_to_gen m1 10.49.100.10 100 25000)
-[ "$n" -eq 192 ] && pass "192 of 192 frames tagged 100 sent on m1 reached gen" || fail "$n of 192 tagged frames sent on m1 reached gen"
+[ "$n" -eq 192 ] && pass "192 of 192 frames tagged 100 sent on m1 reached gen" || fail "$n of 192 tagged frames sent on m1 reached gen ($(gen_totals))"
 both_workers "tagged frames arriving on e499m1" "$W0" "$(wrx)"
 
 section "the partner stops speaking LACP on m1, whose link stays up"
@@ -255,7 +258,7 @@ D1=$(lacp_drops "$SOCK")
 [ $((D1 - D0)) -ge 384 ] && [ $((D1 - D0)) -le 400 ] && pass "they were counted: lacp-not-collecting +$((D1 - D0)) for 384 frames" || fail "lacp-not-collecting +$((D1 - D0)), want 384"
 # The same frames on the member that is in the bundle still pass.
 n=$(raw_to_gen m0 10.49.100.10 100 28000)
-[ "$n" -eq 192 ] && pass "192 of 192 tagged frames sent on m0 reached gen" || fail "$n of 192 tagged frames sent on m0 reached gen"
+[ "$n" -eq 192 ] && pass "192 of 192 tagged frames sent on m0 reached gen" || fail "$n of 192 tagged frames sent on m0 reached gen ($(gen_totals))"
 
 section "the partner speaks again: m1 is back on both workers"
 innns $T-s tc qdisc del dev m1 clsact
@@ -267,7 +270,7 @@ SPREAD_VLAN=200 spread $T-g 10.49.0.10 10.49.200.10 $T-s m0 m1
 [ "$SPREAD_SUM" -eq 192 ] && [ "${SPREAD[0]}" -gt 0 ] && [ "${SPREAD[1]}" -gt 0 ] &&
 	pass "VLAN 200: spread over both members again (${SPREAD[0]} + ${SPREAD[1]})" || fail "VLAN 200 spread after recovery: ${SPREAD[*]}"
 n=$(raw_to_gen m1 10.49.100.10 100 29000)
-[ "$n" -eq 192 ] && pass "192 of 192 tagged frames sent on m1 reach gen again" || fail "$n of 192 tagged frames sent on m1 reached gen after recovery"
+[ "$n" -eq 192 ] && pass "192 of 192 tagged frames sent on m1 reach gen again" || fail "$n of 192 tagged frames sent on m1 reached gen after recovery ($(gen_totals))"
 both_workers "after recovery" "$W0" "$(wrx)"
 
 section "a VLAN added by commit"
@@ -312,7 +315,7 @@ SPREAD_VLAN=100 spread $T-g 10.49.0.10 10.49.100.10 $T-s m0 m1
 [ "$SPREAD_SUM" -eq 192 ] && [ "${SPREAD[0]}" -gt 0 ] && [ "${SPREAD[1]}" -gt 0 ] &&
 	pass "VLAN 100: spread over both members (${SPREAD[0]} + ${SPREAD[1]})" || fail "VLAN 100 spread after the restart: ${SPREAD[*]}"
 n=$(raw_to_gen m1 10.49.30.10 300 30000)
-[ "$n" -eq 192 ] && pass "192 of 192 frames tagged 300 sent on m1 reached gen" || fail "$n of 192 frames tagged 300 sent on m1 reached gen"
+[ "$n" -eq 192 ] && pass "192 of 192 frames tagged 300 sent on m1 reached gen" || fail "$n of 192 frames tagged 300 sent on m1 reached gen ($(gen_totals))"
 both_workers "after the restart" "$W0" "$(wrx)"
 
 section "counters"

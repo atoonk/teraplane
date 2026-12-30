@@ -99,7 +99,7 @@ vcount() { vdump "$1" ${3:+"$3"} | grep -cE -- "$2"; }
 # plainly, not in $( ): a subshell cannot wait for the ping.
 declare -A _PINGS
 pingloss() {
-	ip netns exec "$1" ping -n -i 0.02 -w "$3" -W 1 "$2" >"$4" 2>&1 &
+	ip netns exec "$1" ping -n -D -i 0.02 -w "$3" -W 1 "$2" >"$4" 2>&1 &
 	_PINGS[$4]=$!
 }
 lost_pings() {

@@ -74,7 +74,7 @@ whole() {
 	expect_eventually "$1: both members are back in the bundle at both ends" 15 both_bundled
 	expect_ping "$1: gen -> host" $T-g 10.0.9.10
 	spread $T-g 10.0.0.10 10.0.9.10 $T-s m0 m1
-	[ "${SPREAD[0]}" -gt 0 ] && [ "${SPREAD[1]}" -gt 0 ] && [ "$SPREAD_SUM" -eq 192 ] && pass "$1: 192 packets, spread over both members (${SPREAD[0]} + ${SPREAD[1]})" || fail "$1: m0=${SPREAD[0]} m1=${SPREAD[1]}"
+	[ "${SPREAD[0]}" -gt 0 ] && [ "${SPREAD[1]}" -gt 0 ] && [ "$SPREAD_SUM" -eq 192 ] && pass "$1: 192 packets, spread over both members (${SPREAD[0]} + ${SPREAD[1]})" || fail "$1: m0=${SPREAD[0]} m1=${SPREAD[1]} (${SPREAD_STATS[*]})"
 	expect_ping "$1: host -> gen" $T-s 10.0.0.10
 }
 
