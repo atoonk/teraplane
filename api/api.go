@@ -330,9 +330,10 @@ type Interface struct {
 	// RxNicDrops is what the NIC itself shed at its receive ring before the
 	// datapath saw it (mlx5 rx_out_of_buffer + rx_discards_phy, via private
 	// ethtool stats; on a dpdk port the PMD's own imissed + rx_nombuf, which
-	// is the same event read from the other side of the kernel). Unlike
-	// RxKernelDrops this is not an XSK/AF_PACKET counter; at high pps it is
-	// usually the dominant loss and appears in no other counter here.
+	// is the same event read from the other side of the kernel; with a
+	// Mellanox card only imissed, the packets its rings had no buffer for).
+	// Unlike RxKernelDrops this is not an XSK/AF_PACKET counter; at high pps
+	// it is usually the dominant loss and appears in no other counter here.
 	// Physical Ethernet ports only; 0 elsewhere.
 	RxNicDrops uint64 `json:"rxNicDrops,omitempty"`
 

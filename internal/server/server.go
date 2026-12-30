@@ -2131,7 +2131,7 @@ func (s *Server) gatherInterfaces() []api.Interface {
 				// A vfio port has no netdev to read ethtool stats from; the
 				// PMD counts the same ring drops itself.
 				if dpdkOK {
-					e.RxNicDrops = dpdk.Missed + dpdk.NoBuffer
+					e.RxNicDrops = dpdk.Lost()
 				}
 			}
 			if n := txdrops[port]; n > 0 {
