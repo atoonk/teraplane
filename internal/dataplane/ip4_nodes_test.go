@@ -639,6 +639,7 @@ func TestShortLoopsMakeNoCalls(t *testing.T) {
 // lengths around eight, of which EnqueueByNext compares that many at a time.
 func TestEnqueueByNextRuns(t *testing.T) {
 	r := rand.New(rand.NewSource(1))
+	pool := newOwnPool(MaxFrame, MinBufSize, MinBufSize) // only the numbers of its buffers are used
 	for round := 0; round < 3000; round++ {
 		var got [2][3][]BufferID
 		var calls [2][3]int
@@ -652,7 +653,7 @@ func TestEnqueueByNextRuns(t *testing.T) {
 			}
 		}
 		for v := range got {
-			dp := NewForwarder(Config{Routes: -1, Outputs: 1, PoolSize: MaxFrame, BufSize: 2 * Headroom})
+			dp := NewForwarder(Config{Routes: -1, Outputs: 1, Pool: pool})
 			var arcs []ArcDef
 			for a := range got[v] {
 				name := fmt.Sprint("to", a)

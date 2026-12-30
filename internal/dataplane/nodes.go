@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"encoding/binary"
+	"fmt"
 
 	"github.com/atoonk/teraplane/internal/envknob"
 )
@@ -742,10 +743,16 @@ type Feature struct {
 	Off bool
 }
 
+// MinBufSize is the least that a buffer of a graph holds. Whatever the router makes
+// itself fits in it behind the headroom: ARP, neighbor discovery, and errors that quote
+// a packet up to IPv6's minimum MTU, with room for the tunnel headers that such an error
+// may still get. The nodes that make them rely on it and do not look.
+const MinBufSize = 2048
+
 // Config sizes a forwarder.
 type Config struct {
 	PoolSize int // packet buffers; default 8192
-	BufSize  int // bytes per buffer; default 2048
+	BufSize  int // bytes per buffer; default and least MinBufSize
 	Routes   int // /16 routes to install; default 64
 	Outputs  int // output interfaces / adjacencies; default 4
 
@@ -778,8 +785,8 @@ func (c *Config) defaults() {
 	if c.PoolSize == 0 {
 		c.PoolSize = 8192
 	}
-	if c.BufSize == 0 {
-		c.BufSize = 2048
+	if c.BufSize < MinBufSize {
+		c.BufSize = MinBufSize
 	}
 	if c.Routes == 0 {
 		c.Routes = 64
@@ -835,6 +842,9 @@ func NewForwarder(cfg Config) *Dataplane {
 	pool := cfg.Pool
 	if pool == nil {
 		pool = NewBufferPool(cfg.PoolSize, cfg.BufSize)
+	}
+	if pool.Capacity() < MinBufSize {
+		panic(fmt.Sprintf("NewForwarder: a pool with buffers of %d bytes; the graph needs %d", pool.Capacity(), MinBufSize))
 	}
 	dp := &Dataplane{
 		Pool:           pool,

@@ -39,9 +39,9 @@ func (dp *Dataplane) puntToHostStack(id BufferID, m *PacketBuffer) bool {
 		dp.localStack.InjectInbound(p.Bytes(id, m)[m.L3Off:])
 		return true
 	}
-	mtu := p.Capacity() - Headroom - EthHeaderLen // only bounds a segment; gso_size sets the split
+	mtu := p.segmentMTU()
 	var segs [gsoMaxOutSegs]BufferID
-	n, ok := dp.segmentChain(id, m, uint16(mtu), &segs)
+	n, ok := dp.segmentChain(id, m, mtu, &segs)
 	if !ok {
 		return false // m.Error says why; the caller drops the chain
 	}
@@ -52,6 +52,10 @@ func (dp *Dataplane) puntToHostStack(id BufferID, m *PacketBuffer) bool {
 	p.FreeN(segs[:n]) // segments are single buffers; the stack copied them
 	return true
 }
+
+// segmentMTU is the MTU for splitting a super-frame that goes to the router itself. It
+// only bounds a segment by what a buffer holds; gso_size sets the split.
+func (p *BufferPool) segmentMTU() uint16 { return uint16(p.Capacity() - Headroom - EthHeaderLen) }
 
 // puntLocalToTap is puntToTap for a packet addressed to the router on a
 // Linux-Control-Plane interface, with the same super-frame treatment as
@@ -65,9 +69,9 @@ func (dp *Dataplane) puntLocalToTap(id BufferID, m *PacketBuffer) bool {
 	if m.GSOType == 0 || dp.puntSink == nil {
 		return dp.puntToTap(m.InputIf, p.Bytes(id, m))
 	}
-	mtu := p.Capacity() - Headroom - EthHeaderLen
+	mtu := p.segmentMTU()
 	var segs [gsoMaxOutSegs]BufferID
-	n, ok := dp.segmentChain(id, m, uint16(mtu), &segs)
+	n, ok := dp.segmentChain(id, m, mtu, &segs)
 	if !ok {
 		return true
 	}

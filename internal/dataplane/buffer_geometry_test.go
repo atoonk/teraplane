@@ -335,3 +335,12 @@ func TestChainsFillTheirBuffers(t *testing.T) {
 		}
 	}
 }
+
+// TestSegmentMTUIsWhatABufferHolds: however far apart the buffers lie.
+func TestSegmentMTUIsWhatABufferHolds(t *testing.T) {
+	for _, stride := range []int{2048, 4160, 70016} {
+		if got := newExternal(t, 2, 2048, stride).segmentMTU(); got != 2048-Headroom-EthHeaderLen {
+			t.Errorf("buffers %d apart: %d", stride, got)
+		}
+	}
+}

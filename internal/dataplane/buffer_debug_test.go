@@ -181,6 +181,20 @@ func TestDebugFindsPacketsLongerThanTheirBuffer(t *testing.T) {
 			}
 		}
 	}
+	// Also one that is neither the first nor the last of a vector.
+	dp := NewForwarder(Config{Routes: -1, Outputs: 1, PoolSize: 8})
+	dp.Pool.EnableDebug()
+	f := dp.GetFrame()
+	f.N = 3
+	dp.Pool.AllocN(f.Buffers[:3])
+	for i, long := range []uint16{0, 1, 0} {
+		dp.Pool.Meta(f.Buffers[i]).Reset(Headroom, 2048-Headroom+long, 0)
+	}
+	dp.SendFrame(dp.EthernetInput, f)
+	if got := said(dp.RunPending); !strings.Contains(got, "ethernet-input:") {
+		t.Errorf("the second packet of three is too long: %q", got)
+	}
+
 	p := newOwnPool(8, 2048, 2048)
 	p.EnableDebug()
 	id, _ := p.AllocChainFrom(make([]byte, 5000))

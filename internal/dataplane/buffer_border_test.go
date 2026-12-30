@@ -306,3 +306,20 @@ func TestBordersOfABuffer(t *testing.T) {
 		})
 	}
 }
+
+// TestLeastBufferOfAGraph: no graph gets buffers in which its own packets do not fit.
+func TestLeastBufferOfAGraph(t *testing.T) {
+	for asked, want := range map[int]int{0: 2048, 128: 2048, 2047: 2048, 2048: 2048, 2049: 2049, 9344: 9344} {
+		if got := NewForwarder(Config{Routes: -1, Outputs: 1, PoolSize: 4, BufSize: asked}).Pool.Capacity(); got != want {
+			t.Errorf("asked for %d: %d, want %d", asked, got, want)
+		}
+	}
+	NewForwarder(Config{Routes: -1, Outputs: 1, Pool: newOwnPool(4, MinBufSize, MinBufSize)})
+	mustPanic(t, "a graph on a pool with small buffers", func() {
+		NewForwarder(Config{Routes: -1, Outputs: 1, Pool: newOwnPool(4, MinBufSize-1, MinBufSize)})
+	})
+	// The longest of them, an IPv6 error with a tag, that then goes into VXLAN with a tag.
+	if n := Headroom + 2*(EthHeaderLen+4) + IPv6HeaderLen + 8 + 8 + 1280; n > MinBufSize {
+		t.Errorf("an error may need %d bytes", n)
+	}
+}
