@@ -460,27 +460,32 @@ func (dp *Dataplane) ip4RewriteRun(in *Frame, i int, readyToRewrite bool, nexts 
 			}
 			binary.BigEndian.PutUint16(h[10:12], uint16(c))
 		}
-		// prepend the pre-formed egress L2 header (into headroom). The two
-		// lengths without a tunnel are copied as constants, which takes no call.
-		rw := adj.rw()
-		l2len := len(rw)
-		if l2len > l3 {
-			panic("dataplane: no headroom for the L2 header")
-		}
-		switch l2len {
-		case EthHeaderLen:
-			*(*[EthHeaderLen]byte)(data[off-EthHeaderLen : off : off]) = [EthHeaderLen]byte(rw)
-		case EthHeaderLen + VlanTagLen:
-			hdr := [EthHeaderLen + VlanTagLen]byte(rw) // by way of a local, or the compiler calls memmove
-			*(*[EthHeaderLen + VlanTagLen]byte)(data[off-EthHeaderLen-VlanTagLen : off : off]) = hdr
-		default:
-			for k, b := range rw { // not copy, which is a call
-				data[off-l2len+k] = b
+		if adj.L2Len == EthHeaderLen && m.L3Off == EthHeaderLen && adj.spill == nil {
+			// One Ethernet header in the place of another: nothing moves.
+			*(*[EthHeaderLen]byte)(data[off-EthHeaderLen : off : off]) = [EthHeaderLen]byte(adj.L2[:EthHeaderLen])
+		} else {
+			// prepend the pre-formed egress L2 header (into headroom). The two
+			// lengths without a tunnel are copied as constants, which takes no call.
+			rw := adj.rw()
+			l2len := len(rw)
+			if l2len > l3 {
+				panic("dataplane: no headroom for the L2 header")
 			}
+			switch l2len {
+			case EthHeaderLen:
+				*(*[EthHeaderLen]byte)(data[off-EthHeaderLen : off : off]) = [EthHeaderLen]byte(rw)
+			case EthHeaderLen + VlanTagLen:
+				hdr := [EthHeaderLen + VlanTagLen]byte(rw) // by way of a local, or the compiler calls memmove
+				*(*[EthHeaderLen + VlanTagLen]byte)(data[off-EthHeaderLen-VlanTagLen : off : off]) = hdr
+			default:
+				for k, b := range rw { // not copy, which is a call
+					data[off-l2len+k] = b
+				}
+			}
+			m.Length += uint16(l2len) - m.L3Off
+			m.DataOff = uint16(l3 - l2len)
+			m.L3Off = uint16(l2len)
 		}
-		m.Length += uint16(l2len) - m.L3Off
-		m.DataOff = uint16(l3 - l2len)
-		m.L3Off = uint16(l2len)
 		m.OutputIf = adj.Port
 		if nexts[i] = adj.rwArc; adj.rwArc == RewriteNextBvi {
 			m.OutputIf = adj.IfID // egress into a bridge domain, not a port
