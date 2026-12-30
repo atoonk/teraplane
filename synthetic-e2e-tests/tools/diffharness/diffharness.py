@@ -112,6 +112,8 @@ DROP_KEYS = {
     "mappings", "sessActive", "sessCreated", "portsFree", "portsUsed", "util",
     "icmp", "tcp", "udp", "other", "active", "v4Active", "v6Active",
     "indexUsed", "indexEntries", "subscribers",
+    # What the NAT sweep did, which goes on with the clock, and the sessions that a change of the rules ended.
+    "sessExpired", "sessCleared", "sweepPasses", "sweepExamined", "sweepOwing", "sweepLagSec",
 }
 # Keys whose name says counter: anything ending in these.
 DROP_SUFFIX = ("Packets", "Pkts", "Bytes", "Drops", "Hits", "Errors", "Count_", "Ns", "Ms")
