@@ -169,6 +169,19 @@ loss() {
 	lost_pings "$RUNDIR/ping.$W"; between "$1, pings to $W4 lost of one every 20 ms" "$LOST" "$2" "$3"
 	lost_pings "$RUNDIR/ping6.$W"; between "  and to $W6" "$LOST" "$2" "$3"
 }
+# outage <what> <low ms> <high ms> : for how long those went unanswered, in
+# milliseconds: the pings lost, times the interval at which ping really sent
+# them (its run time by the number it sent). For a bound that stands for a
+# protocol time. A count of pings is not a time: "every 20 ms" is the pause
+# between two pings, and on a busy machine ping sends fewer than fifty a second.
+outage_ms() {
+	awk '/packets transmitted/ { for (i = 1; i <= NF; i++) if ($i == "time") t = $(i + 1) + 0
+		if ($1 > 0 && t > 0) { printf "%d", ($1 - $4) * t / $1; found = 1 } } END { if (!found) printf "-1" }' "$1"
+}
+outage() {
+	lost_pings "$RUNDIR/ping.$W"; between "$1, milliseconds without an answer from $W4 ($LOST pings lost)" "$(outage_ms "$RUNDIR/ping.$W")" "$2" "$3"
+	lost_pings "$RUNDIR/ping6.$W"; between "  and from $W6 ($LOST pings lost)" "$(outage_ms "$RUNDIR/ping6.$W")" "$2" "$3"
+}
 # wrx <socket> : what each worker has received so far: "<worker 0> <worker 1>"
 wrx() {
 	rc "$1" -json show workers 2>/dev/null | python3 -c "
@@ -377,7 +390,18 @@ expect_eventually "r2 is Active on the uplink" 3 upl "$S2" b active
 [ "$(cat /sys/class/net/${T}a0/operstate)$(cat /sys/class/net/${T}a1/operstate)" = upup ] && pass "both of r1's links are still up" || fail "r1's links: $(cat /sys/class/net/${T}a0/operstate) $(cat /sys/class/net/${T}a1/operstate)"
 wait_for 8 onbond "$S2" active
 between "r2 is Active on $I, milliseconds after the switch's last LACPDU (3 s, then its 3.61 s Active Down Interval)" "$(ms_since "$T0")" 5000 8500
-loss "over the failure (host -> server)" 120 260
+# How long host -> server is cut here is a protocol time, not a measure of this
+# machine. r1 advertises once a second for as long as it has its bundle. r2 is
+# Active 3.61 s after the last advertisement that reached it (its Active Down
+# Interval: three advertisement intervals and its skew time of 0.609 s). That
+# advertisement left r1 between a whole interval and no time at all before the
+# bundle went, so the cut is from 3.61 - 1.00 = 2.61 s to 3.61 s. The low bound
+# is 2.61 s less a tenth of a second: for the one ping at each end that the
+# count cannot split, and for an advertisement that left late on a busy machine.
+# It was 120 pings, taken for 2.4 s: a cut of the least length read as 116 to
+# 129 pings where ping was slow, and failed about three runs in a hundred.
+# The high bound is as it was, 260 pings at 20 ms: 3.61 s and r2's takeover.
+outage "over the failure (host -> server)" 2510 5200
 sleep 1.5
 kill $C_a0 $C_a1 $C_a2 $C_b2 $D_a0 $D_a1 2>/dev/null; wait $C_a0 $C_a1 $C_a2 $C_b2 $D_a0 $D_a1 2>/dev/null
 n=$(tcpdump -n -r "$RUNDIR/cut.a2.pcap" 2>/dev/null | grep -c "vrid 20, prio 0,")
