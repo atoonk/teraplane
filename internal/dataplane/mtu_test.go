@@ -316,11 +316,15 @@ type rawSource struct {
 func (s *rawSource) Read(dp *Dataplane, f *Frame, max int) int {
 	n := 0
 	for n < max && len(s.pkts) > 0 {
+		p := s.pkts[0]
+		if len(p) > dp.Pool.Capacity()-Headroom { // no port gives the graph more than fits
+			s.pkts = s.pkts[1:]
+			continue
+		}
 		id, ok := dp.Pool.Alloc()
 		if !ok {
 			break
 		}
-		p := s.pkts[0]
 		s.pkts = s.pkts[1:]
 		copy(dp.Pool.Data(id)[Headroom:], p)
 		dp.Pool.Meta(id).Reset(Headroom, uint16(len(p)), s.port)

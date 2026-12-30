@@ -299,8 +299,9 @@ func TestRFC5508_RouterOwnErrorReachesTheRemoteHost(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dp, _ := cgRig(t, 1024)
-			dp.SetInterfaceAddr(1, routerIP) // the error's source: the outside port
-			dp.SetInterfaceMTU(0, 1500)      // the inside egress is the narrow one
+			dp.SetInterfaceAddr(1, routerIP)  // the error's source: the outside port
+			dp.SetInterfaceMTU(0, 1500)       // the inside egress is the narrow one
+			dp.Pool = NewBufferPool(64, 9344) // holds the jumbo frame
 			dp.Clock = func() time.Time { return time.Unix(1000, 0) }
 
 			// The inside host opens the flow; the far side answers big.
@@ -368,6 +369,7 @@ func TestRFC5508_RouterOwnErrorForEchoReply(t *testing.T) {
 	dp, _ := cgRig(t, 1024)
 	dp.SetInterfaceAddr(1, routerIP)
 	dp.SetInterfaceMTU(0, 1500)
+	dp.Pool = NewBufferPool(64, 9344) // holds the jumbo frame
 	dp.Clock = func() time.Time { return time.Unix(1000, 0) }
 
 	out, _ := natInject(t, dp, 0, mkICMP(lanHost, wanHost, 8, 0x4142, 1))
@@ -418,7 +420,7 @@ func TestRFC5508_RouterOwnErrorUnderVRFSteering(t *testing.T) {
 		fibA    = FibID(1)
 	)
 	rig := func(t *testing.T, insideMTU, outsideMTU uint16) *Dataplane {
-		dp := NewForwarder(Config{Routes: -1, Outputs: 2,
+		dp := NewForwarder(Config{Routes: -1, Outputs: 2, PoolSize: 64, BufSize: 9344,
 			IPv4Features: []Feature{{Name: "nat44", Fn: Nat44Fn}}})
 		dp.SetPortMAC(0, [6]byte{0x02, 0, 0, 0, 0, 1}) // wan outside (default table)
 		dp.SetPortMAC(1, [6]byte{0x02, 0, 0, 0, 0, 2}) // vpc-a inside

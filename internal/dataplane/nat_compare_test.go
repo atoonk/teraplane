@@ -21,6 +21,8 @@ import (
 	"testing/synctest"
 	"time"
 	"unsafe"
+
+	"github.com/atoonk/teraplane/internal/envknob"
 )
 
 // natCmpConf is one configuration of the two routers. Interface 0 is inside, 1
@@ -39,6 +41,7 @@ type natCmpConf struct {
 	// before NAT.
 	between func(r *natCmpRig, vector int)
 	twin    bool // two workers on one store, which get the vectors in turn
+	stride  int  // from one buffer to the next; 0: end to end
 }
 
 const natCmpVLAN = 100
@@ -178,6 +181,12 @@ func newNATCmpRig(c natCmpConf, nat44 func(*Dataplane, *Node, *Frame)) *natCmpRi
 	}
 	dp := NewForwarder(Config{Routes: -1, Outputs: 3, PoolSize: 1024, IPv4Features: features,
 		IPv4OutputFeatures: []Feature{{Name: "acl-output", Fn: AclOutputFn}}})
+	if c.stride != 0 {
+		dp.Pool = newOwnPool(dp.Pool.Cap(), dp.Pool.Capacity(), c.stride)
+		if envknob.Get("POOL_GAP") == "64" {
+			dp.Pool.EnableDebug() // as the pool that this one replaces
+		}
+	}
 	r.dp = dp
 	for i := range uint16(3) {
 		dp.SetPortMAC(i, [6]byte{2, 0, 0, 0, 0, byte(i + 1)})
@@ -389,7 +398,7 @@ func (r *natCmpRig) runFrame(v []natCmpPkt) {
 			id, _ = p.Alloc()
 			at := Headroom
 			if q.atEnd {
-				at = p.bufSize - len(b)
+				at = p.capacity - len(b)
 			}
 			copy(p.Data(id)[at:], b)
 			p.Meta(id).Reset(uint16(at), uint16(len(b)), q.outside)
@@ -851,7 +860,9 @@ func TestNATCompare(t *testing.T) {
 	}
 	for i, cfg := range natCmpConfs() {
 		t.Run(cfg.name, inBubble(func(t *testing.T) {
-			a, b := newNATCmpRig(cfg, nat44Long), newNATCmpRig(cfg, Nat44Fn)
+			a := newNATCmpRig(cfg, nat44Long)
+			cfg.stride = 4160 // as in a card's memory; nothing of it shows
+			b := newNATCmpRig(cfg, Nat44Fn)
 			g := &natCmpGen{cfg: cfg, rng: rand.New(rand.NewSource(int64(i))), kind: map[string]int{}}
 			if v, err := natCompare(cfg, a, b, g, vectors, nil); err != nil {
 				t.Fatalf("vector %d, %v", v, err)

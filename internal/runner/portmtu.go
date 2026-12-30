@@ -2,7 +2,7 @@ package runner
 
 // How a port's frames are sized, and what it may then be asked to carry.
 //
-// The workers' packet buffers are one stride for the whole plane, chosen
+// The workers' packet buffers are of one size for the whole plane, chosen
 // from the largest MTU in the config (config.PoolBufSize). Each backend has
 // a frame of its own -- a UMEM chunk, a ring frame, an mbuf -- and it is
 // sized here from the same tier, so a port can carry whatever the pool can

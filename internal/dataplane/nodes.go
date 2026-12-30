@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"encoding/binary"
+	"fmt"
 
 	"github.com/atoonk/teraplane/internal/envknob"
 )
@@ -211,11 +212,11 @@ func (dp *Dataplane) ethAlike(in *Frame, i int, port uint16) (n int) {
 	}
 	mac, tag := macKey(d), ethTagKey(d)
 	bytes := uint64(0)
-	meta, data, size := p.meta, p.data, p.bufSize
+	meta, data, stride := p.meta, p.data, p.stride
 	rest := in.Buffers[i+1 : in.N]
 	for _, id := range rest {
 		m := &meta[id]
-		off := int(id)*size + int(m.DataOff)
+		off := int(id)*stride + int(m.DataOff)
 		if m.InputIf != port || m.Length < ethKeyLen || m.GSOType != 0 {
 			break // another port, too short to compare, or a chain, whose bytes LiveLen counts
 		}
@@ -288,7 +289,7 @@ func ip4InputFn(dp *Dataplane, n *Node, in *Frame) {
 // returns the index of the first packet that is not like that, or in.N.
 func (dp *Dataplane) ip4SkipPlain(in *Frame, i int) int {
 	p := dp.Pool
-	meta, data, size := p.meta, p.data, p.bufSize
+	meta, data, stride := p.meta, p.data, p.stride
 	for ; i < in.N; i++ {
 		id := in.Buffers[i]
 		m := &meta[id]
@@ -296,7 +297,7 @@ func (dp *Dataplane) ip4SkipPlain(in *Frame, i int) int {
 		if room < IPv4HeaderLen {
 			break
 		}
-		off := int(id)*size + int(m.DataOff) + int(m.L3Off)
+		off := int(id)*stride + int(m.DataOff) + int(m.L3Off)
 		h := (*[IPv4HeaderLen]byte)(data[off : off+IPv4HeaderLen : off+IPv4HeaderLen])
 		if !ipv4Plain(h, room) || !checksumValid20(h) {
 			break
@@ -424,7 +425,7 @@ func ip4RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 // close to the limit; TestShortLoopsMakeNoCalls looks at the machine code.
 func (dp *Dataplane) ip4RewriteRun(in *Frame, i int, readyToRewrite bool, nexts *[MaxFrame]uint8) int {
 	p := dp.Pool
-	adjs, meta, data, size := dp.Adj, p.meta, p.data, p.bufSize
+	adjs, meta, data, stride := dp.Adj, p.meta, p.data, p.stride
 	allSpecial := dp.hasTCPMSS
 	hasBond, hasLocal := dp.hasBond, p.localLive != 0
 	// Consecutive packets usually leave by the same interface: its MTU is read
@@ -436,7 +437,7 @@ func (dp *Dataplane) ip4RewriteRun(in *Frame, i int, readyToRewrite bool, nexts 
 		m := &meta[id]
 		adj := &adjs[m.NextHop]
 		l3 := int(m.DataOff) + int(m.L3Off)
-		off := int(id)*size + l3
+		off := int(id)*stride + l3
 		h := (*[IPv4HeaderLen]byte)(data[off : off+IPv4HeaderLen : off+IPv4HeaderLen])
 		if adj.IfID != ifID {
 			dp.countTxLog(ifID, pkts, bytes)
@@ -742,10 +743,16 @@ type Feature struct {
 	Off bool
 }
 
+// MinBufSize is the least that a buffer of a graph holds. Whatever the router makes
+// itself fits in it behind the headroom: ARP, neighbor discovery, and errors that quote
+// a packet up to IPv6's minimum MTU, with room for the tunnel headers that such an error
+// may still get. The nodes that make them rely on it and do not look.
+const MinBufSize = 2048
+
 // Config sizes a forwarder.
 type Config struct {
 	PoolSize int // packet buffers; default 8192
-	BufSize  int // bytes per buffer; default 2048
+	BufSize  int // bytes per buffer; default and least MinBufSize
 	Routes   int // /16 routes to install; default 64
 	Outputs  int // output interfaces / adjacencies; default 4
 
@@ -778,8 +785,8 @@ func (c *Config) defaults() {
 	if c.PoolSize == 0 {
 		c.PoolSize = 8192
 	}
-	if c.BufSize == 0 {
-		c.BufSize = 2048
+	if c.BufSize < MinBufSize {
+		c.BufSize = MinBufSize
 	}
 	if c.Routes == 0 {
 		c.Routes = 64
@@ -835,6 +842,9 @@ func NewForwarder(cfg Config) *Dataplane {
 	pool := cfg.Pool
 	if pool == nil {
 		pool = NewBufferPool(cfg.PoolSize, cfg.BufSize)
+	}
+	if pool.Capacity() < MinBufSize {
+		panic(fmt.Sprintf("NewForwarder: a pool with buffers of %d bytes; the graph needs %d", pool.Capacity(), MinBufSize))
 	}
 	dp := &Dataplane{
 		Pool:           pool,

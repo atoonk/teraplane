@@ -1,6 +1,7 @@
 package memio
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/atoonk/teraplane/internal/dataplane"
@@ -57,5 +58,25 @@ func TestReadResetsMetadata(t *testing.T) {
 		if m.Error != 0 || m.NextHop != 0 || m.OutputIf != 0 {
 			t.Fatalf("buffer %d metadata not reset: %+v", i, *m)
 		}
+	}
+}
+
+// TestPacketsThatDoNotFit: a packet may fill its buffer to the last byte. One byte more is
+// a mistake in the program, and said so rather than sent with a neighbor's bytes at its end.
+func TestPacketsThatDoNotFit(t *testing.T) {
+	dp := dataplane.NewForwarder(dataplane.Config{Routes: 1, PoolSize: 8})
+	room := dp.Pool.Capacity() - dataplane.Headroom
+	read := func(size int) (n int, said any) {
+		defer func() { said = recover() }()
+		return New(Config{Flows: 1, Routes: 1, PacketSize: size}).Read(dp, dp.GetFrame(), 4), nil
+	}
+	if n, said := read(room); n != 4 || said != nil {
+		t.Errorf("%d bytes: %d packets, %v", room, n, said)
+	}
+	if _, said := read(room + 1); said != fmt.Sprintf("memio: packets of %d bytes, and a buffer has room for %d", room+1, room) {
+		t.Errorf("%d bytes: %v", room+1, said)
+	}
+	if free := dp.Pool.NumFree(); free != dp.Pool.Cap()-4 {
+		t.Errorf("%d buffers are free, want all but the 4 packets", free)
 	}
 }

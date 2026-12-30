@@ -281,6 +281,31 @@ func newLoopRig(ports, buffers, maxFrame int) *loopRig {
 	return g
 }
 
+// spacedPool is NewBufferPool with buffers of 2048 bytes that lie stride apart, in memory
+// that is not the pool's own. The test calls check when it is done with the pool: what is
+// between the buffers must be as it was.
+func spacedPool(t *testing.T, buffers, stride int) (pool *dataplane.BufferPool, check func()) {
+	const capacity = 2048
+	mem := bytes.Repeat([]byte{0xa5}, buffers*stride)
+	pool, err := dataplane.NewExternalPool(mem, capacity, stride)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id := buffers - 1; id >= 0; id-- { // as in NewBufferPool: the first one is on top
+		clear(pool.Data(dataplane.BufferID(id)))
+		pool.Park(dataplane.BufferID(id))
+	}
+	return pool, func() {
+		t.Helper()
+		for id := range buffers {
+			if gap := mem[id*stride+capacity : (id+1)*stride]; bytes.Count(gap, []byte{0xa5}) != len(gap) {
+				t.Errorf("something was written behind buffer %d", id)
+				return
+			}
+		}
+	}
+}
+
 // counters are all that a port counts: every exported number it has, so that a new one
 // is compared too.
 func counters(p *Port) string {
@@ -342,6 +367,10 @@ func TestLoopsMatchReference(t *testing.T) {
 		ports, buffers := 1+r.Intn(3), []int{4, 40, 300, 700}[r.Intn(4)]
 		maxFrame := []int{0, 1000, 2048, 1 << 16}[r.Intn(4)]
 		got, want := newLoopRig(ports, buffers, maxFrame), newLoopRig(ports, buffers, maxFrame)
+		check := func() {}
+		if seed%3 == 0 { // nothing of it shows
+			got.dp.Pool, check = spacedPool(t, buffers, 4160)
+		}
 		rigs := []*loopRig{got, want}
 		for i := range got.rx { // no two places in the region look alike
 			mem := got.rx[i].reg.mem
@@ -475,6 +504,7 @@ func TestLoopsMatchReference(t *testing.T) {
 				}
 			}
 		}
+		check()
 	}
 	for _, name := range []string{"no buffer", "received too long", "ring full", "sent", "dropped", "too long to send", "errors", "super-frames",
 		"part sent, then an error", "and frames outstanding", "waited for the ring",

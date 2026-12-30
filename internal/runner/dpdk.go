@@ -177,7 +177,7 @@ func (r *Runner) setPortMTUCap(dev string, mtu int) {
 	}
 }
 
-// PoolBufSize is the packet-buffer stride the workers' pools were built with.
+// PoolBufSize is how much a packet buffer holds in the workers' pools.
 func (r *Runner) PoolBufSize() int { return r.poolBufSize }
 
 // PoolMTUCeiling is the largest MTU the workers' pools carry. It is fixed

@@ -286,6 +286,11 @@ func (dp *Dataplane) buildNA(m *PacketBuffer, buf []byte, l3 int, targetIP, solI
 	na[25] = 1 // length in units of 8 bytes
 	copy(na[26:32], ourMAC[:])
 
+	// A solicitation may have no option and be shorter than the answer. If it also ends
+	// where its buffer does, the answer starts earlier: nothing of the solicitation is
+	// needed any more.
+	l3 = min(l3, len(buf)-IPv6HeaderLen-len(na))
+
 	// IPv6 header: src = our target address, dst = solicitor, hop 255
 	ip := buf[l3 : l3+IPv6HeaderLen]
 	ip[0], ip[1], ip[2], ip[3] = 0x60, 0, 0, 0

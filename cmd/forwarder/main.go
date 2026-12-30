@@ -48,6 +48,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "-mode must be scalar or vector")
 		os.Exit(2)
 	}
+	if most := dataplane.MinBufSize - dataplane.Headroom; *rxIface == "" && *packetSize > most {
+		fmt.Fprintf(os.Stderr, "-packet-size %d is more than a buffer has room for, which is %d\n", *packetSize, most)
+		os.Exit(2)
+	}
 
 	dp := dataplane.NewForwarder(dataplane.Config{
 		PoolSize: *poolSize,

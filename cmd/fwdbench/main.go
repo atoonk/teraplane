@@ -470,7 +470,9 @@ func (s *recircSource) Read(dp *dataplane.Dataplane, f *dataplane.Frame, max int
 		if s.next == len(s.tmpls) {
 			s.next = 0
 		}
-		copy(pool.Data(id)[dataplane.Headroom:], t)
+		if copy(pool.Data(id)[dataplane.Headroom:], t) != len(t) {
+			panic(fmt.Sprintf("a packet of %d bytes does not fit into a buffer", len(t)))
+		}
 		pool.Meta(id).Reset(dataplane.Headroom, uint16(len(t)), 0)
 		f.Buffers[f.N] = id
 		f.N++
@@ -486,6 +488,10 @@ func (s *recircSource) Close() error { return nil }
 // (packets pulled from the source) and forwarding-decision rate (× hops). This is
 // a CEILING, not achievable edge throughput: it omits both memif copies.
 func runRecirc(hops, routes, dur, family, plen, size, scatter int) {
+	if most := dataplane.MinBufSize - dataplane.Headroom; size > most {
+		fmt.Fprintf(os.Stderr, "-size %d is more than a buffer has room for, which is %d\n", size, most)
+		os.Exit(2)
+	}
 	runtime.LockOSThread()
 	dp := dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 2})
 	if family == 6 {

@@ -97,7 +97,7 @@ func mqBridgePairOK(c *Config) bool {
 // MaxMTU is the largest configurable interface MTU: 9216, which covers the
 // 9000 most switches mean by "jumbo", EC2's 9001 and the 9216 the switch
 // vendors accept. A packet has to fit one dataplane buffer -- the graph
-// chains only GSO super-frames -- so the buffer stride is chosen from the
+// chains only GSO super-frames -- so the size of a buffer is chosen from the
 // largest MTU in the config when teraplane starts (PoolBufSize: 2048, 4096 or
 // 9344 bytes = Headroom(64) + 802.1Q(18) + 9216 rounded to a cache line).
 // A live commit cannot grow past the running tier; the engine refuses it and

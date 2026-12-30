@@ -363,8 +363,10 @@ func (r *nodesRig) diff(ref *nodesRig) string {
 			return fmt.Sprintf("%s: %v\nwant %v", c.name, c.a, c.b)
 		}
 	}
-	if !bytes.Equal(a.Pool.data, b.Pool.data) {
-		return "buffer contents"
+	for id := range BufferID(a.Pool.Cap()) {
+		if !bytes.Equal(a.Pool.Data(id), b.Pool.Data(id)) {
+			return fmt.Sprintf("the contents of buffer %d", id)
+		}
 	}
 	return ""
 }
@@ -380,11 +382,17 @@ func captured(dp *Dataplane) (frames [][]byte) {
 
 // nodesCompare sends the same random traffic through two routers, one with the
 // reference nodes, changes their configuration in between, and compares them
-// completely after every vector.
+// completely after every vector. The buffers of the first may lie further apart than
+// those of the other: nothing of that shows.
 func nodesCompare(t *testing.T, seed int64, vectors int, switches ...int) (sent uint64) {
 	rnd := rand.New(rand.NewSource(seed))
 	clock := time.Unix(1000, 0)
 	rigs := []*nodesRig{newNodesRig(&clock), newNodesRig(&clock)}
+	pool := rigs[0].dp.Pool
+	rigs[0].dp.Pool = newOwnPool(pool.Cap(), pool.Capacity(), pool.Capacity()+[]int{0, 64, 2112}[seed%3])
+	if pool.dbg != nil {
+		rigs[0].dp.Pool.EnableDebug() // as the other one
+	}
 	name := ""
 	for _, r := range rigs {
 		name = ""
@@ -631,6 +639,7 @@ func TestShortLoopsMakeNoCalls(t *testing.T) {
 // lengths around eight, of which EnqueueByNext compares that many at a time.
 func TestEnqueueByNextRuns(t *testing.T) {
 	r := rand.New(rand.NewSource(1))
+	pool := newOwnPool(MaxFrame, MinBufSize, MinBufSize) // only the numbers of its buffers are used
 	for round := 0; round < 3000; round++ {
 		var got [2][3][]BufferID
 		var calls [2][3]int
@@ -644,7 +653,7 @@ func TestEnqueueByNextRuns(t *testing.T) {
 			}
 		}
 		for v := range got {
-			dp := NewForwarder(Config{Routes: -1, Outputs: 1, PoolSize: 8})
+			dp := NewForwarder(Config{Routes: -1, Outputs: 1, Pool: pool})
 			var arcs []ArcDef
 			for a := range got[v] {
 				name := fmt.Sprint("to", a)

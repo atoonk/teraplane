@@ -1,7 +1,9 @@
 package dataplane
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -114,7 +116,7 @@ func TestPoolDebugResetToFullClearsOwnership(t *testing.T) {
 }
 
 func TestPoolDebugOffHasNoChecks(t *testing.T) {
-	p := NewBufferPool(8, 256)
+	p := newOwnPool(8, 256, 256)
 	// Debug off: a double free is (dangerously) silent, exactly today's
 	// behavior. This pins that the facility changes nothing when disabled.
 	id, _ := p.Alloc()
@@ -148,5 +150,62 @@ func TestUnallocUndoesAllocN(t *testing.T) {
 				t.Errorf("%d buffers, want 9", n)
 			}
 		}
+	}
+}
+
+// TestDebugFindsPacketsLongerThanTheirBuffer: every node is asked with what it gets, and
+// Free with what comes back, in a chain each part.
+func TestDebugFindsPacketsLongerThanTheirBuffer(t *testing.T) {
+	said := func(f func()) (s string) {
+		defer func() {
+			if r := recover(); r != nil {
+				s = fmt.Sprint(r) // a string of ours, or an error of Go's
+			}
+		}()
+		f()
+		return ""
+	}
+	for _, off := range []int{0, Headroom, 2047, 2048} {
+		for _, over := range []int{0, 1} {
+			dp := NewForwarder(Config{Routes: -1, Outputs: 1, PoolSize: 8})
+			dp.Pool.EnableDebug()
+			id, _ := dp.Pool.Alloc()
+			dp.Pool.Meta(id).Reset(uint16(off), uint16(2048-off+over), 0)
+			f := dp.GetFrame()
+			f.Buffers[0], f.N = id, 1
+			dp.SendFrame(dp.EthernetInput, f)
+			if got := said(dp.RunPending); (got != "") != (over != 0) || over != 0 && !strings.Contains(got, "ethernet-input:") {
+				t.Errorf("%d bytes too many at %d, given to a node: %q", over, off, got)
+			}
+			if id, _ = dp.Pool.Alloc(); over == 0 {
+				continue
+			}
+			dp.Pool.Meta(id).Reset(uint16(off), uint16(2048-off+over), 0)
+			if got := said(func() { dp.Pool.Free(id) }); !strings.Contains(got, "free:") {
+				t.Errorf("%d bytes too many at %d, freed: %q", over, off, got)
+			}
+		}
+	}
+	// Also one that is neither the first nor the last of a vector.
+	dp := NewForwarder(Config{Routes: -1, Outputs: 1, PoolSize: 8})
+	dp.Pool.EnableDebug()
+	f := dp.GetFrame()
+	f.N = 3
+	dp.Pool.AllocN(f.Buffers[:3])
+	for i, long := range []uint16{0, 1, 0} {
+		dp.Pool.Meta(f.Buffers[i]).Reset(Headroom, 2048-Headroom+long, 0)
+	}
+	dp.SendFrame(dp.EthernetInput, f)
+	if got := said(dp.RunPending); !strings.Contains(got, "ethernet-input:") {
+		t.Errorf("the second packet of three is too long: %q", got)
+	}
+
+	p := newOwnPool(8, 2048, 2048)
+	p.EnableDebug()
+	id, _ := p.AllocChainFrom(make([]byte, 5000))
+	p.checkPacket(id, "whole")
+	p.meta[p.chain[p.chain[id].next-1].next-1].Length = 2049
+	if got := said(func() { p.checkPacket(id, "last part") }); !strings.Contains(got, "last part:") {
+		t.Errorf("the last part of a chain is too long: %q", got)
 	}
 }

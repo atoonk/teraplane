@@ -12,7 +12,7 @@ import "testing"
 
 func extPool(t *testing.T) *BufferPool {
 	t.Helper()
-	p := NewExternalPool(make([]byte, 8*256), 256)
+	p := newExternal(t, 8, 256, 256)
 	p.EnableDebug()
 	if p.NumFree() != 0 {
 		t.Fatal("external pool free stack must start empty")

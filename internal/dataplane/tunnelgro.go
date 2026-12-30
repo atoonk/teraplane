@@ -295,7 +295,7 @@ func (b *TunnelRxBatch) groAppend(payload []byte) bool {
 		if m.tail == m.head {
 			room = 0 // the head holds exactly the first packet; payload goes to tails
 		} else {
-			room = dp.Pool.BufSize() - m.tailN
+			room = dp.Pool.Capacity() - m.tailN
 			dst = dp.Pool.Data(m.tail)[m.tailN:]
 		}
 		if room == 0 {

@@ -415,8 +415,8 @@ type Runner struct {
 	// live mtu edit raise the netdev too without touching an unrelated device
 	// that happens to share a tunnel's name (the kernel's own gre0). Under mapMu.
 	netdevMTUOrig map[string]int
-	// poolBufSize is the packet-buffer stride every worker's pool was built
-	// with, chosen from the config at Start (config.PoolBufSize). It cannot
+	// poolBufSize is how much a packet buffer holds in every worker's pool,
+	// chosen from the config at Start (config.PoolBufSize). It cannot
 	// change while the runner lives, so an mtu above what it carries is
 	// refused at commit (PoolMTUCeiling).
 	poolBufSize int

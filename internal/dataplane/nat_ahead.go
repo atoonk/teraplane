@@ -105,7 +105,7 @@ func (dp *Dataplane) natLook(in *Frame, t *natTable, first, step int) []natAhead
 		if room < 28 { // the IPv4 and the UDP header
 			continue
 		}
-		off := int(id)*p.bufSize + int(m.DataOff) + l3
+		off := int(id)*p.stride + int(m.DataOff) + l3
 		h := (*[28]byte)(p.data[off:])
 		proto := h[9]
 		if proto != protoUDP && proto != protoTCP {

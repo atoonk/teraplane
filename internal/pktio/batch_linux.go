@@ -79,7 +79,7 @@ func (p *Port) readInto(dp *dataplane.Dataplane, f *dataplane.Frame, max int) in
 		return p.readOrdinary(dp, f, max, false) // it has turns left, so it does not look
 	}
 	into := p.intoDescs[:want]
-	describe(into, ids, pool.BufSize())
+	describe(into, ids, pool.Capacity(), pool.Stride())
 	// An error is what the queue's Err says, for as long as the port is open; what
 	// came with it is good.
 	n, tooLong, err := p.into.ReceiveInto(pool.Arena(), into)
@@ -103,11 +103,11 @@ func (p *Port) readInto(dp *dataplane.Dataplane, f *dataplane.Frame, max int) in
 // describe is where packets may go in free buffers: what Arrival gives for each.
 //
 //go:noinline
-func describe(into []packetio.Desc, ids []dataplane.BufferID, size int) {
+func describe(into []packetio.Desc, ids []dataplane.BufferID, capacity, stride int) {
 	into = into[:len(ids)]
-	stride, room := uint64(size), uint32(size-dataplane.Headroom)
+	apart, room := uint64(stride), uint32(capacity-dataplane.Headroom)
 	for i, id := range ids {
-		into[i] = packetio.Desc{Addr: uint64(id)*stride + dataplane.Headroom, Len: room}
+		into[i] = packetio.Desc{Addr: uint64(id)*apart + dataplane.Headroom, Len: room}
 	}
 }
 
@@ -128,20 +128,20 @@ func arrived(meta []dataplane.PacketBuffer, ids []dataplane.BufferID, into []pac
 // leaving is PlainRun, and writes where each of those packets is.
 //
 //go:noinline
-func leaving(ids []dataplane.BufferID, from []packetio.Desc, meta []dataplane.PacketBuffer, size int, maxLen uint16) (n int, bytes uint64) {
+func leaving(ids []dataplane.BufferID, from []packetio.Desc, meta []dataplane.PacketBuffer, stride int, maxLen uint16) (n int, bytes uint64) {
 	from = from[:len(ids)]
 	for i, id := range ids {
 		m := &meta[id]
 		if m.GSOType != 0 || m.Length > maxLen {
 			return i, bytes
 		}
-		from[i] = departure(id, m, size)
+		from[i] = departure(id, m, stride)
 		bytes += uint64(m.Length)
 	}
 	return len(ids), bytes
 }
 
 // departure is where a packet is in the pool's memory.
-func departure(id dataplane.BufferID, m *dataplane.PacketBuffer, size int) packetio.Desc {
-	return packetio.Desc{Addr: uint64(id)*uint64(size) + uint64(m.DataOff), Len: uint32(m.Length)}
+func departure(id dataplane.BufferID, m *dataplane.PacketBuffer, stride int) packetio.Desc {
+	return packetio.Desc{Addr: uint64(id)*uint64(stride) + uint64(m.DataOff), Len: uint32(m.Length)}
 }

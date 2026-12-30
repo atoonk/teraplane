@@ -48,6 +48,7 @@ type Peer struct {
 
 	port    uint16 // logical port index when used as a dataplane interface (peer_dp.go)
 	txDrops uint64 // S2M-full drops when forwarding (peer_dp.go)
+	rxDrops uint64 // see RxDrops
 }
 
 // peerRing is one queue's ring pair and the peer's cursors on it.
