@@ -390,7 +390,9 @@ expect_show "in words: init (bond0 down)" "$S1" "${T}a2 +20 +ipv4 +init \(bond0 
 expect_eventually "r2 is Active on the uplink" 3 upl "$S2" b active
 [ "$(cat /sys/class/net/${T}a0/operstate)$(cat /sys/class/net/${T}a1/operstate)" = upup ] && pass "both of r1's links are still up" || fail "r1's links: $(cat /sys/class/net/${T}a0/operstate) $(cat /sys/class/net/${T}a1/operstate)"
 wait_for 8 onbond "$S2" active
-between "r2 is Active on $I, milliseconds after the switch's last LACPDU (3 s, then its 3.61 s Active Down Interval)" "$(ms_since "$T0")" 5000 8500
+# The last LACPDU was up to a second before T0, and r1's last advertisement up to a second before its bundle went:
+# from 2.0 + 2.61 s to 3.0 + 3.61 s after T0.
+between "r2 is Active on $I, milliseconds after the switch went silent (LACP's 3 s and its 3.61 s Active Down Interval, each less up to 1 s)" "$(ms_since "$T0")" 4500 8500
 # How long host -> server is cut here is a protocol time, not a measure of this
 # machine. r1 advertises once a second for as long as it has its bundle. r2 is
 # Active 3.61 s after the last advertisement that reached it (its Active Down
