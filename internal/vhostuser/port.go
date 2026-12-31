@@ -1,6 +1,7 @@
 package vhostuser
 
 import (
+	"slices"
 	"sync/atomic"
 
 	"github.com/atoonk/teraplane/internal/dataplane"
@@ -31,7 +32,6 @@ type Port struct {
 	// worker-local scratch for passthrough egress (one worker drives a Port):
 	hdrBuf [netHdrLenMerge]byte // the virtio-net header we prepend
 	srcs   [][]byte             // header + chain-buffer views for the scatter TX
-	plain  []dataplane.BufferID // the ordinary frames of a batch that has super-frames too
 }
 
 var (
@@ -181,8 +181,9 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 	}
 }
 
-// transmit sends ids to the guest: the super-frames one at a time, then the
-// ordinary frames as one batch. It owns ids and frees every head once, with
+// transmit sends ids to the guest in their order: a super-frame by itself, and
+// the ordinary frames between two of them as one batch. Both can be of the same
+// flow, so neither overtakes the other. It owns ids and frees every head once, with
 // its chain, however it ends; nothing under it frees a buffer. The caller
 // holds a reference on d.
 //
@@ -195,15 +196,12 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 // only copied into guest memory is not sent, and one that is published is,
 // even if the notification after it faults.
 func (p *Port) transmit(dp *dataplane.Dataplane, d *device, ids []dataplane.BufferID) (left int) {
-	first := 0 // the first super-frame
-	for first < len(ids) && dp.Pool.Meta(ids[first]).GSOType == 0 {
-		first++
-	}
-	plain := ids
-	if first == len(ids) {
-		defer dp.Pool.FreeN(ids) // ordinary single buffers: bulk free
-	} else {
+	isSuper := func(id dataplane.BufferID) bool { return dp.Pool.Meta(id).GSOType != 0 }
+	next := slices.IndexFunc(ids, isSuper) // the next super-frame, or -1
+	if next >= 0 {
 		defer dp.Pool.FreeChainN(ids)
+	} else {
+		defer dp.Pool.FreeN(ids) // ordinary single buffers: bulk free
 	}
 	left = len(ids)
 	sending, super := false, false
@@ -218,42 +216,39 @@ func (p *Port) transmit(dp *dataplane.Dataplane, d *device, ids []dataplane.Buff
 		}
 	}()
 	defer p.srv.contain(d, shmguard.Arm())
-	if first < len(ids) {
-		// The ordinary frames are gathered aside: ids stays as it is, for the
-		// one free above.
-		plain = append(p.plain[:0], ids[:first]...)
-		for _, id := range ids[first:] {
-			if dp.Pool.Meta(id).GSOType == 0 {
-				plain = append(plain, id)
-				continue
-			}
-			head, super, sending = id, true, true
-			p.transmitSuperFrame(dp, d, id)
+	for len(ids) > 0 {
+		if next == 0 {
+			head, super, sending = ids[0], true, true
+			p.transmitSuperFrame(dp, d, head)
 			sending = false
 			left--
+			ids = ids[1:]
+			next = slices.IndexFunc(ids, isSuper)
+			continue
 		}
-		super = false
-		p.plain = plain
-	}
-	if len(plain) == 0 {
-		return left
-	}
-	i := 0
-	sending = true
-	sent, oversize := d.transmitQueue(p.qp, func() ([]byte, bool) {
-		if i >= len(plain) {
-			return nil, false
+		plain := ids
+		if next > 0 {
+			plain, next = ids[:next], 0
 		}
-		id := plain[i]
-		i++
-		return dp.Pool.Bytes(id, dp.Pool.Meta(id)), true
-	})
-	sending = false
-	if oversize > 0 {
-		p.txOversize.Add(uint64(oversize)) // no guest buffer holds the frame (no MRG_RXBUF)
-	}
-	if sent+oversize < len(plain) {
-		p.txDrops.Add(uint64(len(plain) - sent - oversize)) // guest ring full: backpressure drop
+		i := 0
+		super, sending = false, true
+		sent, oversize := d.transmitQueue(p.qp, func() ([]byte, bool) {
+			if i >= len(plain) {
+				return nil, false
+			}
+			id := plain[i]
+			i++
+			return dp.Pool.Bytes(id, dp.Pool.Meta(id)), true
+		})
+		sending = false
+		if oversize > 0 {
+			p.txOversize.Add(uint64(oversize)) // no guest buffer holds the frame (no MRG_RXBUF)
+		}
+		if sent+oversize < len(plain) {
+			p.txDrops.Add(uint64(len(plain) - sent - oversize)) // guest ring full: backpressure drop
+		}
+		left -= len(plain)
+		ids = ids[len(plain):]
 	}
 	return 0
 }

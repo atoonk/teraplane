@@ -223,12 +223,6 @@ type workerPort struct {
 	// descriptor besides data is the port's to answer (pktio.PollPorts).
 	fdPorts []*pktio.Port
 	out     dataplane.Frame // scratch for one run; no member retains it
-
-	// byPort[p] collects a mixed frame's packets for port p, so each port
-	// gets one Write per frame (see Write); touched lists the ports filled.
-	// Allocated on the first mixed frame.
-	byPort  []dataplane.Frame
-	touched []uint16
 }
 
 var (
@@ -394,75 +388,30 @@ const spinBudget = 50 * time.Microsecond
 // would double-close descriptors.
 func (wp *workerPort) Close() error { return nil }
 
-// Write implements dataplane.Sink: one member write per port the frame
-// touches (a frame for several ports is regrouped by writeByPort). A member's
-// Write takes ownership of the buffers it is handed and frees them, so
-// nothing here frees a delivered buffer. Packets whose OutputIf names no port
-// are counted and freed as chains -- FreeChainN, not FreeN, because a GSO
-// super-frame dropped here would otherwise leak its tails.
+// Write implements dataplane.Sink: a write for each run of packets for the same
+// port. The graph puts the packets for a port together, so that is one for each
+// port. It matters most here, where a write can cost a shared queue's lock, a
+// memif kick or an XSK sendto: 16 AF_XDP workers delivering to two memif sinks
+// moved 3.5 Mpps with a write for each packet, against 35 into one sink.
+//
+// A member owns the buffers it is given: nothing here frees a delivered one.
+// Packets whose OutputIf names no port are counted and freed as chains, since a
+// GSO super-frame dropped here would otherwise leak its tails.
 func (wp *workerPort) Write(dp *dataplane.Dataplane, f *dataplane.Frame) {
 	pool := dp.Pool
-	if f.N == 0 {
-		return
-	}
-	// The common frame is all one port: one scan finds that, and a frame that
-	// is not goes to writeByPort from the first port change.
-	port := pool.Meta(f.Buffers[0]).OutputIf
-	j := 1
-	for j < f.N && pool.Meta(f.Buffers[j]).OutputIf == port {
-		j++
-	}
-	if j < f.N {
-		wp.writeByPort(dp, f)
-		return
-	}
-	if int(port) >= len(wp.ports) || wp.ports[port] == nil {
-		wp.Drops += uint64(f.N)
-		pool.FreeChainN(f.Buffers[:f.N])
-		f.N = 0
-		return
-	}
-	wp.out.N = copy(wp.out.Buffers[:], f.Buffers[:f.N])
-	wp.ports[port].Write(dp, &wp.out)
-	f.N = 0
-}
-
-// writeByPort hands each port ONE frame with all of f's packets for it, in
-// their original order. Writing per run of consecutive same-port packets
-// (the single-port path above) is right when a frame is all one port, but a
-// frame whose flows go to several ports interleaves them, the runs shrink to
-// a packet or two, and each run pays a port's whole per-write cost: a shared
-// queue's lock, a memif kick syscall, an XSK sendto. Measured on the
-// Frankfurt pair: 16 AF_XDP workers delivering to two memif sinks moved 3.5
-// Mpps against 35 into one, with 74% of their time spinning on the sinks'
-// locks. Order within a port is kept, so a flow's packets are not reordered;
-// only packets for different ports, which share no order, are regrouped.
-func (wp *workerPort) writeByPort(dp *dataplane.Dataplane, f *dataplane.Frame) {
-	pool := dp.Pool
-	if wp.byPort == nil {
-		wp.byPort = make([]dataplane.Frame, len(wp.ports))
-		wp.touched = make([]uint16, 0, len(wp.ports))
-	}
-	wp.touched = wp.touched[:0]
-	for i := 0; i < f.N; i++ {
-		id := f.Buffers[i]
-		port := pool.Meta(id).OutputIf
-		if int(port) >= len(wp.ports) || wp.ports[port] == nil {
-			wp.Drops++
-			pool.FreeChainN(f.Buffers[i : i+1])
-			continue
+	for ids := f.Buffers[:f.N]; len(ids) > 0; {
+		port, n := pool.Meta(ids[0]).OutputIf, 1
+		for n < len(ids) && pool.Meta(ids[n]).OutputIf == port {
+			n++
 		}
-		b := &wp.byPort[port]
-		if b.N == 0 {
-			wp.touched = append(wp.touched, port)
+		if int(port) < len(wp.ports) && wp.ports[port] != nil {
+			wp.out.N = copy(wp.out.Buffers[:], ids[:n])
+			wp.ports[port].Write(dp, &wp.out)
+		} else {
+			wp.Drops += uint64(n)
+			pool.FreeChainN(ids[:n])
 		}
-		b.Buffers[b.N] = id
-		b.N++
-	}
-	for _, port := range wp.touched {
-		b := &wp.byPort[port]
-		wp.ports[port].Write(dp, b)
-		b.N = 0
+		ids = ids[n:]
 	}
 	f.N = 0
 }

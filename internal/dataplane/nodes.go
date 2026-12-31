@@ -645,15 +645,21 @@ func txFn(dp *Dataplane, n *Node, in *Frame) {
 	}
 	watched := dp.hasBond || dp.capturing || dp.TxHook != nil // each packet by itself
 	port, pkts, bytes := uint16(0), uint64(0), uint64(0)      // a run of packets for one port
+	var runs portRuns
 	for _, id := range in.Buffers[:in.N] {
 		m := &p.meta[id]
 		if watched {
-			dp.txWatched(id, m)
+			dp.txWatched(id, m) // may choose the port
+			if m.OutputIf != port || runs.n == 0 {
+				port = m.OutputIf
+				runs.add(port)
+			}
 			continue
 		}
-		if m.OutputIf != port {
+		if m.OutputIf != port || runs.n == 0 {
 			dp.countTxPort(port, pkts, bytes)
 			port, pkts, bytes = m.OutputIf, 0, 0
+			runs.add(port)
 		}
 		pkts++
 		bytes += p.LiveLen(id, m)
@@ -663,10 +669,108 @@ func txFn(dp *Dataplane, n *Node, in *Frame) {
 		dp.traceForget(in)
 	}
 	if dp.Sink != nil {
+		if runs.scattered() {
+			dp.groupByPort(in)
+		}
 		dp.Sink.Write(dp, in)
 		return
 	}
 	p.FreeChainN(in.Buffers[:in.N]) // Sink-less (tests/benchmarks): chains free their tails
+}
+
+// txGroups is what groupByPort works with.
+type txGroups struct {
+	of     []uint16 // by port: its place in groups plus one; all zero between two frames
+	groups []*txGroup
+}
+
+type txGroup struct {
+	port uint16
+	n    int
+	ids  [MaxFrame]BufferID
+}
+
+// portRuns are the runs of packets for the same port in a frame.
+type portRuns struct {
+	n     int
+	ports [16]uint16 // of the first runs
+}
+
+func (r *portRuns) add(port uint16) {
+	if r.n < len(r.ports) {
+		r.ports[r.n] = port
+	}
+	r.n++
+}
+
+// scattered reports whether some port has more than one run, or there are too
+// many to tell: then groupByPort is worth its time. A router of which each port
+// has its traffic from another one gives a run for each, however many.
+func (r *portRuns) scattered() bool {
+	if r.n > len(r.ports) {
+		return true
+	}
+	for i := 2; i < r.n; i++ {
+		for _, port := range r.ports[:i-1] {
+			if port == r.ports[i] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// writeSink hands the sink a frame that has not been through the tx node.
+func (dp *Dataplane) writeSink(in *Frame) {
+	var runs portRuns
+	for i, id := range in.Buffers[:in.N] {
+		port := dp.Pool.meta[id].OutputIf
+		if i == 0 || port != dp.Pool.meta[in.Buffers[i-1]].OutputIf {
+			runs.add(port)
+		}
+	}
+	if runs.scattered() {
+		dp.groupByPort(in)
+	}
+	dp.Sink.Write(dp, in)
+}
+
+// groupByPort puts the packets of a frame for the same port next to each other,
+// the ports in the order in which they first appear. A sink sends the packets
+// that follow each other for one port together, and for packets that alternate
+// between ports that would be a send for each: a call of the driver, a lock, or
+// a system call, which costs several times what the rest of the graph does. The
+// order of the packets for one port stays, so a flow is not reordered.
+func (dp *Dataplane) groupByPort(in *Frame) {
+	if dp.txGroups == nil {
+		dp.txGroups = new(txGroups)
+	}
+	g, ids, meta := dp.txGroups, in.Buffers[:in.N], dp.Pool.meta
+	used := 0
+	for _, id := range ids {
+		port := meta[id].OutputIf
+		for int(port) >= len(g.of) {
+			g.of = append(g.of, 0)
+		}
+		at := g.of[port]
+		if at == 0 {
+			if used == len(g.groups) {
+				g.groups = append(g.groups, new(txGroup))
+			}
+			g.groups[used].port = port
+			used++
+			at = uint16(used)
+			g.of[port] = at
+		}
+		t := g.groups[at-1]
+		t.ids[t.n] = id
+		t.n++
+	}
+	n := 0
+	for _, t := range g.groups[:used] {
+		n += copy(ids[n:], t.ids[:t.n])
+		t.n, g.of[t.port] = 0, 0
+	}
 }
 
 // countTxPort adds packets to a port's transmit counters and to the totals.

@@ -152,7 +152,7 @@ func (dp *Dataplane) txRawFlush(f *Frame) {
 	// Write straight to the egress port (the Sink dispatches by OutputIf and frees
 	// the buffers). Bypasses the forwarding graph -- this is the router's own
 	// control-plane traffic, already routed by Linux, so it needs no FIB/feature pass.
-	dp.Sink.Write(dp, f)
+	dp.writeSink(f)
 	f.N = 0
 }
 

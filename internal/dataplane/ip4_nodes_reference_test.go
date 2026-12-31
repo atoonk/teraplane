@@ -1,6 +1,9 @@
 package dataplane
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"slices"
+)
 
 // The IPv4 forwarding nodes as they were at f860b95, before their loops were
 // made shorter: the reference TestNodesMatchReference compares the nodes with.
@@ -386,6 +389,16 @@ func refTxFn(dp *Dataplane, n *Node, in *Frame) {
 		dp.traceForget(in)
 	}
 	if dp.Sink != nil {
+		// The packets for a port together, the port of the first packet first.
+		first := map[uint16]int{}
+		for i, id := range in.Buffers[:in.N] {
+			if _, ok := first[p.meta[id].OutputIf]; !ok {
+				first[p.meta[id].OutputIf] = i
+			}
+		}
+		slices.SortStableFunc(in.Buffers[:in.N], func(a, b BufferID) int {
+			return first[p.meta[a].OutputIf] - first[p.meta[b].OutputIf]
+		})
 		dp.Sink.Write(dp, in)
 		return
 	}
