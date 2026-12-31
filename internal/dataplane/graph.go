@@ -246,7 +246,7 @@ type Dataplane struct {
 	RxBytes   uint64
 	TxPackets uint64
 	TxBytes   uint64
-	txGroups  *txGroups // scratch of groupByPort, made when it is first needed
+	txGroups  *txGroups // scratch of portGroups, made when it is first needed
 	TxPerIf   []uint64  // packets, by physical port (parent-row TX; counted at tx)
 	RxPerIf   []uint64  // packets, by logical interface (post-classification)
 	// Parallel byte counters and the logical-keyed TX slices that give

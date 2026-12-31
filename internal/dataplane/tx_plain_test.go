@@ -86,6 +86,10 @@ func TestTxPlainCountsAlike(t *testing.T) {
 			for i := range frame {
 				frame[i].OutputIf = uint16(r.Intn(4))
 			}
+			if r.Intn(2) == 0 {
+				frame[odd].GSOType = GSOTypeTCPv4
+				chains[odd] = 40000
+			}
 		case 3: // both directions of a router: a part of the vector for each port
 			for i := range frame[:odd] {
 				frame[i].OutputIf = port + 1
@@ -109,9 +113,85 @@ func TestTxPlainCountsAlike(t *testing.T) {
 	}
 }
 
+// eatingSink keeps which packets each port got, and frees them as a driver does.
+type eatingSink struct {
+	ids   [4][]BufferID
+	plain int
+}
+
+func (s *eatingSink) Write(dp *Dataplane, f *Frame) {
+	for _, id := range f.Buffers[:f.N] {
+		port := dp.Pool.Meta(id).OutputIf
+		s.ids[port] = append(s.ids[port], id)
+		dp.Pool.FreeChain(id)
+	}
+}
+func (s *eatingSink) WritePlain(dp *Dataplane, port uint16, ids []BufferID) {
+	s.plain += len(ids)
+	s.ids[port] = append(s.ids[port], ids...)
+	dp.Pool.FreeN(ids)
+}
+func (s *eatingSink) Close() error { return nil }
+
+// TestTxPlainEachBufferOnce: over many frames on one dataplane, each port gets its own packets, once and in the order
+// in which they came, the counters say so, and no buffer is lost. What is expected is worked out from the frame alone.
+func TestTxPlainEachBufferOnce(t *testing.T) {
+	r := rand.New(rand.NewSource(2))
+	dp := NewForwarder(Config{Routes: 1})
+	s := &eatingSink{}
+	dp.Sink = s
+	free := dp.Pool.NumFree()
+	var pkts, bytes [4]uint64
+	chains := 0
+	for round := range 2000 {
+		var want [4][]BufferID
+		in := &Frame{N: 1 + r.Intn(MaxFrame)}
+		run, super := 1+r.Intn(40), r.Intn(3) == 0
+		port := uint16(0)
+		for i := range in.Buffers[:in.N] {
+			if r.Intn(run) == 0 {
+				port = uint16(r.Intn(4))
+			}
+			size := 60 + r.Intn(1400)
+			if super && r.Intn(16) == 0 {
+				size = 3000 + r.Intn(3000)
+				chains++
+			}
+			id, ok := dp.Pool.AllocChainFrom(make([]byte, size))
+			if !ok {
+				t.Fatal("no buffers")
+			}
+			m := dp.Pool.Meta(id)
+			m.OutputIf = port
+			if size > 1500 {
+				m.GSOType = GSOTypeTCPv4
+			}
+			in.Buffers[i] = id
+			want[port] = append(want[port], id)
+			pkts[port]++
+			bytes[port] += uint64(size)
+		}
+		s.ids = [4][]BufferID{}
+		txFn(dp, nil, in)
+		if !reflect.DeepEqual(s.ids, want) {
+			t.Fatalf("round %d: the ports got %v, want %v", round, s.ids, want)
+		}
+		if n := dp.Pool.NumFree(); n != free {
+			t.Fatalf("round %d: %d buffers are free, %d were", round, n, free)
+		}
+	}
+	for i := range pkts {
+		if dp.TxPerIf[i] != pkts[i] || dp.TxBytesPerIf[i] != bytes[i] {
+			t.Errorf("port %d: %d packets and %d bytes counted, want %d and %d", i, dp.TxPerIf[i], dp.TxBytesPerIf[i], pkts[i], bytes[i])
+		}
+	}
+	if s.plain == 0 || chains == 0 {
+		t.Errorf("%d packets went directly and %d were super-frames: the test needs both", s.plain, chains)
+	}
+}
+
 // TestTxPlainRuns: both directions of a router go by WritePlain, a call for each
-// port. If a port comes back after another one, the whole frame goes to the sink
-// by one Write, put together by port.
+// port, also if a port comes back after another one.
 func TestTxPlainRuns(t *testing.T) {
 	for _, c := range []struct {
 		name        string
@@ -120,9 +200,9 @@ func TestTxPlainRuns(t *testing.T) {
 	}{
 		{"one port", func(int) uint16 { return 1 }, 1, 0},
 		{"half each", func(i int) uint16 { return uint16(i / 64) }, 2, 0},
-		{"alternating", func(i int) uint16 { return uint16(i & 1) }, 0, 128},
-		{"alternating from the middle", func(i int) uint16 { return uint16(i / 64 * (i & 1)) }, 0, 128},
-		{"16 for each, again and again", func(i int) uint16 { return uint16(i / 16 & 1) }, 0, 128},
+		{"alternating", func(i int) uint16 { return uint16(i & 1) }, 2, 0},
+		{"alternating from the middle", func(i int) uint16 { return uint16(i / 64 * (i & 1)) }, 2, 0},
+		{"16 for each, again and again", func(i int) uint16 { return uint16(i / 16 & 1) }, 2, 0},
 		{"32 for each of four", func(i int) uint16 { return uint16(i / 32) }, 4, 0},
 		{"a short end", func(i int) uint16 { return uint16(i / 125) }, 2, 0},
 	} {
