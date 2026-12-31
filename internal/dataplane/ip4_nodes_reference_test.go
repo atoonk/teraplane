@@ -443,26 +443,58 @@ func refValidateIPv4(m *PacketBuffer, data []byte) bool {
 	return true
 }
 
+// refEnqueueByNext makes a list for each arc, one packet at a time. The segments of
+// a super-frame go through the node by themselves, and what comes of them into the
+// lists right behind it.
 func (dp *Dataplane) refEnqueueByNext(n *Node, in *Frame, nexts *[MaxFrame]uint8) {
-	i, count := 0, in.N
-	for i < count {
+	lists := refLists[dp]
+	outermost := lists == nil
+	if outermost {
+		lists = &refArcs{of: map[uint8][]BufferID{}}
+	}
+	cut := map[BufferID]gsoSplit{}
+	for _, s := range dp.splits {
+		cut[s.head] = s
+	}
+	dp.splits = nil
+	for i, id := range in.Buffers[:in.N] {
 		arc := nexts[i]
-		j := i + 1
-		for j < count && nexts[j] == arc {
-			j++
+		if lists.of[arc] == nil {
+			lists.order = append(lists.order, arc)
 		}
-		f := n.open[arc]
-		if f == nil {
-			f = dp.GetFrame()
-			n.open[arc] = f
-			n.usedArcs = append(n.usedArcs, arc)
+		lists.of[arc] = append(lists.of[arc], id)
+		if s, ok := cut[id]; ok {
+			refLists[dp] = lists
+			dp.countNode(n, s.segs)
+			n.Fn(dp, n, s.segs)
+			if outermost {
+				delete(refLists, dp)
+			}
 		}
-		f.N += copy(f.Buffers[f.N:], in.Buffers[i:j])
-		i = j
 	}
-	for _, arc := range n.usedArcs {
-		dp.SendFrame(n.next[arc], n.open[arc])
-		n.open[arc] = nil
+	if !outermost {
+		return
 	}
-	n.usedArcs = n.usedArcs[:0]
+	var full, last []pendingFrame
+	for _, arc := range lists.order {
+		for ids := range slices.Chunk(lists.of[arc], MaxFrame) {
+			f := dp.GetFrame()
+			f.N = copy(f.Buffers[:], ids)
+			if len(ids) == MaxFrame && &ids[len(ids)-1] != &lists.of[arc][len(lists.of[arc])-1] {
+				full = append(full, pendingFrame{n.next[arc], f})
+			} else {
+				last = append(last, pendingFrame{n.next[arc], f})
+			}
+		}
+	}
+	for _, p := range append(full, last...) {
+		dp.SendFrame(p.node, p.frame)
+	}
 }
+
+type refArcs struct {
+	of    map[uint8][]BufferID
+	order []uint8
+}
+
+var refLists = map[*Dataplane]*refArcs{} // of the node that runs inside itself

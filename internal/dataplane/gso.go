@@ -380,6 +380,71 @@ func (dp *Dataplane) gsoSegmentTo(id BufferID, m *PacketBuffer, mtu uint16, to N
 	// One frame always holds the whole split (compile-time check above).
 	f := dp.GetFrame()
 	f.N = copy(f.Buffers[:], segs[:count])
+	// A tunnel with sequence numbers has given them to the packets behind this one before the segments get theirs. So
+	// these go after them, as the receiver has to see the numbers rise.
+	numbered := (to == dp.ip4RewriteNode || to == dp.ip6RewriteNode) && dp.Adj[m.NextHop].seqOff != 0
+	if dp.inNode && !numbered {
+		dp.splits = append(dp.splits, gsoSplit{head: id, to: to, segs: f}) // EnqueueByNext puts them in its place
+		return true
+	}
 	dp.SendFrame(to, f)
 	return true
+}
+
+// gsoSplit is a super-frame that a node has segmented, until that node hands its
+// frame on. The segments have to go where the super-frame was: behind the
+// packets before it, and in front of those after it, which may be of the same
+// flow. Sent to a node of their own accord they would come after all of them.
+type gsoSplit struct {
+	head BufferID
+	to   NodeID
+	segs *Frame
+}
+
+// enqueueSplits is EnqueueByNext for a frame with segmented super-frames, and for
+// their segments. These go through the same node at once, and into the same
+// frames for the next nodes as the packets around them.
+func (dp *Dataplane) enqueueSplits(n *Node, in *Frame, nexts *[MaxFrame]uint8) {
+	all, inSegments := dp.splits, dp.inSegments
+	splits := all
+	dp.splits = nil
+	for i, id := range in.Buffers[:in.N] {
+		arc := nexts[i]
+		f := n.open[arc]
+		if f == nil {
+			f = dp.GetFrame()
+			n.open[arc] = f
+			n.usedArcs = append(n.usedArcs, arc)
+		} else if f.N == MaxFrame {
+			dp.SendFrame(n.next[arc], f)
+			f = dp.GetFrame()
+			n.open[arc] = f
+		}
+		f.Buffers[f.N] = id
+		f.N++
+		if len(splits) == 0 || splits[0].head != id {
+			continue
+		}
+		s := splits[0]
+		splits = splits[1:]
+		if &dp.Nodes[s.to] == n {
+			dp.inSegments = true
+			dp.countNode(n, s.segs)
+			n.Fn(dp, n, s.segs) // the time is in that of the frame
+			dp.inSegments = inSegments
+			dp.PutFrame(s.segs)
+		} else {
+			dp.sendOpen(n)
+			dp.SendFrame(s.to, s.segs)
+		}
+	}
+	for _, s := range splits { // not in the frame any more
+		dp.SendFrame(s.to, s.segs)
+	}
+	if !inSegments {
+		dp.sendOpen(n)
+	}
+	if dp.splits == nil {
+		dp.splits = all[:0] // for the next batch
+	}
 }
