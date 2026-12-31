@@ -122,8 +122,15 @@ type BufferPool struct {
 	arriveKey []sessKey
 	dbg       *poolDebug // nil unless EnableDebug: ownership checks + poison-on-free
 	// external: the arena is caller-owned I/O memory (UMEM); frames circulate
-	// through kernel rings the pool cannot see. Set by NewExternalPool.
+	// through kernel rings the pool cannot see. Set by NewExternalPool, and by
+	// NewSharedPool, whose store does know where they are.
 	external bool
+	// store has the frames of a pool that shares them with drivers, see NewSharedPool.
+	store   FrameStore
+	reserve int    // how many free frames the store keeps
+	turns   uint32 // how often Settle was called
+	tight   bool   // the store had fewer than that when last asked, see short
+	left    bool   // the store has ended, and the pool still has its memory, see StoreFailed
 }
 
 // poolDebug is the opt-in ownership checker (TERAPLANE_POOL_DEBUG=1, or
@@ -484,7 +491,13 @@ func (p *BufferPool) ip4Header(id BufferID, m *PacketBuffer) *[IPv4HeaderLen]byt
 func (p *BufferPool) Alloc() (id BufferID, ok bool) {
 	n := len(p.free)
 	if n == 0 {
-		return 0, false
+		if p.store == nil {
+			return 0, false
+		}
+		p.restock(stockLow)
+		if n = len(p.free); n == 0 {
+			return 0, false
+		}
 	}
 	id = p.free[n-1]
 	p.free = p.free[:n-1]
@@ -498,6 +511,9 @@ func (p *BufferPool) Alloc() (id BufferID, ok bool) {
 // give, in the same order. It returns how many there were, fewer than len(ids)
 // when the pool runs short.
 func (p *BufferPool) AllocN(ids []BufferID) int {
+	if p.store != nil && len(p.free) < len(ids) {
+		p.restock(max(stockLow, len(ids)))
+	}
 	free := p.free
 	n := min(len(ids), len(free))
 	ids = ids[:n]
@@ -1004,6 +1020,19 @@ func (p *BufferPool) ChainInto(head BufferID, dst []byte) int {
 // buffer is legitimately in flight — used by the panic-recovery reclaim, which
 // runs between batches (the aborted batch's buffers are the only ones out).
 func (p *BufferPool) ResetToFull() {
+	if p.store != nil {
+		clear(p.chain)
+		p.unsteerAll()
+		p.free = p.free[:0]
+		if _, err := p.store.Recover(nil); err == nil {
+			return
+		}
+		p.leave()
+	}
+	if p.left { // the store, see StoreFailed
+		p.data, p.meta = make([]byte, len(p.data)), make([]PacketBuffer, len(p.meta))
+		p.external, p.left = false, false
+	}
 	if p.external {
 		// The kernel owns an unknowable subset of an external pool's frames
 		// (fill ring, RX ring, TX in flight). Rebuilding the free list would

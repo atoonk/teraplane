@@ -375,7 +375,7 @@ func (mp *MultiPort) WritePlain(dp *dataplane.Dataplane, port uint16, ids []data
 		dp.Pool.FreeChainN(ids)
 		return
 	}
-	mp.Ports[port].writeIDs(dp, ids)
+	mp.Ports[port].WritePlain(dp, port, ids)
 }
 
 // Close closes every port.

@@ -355,6 +355,9 @@ type Runner struct {
 	portIfIndex atomic.Pointer[[]int]
 	portGSO     []uint8 // physical port -> dataplane.GSOCap* mask of super-frame types TX carries intact
 	closeAll    []func() error
+	// dpdkShared is the packet memory that workers share with their dpdk ports, or nil (dpdkshared_linux.go).
+	dpdkShared *sharedMemory
+	shareDpdk  bool // there may be such memory
 
 	// Ephemeral (hot-plugged) afpacket ports — docs/DESIGN-K8S-CNI.md M0.
 	// inplacePort is the single afxdp port whose UMEM becomes the worker's
@@ -1335,6 +1338,36 @@ func StartRecovering(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoo
 // start is Start. minPoolBuf is a lower bound on the packet buffer size (0:
 // none), and recovering says the start is StartRecovering's.
 func start(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, recovering bool) (*Runner, error) {
+	inplace := dpdkInplace()
+	if inplace && max(frameSize, 0)%pktio.SmallestSharedVector != 0 {
+		slog.Warn("dpdk: packets are copied", "why", "-frame-size is not a multiple of what a card gives at once", "frame-size", frameSize, "card", pktio.SmallestSharedVector)
+		inplace = false
+	}
+	if !inplace {
+		return startPorts(cfg, frameSize, carry, minPoolBuf, recovering, false)
+	}
+	before := cfg.Clone()
+	r, err := startPorts(cfg, frameSize, carry, minPoolBuf, recovering, true)
+	if _, shared := errors.AsType[sharedOpenError](err); !shared {
+		return r, err
+	}
+	// A device that does not start ends the memory it shares with the others, and the shared memory may have been what
+	// another one lacked. With memory of its own for each they may all open.
+	slog.Warn("dpdk: a port did not open while the ports share the workers' packet memory; all ports are opened again, and copy packets", "err", err)
+	*cfg = *before
+	return startPorts(cfg, frameSize, carry, minPoolBuf, recovering, false)
+}
+
+// dpdkInplace reports whether dpdk ports are to forward without a copy.
+func dpdkInplace() bool { return envknob.Get("DPDK_INPLACE") == "1" }
+
+// sharedOpenError is why a dpdk port did not open while the workers had memory for sharing.
+type sharedOpenError struct{ error }
+
+func (e sharedOpenError) Unwrap() error { return e.error }
+
+// startPorts is one attempt of start. share says that dpdk ports may share the workers' packet memory.
+func startPorts(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, recovering, share bool) (*Runner, error) {
 	if frameSize <= 0 {
 		frameSize = 256
 	}
@@ -1368,6 +1401,7 @@ func start(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, 
 		mplsLabelApplied: map[uint32]string{},
 
 		frameSize:   frameSize,
+		shareDpdk:   share,
 		poolBufSize: max(config.PoolBufSize(cfg), minPoolBuf),
 	}
 	// deterministic ID assignment: main=0, others sorted at boot; later
@@ -1559,15 +1593,7 @@ func start(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, 
 	// count is derived from the tier so the jumbo tier, whose chains are a
 	// quarter the length, does not pay four times the memory for a margin
 	// it does not need (poolSizeFor).
-	poolSize := 0 // 0 => dataplane default (8192)
-	if afpacket.GSOConfigured() {
-		for _, ifc := range cfg.Interfaces {
-			if isAFPacketDriver(ifc.Driver) {
-				poolSize = poolSizeFor(r.poolBufSize)
-				break
-			}
-		}
-	}
+	poolSize := workerPoolSize(cfg, r.poolBufSize) // 0 => dataplane default (8192)
 	newDP := func(outputs int, pool *dataplane.BufferPool) *dataplane.Dataplane {
 		c := dataplane.Config{Routes: -1, Outputs: outputs, PoolSize: poolSize, BufSize: r.poolBufSize, Pool: pool}
 		forwarderFeatures(&c, cfg)
@@ -1591,11 +1617,16 @@ func start(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, 
 	if len(ifNames) == 1 && cfg.Interfaces[single].Queues > 1 {
 		// multi-queue: exactly one interface, N queues, N workers (one per queue)
 		ifc := cfg.Interfaces[single]
+		if err := r.shareDpdkMemory(cfg, ifc.Queues); err != nil {
+			r.close()
+			return nil, err
+		}
 		ports, err := r.openMultiQueue(cfg, single, ifc.Queues, 0, r.afxdpInplace(cfg, single))
 		if err != nil {
 			r.close()
 			return nil, err
 		}
+		r.awaitDpdkLinks()
 		// afxdp never carries chains (see openMulti); vhost egress is
 		// chain-aware. Sized here, at the one place that knows this shape
 		// has exactly one port.
@@ -1608,7 +1639,7 @@ func start(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, 
 			// RX parses in the DMA'd frame and TX submits the same frame back
 			// (hairpin completions, set at fleet open). One pool per queue —
 			// each XSK socket has a private UMEM.
-			var pool *dataplane.BufferPool
+			pool := r.workerPool(q)
 			if ifc.Driver == "afxdp" && r.afxdpInplace(cfg, single) {
 				if ap, ok := ports[q].(*afxdp.Port); ok {
 					pool = ap.UmemPool()
@@ -1716,7 +1747,7 @@ func start(cfg *config.Config, frameSize int, carry *DHCPCarry, minPoolBuf int, 
 		}
 		// In-place mode is possible only with exactly one afxdp interface
 		// (one UMEM); openMulti stashed its port when eligible.
-		var pool *dataplane.BufferPool
+		pool := r.workerPool(0)
 		if r.inplacePort != nil {
 			pool = r.inplacePort.UmemPool()
 		}
@@ -4878,7 +4909,14 @@ func (w *Worker) forwardOnce(frameSize int, iter *int, lastSweep time.Time) time
 // rate-limited per worker because the trigger is usually a packet shape, and a
 // stream of them would otherwise bury everything else in the log.
 func (w *Worker) recoverPanic() {
-	if r := recover(); r != nil {
+	r := recover()
+	if ended, ok := r.(dataplane.StoreEnded); ok { // not a fault of the graph's
+		slog.Error("dpdk: the packet memory that the ports share is given up; dpdk ports stop until the daemon is started again, other ports go on",
+			"worker", w.ID, "err", ended.Err)
+		w.dp.ResetAfterPanic()
+		return
+	}
+	if r != nil {
 		w.dp.Panics++
 		if w.panicLogs < maxPanicLogs {
 			w.panicLogs++

@@ -149,6 +149,9 @@ type tunnelSplitSink struct {
 	open  []*dataplane.Frame               // per-ifID open frame during one Write (worker-only scratch)
 }
 
+// ResetAfterPanic forgets the packets of a Write that did not come to its end. The pool has them back.
+func (s *tunnelSplitSink) ResetAfterPanic() { clear(s.open) }
+
 // newTunnelSplitSink wraps base for the tunnel interfaces ifIDs.
 func newTunnelSplitSink(base dataplane.Sink, ifIDs ...uint16) *tunnelSplitSink {
 	s := &tunnelSplitSink{base: base}
