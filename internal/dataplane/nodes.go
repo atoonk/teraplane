@@ -428,10 +428,7 @@ func (dp *Dataplane) ip4RewriteRun(in *Frame, i int, readyToRewrite bool, nexts 
 	adjs, meta, data, stride := dp.Adj, p.meta, p.data, p.stride
 	allSpecial := dp.hasTCPMSS
 	hasBond, hasLocal := dp.hasBond, p.localLive != 0
-	// Consecutive packets usually leave by the same interface: its MTU is read
-	// and its counters are written once per run of them.
-	ifID, pkts, bytes := uint16(0), uint64(0), uint64(0)
-	mtu := dp.ifMTU(ifID)
+	pkts, bytes := dp.TxPerIfLog, dp.TxBytesPerIfLog
 	for ; i < in.N; i++ {
 		id := in.Buffers[i]
 		m := &meta[id]
@@ -439,13 +436,8 @@ func (dp *Dataplane) ip4RewriteRun(in *Frame, i int, readyToRewrite bool, nexts 
 		l3 := int(m.DataOff) + int(m.L3Off)
 		off := int(id)*stride + l3
 		h := (*[IPv4HeaderLen]byte)(data[off : off+IPv4HeaderLen : off+IPv4HeaderLen])
-		if adj.IfID != ifID {
-			dp.countTxLog(ifID, pkts, bytes)
-			ifID, pkts, bytes = adj.IfID, 0, 0
-			mtu = dp.ifMTU(ifID)
-		}
 		if !readyToRewrite && (allSpecial || adj.L2Len == 0 || adj.Midchain || h[8] <= 1 || m.GSOType != 0 ||
-			binary.BigEndian.Uint16(h[2:4]) > mtu) {
+			binary.BigEndian.Uint16(h[2:4]) > dp.ifMTU(adj.IfID)) {
 			break
 		}
 		readyToRewrite = false
@@ -499,19 +491,14 @@ func (dp *Dataplane) ip4RewriteRun(in *Frame, i int, readyToRewrite bool, nexts 
 				}
 			}
 		}
-		pkts++ // per-subif egress attribution
-		bytes += p.LiveLen(id, m)
+		// Counted for each packet, not for each run of them: whether the next one
+		// leaves by the same interface is what the processor cannot foresee.
+		if k := int(adj.IfID); k < len(pkts) && k < len(bytes) {
+			pkts[k]++
+			bytes[k] += p.LiveLen(id, m)
+		}
 	}
-	dp.countTxLog(ifID, pkts, bytes)
 	return i
-}
-
-// countTxLog adds packets to a logical interface's transmit counters.
-func (dp *Dataplane) countTxLog(ifID uint16, pkts, bytes uint64) {
-	if pkts != 0 && int(ifID) < len(dp.TxPerIfLog) {
-		dp.TxPerIfLog[ifID] += pkts
-		dp.TxBytesPerIfLog[ifID] += bytes
-	}
 }
 
 // ip4RewriteSpecial decides about a packet that may not simply get a new TTL
@@ -644,133 +631,166 @@ func (dp *Dataplane) ip4RewriteTunnel(id BufferID, m *PacketBuffer, adj *Adjacen
 // txFn: terminal node. Counts, then either hands the frame (and buffer
 // ownership) to the custom Sink or frees in place.
 func txFn(dp *Dataplane, n *Node, in *Frame) {
-	p := dp.Pool
 	if len(dp.lacpTx) != 0 { // some bond runs LACP (lacp.go)
 		dp.lacpTxFilter(in)
 	}
-	watched := dp.hasBond || dp.capturing || dp.TxHook != nil // each packet by itself
-	port, start, bytes := uint16(0), 0, uint64(0)             // a run of packets for one port
-	plain := !watched                                         // each packet is a single buffer
 	var runs portRuns
-	for i, id := range in.Buffers[:in.N] {
-		m := &p.meta[id]
-		if watched {
+	plain := false // each packet is a single buffer
+	watched := dp.hasBond || dp.capturing || dp.TxHook != nil
+	if watched { // each packet by itself
+		for i, id := range in.Buffers[:in.N] {
+			m := &dp.Pool.meta[id]
 			dp.txWatched(id, m) // may choose the port
-			if m.OutputIf != port || runs.n == 0 {
-				port = m.OutputIf
-				runs.add(port, i)
+			if i == 0 || m.OutputIf != runs.last {
+				runs.add(m.OutputIf, i)
 			}
-			continue
 		}
-		if m.OutputIf != port || runs.n == 0 {
-			dp.countTxPort(port, uint64(i-start), bytes)
-			port, start, bytes = m.OutputIf, i, 0
-			runs.add(port, i)
-		}
-		if m.GSOType != 0 {
-			plain = false
-			bytes += p.LiveLen(id, m)
-			continue
-		}
-		bytes += uint64(m.Length)
+	} else {
+		plain = dp.txRuns(in, &runs)
 	}
-	if !watched {
-		dp.countTxPort(port, uint64(in.N-start), bytes)
+	var groups []*txGroup
+	if runs.back {
+		groups = dp.portGroups(in)
+		if !watched {
+			plain = true
+			for _, t := range groups {
+				dp.countTxPort(t.port, uint64(t.n), t.bytes)
+				plain = plain && !t.super
+			}
+		}
 	}
 	if dp.tracing {
 		dp.traceForget(in)
 	}
-	if dp.Sink != nil {
-		if runs.scattered() {
-			dp.groupByPort(in)
-		} else if s, ok := dp.Sink.(PlainSink); ok && plain {
-			for i := range runs.n {
-				end := in.N
-				if i+1 < runs.n {
-					end = int(runs.start[i+1])
-				}
-				s.WritePlain(dp, runs.ports[i], in.Buffers[runs.start[i]:end])
-			}
-			return
-		}
-		dp.Sink.Write(dp, in)
+	if dp.Sink == nil {
+		dp.Pool.FreeChainN(in.Buffers[:in.N]) // tests and benchmarks: chains free their tails
 		return
 	}
-	p.FreeChainN(in.Buffers[:in.N]) // Sink-less (tests/benchmarks): chains free their tails
+	if s, ok := dp.Sink.(PlainSink); ok && plain {
+		for _, t := range groups {
+			s.WritePlain(dp, t.port, t.ids[:t.n])
+		}
+		for i := 0; i < runs.n && !runs.back; i++ {
+			s.WritePlain(dp, runs.ports[i], in.Buffers[runs.start[i]:runs.end(i, in.N)])
+		}
+		return
+	}
+	putBack(in, groups)
+	dp.Sink.Write(dp, in)
 }
 
-// txGroups is what groupByPort works with.
+// txRuns finds the runs of packets for the same port and counts them. It
+// reports whether each packet is a single buffer. If a port comes back after
+// another one it stops, and leaves the counting to portGroups: asking for each
+// packet whether the port is another one is what costs most then, since the
+// processor cannot foresee the answer.
+func (dp *Dataplane) txRuns(in *Frame, runs *portRuns) (plain bool) {
+	p := dp.Pool
+	port, super, bytes := uint16(0), uint8(0), uint64(0)
+	for i, id := range in.Buffers[:in.N] {
+		m := &p.meta[id]
+		if m.OutputIf != port || i == 0 {
+			if i != 0 {
+				runs.bytes[runs.n-1] = bytes
+			}
+			port, bytes = m.OutputIf, 0
+			if runs.add(port, i); runs.back {
+				return false
+			}
+		}
+		super |= m.GSOType
+		bytes += p.LiveLen(id, m)
+	}
+	if runs.n != 0 {
+		runs.bytes[runs.n-1] = bytes
+	}
+	for i := range runs.n {
+		dp.countTxPort(runs.ports[i], uint64(runs.end(i, in.N)-int(runs.start[i])), runs.bytes[i])
+	}
+	return super == 0
+}
+
+// portRuns are the runs of packets for the same port in a frame.
+type portRuns struct {
+	n    int
+	last uint16 // the port of the last run
+	// back: some port has more than one run, or there are too many to tell. Then
+	// portGroups is worth its time. A router of which each port has its traffic
+	// from another one gives a run for each, however many.
+	back  bool
+	ports [16]uint16
+	start [16]uint16 // where they start in the frame
+	bytes [16]uint64
+}
+
+func (r *portRuns) add(port uint16, start int) {
+	r.last = port
+	if r.back || r.n == len(r.ports) {
+		r.back = true
+		return
+	}
+	for _, other := range r.ports[:r.n] {
+		if other == port {
+			r.back = true
+			return
+		}
+	}
+	r.ports[r.n], r.start[r.n] = port, uint16(start)
+	r.n++
+}
+
+// end is where run i ends in a frame of n packets.
+func (r *portRuns) end(i, n int) int {
+	if i+1 < r.n {
+		return int(r.start[i+1])
+	}
+	return n
+}
+
+// txGroups is what portGroups works with.
 type txGroups struct {
 	of     []uint16 // by port: its place in groups plus one; all zero between two frames
 	groups []*txGroup
 }
 
 type txGroup struct {
-	port uint16
-	n    int
-	ids  [MaxFrame]BufferID
-}
-
-// portRuns are the runs of packets for the same port in a frame.
-type portRuns struct {
+	port  uint16
+	super bool // some packet is a super-frame
 	n     int
-	ports [16]uint16 // of the first runs
-	start [16]uint16 // where they start in the frame
-}
-
-func (r *portRuns) add(port uint16, start int) {
-	if r.n < len(r.ports) {
-		r.ports[r.n], r.start[r.n] = port, uint16(start)
-	}
-	r.n++
-}
-
-// scattered reports whether some port has more than one run, or there are too
-// many to tell: then groupByPort is worth its time. A router of which each port
-// has its traffic from another one gives a run for each, however many.
-func (r *portRuns) scattered() bool {
-	if r.n > len(r.ports) {
-		return true
-	}
-	for i := 2; i < r.n; i++ {
-		for _, port := range r.ports[:i-1] {
-			if port == r.ports[i] {
-				return true
-			}
-		}
-	}
-	return false
+	bytes uint64
+	ids   [MaxFrame]BufferID
 }
 
 // writeSink hands the sink a frame that has not been through the tx node.
 func (dp *Dataplane) writeSink(in *Frame) {
 	var runs portRuns
 	for i, id := range in.Buffers[:in.N] {
-		port := dp.Pool.meta[id].OutputIf
-		if i == 0 || port != dp.Pool.meta[in.Buffers[i-1]].OutputIf {
+		if port := dp.Pool.meta[id].OutputIf; i == 0 || port != runs.last {
 			runs.add(port, i)
 		}
 	}
-	if runs.scattered() {
-		dp.groupByPort(in)
+	if runs.back {
+		putBack(in, dp.portGroups(in))
 	}
 	dp.Sink.Write(dp, in)
 }
 
-// groupByPort puts the packets of a frame for the same port next to each other,
-// the ports in the order in which they first appear. A sink sends the packets
-// that follow each other for one port together, and for packets that alternate
-// between ports that would be a send for each: a call of the driver, a lock, or
-// a system call, which costs several times what the rest of the graph does. The
-// order of the packets for one port stays, so a flow is not reordered.
-func (dp *Dataplane) groupByPort(in *Frame) {
+// portGroups returns the packets of a frame for each port, the ports in the
+// order in which they first appear. They are good until the next call. A sink
+// sends the packets that follow each other for one port together, and for
+// packets that alternate between ports that would be a send for each: a call of
+// the driver, a lock, or a system call, which costs several times what the rest
+// of the graph does. The order of the packets for one port stays, so a flow is
+// not reordered.
+func (dp *Dataplane) portGroups(in *Frame) []*txGroup {
 	if dp.txGroups == nil {
 		dp.txGroups = new(txGroups)
 	}
-	g, ids, meta := dp.txGroups, in.Buffers[:in.N], dp.Pool.meta
+	g, ids, p := dp.txGroups, in.Buffers[:in.N], dp.Pool
 	used := 0
 	for _, id := range ids {
-		port := meta[id].OutputIf
+		m := &p.meta[id]
+		port := m.OutputIf
 		for int(port) >= len(g.of) {
 			g.of = append(g.of, 0)
 		}
@@ -779,7 +799,8 @@ func (dp *Dataplane) groupByPort(in *Frame) {
 			if used == len(g.groups) {
 				g.groups = append(g.groups, new(txGroup))
 			}
-			g.groups[used].port = port
+			t := g.groups[used]
+			t.port, t.super, t.n, t.bytes = port, false, 0, 0
 			used++
 			at = uint16(used)
 			g.of[port] = at
@@ -787,11 +808,20 @@ func (dp *Dataplane) groupByPort(in *Frame) {
 		t := g.groups[at-1]
 		t.ids[t.n] = id
 		t.n++
+		t.bytes += p.LiveLen(id, m)
+		t.super = t.super || m.GSOType != 0
 	}
-	n := 0
 	for _, t := range g.groups[:used] {
-		n += copy(ids[n:], t.ids[:t.n])
-		t.n, g.of[t.port] = 0, 0
+		g.of[t.port] = 0
+	}
+	return g.groups[:used]
+}
+
+// putBack puts the packets back into their frame, group by group.
+func putBack(in *Frame, groups []*txGroup) {
+	n := 0
+	for _, t := range groups {
+		n += copy(in.Buffers[n:], t.ids[:t.n])
 	}
 }
 
