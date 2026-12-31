@@ -143,7 +143,7 @@ func TestPortRuns(t *testing.T) {
 	} {
 		var r portRuns
 		for _, port := range c.ports {
-			r.add(port)
+			r.add(port, 0)
 		}
 		if got := r.scattered(); got != c.want {
 			t.Errorf("%v: %v", c.ports, got)

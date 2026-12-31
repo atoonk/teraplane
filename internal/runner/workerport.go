@@ -404,14 +404,30 @@ func (wp *workerPort) Write(dp *dataplane.Dataplane, f *dataplane.Frame) {
 		for n < len(ids) && pool.Meta(ids[n]).OutputIf == port {
 			n++
 		}
-		if int(port) < len(wp.ports) && wp.ports[port] != nil {
-			wp.out.N = copy(wp.out.Buffers[:], ids[:n])
-			wp.ports[port].Write(dp, &wp.out)
-		} else {
-			wp.Drops += uint64(n)
-			pool.FreeChainN(ids[:n])
-		}
+		wp.writeOne(dp, port, ids[:n])
 		ids = ids[n:]
 	}
 	f.N = 0
+}
+
+// WritePlain implements dataplane.PlainSink.
+func (wp *workerPort) WritePlain(dp *dataplane.Dataplane, port uint16, ids []dataplane.BufferID) {
+	if int(port) < len(wp.ports) {
+		if m, ok := wp.ports[port].(dataplane.PlainSink); ok {
+			m.WritePlain(dp, port, ids)
+			return
+		}
+	}
+	wp.writeOne(dp, port, ids)
+}
+
+// writeOne sends packets that are all for one port.
+func (wp *workerPort) writeOne(dp *dataplane.Dataplane, port uint16, ids []dataplane.BufferID) {
+	if int(port) >= len(wp.ports) || wp.ports[port] == nil {
+		wp.Drops += uint64(len(ids))
+		dp.Pool.FreeChainN(ids)
+		return
+	}
+	wp.out.N = copy(wp.out.Buffers[:], ids)
+	wp.ports[port].Write(dp, &wp.out)
 }

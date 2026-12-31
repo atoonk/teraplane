@@ -765,6 +765,11 @@ func (p *Port) Write(dp *dataplane.Dataplane, f *dataplane.Frame) {
 	p.writeIDs(dp, f.Buffers[:f.N])
 }
 
+// WritePlain implements dataplane.PlainSink.
+func (p *Port) WritePlain(dp *dataplane.Dataplane, _ uint16, ids []dataplane.BufferID) {
+	p.writeIDs(dp, ids)
+}
+
 // Close releases the device, unless the device is shared with sibling ports on
 // its other queues -- then the opener closes it once, after every worker has
 // stopped.

@@ -64,6 +64,14 @@ type Sink interface {
 	Close() error
 }
 
+// PlainSink is a Sink that can take a run of ordinary packets: all of them leave
+// by the same port, and each is a single buffer. Like Write, WritePlain takes
+// ownership of them.
+type PlainSink interface {
+	Sink
+	WritePlain(dp *Dataplane, port uint16, ids []BufferID)
+}
+
 // Dataplane is one single-threaded graph runtime: one worker thread with its
 // own graph replica. Multi-worker later = multiple independent Dataplane
 // instances (shared-nothing).

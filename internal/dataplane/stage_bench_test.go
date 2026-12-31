@@ -170,3 +170,30 @@ func BenchmarkStageFIBRandom(b *testing.B) {
 		b.Fatal("no lookups hit")
 	}
 }
+
+// BenchmarkRewriteRun is the rewrite as the graph does it, over whole frames.
+// The TTL and the checksum are put back before each frame, which is included.
+func BenchmarkRewriteRun(b *testing.B) {
+	dp := NewForwarder(Config{Routes: 64})
+	ids := benchSetup(b, dp, 128)
+	in := &Frame{N: copy(new(Frame).Buffers[:], ids)}
+	copy(in.Buffers[:], ids)
+	var heads [128][IPv4HeaderLen]byte
+	for i, id := range ids {
+		m := &dp.Pool.meta[id]
+		m.NextHop = 1
+		m.L3Off = EthHeaderLen
+		heads[i] = [IPv4HeaderLen]byte(dp.Pool.Bytes(id, m)[EthHeaderLen:])
+	}
+	var nexts [MaxFrame]uint8
+	b.ReportAllocs()
+	b.ResetTimer()
+	for n := 0; n < b.N; n += len(ids) {
+		for i, id := range ids {
+			copy(dp.Pool.Bytes(id, &dp.Pool.meta[id])[EthHeaderLen:], heads[i][:])
+		}
+		if done := dp.ip4RewriteRun(in, 0, false, &nexts); done != in.N {
+			b.Fatalf("stopped at packet %d", done)
+		}
+	}
+}

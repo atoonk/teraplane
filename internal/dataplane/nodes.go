@@ -649,33 +649,49 @@ func txFn(dp *Dataplane, n *Node, in *Frame) {
 		dp.lacpTxFilter(in)
 	}
 	watched := dp.hasBond || dp.capturing || dp.TxHook != nil // each packet by itself
-	port, pkts, bytes := uint16(0), uint64(0), uint64(0)      // a run of packets for one port
+	port, start, bytes := uint16(0), 0, uint64(0)             // a run of packets for one port
+	plain := !watched                                         // each packet is a single buffer
 	var runs portRuns
-	for _, id := range in.Buffers[:in.N] {
+	for i, id := range in.Buffers[:in.N] {
 		m := &p.meta[id]
 		if watched {
 			dp.txWatched(id, m) // may choose the port
 			if m.OutputIf != port || runs.n == 0 {
 				port = m.OutputIf
-				runs.add(port)
+				runs.add(port, i)
 			}
 			continue
 		}
 		if m.OutputIf != port || runs.n == 0 {
-			dp.countTxPort(port, pkts, bytes)
-			port, pkts, bytes = m.OutputIf, 0, 0
-			runs.add(port)
+			dp.countTxPort(port, uint64(i-start), bytes)
+			port, start, bytes = m.OutputIf, i, 0
+			runs.add(port, i)
 		}
-		pkts++
-		bytes += p.LiveLen(id, m)
+		if m.GSOType != 0 {
+			plain = false
+			bytes += p.LiveLen(id, m)
+			continue
+		}
+		bytes += uint64(m.Length)
 	}
-	dp.countTxPort(port, pkts, bytes)
+	if !watched {
+		dp.countTxPort(port, uint64(in.N-start), bytes)
+	}
 	if dp.tracing {
 		dp.traceForget(in)
 	}
 	if dp.Sink != nil {
 		if runs.scattered() {
 			dp.groupByPort(in)
+		} else if s, ok := dp.Sink.(PlainSink); ok && plain {
+			for i := range runs.n {
+				end := in.N
+				if i+1 < runs.n {
+					end = int(runs.start[i+1])
+				}
+				s.WritePlain(dp, runs.ports[i], in.Buffers[runs.start[i]:end])
+			}
+			return
 		}
 		dp.Sink.Write(dp, in)
 		return
@@ -699,11 +715,12 @@ type txGroup struct {
 type portRuns struct {
 	n     int
 	ports [16]uint16 // of the first runs
+	start [16]uint16 // where they start in the frame
 }
 
-func (r *portRuns) add(port uint16) {
+func (r *portRuns) add(port uint16, start int) {
 	if r.n < len(r.ports) {
-		r.ports[r.n] = port
+		r.ports[r.n], r.start[r.n] = port, uint16(start)
 	}
 	r.n++
 }
@@ -731,7 +748,7 @@ func (dp *Dataplane) writeSink(in *Frame) {
 	for i, id := range in.Buffers[:in.N] {
 		port := dp.Pool.meta[id].OutputIf
 		if i == 0 || port != dp.Pool.meta[in.Buffers[i-1]].OutputIf {
-			runs.add(port)
+			runs.add(port, i)
 		}
 	}
 	if runs.scattered() {

@@ -482,3 +482,38 @@ func TestWorkerPortMixedFrameOneWritePerPort(t *testing.T) {
 		t.Fatalf("second frame: a=%v b=%v, want one packet each in one write", a.calls, b.calls)
 	}
 }
+
+// plainFake also takes ordinary frames.
+type plainFake struct {
+	*fakeMember
+	plain int
+}
+
+func (m *plainFake) WritePlain(dp *dataplane.Dataplane, _ uint16, ids []dataplane.BufferID) {
+	m.plain += len(ids)
+	dp.Pool.FreeN(ids)
+}
+
+// TestWorkerPortWritePlain: an ordinary frame goes to the port it is for, by
+// WritePlain if the port has it. Without the port it is dropped and counted.
+func TestWorkerPortWritePlain(t *testing.T) {
+	dp := dataplane.NewForwarder(dataplane.Config{Routes: -1})
+	a := newFakeMember(t, "a", true)
+	b := &plainFake{fakeMember: newFakeMember(t, "b", true)}
+	wp := newWorkerPort([]queueMember{a, b, nil}, []queueMember{a})
+	free := dp.Pool.NumFree()
+	for port := uint16(0); port < 4; port++ { // the third is not there, and there is no fourth
+		ids := make([]dataplane.BufferID, 10)
+		for i := range ids {
+			ids[i], _ = dp.Pool.Alloc()
+			dp.Pool.Meta(ids[i]).Reset(dataplane.Headroom, 64, 0)
+		}
+		wp.WritePlain(dp, port, ids)
+	}
+	if a.written != 10 || b.plain != 10 || b.written != 0 || wp.Drops != 20 {
+		t.Errorf("a %d, b %d and %d, %d dropped", a.written, b.plain, b.written, wp.Drops)
+	}
+	if n := dp.Pool.NumFree(); n != free {
+		t.Errorf("%d buffers are free, %d were", n, free)
+	}
+}
