@@ -269,6 +269,9 @@ type Dataplane struct {
 
 	byName      map[string]NodeID
 	pending     []pendingFrame
+	splits      []gsoSplit // super-frames that the node that runs has segmented
+	inNode      bool       // RunPending runs
+	inSegments  bool       // a node runs again inside itself, for the segments of a super-frame
 	frameFree   []*Frame
 	hasFeatures bool // IPv4 feature nodes present: graph-only, no scalar
 	// featureArcs: which registered feature nodes are on each arc (feature_arc.go).
@@ -569,6 +572,14 @@ func (dp *Dataplane) Build() {
 // only the fixed-size buffer pool needs explicit reclamation.
 func (dp *Dataplane) ResetAfterPanic() {
 	dp.pending = dp.pending[:0]
+	dp.splits, dp.inNode, dp.inSegments = nil, false, false
+	for i := range dp.Nodes { // frames that a node had begun
+		n := &dp.Nodes[i]
+		for _, arc := range n.usedArcs {
+			n.open[arc] = nil
+		}
+		n.usedArcs = n.usedArcs[:0]
+	}
 	for i := range dp.Adj {
 		dp.Adj[i].pending = nil // ResetToFull reclaims parked ids; a later release would double-own them
 	}
@@ -605,6 +616,10 @@ func (dp *Dataplane) SendFrame(to NodeID, f *Frame) {
 // order; per-arc output can never exceed MaxFrame because the input frame is
 // itself capped at MaxFrame.
 func (dp *Dataplane) EnqueueByNext(n *Node, in *Frame, nexts *[MaxFrame]uint8) {
+	if len(dp.splits) != 0 || dp.inSegments {
+		dp.enqueueSplits(n, in, nexts)
+		return
+	}
 	i, count := 0, in.N
 	for i < count {
 		arc := nexts[i]
@@ -625,6 +640,11 @@ func (dp *Dataplane) EnqueueByNext(n *Node, in *Frame, nexts *[MaxFrame]uint8) {
 		f.N += copy(f.Buffers[f.N:], in.Buffers[i:j])
 		i = j
 	}
+	dp.sendOpen(n)
+}
+
+// sendOpen queues the frames that a node has begun for its next nodes.
+func (dp *Dataplane) sendOpen(n *Node) {
 	for _, arc := range n.usedArcs {
 		dp.SendFrame(n.next[arc], n.open[arc])
 		n.open[arc] = nil
@@ -637,19 +657,11 @@ func (dp *Dataplane) EnqueueByNext(n *Node, in *Frame, nexts *[MaxFrame]uint8) {
 // output frames to the same queue. Every packet travels input->output within
 // one call, on one goroutine, with no queues between internal nodes.
 func (dp *Dataplane) RunPending() {
+	dp.inNode = true
 	for i := 0; i < len(dp.pending); i++ {
 		p := dp.pending[i] // copy: Fn may append and reallocate dp.pending
 		n := &dp.Nodes[p.node]
-		n.Calls++
-		n.Vectors += uint64(p.frame.N)
-		if dp.tracing {
-			dp.traceFrame(n.Name, p.frame)
-		}
-		if dp.Pool.dbg != nil {
-			for _, id := range p.frame.Buffers[:p.frame.N] {
-				dp.Pool.checkPacket(id, n.Name)
-			}
-		}
+		dp.countNode(n, p.frame)
 		if dp.profiling {
 			t0 := cyclesNow()
 			n.Fn(dp, n, p.frame)
@@ -657,9 +669,28 @@ func (dp *Dataplane) RunPending() {
 		} else {
 			n.Fn(dp, n, p.frame)
 		}
+		for _, s := range dp.splits { // the node did not hand its frame on by EnqueueByNext
+			dp.SendFrame(s.to, s.segs)
+		}
+		dp.splits = dp.splits[:0]
 		dp.PutFrame(p.frame)
 	}
+	dp.inNode = false
 	dp.pending = dp.pending[:0]
+}
+
+// countNode is what is done for each frame that a node gets, before it does.
+func (dp *Dataplane) countNode(n *Node, f *Frame) {
+	n.Calls++
+	n.Vectors += uint64(f.N)
+	if dp.tracing {
+		dp.traceFrame(n.Name, f)
+	}
+	if dp.Pool.dbg != nil {
+		for _, id := range f.Buffers[:f.N] {
+			dp.Pool.checkPacket(id, n.Name)
+		}
+	}
 }
 
 // RunVector runs the vector-mode forwarding loop: fill an input frame from
