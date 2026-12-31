@@ -368,6 +368,16 @@ func (mp *MultiPort) Write(dp *dataplane.Dataplane, f *dataplane.Frame) {
 	}
 }
 
+// WritePlain implements dataplane.PlainSink.
+func (mp *MultiPort) WritePlain(dp *dataplane.Dataplane, port uint16, ids []dataplane.BufferID) {
+	if int(port) >= len(mp.Ports) || mp.Ports[port] == nil { // see Write
+		mp.Drops += uint64(len(ids))
+		dp.Pool.FreeChainN(ids)
+		return
+	}
+	mp.Ports[port].writeIDs(dp, ids)
+}
+
 // Close closes every port.
 func (mp *MultiPort) Close() error {
 	var first error
