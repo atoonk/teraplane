@@ -398,7 +398,9 @@ func (dp *Dataplane) ip4LookupObj(id BufferID, m *PacketBuffer, adj uint32) (uin
 // in ip4RewriteSpecial.
 func ip4RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 	var nexts [MaxFrame]uint8
-	for i, readyToRewrite := 0, false; ; {
+	// The loop for the plain case is tried once, at the start: through a tunnel
+	// no packet is plain, and a try costs about as much as half a packet.
+	for i, readyToRewrite := dp.ip4RewritePlain(in, 0), false; ; {
 		i = dp.ip4RewriteRun(in, i, readyToRewrite, &nexts)
 		if i == in.N {
 			break
@@ -412,6 +414,65 @@ func ip4RewriteFn(dp *Dataplane, n *Node, in *Frame) {
 		}
 	}
 	dp.EnqueueByNext(n, in, &nexts)
+}
+
+// The arc of a packet that ip4RewritePlain rewrites is the zero that nexts starts with.
+var _ = [1]struct{}{}[RewriteNextTx]
+
+// ip4RewritePlain rewrites packets from i on as long as each is a common case:
+// it gets an Ethernet header, with a VLAN tag or without, and leaves by a port
+// of its own. It returns the index of the first that is not, or in.N, and
+// ip4RewriteRun goes on from there. It does for a packet exactly what that does,
+// with so little at hand that all of it stays in registers.
+func (dp *Dataplane) ip4RewritePlain(in *Frame, i int) int {
+	p := dp.Pool
+	pkts, bytes := dp.TxPerIfLog, dp.TxBytesPerIfLog
+	if dp.hasTCPMSS || dp.hasBond || p.localLive != 0 || len(bytes) < len(pkts) {
+		return i
+	}
+	bytes = bytes[:len(pkts)]
+	adjs, meta, data, stride, ifs := dp.Adj, p.meta, p.data, p.stride, dp.ifs.entries
+	for ; i < in.N; i++ {
+		id := in.Buffers[i]
+		m := &meta[id]
+		adj := &adjs[m.NextHop]
+		k := int(adj.IfID)
+		l2 := uint16(adj.L2Len)
+		if l2 != EthHeaderLen && l2 != EthHeaderLen+VlanTagLen || adj.spill != nil || adj.Midchain ||
+			adj.rwArc != RewriteNextTx || m.GSOType != 0 || k >= len(ifs) || k >= len(pkts) || m.DataOff+m.L3Off < l2 {
+			break
+		}
+		off := int(id)*stride + int(m.DataOff) + int(m.L3Off)
+		b := (*[IPv4HeaderLen]byte)(data[off : off+IPv4HeaderLen])
+		mtu := ifs[k].mtu
+		if mtu == 0 {
+			mtu = DefaultMTU
+		}
+		if b[8] <= 1 || binary.BigEndian.Uint16(b[2:4]) > mtu {
+			break
+		}
+		b[8]--
+		c := uint32(binary.BigEndian.Uint16(b[10:12])) + 0x0100
+		if c >= 0xffff {
+			c++
+		}
+		binary.BigEndian.PutUint16(b[10:12], uint16(c))
+		if l2 == EthHeaderLen {
+			*(*[EthHeaderLen]byte)(data[off-EthHeaderLen : off]) = [EthHeaderLen]byte(adj.L2[:EthHeaderLen])
+		} else {
+			hdr := adj.L2 // by way of a local, or the compiler calls memmove
+			*(*[EthHeaderLen + VlanTagLen]byte)(data[off-EthHeaderLen-VlanTagLen : off]) = hdr
+		}
+		if l2 != m.L3Off {
+			m.Length += l2 - m.L3Off
+			m.DataOff -= l2 - m.L3Off
+			m.L3Off = l2
+		}
+		m.OutputIf = adj.Port
+		pkts[k]++
+		bytes[k] += uint64(m.Length)
+	}
+	return i
 }
 
 // ip4RewriteRun rewrites packets from i on, up to one that ip4RewriteSpecial

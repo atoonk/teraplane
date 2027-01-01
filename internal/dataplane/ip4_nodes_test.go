@@ -90,6 +90,7 @@ func newNodesRig(clock *time.Time) *nodesRig {
 	dp.AddRouteV4(0x14040000, 16, 0x0a030009, 3) // its neighbor is learned from ARP, and moves
 	dp.AddRouteV4Discard(0, 0x14050000, 16)
 	dp.AddRouteV4Multi(0x14060000, 16, []uint32{0x0a010009, 0x0a020009}, []uint16{1, 2})
+	dp.AddRouteV4(0x0a010009, 32, 0x0a010009, 1) // or what the tunnel sends has no route
 	gre := dp.AddGRETunnel(0x0a010001, 0x0a010009, GREOptions{})
 	dp.AddRouteViaGRE4(0, 0x14070000, 17, gre)
 	dp.AddRouteV4NextTable(0, 5, 0x14078000, 17)
@@ -621,7 +622,7 @@ func TestShortLoopsMakeNoCalls(t *testing.T) {
 	}
 	// The package as an ordinary build has it, whatever this test was built with.
 	pkg := goTool("list", "-export", "-f", "{{.Export}}", ".")
-	for _, loop := range []string{"ethAlike", "ip4SkipPlain", "ip4LookupRun", "ip4RewriteRun"} {
+	for _, loop := range []string{"ethAlike", "ip4SkipPlain", "ip4LookupRun", "ip4RewritePlain", "ip4RewriteRun"} {
 		code := goTool("tool", "objdump", "-s", `\)\.`+loop+"$", pkg)
 		if !strings.Contains(code, "RET") {
 			t.Errorf("no machine code of %s: was it renamed?", loop)
@@ -680,5 +681,84 @@ func TestEnqueueByNextRuns(t *testing.T) {
 		if !reflect.DeepEqual(got[0], got[1]) || calls[0] != calls[1] {
 			t.Fatalf("%d packets with arcs %v:\n%v\nwant\n%v", n, nexts[:n], got[0], got[1])
 		}
+	}
+}
+
+// TestRewritePlainLeavesTheRest: the loop for the plain case stops before a packet
+// that is longer than its egress allows, with the interface's MTU unset or set, and
+// has not touched it then. One that just fits is rewritten.
+func TestRewritePlainLeavesTheRest(t *testing.T) {
+	for _, c := range []struct {
+		mtu, length uint16
+		plain       bool
+	}{{0, DefaultMTU, true}, {0, DefaultMTU + 1, false}, {576, 576, true}, {576, 577, false}, {9000, 1501, true}} {
+		dp := NewForwarder(Config{Routes: 64})
+		ids := benchSetup(t, dp, 2)
+		in := &Frame{N: 2}
+		copy(in.Buffers[:], ids)
+		m := &dp.Pool.meta[ids[1]]
+		m.NextHop, dp.Pool.meta[ids[0]].NextHop = 1, 1
+		dp.SetInterfaceMTU(dp.Adj[1].IfID, c.mtu)
+		h := dp.Pool.Bytes(ids[1], m)[EthHeaderLen:]
+		binary.BigEndian.PutUint16(h[2:4], c.length)
+		h[10], h[11] = 0, 0
+		binary.BigEndian.PutUint16(h[10:12], ChecksumIPv4(h[:IPv4HeaderLen]))
+		was := append([]byte(nil), dp.Pool.Bytes(ids[1], m)...)
+		sent := dp.TxPerIfLog[dp.Adj[1].IfID]
+		// A packet of the router's own keeps its TTL, which only ip4RewriteRun knows.
+		dp.Pool.MarkLocal(ids[0])
+		if done := dp.ip4RewritePlain(in, 0); done != 0 {
+			t.Fatalf("with a packet of the router's own, %d were rewritten", done)
+		}
+		dp.Pool.unmarkLocal(ids[0])
+		done := dp.ip4RewritePlain(in, 0)
+		if want := map[bool]int{true: 2, false: 1}[c.plain]; done != want {
+			t.Fatalf("mtu %d, %d bytes: stopped at %d, want %d", c.mtu, c.length, done, want)
+		}
+		if got := dp.TxPerIfLog[dp.Adj[1].IfID] - sent; got != uint64(done) {
+			t.Errorf("mtu %d, %d bytes: %d counted, %d rewritten", c.mtu, c.length, got, done)
+		}
+		if now := dp.Pool.Bytes(ids[1], m); !c.plain && !bytes.Equal(now, was) {
+			t.Errorf("mtu %d, %d bytes: the packet was changed", c.mtu, c.length)
+		} else if c.plain && (now[EthHeaderLen+8] != was[EthHeaderLen+8]-1 || ChecksumIPv4(now[EthHeaderLen:EthHeaderLen+IPv4HeaderLen]) != 0) {
+			t.Errorf("mtu %d, %d bytes: TTL %d from %d, or a wrong checksum", c.mtu, c.length, now[EthHeaderLen+8], was[EthHeaderLen+8])
+		}
+	}
+}
+
+// TestRewritePlainNeedsRoom: a packet that starts where its buffer starts has no
+// room for a VLAN tag in front. The loop for the plain case leaves it as it is,
+// for ip4RewriteRun to refuse, and does not write into the buffer before it.
+func TestRewritePlainNeedsRoom(t *testing.T) {
+	dp := NewForwarder(Config{Routes: 64})
+	ids := benchSetup(t, dp, 2)
+	in := &Frame{N: 2}
+	copy(in.Buffers[:], ids)
+	for _, id := range ids {
+		dp.Pool.meta[id].NextHop = 1
+	}
+	dp.Adj[1].L2Len = EthHeaderLen + VlanTagLen
+	was := [2][]byte{append([]byte(nil), dp.Pool.Data(ids[0])...), append([]byte(nil), dp.Pool.Data(ids[1])...)}
+	if done := dp.ip4RewritePlain(in, 0); done != 0 {
+		t.Fatalf("%d packets rewritten without room for the tag", done)
+	}
+	for i, id := range ids {
+		if !bytes.Equal(dp.Pool.Data(id), was[i]) {
+			t.Errorf("buffer %d was written to", i)
+		}
+	}
+	// With room it is rewritten, and starts four bytes earlier.
+	for _, id := range ids {
+		m := &dp.Pool.meta[id]
+		copy(dp.Pool.Data(id)[Headroom:], dp.Pool.Data(id)[:m.Length])
+		m.DataOff = Headroom
+	}
+	if done := dp.ip4RewritePlain(in, 0); done != 2 {
+		t.Fatalf("with room: stopped at %d", done)
+	}
+	m := &dp.Pool.meta[ids[0]]
+	if b := dp.Pool.Bytes(ids[0], m); m.DataOff != Headroom-VlanTagLen || m.L3Off != EthHeaderLen+VlanTagLen || m.Length != 64+VlanTagLen ||
+		!bytes.Equal(b[:EthHeaderLen+VlanTagLen], dp.Adj[1].L2[:]) || b[EthHeaderLen+VlanTagLen] != 0x45 {
+		t.Errorf("with room: starts at %d, L3 at %d, %d bytes, header % x", m.DataOff, m.L3Off, m.Length, b[:EthHeaderLen+VlanTagLen+1])
 	}
 }
