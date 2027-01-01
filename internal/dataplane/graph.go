@@ -264,6 +264,7 @@ type Dataplane struct {
 	RxPerPort      []uint64 // packets, by physical ingress port
 	RxBytesPerPort []uint64 // bytes, by physical ingress port
 	Drops          [NumErrors]uint64
+	parked         int // buffers of packets that wait for a neighbor, see parkedShare
 
 	EthernetInput NodeID // graph entry for received frames
 
@@ -583,6 +584,7 @@ func (dp *Dataplane) ResetAfterPanic() {
 	for i := range dp.Adj {
 		dp.Adj[i].pending = nil // ResetToFull reclaims parked ids; a later release would double-own them
 	}
+	dp.parked = 0
 	dp.Pool.ResetToFull()
 }
 

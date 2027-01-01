@@ -808,6 +808,15 @@ func (p *BufferPool) LiveLen(id BufferID, m *PacketBuffer) uint64 {
 }
 func (p *BufferPool) chainNext(id BufferID) BufferID { return p.chain[id].next - 1 }
 
+// chainLen is how many buffers a packet has.
+func (p *BufferPool) chainLen(id BufferID) int {
+	n := 1
+	for next := p.chain[id].next; next != 0; next = p.chain[next-1].next {
+		n++
+	}
+	return n
+}
+
 // adjustChainTotal adds delta to a chain head's total live-byte count — used
 // when an in-place L2 retag grows or shrinks the head buffer (the tails are
 // untouched, so the whole-chain total moves by exactly the head's delta).

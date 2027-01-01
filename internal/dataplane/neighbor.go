@@ -309,15 +309,24 @@ const (
 // described: raising adjPendCap past MaxFrame stops the build.
 const _ = uint(MaxFrame - adjPendCap)
 
+// parkedShare is the part of a worker's buffers, one in so many, that packets waiting for neighbors may have together.
+// adjPendCap alone is no limit: a large subnet has thousands of addresses that nobody answers for, and packets to them
+// would take the buffers of all other traffic. With the default pool this is room for 1024 packets. Once half of it is
+// taken a neighbor may have one packet only, so that a few that do not answer leave room for the first packet to others.
+const parkedShare = 8
+
 // parkPending parks a packet on an incomplete adjacency awaiting neighbor
 // resolution instead of dropping it. The caller must have pointed m.NextHop
 // at ai already (release re-injects into the family's rewrite node with the
-// metadata as-is). Returns false when the queue is full — the caller drops.
+// metadata as-is). Returns false when the queue is full or too many packets
+// wait already — the caller drops.
 func (dp *Dataplane) parkPending(ai uint32, id BufferID) bool {
 	adj := &dp.Adj[ai]
-	if len(adj.pending) >= adjPendCap {
+	bufs, room := dp.Pool.chainLen(id), dp.Pool.Cap()/parkedShare
+	if len(adj.pending) >= adjPendCap || dp.parked+bufs > room || (dp.parked >= room/2 && len(adj.pending) > 0) {
 		return false
 	}
+	dp.parked += bufs
 	if len(adj.pending) == 0 {
 		adj.pendingSince = dp.now().UnixNano()
 	}
@@ -330,6 +339,7 @@ func (dp *Dataplane) parkPending(ai uint32, id BufferID) bool {
 func (dp *Dataplane) dropPending(adj *Adjacency) {
 	for _, id := range adj.pending {
 		dp.Drops[ErrArpPending]++
+		dp.parked -= dp.Pool.chainLen(id)
 		dp.Pool.FreeChain(id)
 	}
 	adj.pending = nil
@@ -342,6 +352,9 @@ func (dp *Dataplane) dropPending(adj *Adjacency) {
 func (dp *Dataplane) releasePending(pending []BufferID, to NodeID) {
 	if len(pending) == 0 {
 		return
+	}
+	for _, id := range pending {
+		dp.parked -= dp.Pool.chainLen(id)
 	}
 	f := dp.GetFrame()
 	f.N = copy(f.Buffers[:], pending)
