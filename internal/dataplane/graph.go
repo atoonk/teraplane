@@ -133,6 +133,7 @@ type Dataplane struct {
 	l2fib        *L2Fib
 	l2OutputNode NodeID
 	l2FloodNode  NodeID
+	l2Missed     int // 1 + the entries in l2fib when l2-input first missed one in this run (l2Hit)
 	L2           L2Stats
 
 	// VXLAN (vxlan.go): decap lookup (VNI, remote-VTEP) -> tunnel. Egress uses the
@@ -265,6 +266,7 @@ type Dataplane struct {
 	RxBytesPerPort []uint64 // bytes, by physical ingress port
 	Drops          [NumErrors]uint64
 	parked         int // buffers of packets that wait for a neighbor, see parkedShare
+	parkedLate     int // those of them that only wait for the end of the run, see answerLater
 
 	EthernetInput NodeID // graph entry for received frames
 
@@ -272,6 +274,7 @@ type Dataplane struct {
 	pending     []pendingFrame
 	splits      []gsoSplit // super-frames that the node that runs has segmented
 	inNode      bool       // RunPending runs
+	answered    []uint32   // adjacencies to complete when it has nothing left to run
 	inSegments  bool       // a node runs again inside itself, for the segments of a super-frame
 	frameFree   []*Frame
 	hasFeatures bool // IPv4 feature nodes present: graph-only, no scalar
@@ -592,7 +595,9 @@ func (dp *Dataplane) ResetAfterPanic() {
 	for i := range dp.Adj {
 		dp.Adj[i].pending = nil // ResetToFull reclaims parked ids; a later release would double-own them
 	}
-	dp.parked = 0
+	dp.parked, dp.parkedLate = 0, 0
+	dp.l2Missed = 0
+	// dp.answered stays: those neighbors are known, and the next run completes their adjacencies.
 	dp.Pool.ResetToFull()
 }
 
@@ -666,9 +671,12 @@ func (dp *Dataplane) sendOpen(n *Node) {
 // length re-read every iteration because dispatching a node appends that node's
 // output frames to the same queue. Every packet travels input->output within
 // one call, on one goroutine, with no queues between internal nodes.
+//
+// Neighbors that answered on the way are completed at the end, which sends the
+// packets that waited for them (completeAnswered).
 func (dp *Dataplane) RunPending() {
 	dp.inNode = true
-	for i := 0; i < len(dp.pending); i++ {
+	for i := 0; i < len(dp.pending) || dp.completeAnswered(); i++ {
 		p := dp.pending[i] // copy: Fn may append and reallocate dp.pending
 		n := &dp.Nodes[p.node]
 		dp.countNode(n, p.frame)
@@ -686,6 +694,7 @@ func (dp *Dataplane) RunPending() {
 		dp.PutFrame(p.frame)
 	}
 	dp.inNode = false
+	dp.l2Missed = 0
 	dp.pending = dp.pending[:0]
 }
 

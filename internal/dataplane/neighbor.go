@@ -20,7 +20,10 @@ package dataplane
 // calls every 1,024 turns); expiry flips the adjacencies back to incomplete so the
 // next packet re-triggers resolution. Static entries never expire.
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // Neighbor states.
 const (
@@ -290,7 +293,9 @@ func (dp *Dataplane) neighborUpdate(ifID uint16, ip uint32, mac [6]byte, state u
 	dp.setNeighborState(ifID, nb, state)
 	nb.Expires = expires
 	for _, ai := range nb.adjs {
-		dp.resolveAdjacency(ai, mac)
+		if !dp.answerLater(ai) {
+			dp.resolveAdjacency(ai, mac)
+		}
 	}
 	return true
 }
@@ -303,11 +308,6 @@ const (
 	adjPendCap     = 8
 	pendSweepAfter = 3 * time.Second
 )
-
-// The parked queue must fit in one frame, because releasePending copies it in
-// one go. Compile-time check, so the invariant is enforced rather than
-// described: raising adjPendCap past MaxFrame stops the build.
-const _ = uint(MaxFrame - adjPendCap)
 
 // parkedShare is the part of a worker's buffers, one in so many, that packets waiting for neighbors may have together.
 // adjPendCap alone is no limit: a large subnet has thousands of addresses that nobody answers for, and packets to them
@@ -323,7 +323,10 @@ const parkedShare = 8
 func (dp *Dataplane) parkPending(ai uint32, id BufferID) bool {
 	adj := &dp.Adj[ai]
 	bufs, room := dp.Pool.chainLen(id), dp.Pool.Cap()/parkedShare
-	if len(adj.pending) >= adjPendCap || dp.parked+bufs > room || (dp.parked >= room/2 && len(adj.pending) > 0) || dp.Pool.short() {
+	wait := dp.parked - dp.parkedLate
+	if slices.Contains(dp.answered, ai) {
+		dp.parkedLate += bufs // it is sent at the end of this run: no more wait than the vector holds
+	} else if len(adj.pending) >= adjPendCap || wait+bufs > room || (wait >= room/2 && len(adj.pending) > 0) || dp.Pool.short() {
 		return false
 	}
 	dp.parked += bufs
@@ -347,8 +350,7 @@ func (dp *Dataplane) dropPending(adj *Adjacency) {
 
 // releasePending re-injects an adjacency's parked packets into `to` (the
 // family's rewrite node), called by resolveAdjacency/resolveAdjacency6 the
-// moment the L2 is known. One frame always suffices (see the compile-time
-// check on adjPendCap above).
+// moment the L2 is known.
 func (dp *Dataplane) releasePending(pending []BufferID, to NodeID) {
 	if len(pending) == 0 {
 		return
@@ -356,9 +358,58 @@ func (dp *Dataplane) releasePending(pending []BufferID, to NodeID) {
 	for _, id := range pending {
 		dp.parked -= dp.Pool.chainLen(id)
 	}
-	f := dp.GetFrame()
-	f.N = copy(f.Buffers[:], pending)
-	dp.SendFrame(to, f)
+	for len(pending) > 0 {
+		f := dp.GetFrame()
+		f.N = copy(f.Buffers[:], pending)
+		pending = pending[f.N:]
+		dp.SendFrame(to, f)
+	}
+}
+
+// answerLater notes an adjacency whose neighbor has answered while packets are on
+// their way through the graph, and reports whether it did. Some of them may be
+// past the node that would have them wait. If the ones that wait were sent now
+// they would come out behind those, which may be later packets of the same flow.
+// So the adjacency stays incomplete, and later packets join the queue.
+func (dp *Dataplane) answerLater(ai uint32) bool {
+	if !dp.inNode || dp.Adj[ai].L2Len != 0 {
+		return false
+	}
+	if !slices.Contains(dp.answered, ai) {
+		dp.answered = append(dp.answered, ai)
+		dp.Adj[ai].lastArpReq = dp.now().UnixNano() // the packets that still join the queue need not ask
+		for _, id := range dp.Adj[ai].pending {
+			dp.parkedLate += dp.Pool.chainLen(id)
+		}
+	}
+	return true
+}
+
+// completeAnswered completes the noted adjacencies whose neighbor is still known,
+// and reports whether that gave the graph something to run.
+func (dp *Dataplane) completeAnswered() bool {
+	if len(dp.answered) == 0 {
+		return false
+	}
+	before, v6 := len(dp.pending), false
+	for _, ai := range dp.answered {
+		adj := &dp.Adj[ai]
+		nb := dp.neighbors[neighborKey{adj.IfID, adj.NextHopIP}]
+		resolve := dp.resolveAdjacency
+		if adj.V6 {
+			nb = dp.neighbors6[neighbor6Key{adj.IfID, adj.NextHop6}]
+			resolve, v6 = dp.resolveAdjacency6, true
+		}
+		// It may have been taken down or completed since.
+		if nb != nil && nb.State != NeighborIncomplete && adj.L2Len == 0 && slices.Contains(nb.adjs, ai) {
+			resolve(ai, nb.MAC)
+		}
+	}
+	dp.answered, dp.parkedLate = dp.answered[:0], 0
+	if v6 && dp.greDecap6 != nil {
+		dp.RestackGRE6Tunnels()
+	}
+	return len(dp.pending) > before
 }
 
 // resolveAdjacency completes (or re-completes) an adjacency's L2 header
