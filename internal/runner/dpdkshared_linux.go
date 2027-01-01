@@ -93,7 +93,8 @@ func (r *Runner) graphFrames(cfg *config.Config) int {
 	return max(8192, workerPoolSize(cfg, dpdkFrameSizeFor(r.poolBufSize)-beside))
 }
 
-// dpdkDepth is the length of each ring, packetio's default.
+// dpdkDepth is the length of each ring. It is packetio's default, and only counted with here: another number makes no
+// other rings.
 const dpdkDepth = 1024
 
 // shareDpdkMemory is called before the ports are opened, if each of so many workers has queue k of every dpdk port to
@@ -116,7 +117,9 @@ func (r *Runner) shareDpdkMemory(cfg *config.Config, workers int) error {
 		return nil
 	}
 	s := &sharedMemory{}
-	reserve := ports * 128 // two refills of each receive ring
+	// What the graph leaves to the cards: two refills of each receive ring, and one whole ring. A Mellanox card that once
+	// found no frame asks for its whole ring in one go, and until it gets that it receives nothing.
+	reserve := ports*128 + dpdkDepth
 	frames := r.graphFrames(cfg) + ports*2*(dpdkDepth+64) + reserve
 	opts := append([]pktdpdk.Option{pktdpdk.WithFrameSize(dpdkFrameSizeFor(r.poolBufSize))}, dpdkEALOptions(cfg)...)
 	dpdkEALStarted.Store(true)

@@ -142,6 +142,28 @@ func TestGraphFrames(t *testing.T) {
 	}
 }
 
+// TestGraphLeavesRing: what the graph leaves to the cards comes on top of what it has for itself.
+func TestGraphLeavesRing(t *testing.T) {
+	cfg, r := nullConfig("net_null86")
+	if err := r.shareDpdkMemory(cfg, 1); err != nil || r.dpdkShared == nil {
+		t.Fatal(err)
+	}
+	defer r.dpdkShared.close()
+	pool, ids := r.dpdkShared.pools[0], []dataplane.BufferID{}
+	for id, ok := pool.Alloc(); ok; id, ok = pool.Alloc() {
+		ids = append(ids, id)
+	}
+	if left, want := r.dpdkShared.arenas[0].NumFree(), dpdkDepth+128; left < want {
+		t.Errorf("the graph leaves %d frames to the cards, want %d", left, want)
+	}
+	n := len(ids)
+	pool.FreeN(ids)
+	// No port is open, so the two rings are free, too.
+	if want := r.graphFrames(cfg) + 2*dpdkDepth; n < want {
+		t.Errorf("the graph got %d frames, want %d", n, want)
+	}
+}
+
 const twoNulls = `
 system { dpdk { hugepages off; memory 256; } }
 interfaces {
