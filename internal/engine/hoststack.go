@@ -793,18 +793,7 @@ func finishL4Checksum(ip []byte, l4Start, csumOff int) bool {
 	if fieldAt+2 > len(ip) {
 		return false
 	}
-	var sum uint32
-	l4 := ip[l4Start:]
-	for i := 0; i+1 < len(l4); i += 2 {
-		sum += uint32(l4[i])<<8 | uint32(l4[i+1])
-	}
-	if len(l4)%2 == 1 {
-		sum += uint32(l4[len(l4)-1]) << 8
-	}
-	for sum > 0xffff {
-		sum = (sum >> 16) + (sum & 0xffff)
-	}
-	c := ^uint16(sum)
+	c := dataplane.ChecksumFold(dataplane.ChecksumSum(ip[l4Start:]))
 	ip[fieldAt] = byte(c >> 8)
 	ip[fieldAt+1] = byte(c)
 	return true

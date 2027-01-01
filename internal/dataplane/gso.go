@@ -1,6 +1,10 @@
 package dataplane
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
+)
 
 // Software GSO segmentation. A GSO super-frame (a buffer chain built by a
 // passthrough-capable ingress: afpacket VNET_HDR or vhost-user) may only leave
@@ -240,25 +244,17 @@ func gsoL4Checksum(ip []byte, v4 bool, l4Off, l4Len int, proto byte) uint16 {
 	return c
 }
 
-// ChecksumSum accumulates b as 16-bit big-endian (network-order) words into a
-// 32-bit running sum, carries folded later by ChecksumFold. A trailing odd byte
-// is the high byte of a final word, per the internet-checksum definition.
+// ChecksumSum adds up b as 16-bit big-endian (network-order) words, for
+// ChecksumFold. A trailing odd byte is the high byte of a final word, per the
+// internet-checksum definition. The result has its carries folded in already: it
+// is at most 0xffff, and other such sums can be added to it.
 //
-// Distinct from this package's onesComplementSum, which returns a folded
-// uint16; pseudo-header math needs the raw accumulator. Exported because
-// internal/vhostuser finishes guest-offloaded checksums with the same
-// arithmetic, and a second copy of it drifts.
-func ChecksumSum(b []byte) uint32 {
-	var sum uint32
-	i := 0
-	for ; i+1 < len(b); i += 2 {
-		sum += uint32(b[i])<<8 | uint32(b[i+1])
-	}
-	if i < len(b) {
-		sum += uint32(b[i]) << 8
-	}
-	return sum
-}
+// It took most of the time for TCP from a guest, whose large packets are cut up
+// on arrival, when it added two bytes at a time. The library adds 64.
+//
+// Exported because internal/vhostuser finishes guest-offloaded checksums with the
+// same arithmetic, and a second copy of it drifts.
+func ChecksumSum(b []byte) uint32 { return uint32(checksum.Checksum(b, 0)) }
 
 // ChecksumFold folds the carries of a 32-bit sum into 16 bits and returns the
 // one's complement — the value stored in a checksum field.

@@ -34,9 +34,10 @@ func TestFinishL4Checksum(t *testing.T) {
 		for i := range ip[40:] {
 			ip[40+i] = byte(i*31 + 7)
 		}
-		binary.BigEndian.PutUint32(ip[12:], 0xc0000201) // 192.0.2.1
-		binary.BigEndian.PutUint32(ip[16:], 0xc0000202) // 192.0.2.2
-		ip[20+12] = 5 << 4                              // TCP data offset
+		binary.BigEndian.PutUint32(ip[12:], 0xc0000201)                   // 192.0.2.1
+		binary.BigEndian.PutUint32(ip[16:], 0xc0000202)                   // 192.0.2.2
+		copy(ip[20:], "\xc0\x01\x00\xb3\x12\x34\x56\x78\x9a\xbc\xde\xf1") // ports, sequence, acknowledgement
+		ip[20+12] = 5 << 4                                                // TCP data offset
 
 		// Pseudo-header sum, un-complemented, seeded into the checksum field
 		// (gVisor's CHECKSUM_PARTIAL shape).
