@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/atoonk/teraplane/internal/afpacket"
 	"github.com/atoonk/teraplane/internal/config"
 	"github.com/atoonk/teraplane/internal/dataplane"
 )
@@ -184,6 +185,18 @@ func (r *Runner) PoolBufSize() int { return r.poolBufSize }
 // for the runner's life: crossing it takes a restart with the larger mtu in
 // the config file, which is what sizes the pools (config.PoolBufSize).
 func (r *Runner) PoolMTUCeiling() int { return config.PoolMTUCeiling(r.poolBufSize) }
+
+// workerPoolSize is how many buffers of bufSize bytes a worker's pool needs for this config, 0 for the default.
+func workerPoolSize(cfg *config.Config, bufSize int) int {
+	if afpacket.GSOConfigured() {
+		for _, ifc := range cfg.Interfaces {
+			if isAFPacketDriver(ifc.Driver) {
+				return poolSizeFor(bufSize)
+			}
+		}
+	}
+	return 0
+}
 
 // poolSizeFor is how many buffers a worker's pool holds when offload
 // passthrough can chain super-frames through it: a full vector of

@@ -26,6 +26,7 @@ package runner
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/atoonk/teraplane/internal/afxdp"
 	"github.com/atoonk/teraplane/internal/config"
@@ -72,6 +73,13 @@ func (r *Runner) startMultiIface(cfg *config.Config, plan *config.QueuePlan,
 	for i, ip := range plan.Ifaces {
 		names[i] = ip.Name
 	}
+	sharing := 0
+	if ownQueues(plan) {
+		sharing = len(plan.Workers)
+	}
+	if err := r.shareDpdkMemory(cfg, sharing); err != nil {
+		return err
+	}
 	for _, i := range dpdkOpenOrder(cfg, names) {
 		ip := plan.Ifaces[i]
 		ms, gso, err := r.openPlanIface(cfg, ip, uint16(i))
@@ -81,6 +89,7 @@ func (r *Runner) startMultiIface(cfg *config.Config, plan *config.QueuePlan,
 		ports[i] = ms
 		r.portGSO[i] = gso
 	}
+	r.awaitDpdkLinks()
 	if inplaceEnabled() {
 		// A worker's Dataplane has ONE buffer pool, and with several
 		// interfaces it would face several UMEMs; a pool bound to one socket
@@ -171,7 +180,7 @@ func (r *Runner) startMultiIface(cfg *config.Config, plan *config.QueuePlan,
 		}
 		mp := newWorkerPort(tx, rx)
 
-		dp := newDP(len(plan.Ifaces), nil)
+		dp := newDP(len(plan.Ifaces), r.workerPool(k))
 		if err := r.program(dp, cfg); err != nil {
 			return err
 		}
@@ -188,6 +197,18 @@ func (r *Runner) startMultiIface(cfg *config.Config, plan *config.QueuePlan,
 	slog.Info("multi-interface topology", "interfaces", describePlan(plan),
 		"workers", len(plan.Workers))
 	return nil
+}
+
+// ownQueues reports whether each worker has the queues with its own number, and nobody else has them.
+func ownQueues(plan *config.QueuePlan) bool {
+	for k, w := range plan.Workers {
+		for _, ref := range append(slices.Clone(w.RX), w.TX...) {
+			if ref.Queue != k {
+				return false
+			}
+		}
+	}
+	return len(plan.Shared) == 0
 }
 
 // openPlanIface opens one interface as the plan describes it and returns its

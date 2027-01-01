@@ -318,12 +318,12 @@ const parkedShare = 8
 // parkPending parks a packet on an incomplete adjacency awaiting neighbor
 // resolution instead of dropping it. The caller must have pointed m.NextHop
 // at ai already (release re-injects into the family's rewrite node with the
-// metadata as-is). Returns false when the queue is full or too many packets
-// wait already — the caller drops.
+// metadata as-is). Returns false when the queue is full, too many packets wait
+// already or the cards need the buffer — the caller drops.
 func (dp *Dataplane) parkPending(ai uint32, id BufferID) bool {
 	adj := &dp.Adj[ai]
 	bufs, room := dp.Pool.chainLen(id), dp.Pool.Cap()/parkedShare
-	if len(adj.pending) >= adjPendCap || dp.parked+bufs > room || (dp.parked >= room/2 && len(adj.pending) > 0) {
+	if len(adj.pending) >= adjPendCap || dp.parked+bufs > room || (dp.parked >= room/2 && len(adj.pending) > 0) || dp.Pool.short() {
 		return false
 	}
 	dp.parked += bufs

@@ -189,6 +189,9 @@ type Port struct {
 	// way have such queues, so the segmentation offload path does not look.
 	rxFailed, txFailed bool
 
+	// shared is set for a port that has its packets in the graph's own memory.
+	shared *sharedQueues
+
 	hold rxHold
 	// oneCall: the worker reads so many ports that each gets one call a turn.
 	oneCall bool
@@ -301,7 +304,7 @@ func (p *Port) Queue() int { return p.queue }
 // only port (the queues an interface opened above its receive count, for
 // the workers that own no receive queue on it) answers false: nothing is
 // swept from it and it raises no descriptor.
-func (p *Port) Receives() bool { return p.rxq != nil }
+func (p *Port) Receives() bool { return p.rxq != nil || p.shared != nil && p.shared.rx != nil }
 
 // Backend names the packetio backend underneath, for logs and diagnostics.
 func (p *Port) Backend() string { return p.caps.Backend }
@@ -319,6 +322,9 @@ func (p *Port) MaxFrame() int { return p.maxFrame }
 // Frames is how many frames the port's region maps: what its resident memory
 // follows. Zero for a port with no region.
 func (p *Port) Frames() int {
+	if p.shared != nil {
+		return p.shared.frames
+	}
 	if p.reg == nil {
 		return 0
 	}
@@ -339,7 +345,7 @@ func (p *Port) Blocking() bool { return p.caps.BlockingPoll && p.fd >= 0 }
 // come during a sleep fill the receive ring, and what does not fit is lost, so
 // Wait does not sleep on such a port. Not the opposite of Blocking: a port
 // that only transmits is neither.
-func (p *Port) MustPoll() bool { return p.rxq != nil && !p.caps.BlockingPoll }
+func (p *Port) MustPoll() bool { return p.Receives() && !p.caps.BlockingPoll }
 
 // IdlePolls reports whether Wait never sleeps.
 func (p *Port) IdlePolls() bool { return p.MustPoll() }
@@ -357,6 +363,9 @@ func (p *Port) WaitFDs(dst []int32) []int32 {
 // Pending reports whether the receive queue has work, without taking any.
 // It is what a worker spins on for a backend with no descriptor to sleep on.
 func (p *Port) Pending() bool {
+	if p.shared != nil {
+		return p.Receives() && !p.rxFailed // to know it takes a receive
+	}
 	if p.rxq == nil || p.rxFailed {
 		return false
 	}
@@ -404,6 +413,9 @@ func (p *Port) BackendCounter(name string) (uint64, bool) {
 // noticed, which with Receive can take askTurns turns; until then the queue gives nothing.
 // A queue that was closed has not failed. Any goroutine may ask.
 func (p *Port) QueueErr() (failed int, why error) {
+	if p.shared != nil {
+		return p.shared.queueErr()
+	}
 	var rx, tx error
 	if p.rxq != nil {
 		rx = p.rxq.Err()
@@ -481,6 +493,9 @@ func (p *Port) readBatch(dp *dataplane.Dataplane, f *dataplane.Frame, max int) i
 	p.Sweeps++
 	last := p.last
 	p.last = false // it was said for this turn
+	if p.shared != nil {
+		return p.readShared(f, max)
+	}
 	if p.rxq == nil || p.rxFailed {
 		return 0
 	}
@@ -640,6 +655,10 @@ func (p *Port) writeIDs(dp *dataplane.Dataplane, ids []dataplane.BufferID) {
 		p.writeIDsOffload(dp, ids)
 		return
 	}
+	if p.shared != nil {
+		p.writeShared(ids, false)
+		return
+	}
 	pool := dp.Pool
 	if p.txFailed {
 		p.TxDropped += uint64(len(ids))
@@ -767,6 +786,10 @@ func (p *Port) Write(dp *dataplane.Dataplane, f *dataplane.Frame) {
 
 // WritePlain implements dataplane.PlainSink.
 func (p *Port) WritePlain(dp *dataplane.Dataplane, _ uint16, ids []dataplane.BufferID) {
+	if p.shared != nil {
+		p.writeShared(ids, true)
+		return
+	}
 	p.writeIDs(dp, ids)
 }
 

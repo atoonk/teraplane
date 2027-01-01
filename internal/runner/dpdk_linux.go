@@ -36,8 +36,10 @@ package runner
 // that says so (dpdk_absent.go).
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -77,12 +79,12 @@ func (r *Runner) openDpdkQueues(cfg *config.Config, name string, rx, tx int, por
 	if err != nil {
 		return nil, err
 	}
-	if n := dev.NumRxQueues(); n < rx {
+	if n := dev.Info().RxQueues; n < rx {
 		dev.Close()
 		return nil, fmt.Errorf("dpdk %s: asked for %d receive queues and the device made %d",
 			name, rx, n)
 	}
-	if n := dev.NumTxQueues(); n < tx {
+	if n := dev.Info().TxQueues; n < tx {
 		dev.Close()
 		return nil, fmt.Errorf("dpdk %s: asked for %d transmit queues and the device made %d",
 			name, tx, n)
@@ -94,7 +96,7 @@ func (r *Runner) openDpdkQueues(cfg *config.Config, name string, rx, tx int, por
 	out := make([]ioPort, tx)
 	ports := make([]*pktio.Port, tx)
 	for q := 0; q < tx; q++ {
-		p := pktio.NewPortOnQueue(name, dev, q)
+		p := r.dpdkPort(name, dev, q)
 		p.Port = port
 		ports[q] = p
 		out[q] = p
@@ -156,7 +158,7 @@ func (r *Runner) openDpdkDevice(cfg *config.Config, name string, rx, tx int) (*p
 	// port has, as a netdev or from the opening before, runs from here, not
 	// from when the monitor reads the link (operAttachLocked).
 	r.markLinkOpen(name)
-	dev, err := pktdpdk.Open(device, opts...)
+	dev, err := r.openEitherWay(device, rx, tx, opts)
 	if mtu := portMaxMTU(cfg, name); err != nil && mtu < r.PoolMTUCeiling() {
 		// The PMD's own ceiling may be below the largest MTU this tier can
 		// be told to use (net_af_packet stops at 1518-byte frames; so do
@@ -175,7 +177,7 @@ func (r *Runner) openDpdkDevice(cfg *config.Config, name string, rx, tx int) (*p
 		// beside a NIC. If the retry does not help, the first error is what
 		// is reported.
 		first := err
-		dev, err = pktdpdk.Open(device, append(opts, pktdpdk.WithMTU(mtu))...)
+		dev, err = r.openEitherWay(device, rx, tx, append(opts, pktdpdk.WithMTU(mtu)))
 		if err != nil {
 			err = first
 		}
@@ -187,7 +189,11 @@ func (r *Runner) openDpdkDevice(cfg *config.Config, name string, rx, tx int) (*p
 		}
 	}
 	if err != nil {
-		return nil, fmt.Errorf("dpdk %s (%s): %w", name, device, dpdkOpenError{err})
+		err = fmt.Errorf("dpdk %s (%s): %w", name, device, dpdkOpenError{err})
+		if r.dpdkShared != nil {
+			err = sharedOpenError{err}
+		}
+		return nil, err
 	}
 	info := dev.Info()
 	caps := dev.Capabilities()
@@ -223,7 +229,10 @@ func (r *Runner) openDpdkDevice(cfg *config.Config, name string, rx, tx int) (*p
 		return nil, fmt.Errorf("dpdk %s (%s): the device supports at most %d queues (asked for %d receive, %d transmit); "+
 			"set `queues %d` or less", name, device, caps.MaxQueues, rx, tx, caps.MaxQueues)
 	}
-	if !info.LinkUp {
+	if !info.LinkUp && dev.ArenaTx(0) != nil && r.dpdkShared.ports > 1 {
+		// Open has not waited for this one, see awaitDpdkLinks.
+		r.dpdkShared.links = append(r.dpdkShared.links, sharedLink{name, device, dev.Link})
+	} else if !info.LinkUp {
 		slog.Warn("dpdk: link is down at open", "interface", name, "device", device,
 			"driver", info.Driver, "note", "a vdev or an unplugged port; forwarding waits for carrier")
 	}
@@ -263,6 +272,42 @@ func (r *Runner) openDpdkDevice(cfg *config.Config, name string, rx, tx int) (*p
 		read: dev.Link}
 	r.mapMu.Unlock()
 	return dev, nil
+}
+
+var dpdkOpen = pktdpdk.Open // a test puts a device here that does not open at first
+
+// openEitherWay opens a device on the workers' shared memory, and with memory of its own if that cannot be.
+func (r *Runner) openEitherWay(device string, rx, tx int, opts []pktdpdk.Option) (*pktdpdk.Device, error) {
+	if dev, err := r.openShared(device, rx, tx, opts); dev != nil || err != nil {
+		return dev, err
+	}
+	dev, err := dpdkOpen(device, opts...)
+	if err != nil && dpdkMemoryHint(err.Error()) != "" && r.unshareDpdkMemory() {
+		return dpdkOpen(device, opts...) // the memory was short because of what no port uses
+	}
+	return dev, err
+}
+
+// openShared opens a device on the workers' shared memory. It returns nothing if there is none, or if the
+// device cannot use it and has to copy.
+func (r *Runner) openShared(device string, rx, tx int, opts []pktdpdk.Option) (*pktdpdk.Device, error) {
+	queues := r.arenaQueues(rx, tx)
+	if queues == nil {
+		if r.dpdkShared != nil {
+			slog.Info("dpdk: this port copies packets", "device", device, "why", "it does not have a transmit queue for each worker")
+		}
+		return nil, nil
+	}
+	dev, err := dpdkOpen(device, append(slices.Clone(opts), pktdpdk.WithArenas(queues...))...)
+	switch {
+	case errors.Is(err, packetio.ErrUnsupported):
+		slog.Info("dpdk: this port copies packets", "device", device, "why", err)
+		return nil, nil
+	case err == nil:
+		r.dpdkShared.ports++
+		slog.Info("dpdk: this port does not copy packets", "device", device)
+	}
+	return dev, err
 }
 
 // dpdkOpenError is packetio's error in Teraplane's words: without the advice to
@@ -375,6 +420,9 @@ func (r *Runner) openMultiDpdk(cfg *config.Config, ifNames []string) (ioPort, er
 	// openDpdkQueues, where every queue has a worker.
 	ports := make([]*pktio.Port, len(ifNames))
 	const queues = 1
+	if err := r.shareDpdkMemory(cfg, 1); err != nil {
+		return nil, err
+	}
 	for _, i := range dpdkOpenOrder(cfg, ifNames) {
 		n := ifNames[i]
 		dev, err := r.openDpdkDevice(cfg, n, queues, queues)
@@ -386,12 +434,20 @@ func (r *Runner) openMultiDpdk(cfg *config.Config, ifNames []string) (ioPort, er
 			}
 			return nil, err
 		}
-		p := pktio.NewPort(n, dev)
+		var p *pktio.Port
+		closePort := dev.Close
+		if dev.ArenaTx(0) != nil {
+			p = r.dpdkPort(n, dev, 0)
+		} else {
+			p = pktio.NewPort(n, dev)
+			closePort = p.Close
+		}
 		ports[i] = p
 		r.trackPktioPort(uint16(i), p) // TxDrops/RxOversize/KernelRxDrops
-		r.closeAll = append(r.closeAll, func() error { r.forgetDpdk(n); return p.Close() })
+		r.closeAll = append(r.closeAll, func() error { r.forgetDpdk(n); return closePort() })
 		r.logDpdkOpen(n, dev, p, queues, queues)
 	}
+	r.awaitDpdkLinks()
 	r.logPktioStatsAtClose(ports)
 	mp := pktio.NewMultiPort(ports...)
 	// No GSO passthrough on this backend: a super-frame is segmented in

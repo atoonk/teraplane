@@ -581,6 +581,10 @@ func (dp *Dataplane) ResetAfterPanic() {
 		}
 		n.usedArcs = n.usedArcs[:0]
 	}
+	dp.directRx = nil
+	if s, ok := dp.Sink.(interface{ ResetAfterPanic() }); ok {
+		s.ResetAfterPanic() // it may hold packets that it had not handed on
+	}
 	for i := range dp.Adj {
 		dp.Adj[i].pending = nil // ResetToFull reclaims parked ids; a later release would double-own them
 	}
