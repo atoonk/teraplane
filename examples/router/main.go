@@ -510,6 +510,7 @@ func main() {
 		default:
 		}
 		run(mp, *frameSize, 16**frameSize)
+		dp.ReapGleans()
 		if iter++; iter&0x3ff == 0 {
 			now := time.Now()
 			dp.NeighborTick(now) // coarse neighbor aging

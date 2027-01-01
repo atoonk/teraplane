@@ -298,6 +298,62 @@ func TestSleepingWorkerNeighborTick(t *testing.T) {
 	}
 }
 
+// sweepSource sends one UDP packet to each of n addresses from 10.0.0.2 on.
+type sweepSource struct{ n int }
+
+func (*sweepSource) Close() error { return nil }
+
+func (s *sweepSource) Read(dp *dataplane.Dataplane, f *dataplane.Frame, want int) int {
+	for f.N = 0; f.N < want && s.n > 0; s.n-- {
+		id, ok := dp.Pool.Alloc()
+		if !ok {
+			break
+		}
+		pkt := dp.Pool.Data(id)[dataplane.Headroom:][:60]
+		clear(pkt)
+		copy(pkt, []byte{2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9, 8, 0, 0x45, 0, 0, 46, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 9, 10, 0, 0, byte(s.n + 1)})
+		sum := uint32(0)
+		for i := 14; i < 34; i += 2 {
+			sum += uint32(pkt[i])<<8 | uint32(pkt[i+1])
+		}
+		sum = sum>>16 + sum&0xffff
+		pkt[24], pkt[25] = ^byte(sum>>8), ^byte(sum)
+		dp.Pool.Meta(id).Reset(dataplane.Headroom, uint16(len(pkt)), 0)
+		f.Buffers[f.N] = id
+		f.N++
+	}
+	return f.N
+}
+
+// TestWorkerReapsGleans: a worker takes out a few of the routes that are due in
+// every turn, not only in those that tick.
+func TestWorkerReapsGleans(t *testing.T) {
+	dp := dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 1})
+	w := newWorker(0, dp, pktio.NewPort("lan0", &idleDev{caps: socketCaps}), -1)
+	t.Cleanup(w.closeWake) // it never runs
+	dp.SetPortMAC(0, [6]byte{2, 0, 0, 0, 0, 1})
+	dp.SetInterfaceAddr(0, 0x0a000001)
+	dp.AddConnectedV4(0x0a000000, 24, 0)
+	dp.RunVector(&sweepSource{n: 200}, 64, 1000)
+	now := time.Now()
+	dp.NeighborTick(now)
+	left := len(dp.Neighbors())
+	if left != 200 {
+		t.Fatalf("rig: %d neighbors, want 200", left)
+	}
+	dp.NeighborTick(now.Add(time.Minute))
+	iter := 0
+	for left = len(dp.Neighbors()); left > 0; {
+		if w.forwardOnce(64, &iter, now); len(dp.Neighbors()) >= left {
+			t.Fatalf("a turn leaves %d neighbors of %d", len(dp.Neighbors()), left)
+		}
+		left = len(dp.Neighbors())
+	}
+	if iter < 5 || iter > 100 {
+		t.Errorf("they went in %d turns", iter)
+	}
+}
+
 // TestIdlePollLog: one line for each worker that polls, naming its core and
 // its queues, one for those that sleep, each with the setting and the reason,
 // and a warning only when the pollers leave no CPU.

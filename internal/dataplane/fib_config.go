@@ -178,6 +178,7 @@ func (dp *Dataplane) adjacencyForNexthop(nexthop uint32, ifID uint16) uint32 {
 		dp.neighbors = make(map[neighborKey]*Neighbor)
 	}
 	k := neighborKey{ifID, nexthop}
+	dp.reapLetGo(k) // before another route uses its adjacency
 	nb := dp.neighbors[k]
 	if nb == nil {
 		nb = &Neighbor{State: NeighborIncomplete}

@@ -4877,6 +4877,7 @@ func (w *Worker) forwardOnce(frameSize int, iter *int, lastSweep time.Time) time
 	defer w.recoverPanic()
 	w.dp.RunPending()
 	w.dp.RunVector(w.io, frameSize, 16*frameSize)
+	w.dp.ReapGleans()
 	if *iter++; *iter&0x3ff == 0 {
 		now := time.Now()
 		// A worker that polls when idle comes here thousands of times a

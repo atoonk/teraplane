@@ -342,6 +342,9 @@ func (dp *Dataplane) resolvePending(adj *Adjacency, adjIdx uint32, dst uint32, r
 		}
 		return 0, ErrArpPending
 	default: // AdjNexthop
+		if adj.L2Len != 0 {
+			return adjIdx, ErrNone // it has answered in this vector: later packets do not wait
+		}
 		dp.arpPendingOne(adj)
 		return adjIdx, ErrArpPending
 	}
