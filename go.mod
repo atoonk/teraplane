@@ -4,7 +4,7 @@ go 1.26.5
 
 require (
 	github.com/atoonk/go-afxdp v0.12.0
-	github.com/atoonk/packetio v0.3.4
+	github.com/atoonk/packetio v0.3.5
 	github.com/cilium/ebpf v0.16.0
 	github.com/containernetworking/cni v1.3.0
 	github.com/containernetworking/plugins v1.9.1
