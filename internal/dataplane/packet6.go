@@ -637,6 +637,9 @@ func (dp *Dataplane) resolvePending6(adj *Adjacency, adjIdx uint32, dst IP6) (ai
 		}
 		return 0, ErrArpPending
 	default:
+		if adj.L2Len != 0 {
+			return adjIdx, ErrNone // it has answered in this vector: later packets do not wait
+		}
 		dp.ndPendingOne(adj)
 		return adjIdx, ErrArpPending
 	}

@@ -237,6 +237,7 @@ func (dp *Dataplane) Neighbors6Debug() []NeighborInfo {
 // NeighborTick6 expires dynamic IPv6 neighbors (called alongside the v4
 // NeighborTick from the runner).
 func (dp *Dataplane) NeighborTick6(now time.Time) {
+	look := len(dp.gleansDue6) == 0
 	for k, nb := range dp.neighbors6 {
 		// sweep parked packets whose resolution never came (see NeighborTick)
 		for _, ai := range nb.adjs {
@@ -248,25 +249,36 @@ func (dp *Dataplane) NeighborTick6(now time.Time) {
 		if nb.State != NeighborStatic && !nb.Expires.IsZero() && now.After(nb.Expires) {
 			dp.withdrawNeighbor6(k, nb) // keeps route-backed entries; see there
 		}
-		if nb.State == NeighborIncomplete && nb.unansweredFor(now) > gleanReapAfter {
-			dp.reapGleanHostRoute6(k)
+		if nb.State == NeighborIncomplete && nb.unansweredFor(now) > gleanReapAfter && dp.hasGlean6(k) {
+			ai := dp.ifFib6(k.ifID).routes[v6key{k.ip, 128}]
+			if dp.adjRefs[ai] != 1 {
+				dp.reapGleanHostRoute6(k) // others use the adjacency, and packets wait there for them
+			} else if dp.letGleanGo(nb, ai, now.UnixNano()) && look {
+				dp.gleansDue6 = append(dp.gleansDue6, k)
+			}
 		}
 		if dp.primeExpired(k.ifID, nb, now) {
 			dp.dropNeighbor6(k)
 		}
 	}
+	dp.reapGleans6()
 }
 
 // reapGleanHostRoute6 is the IPv6 twin of reapGleanHostRoute.
 func (dp *Dataplane) reapGleanHostRoute6(k neighbor6Key) {
+	if dp.hasGlean6(k) {
+		dp.fibDelete6(dp.ifFib6(k.ifID), k.ip, 128)
+	}
+}
+
+// hasGlean6 is the IPv6 twin of hasGlean.
+func (dp *Dataplane) hasGlean6(k neighbor6Key) bool {
 	fib := dp.ifFib6(k.ifID)
 	if _, glean := fib.gleaned[k.ip]; !glean {
-		return
+		return false
 	}
-	if adj := fib.routes[v6key{k.ip, 128}]; int(adj) >= len(dp.Adj) || dp.Adj[adj].IfID != k.ifID {
-		return
-	}
-	dp.fibDelete6(fib, k.ip, 128)
+	adj := fib.routes[v6key{k.ip, 128}]
+	return int(adj) < len(dp.Adj) && dp.Adj[adj].IfID == k.ifID
 }
 
 // --- interface addressing & routes ---
@@ -422,6 +434,7 @@ func (dp *Dataplane) adjacency6ForNexthop(nexthop IP6, ifID uint16) uint32 {
 		dp.neighbors6 = make(map[neighbor6Key]*Neighbor)
 	}
 	k := neighbor6Key{ifID, nexthop}
+	dp.reapLetGo6(k) // before another route uses its adjacency
 	nb := dp.neighbors6[k]
 	if nb == nil {
 		nb = &Neighbor{State: NeighborIncomplete}

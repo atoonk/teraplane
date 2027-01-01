@@ -117,6 +117,7 @@ func runMultiQueue(cfg multiQueueConfig) {
 				default:
 				}
 				run(port, cfg.frameSize, 16*cfg.frameSize)
+				dp.ReapGleans()
 				if iter++; iter&0x3ff == 0 {
 					now := time.Now()
 					dp.NeighborTick(now) // coarse neighbor aging

@@ -313,6 +313,10 @@ type Dataplane struct {
 	neighborsOn  map[uint16]map[uint32]struct{}
 	neighbors6On map[uint16]map[IP6]struct{}
 
+	// The neighbors whose glean route may have to go, for ReapGleans.
+	gleansDue  []neighborKey
+	gleansDue6 []neighbor6Key
+
 	// NeighborPublish, when set (by the multi-worker runner), is called on the
 	// worker goroutine whenever THIS replica learns a neighbor dynamically
 	// (ARP/ND reply), so the runner can fan the result to every peer replica —

@@ -1,6 +1,7 @@
 package dataplane
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -40,8 +41,7 @@ func TestUnansweredGleanRoutesGiveTheirSlotsBack(t *testing.T) {
 	}
 
 	dp.NeighborTick(now) // first sight: the wait starts here
-	now = now.Add(gleanReapAfter + time.Second)
-	dp.NeighborTick(now)
+	reapTurns(t, dp, fib.hostRoutes, &now)
 
 	if fib.hostRoutes() != 1 {
 		t.Errorf("%d host routes left after the unanswered ones timed out, want 1 (the resolved host)", fib.hostRoutes())
@@ -57,6 +57,310 @@ func TestUnansweredGleanRoutesGiveTheirSlotsBack(t *testing.T) {
 	}
 	if ai := dp.gleanHostRouteIdx(0x0a01ff01, 0); ai == 0 {
 		t.Errorf("a new destination is still refused after the table drained")
+	}
+}
+
+// reapTurns waits until the routes are due and then runs the worker's turns
+// until one route is left. Each turn has to take out 16, and so has each tick.
+// There is one every 300 turns, more often than in a worker, so that ticks find
+// a list that is not done.
+func reapTurns(t *testing.T, dp *Dataplane, routes func() int, now *time.Time) {
+	t.Helper()
+	tick := func(after time.Duration) {
+		*now = now.Add(after)
+		dp.NeighborTick(*now)
+		dp.NeighborTick6(*now)
+	}
+	was := routes()
+	tick(gleanReapAfter)
+	dp.ReapGleans()
+	if routes() != was {
+		t.Fatalf("%d host routes went too early", was-routes())
+	}
+	for turn := 0; routes() > 1; turn++ {
+		if turn%300 == 0 {
+			was = routes()
+			if tick(100 * time.Millisecond); routes() != max(1, was-16) {
+				t.Fatalf("a tick took out %d host routes, want 16", was-routes())
+			}
+			if n := len(dp.gleansDue) + len(dp.gleansDue6); n > routes() {
+				t.Fatalf("%d are due, and there are %d host routes", n, routes())
+			}
+		}
+		want := max(1, routes()-16)
+		if dp.ReapGleans(); routes() != want {
+			t.Fatalf("%d host routes are left after a turn, want %d", routes(), want)
+		}
+	}
+	tick(100 * time.Millisecond)
+	dp.ReapGleans()
+}
+
+// A neighbor that answers between the tick and its turn, or that is asked for
+// anew because its route went and came back, keeps its route. So does one that
+// somebody else has a route to by then.
+func TestGleanReapLooksAgain(t *testing.T) {
+	now := time.Unix(1000, 0)
+	dp := NewForwarder(Config{Routes: -1, Outputs: 2})
+	dp.Clock = func() time.Time { return now }
+	dp.SetInterfaceAddr(0, 0x0a010001)
+	dp.AddConnectedV4(0x0a010000, 16, 0)
+	dp.SetInterfaceAddr6(0, ourV6)
+	dp.AddConnected6(mask6(ourV6, 64), 64, 0)
+	v4 := func(i int) uint32 { return uint32(0x0a011000 + i) }
+	v6 := func(i int) IP6 { a := ourV6; a[12], a[15] = 0x10, byte(i); return a }
+	for i := range 30 {
+		dp.gleanHostRouteIdx(v4(i), 0)
+		dp.glean6HostRouteIdx(v6(i), 0)
+	}
+	dp.NeighborTick(now)
+	dp.NeighborTick6(now)
+	now = now.Add(gleanReapAfter + time.Second)
+	dp.NeighborTick(now)
+	dp.NeighborTick6(now)
+	if len(dp.gleansDue) != 14 || len(dp.gleansDue6) != 14 {
+		t.Fatalf("%d and %d are due, want 14 and 14", len(dp.gleansDue), len(dp.gleansDue6))
+	}
+	mac := [6]byte{2, 0, 0, 0, 0, 1}
+	due, due6 := slices.Clone(dp.gleansDue), slices.Clone(dp.gleansDue6)
+	dp.neighborUpdate(0, due[0].ip, mac, NeighborReachable, now.Add(neighborTTL))
+	dp.neighbor6Update(0, due6[0].ip, mac, NeighborReachable, now.Add(neighborTTL))
+	dp.fibDelete4(dp.ifFib(0), due[1].ip, 32)
+	dp.fibDelete6(dp.ifFib6(0), due6[1].ip, 128)
+	dp.gleanHostRouteIdx(due[1].ip, 0)
+	dp.glean6HostRouteIdx(due6[1].ip, 0)
+	dp.AddRouteV4(due[2].ip, 32, due[2].ip, 0)
+	dp.AddRoute6(due6[2].ip, 128, due6[2].ip, 0)
+	// The fourth is a next hop now. What asks for it is that route.
+	dp.AddRouteV4(0x0b000000, 8, due[3].ip, 0)
+	other := ourV6
+	other[0]++
+	dp.AddRoute6(mask6(other, 64), 64, due6[3].ip, 0)
+	dp.arpPendingOne(&dp.Adj[dp.ifFib(0).Lookup(0x0b000001)])
+	dp.ndPendingOne(&dp.Adj[dp.ifFib6(0).Lookup(&other)])
+	// The fifth was asked for itself before it became a next hop.
+	dp.arpPendingOne(&dp.Adj[dp.ifFib(0).Lookup(due[4].ip)])
+	dp.ndPendingOne(&dp.Adj[dp.ifFib6(0).Lookup(&due6[4].ip)])
+	dp.AddRouteV4(0x0c000000, 8, due[4].ip, 0)
+	other[0]++
+	dp.AddRoute6(mask6(other, 64), 64, due6[4].ip, 0)
+	dp.ReapGleans()
+	if n, n6 := dp.neighbors[due[1]], dp.neighbors6[due6[1]]; n.incompleteSince != 0 || n6.incompleteSince != 0 {
+		t.Error("the wait of a new neighbor began before a tick saw it")
+	}
+	for i := range due {
+		kept := dp.Adj[dp.ifFib(0).Lookup(due[i].ip)].Kind == AdjNexthop
+		kept6 := dp.Adj[dp.ifFib6(0).Lookup(&due6[i].ip)].Kind == AdjNexthop
+		if want := i < 3 || i == 4; kept != want || kept6 != want {
+			t.Errorf("address %d has a host route: %v and %v, want %v", i, kept, kept6, want)
+		}
+	}
+}
+
+// An address that comes while a list is not done waits from its first tick on,
+// and not from the first tick that makes a new list. A next hop that does not
+// answer has no glean route, and is not in the list.
+func TestGleanReapWaitStartsDuringAList(t *testing.T) {
+	now := time.Unix(1000, 0)
+	dp := NewForwarder(Config{Routes: -1, Outputs: 2})
+	dp.Clock = func() time.Time { return now }
+	dp.SetInterfaceAddr(0, 0x0a010001)
+	dp.AddConnectedV4(0x0a010000, 16, 0)
+	dp.SetInterfaceAddr6(0, ourV6)
+	dp.AddConnected6(mask6(ourV6, 64), 64, 0)
+	v6 := func(i int) IP6 { a := ourV6; a[12], a[15] = 0x10, byte(i); return a }
+	add := func(i int) {
+		dp.gleanHostRouteIdx(uint32(0x0a011000+i), 0)
+		dp.glean6HostRouteIdx(v6(i), 0)
+	}
+	tick := func(after time.Duration) {
+		now = now.Add(after)
+		dp.NeighborTick(now)
+		dp.NeighborTick6(now)
+	}
+	dp.adjacencyForNexthop(0x0a012000, 0)
+	dp.adjacency6ForNexthop(v6(200), 0)
+	for i := range 40 {
+		add(i)
+	}
+	tick(0)
+	tick(gleanReapAfter + time.Second)
+	if len(dp.gleansDue) != 24 || len(dp.gleansDue6) != 24 {
+		t.Fatalf("%d and %d are due, want 24 and 24", len(dp.gleansDue), len(dp.gleansDue6))
+	}
+	add(40)
+	tick(time.Second) // its first
+	dp.ReapGleans()
+	if n, n6 := dp.ifFib(0).hostRoutes(), dp.ifFib6(0).hostRoutes(); n != 1 || n6 != 1 {
+		t.Fatalf("%d and %d host routes, want the new one of each", n, n6)
+	}
+	tick(gleanReapAfter + time.Second)
+	if n, n6 := dp.ifFib(0).hostRoutes(), dp.ifFib6(0).hostRoutes(); n != 0 || n6 != 0 {
+		t.Errorf("%d and %d host routes, want none: they waited since the list was done", n, n6)
+	}
+}
+
+// The tick that lists a route frees the packets that wait for its address, so
+// that others find room, and not those that wait for a next hop of another route
+// or for an address that is not due.
+func TestGleanReapFreesWaitingPackets(t *testing.T) {
+	now := time.Unix(1000, 0)
+	dp := NewForwarder(Config{Routes: -1, Outputs: 2})
+	dp.Clock = func() time.Time { return now }
+	dp.SetInterfaceAddr(0, 0x0a010001)
+	dp.AddConnectedV4(0x0a010000, 16, 0)
+	dp.SetInterfaceAddr6(0, ourV6)
+	dp.AddConnected6(mask6(ourV6, 64), 64, 0)
+	v6 := func(i int) IP6 { a := ourV6; a[12], a[15] = 0x10, byte(i); return a }
+	glean := func(i int) [2]uint32 {
+		return [2]uint32{dp.gleanHostRouteIdx(uint32(0x0a011000+i), 0), dp.glean6HostRouteIdx(v6(i), 0)}
+	}
+	park := func(i int) {
+		t.Helper()
+		for _, ai := range glean(i) {
+			id, ok := dp.Pool.Alloc()
+			if !ok || !dp.parkPending(ai, id) {
+				t.Fatal("no room for a packet")
+			}
+		}
+	}
+	for i := range 100 {
+		glean(i)
+	}
+	dp.AddRouteV4(0x0b000000, 8, 0x0a011000, 0)
+	other := v6(0)
+	other[0]++
+	dp.AddRoute6(mask6(other, 64), 64, v6(0), 0)
+	if ai := glean(0); dp.adjRefs[ai[0]] != 2 || dp.adjRefs[ai[1]] != 2 {
+		t.Fatal("rig: the routes share no adjacency")
+	}
+	dp.NeighborTick(now)
+	dp.NeighborTick6(now)
+	now = now.Add(gleanReapAfter + time.Second)
+	for i := range 101 { // the last one is new
+		park(i)
+	}
+	dp.NeighborTick(now)
+	dp.NeighborTick6(now)
+	if held := dp.Pool.Cap() - dp.Pool.NumFree(); dp.parked != 4 || held != 4 {
+		t.Errorf("%d packets wait and %d buffers are held, want those to the next hop and the new address", dp.parked, held)
+	}
+	if len(dp.gleansDue) != 83 || len(dp.gleansDue6) != 83 {
+		t.Errorf("%d and %d are due, want 83 and 83", len(dp.gleansDue), len(dp.gleansDue6))
+	}
+	// The next hop's own routes went in the tick, so that without the others
+	// nothing holds it, and no packet can go there any more.
+	dp.fibDelete4(dp.ifFib(0), 0x0b000000, 8)
+	dp.fibDelete6(dp.ifFib6(0), mask6(other, 64), 64)
+	if dp.parked != 2 {
+		t.Errorf("%d packets wait after the next hop's routes are gone, want the 2 to the new address", dp.parked)
+	}
+}
+
+// From the tick on that lets it go an address is like one that has no route yet,
+// also while an earlier list is not done: its packets wait no more, the next one
+// asks for it at once and waits, and its route then stays for as long as a new one.
+func TestGleanReapAskedAnew(t *testing.T) {
+	now := time.Unix(1000, 0)
+	dp := NewForwarder(Config{Routes: -1, Outputs: 2})
+	dp.Clock = func() time.Time { return now }
+	dp.SetInterfaceAddr(0, 0x0a010001)
+	dp.AddConnectedV4(0x0a010000, 16, 0)
+	dp.SetInterfaceAddr6(0, ourV6)
+	dp.AddConnected6(mask6(ourV6, 64), 64, 0)
+	v4 := func(i int) uint32 { return uint32(0x0a011000 + i) }
+	v6 := func(i int) IP6 { a := ourV6; a[12], a[15] = 0x10, byte(i); return a }
+	ask := func(from, to int) {
+		t.Helper()
+		for i := from; i < to; i++ {
+			for _, ai := range []uint32{dp.gleanHostRouteIdx(v4(i), 0), dp.glean6HostRouteIdx(v6(i), 0)} {
+				id, ok := dp.Pool.Alloc()
+				if !ok || !dp.parkPending(ai, id) {
+					t.Fatal("no room for a packet")
+				}
+				if adj := &dp.Adj[ai]; adj.V6 {
+					dp.ndPendingOne(adj)
+				} else {
+					dp.arpPendingOne(adj)
+				}
+			}
+		}
+	}
+	tick := func(after time.Duration) {
+		now = now.Add(after)
+		dp.NeighborTick(now)
+		dp.NeighborTick6(now)
+	}
+	check := func(when string, routes, waiting int, requests uint64) {
+		t.Helper()
+		n, n6 := dp.ifFib(0).hostRoutes(), dp.ifFib6(0).hostRoutes()
+		if n != routes || n6 != routes || dp.parked != 2*waiting {
+			t.Errorf("%s: %d and %d routes and %d packets, want %d of each and %d", when, n, n6, dp.parked, routes, 2*waiting)
+		}
+		if dp.Arp.RequestsSent != requests || dp.Nd.SolSent != requests {
+			t.Errorf("%s: %d and %d were asked for, want %d", when, dp.Arp.RequestsSent, dp.Nd.SolSent, requests)
+		}
+	}
+	ask(0, 60)
+	tick(0)
+	tick(time.Second)
+	ask(60, 100)
+	tick(0)
+	tick(pendSweepAfter + time.Second) // their first packets have waited for too long
+	now = now.Add(gleanReapAfter - pendSweepAfter - 1100*time.Millisecond)
+	ask(0, 100)
+	check("before", 100, 100, 200)
+	tick(0) // the first 60 are due, 16 of them go
+	check("the first are due", 84, 40, 200)
+	tick(200 * time.Millisecond) // the others, and the list is not done
+	check("the others are due", 68, 0, 200)
+	ask(60, 100)
+	check("asked anew", 68, 40, 240)
+	for range 10 {
+		tick(100 * time.Millisecond)
+		dp.ReapGleans()
+	}
+	check("after the list", 40, 40, 240)
+	// The first of those ticks began the wait.
+	tick(gleanReapAfter - 900*time.Millisecond)
+	check("before their time", 40, 0, 240)
+	tick(time.Millisecond)
+	check("in time", 24, 0, 240)
+	for range 2 {
+		dp.ReapGleans()
+	}
+	check("after their time", 0, 0, 240)
+}
+
+// A neighbor that an MPLS route uses outlives its glean route. If it gets a new
+// one, that stays, and so does the packet that waits there.
+func TestGleanReapMPLSNextHop(t *testing.T) {
+	now := time.Unix(1000, 0)
+	dp := NewForwarder(Config{Routes: -1, Outputs: 2})
+	dp.Clock = func() time.Time { return now }
+	dp.SetInterfaceAddr(0, 0x0a010001)
+	dp.AddConnectedV4(0x0a010000, 16, 0)
+	const hop = 0x0a011000
+	dp.adjRetain(dp.adjacencyForNexthopMpls(hop, 0))
+	dp.arpPendingOne(&dp.Adj[dp.gleanHostRouteIdx(hop, 0)])
+	dp.NeighborTick(now)
+	now = now.Add(gleanReapAfter + time.Second)
+	dp.NeighborTick(now)
+	nb := dp.neighbors[neighborKey{0, hop}]
+	if n := dp.ifFib(0).hostRoutes(); n != 0 || nb == nil {
+		t.Fatalf("%d host routes, neighbor %v, want only the neighbor", n, nb)
+	}
+	ai := dp.gleanHostRouteIdx(hop, 0)
+	id, ok := dp.Pool.Alloc()
+	if !ok || !dp.parkPending(ai, id) {
+		t.Fatal("no room for a packet")
+	}
+	dp.arpPendingOne(&dp.Adj[ai])
+	now = now.Add(100 * time.Millisecond)
+	dp.NeighborTick(now)
+	dp.ReapGleans()
+	if n := dp.ifFib(0).hostRoutes(); n != 1 || dp.parked != 1 {
+		t.Errorf("%d host routes and %d packets, want the new route and its packet", n, dp.parked)
 	}
 }
 
@@ -90,8 +394,7 @@ func TestUnansweredGlean6RoutesGiveTheirSlotsBack(t *testing.T) {
 	}
 
 	dp.NeighborTick6(now)
-	now = now.Add(gleanReapAfter + time.Second)
-	dp.NeighborTick6(now)
+	reapTurns(t, dp, fib.hostRoutes, &now)
 
 	if fib.hostRoutes() != 1 {
 		t.Errorf("%d host routes left after the unanswered ones timed out, want 1", fib.hostRoutes())

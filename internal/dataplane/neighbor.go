@@ -16,8 +16,8 @@ package dataplane
 //	... arp-input learns the reply -> neighbor Reachable ->
 //	    adjacency L2 filled in -> subsequent packets forward normally.
 //
-// Expiry: dynamic entries age out (NeighborTick, driven by the runner at
-// ~1s granularity); expiry flips the adjacencies back to incomplete so the
+// Expiry: dynamic entries age out (NeighborTick, which the runner
+// calls every 1,024 turns); expiry flips the adjacencies back to incomplete so the
 // next packet re-triggers resolution. Static entries never expire.
 
 import "time"
@@ -56,7 +56,7 @@ type Neighbor struct {
 	adjs    []uint32  // adjacencies to update on change (resolution list)
 	// incompleteSince is when NeighborTick first saw the entry unresolved
 	// (unix nanos; 0 = not seen yet). It times out the glean host route of a
-	// destination that never answers; see reapGleanHostRoute.
+	// destination that never answers; see reapGleanHostRoute and letGo.
 	incompleteSince int64
 	// primedUntil is when an entry PrimeNeighbors made gives up waiting for
 	// an answer (unix nanos; 0 = not such an entry, or answered or claimed
@@ -421,9 +421,11 @@ func (dp *Dataplane) Neighbors() []NeighborInfo {
 	return out
 }
 
-// NeighborTick expires dynamic neighbors. Call it from the runner loop at
-// coarse granularity (~1s); it does nothing per packet.
+// NeighborTick looks at every neighbor: it drops packets parked for too long,
+// expires dynamic neighbors and lists the glean routes that are due. Call it
+// from the runner loop every 1,024 turns or so, and ReapGleans in every turn.
 func (dp *Dataplane) NeighborTick(now time.Time) {
+	look := len(dp.gleansDue) == 0
 	for k, nb := range dp.neighbors {
 		// Sweep parked packets whose resolution never came (host down, no ARP
 		// reply): free them after pendSweepAfter so an unanswered solicit can't
@@ -437,13 +439,19 @@ func (dp *Dataplane) NeighborTick(now time.Time) {
 		if nb.State != NeighborStatic && !nb.Expires.IsZero() && now.After(nb.Expires) {
 			dp.withdrawNeighbor(k, nb) // keeps route-backed entries; see there
 		}
-		if nb.State == NeighborIncomplete && nb.unansweredFor(now) > gleanReapAfter {
-			dp.reapGleanHostRoute(k)
+		if nb.State == NeighborIncomplete && nb.unansweredFor(now) > gleanReapAfter && dp.hasGlean(k) {
+			ai := dp.ifFib(k.ifID).routes[v4key{k.ip, 32}].adj
+			if dp.adjRefs[ai] != 1 {
+				dp.reapGleanHostRoute(k) // others use the adjacency, and packets wait there for them
+			} else if dp.letGleanGo(nb, ai, now.UnixNano()) && look {
+				dp.gleansDue = append(dp.gleansDue, k)
+			}
 		}
 		if dp.primeExpired(k.ifID, nb, now) {
 			dp.dropNeighbor(k)
 		}
 	}
+	dp.reapGleans4()
 }
 
 // gleanReapAfter is how long a destination on a connected subnet may stay
@@ -488,14 +496,103 @@ func (nb *Neighbor) unansweredFor(now time.Time) time.Duration {
 // that, with no glean anywhere near it, and a pod that sent nothing for
 // gleanReapAfter lost the only route to it, for as long as it stayed attached.
 func (dp *Dataplane) reapGleanHostRoute(k neighborKey) {
+	if dp.hasGlean(k) {
+		dp.fibDelete4(dp.ifFib(k.ifID), k.ip, 32) // clears the mark
+	}
+}
+
+// hasGlean says whether the host route to this neighbor is a glean's.
+func (dp *Dataplane) hasGlean(k neighborKey) bool {
 	fib := dp.ifFib(k.ifID)
 	if _, glean := fib.gleaned[k.ip]; !glean {
-		return // no route, or somebody's route to that address
+		return false // no route, or somebody's route to that address
 	}
-	if r := fib.routes[v4key{k.ip, 32}]; int(r.adj) >= len(dp.Adj) || dp.Adj[r.adj].IfID != k.ifID {
-		return // a glean's, through another interface of this table
+	// Or it is a glean's through another interface of this table.
+	r := fib.routes[v4key{k.ip, 32}]
+	return int(r.adj) < len(dp.Adj) && dp.Adj[r.adj].IfID == k.ifID
+}
+
+// letGo is the incompleteSince of a neighbor whose glean route is due: it has
+// waited since 1970. A neighbor that is also the next hop of an MPLS route
+// outlives its glean route and keeps this. If it gets a new one, the packet that
+// made the route has asked for it, and that one stays.
+const letGo = 1
+
+// letGleanGo makes a neighbor whose glean route is due look as if the route were
+// gone already, because its turn may come much later. The packets that wait for
+// it are dropped, and the next one asks for it at once. It returns false if one
+// has asked since the neighbor was let go. Then it is like a new neighbor with a
+// new route, and both stay: it waits since the given time, or since the next
+// tick if that is 0. ai is the route's adjacency, which nothing else uses.
+func (dp *Dataplane) letGleanGo(nb *Neighbor, ai uint32, since int64) bool {
+	adj := &dp.Adj[ai]
+	if nb.incompleteSince != letGo {
+		nb.incompleteSince = letGo
+		dp.dropPending(adj)
+		adj.lastArpReq = 0
+		return true
 	}
-	dp.fibDelete4(fib, k.ip, 32) // clears the mark
+	if adj.lastArpReq != 0 {
+		nb.incompleteSince = since
+		return false
+	}
+	return true
+}
+
+// reapsPerTurn is how many glean routes of each family ReapGleans takes out.
+const reapsPerTurn = 16
+
+// ReapGleans takes out some of the glean routes that the neighbor ticks have let
+// go. Call it in every turn of the loop that runs the vectors. Addresses that
+// one sweep asked for time out together, and taking a route out takes 1 to 3
+// microseconds in a table with thousands: when the tick took out all, with 4,000
+// of them, the worker did nothing else for 10 milliseconds, and the card's
+// receive ring overflowed.
+//
+// The lists say only where to look, and a route goes only if its neighbor is
+// still let go. They are taken from the end, so a tick adds nothing to a list
+// that is not done yet: the first ones would wait for ever, and some would be in
+// it twice. The 1,024 turns between two ticks are enough for the routes that one
+// table may have to unknown neighbors (maxHostRoutes).
+func (dp *Dataplane) ReapGleans() {
+	dp.reapGleans4()
+	dp.reapGleans6()
+}
+
+func (dp *Dataplane) reapGleans4() {
+	for n := 0; n < reapsPerTurn && len(dp.gleansDue) > 0; n++ {
+		last := len(dp.gleansDue) - 1
+		k := dp.gleansDue[last]
+		dp.gleansDue = dp.gleansDue[:last]
+		dp.reapLetGo(k)
+	}
+}
+
+// reapLetGo takes out the glean route of a neighbor that was let go, unless it
+// was asked for since. Its turn comes early if another route gets this neighbor
+// as its next hop: once both use the adjacency, nobody can tell which of them
+// asked, or for which a packet waits.
+func (dp *Dataplane) reapLetGo(k neighborKey) {
+	if nb := dp.neighbors[k]; nb != nil && nb.incompleteSince == letGo && dp.hasGlean(k) &&
+		dp.letGleanGo(nb, dp.ifFib(k.ifID).routes[v4key{k.ip, 32}].adj, 0) {
+		dp.reapGleanHostRoute(k)
+	}
+}
+
+func (dp *Dataplane) reapLetGo6(k neighbor6Key) {
+	if nb := dp.neighbors6[k]; nb != nil && nb.incompleteSince == letGo && dp.hasGlean6(k) &&
+		dp.letGleanGo(nb, dp.ifFib6(k.ifID).routes[v6key{k.ip, 128}], 0) {
+		dp.reapGleanHostRoute6(k)
+	}
+}
+
+func (dp *Dataplane) reapGleans6() {
+	for n := 0; n < reapsPerTurn && len(dp.gleansDue6) > 0; n++ {
+		last := len(dp.gleansDue6) - 1
+		k := dp.gleansDue6[last]
+		dp.gleansDue6 = dp.gleansDue6[:last]
+		dp.reapLetGo6(k)
+	}
 }
 
 // AddRouteVia installs prefix/16 -> next-hop IP on a logical interface —
