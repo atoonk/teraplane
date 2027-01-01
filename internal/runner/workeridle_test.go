@@ -278,23 +278,142 @@ func TestIdlePollNeighborTick(t *testing.T) {
 		}
 	}
 	// The first comes at once, the others an interval apart.
-	if el := time.Since(start); el < 2*idlePollTick {
+	if el := time.Since(start); el < 2*idlePollTick || el > 2*idlePollTick+sleeperTick/2 {
 		t.Fatalf("three neighbor ticks in %v, want them %v apart", el, idlePollTick)
 	}
 }
 
-// TestSleepingWorkerNeighborTick: a worker that sleeps keeps its neighbor ticks
-// as they were, one for every so many turns, however close they come.
+// steadyPort always has a packet by the time a read has waited a little, so a
+// worker that reads from it never finds it empty.
+type steadyPort struct {
+	*pktio.Port
+	reads int
+	each  int           // packets in a read; 0 is one
+	wait  time.Duration // before a read returns; 0 is 5 ms, negative none
+}
+
+func (p *steadyPort) Read(dp *dataplane.Dataplane, f *dataplane.Frame, want int) int {
+	p.reads++
+	if p.wait == 0 {
+		time.Sleep(5 * time.Millisecond)
+	} else if p.wait > 0 {
+		time.Sleep(p.wait)
+	}
+	n := min(max(p.each, 1), want)
+	return (&sweepSource{n: n}).Read(dp, f, n)
+}
+
+// TestSleepingWorkerNeighborTick: a worker that sleeps expires neighbors by the
+// clock, whether it is idle, turns fast or has a packet in every read. In the
+// last case it used to do 4096 of them in a turn, and 1024 turns before a tick.
 func TestSleepingWorkerNeighborTick(t *testing.T) {
-	w := newWorker(0, dataplane.NewForwarder(dataplane.Config{Routes: -1}),
-		pktio.NewPort("lan0", &idleDev{caps: socketCaps}), -1)
+	for name, steady := range map[string]bool{"idle": false, "steady": true} {
+		t.Run(name, func(t *testing.T) {
+			port := pktio.NewPort("lan0", &idleDev{caps: socketCaps})
+			var io ioPort = port
+			if steady {
+				io = &steadyPort{Port: port}
+			}
+			dp := dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 1})
+			w := newWorker(0, dp, io, -1)
+			t.Cleanup(w.closeWake) // it never runs
+			// A packet waits for a host that never answers. Only a tick lets it go.
+			dp.SetPortMAC(0, [6]byte{2, 0, 0, 0, 0, 1})
+			dp.SetInterfaceAddr(0, 0x0a000001)
+			dp.AddConnectedV4(0x0a000000, 24, 0)
+			free := dp.Pool.NumFree()
+			if dp.RunVector(&sweepSource{n: 1}, 64, 64); dp.Pool.NumFree() != free-1 {
+				t.Fatalf("rig: %d buffers free of %d, want one waiting", dp.Pool.NumFree(), free)
+			}
+			// And a neighbor whose time was up an hour ago. Only a tick takes it out.
+			dp.Clock = func() time.Time { return time.Now().Add(-time.Hour) }
+			if n := dp.PrimeNeighbors(0, []uint32{0x0a00004d}, nil, true, false); n != 1 {
+				t.Fatalf("rig: %d neighbors made, want 1", n)
+			}
+			dp.Clock = nil
+			old := func() bool {
+				for _, nb := range dp.Neighbors() {
+					if nb.IP == 0x0a00004d {
+						return true
+					}
+				}
+				return false
+			}
+			if !old() {
+				t.Fatal("rig: the old neighbor is not there")
+			}
+			iter, ticks, last, start := 0, 0, w.lastTick, time.Now()
+			for time.Since(start) < 5*sleeperTick+sleeperTick/2 {
+				w.forwardOnce(64, &iter, start)
+				if w.lastTick != last {
+					last = w.lastTick
+					ticks++
+				}
+			}
+			if port, ok := io.(*steadyPort); ok && port.reads != iter {
+				t.Errorf("%d reads in %d turns, want one in each", port.reads, iter)
+			}
+			if ticks < 5 || ticks > 6 { // one at once, and one every sleeperTick
+				t.Errorf("%d neighbor ticks in %v and %d turns, want 6", ticks, time.Since(start), iter)
+			}
+			if !steady && dp.Pool.NumFree() != free {
+				t.Errorf("%d buffers free of %d: the packet still waits", dp.Pool.NumFree(), free)
+			}
+			if old() {
+				t.Error("the neighbor whose time was up is still there")
+			}
+		})
+	}
+}
+
+// TestPollingWorkerTurn: a worker that polls goes on reading in a turn while
+// there are packets, up to 16 frames.
+func TestPollingWorkerTurn(t *testing.T) {
+	port := &steadyPort{Port: pktio.NewPort("nic0", &idleDev{caps: nicCaps})}
+	w := newWorker(0, dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 1}), port, -1)
 	t.Cleanup(w.closeWake) // it never runs
-	for i, start := 0, time.Now(); i < 5; i++ {
-		iter, last := 0x3ff, w.lastTick // the next turn is one that ticks
-		w.forwardOnce(64, &iter, start)
-		if w.lastTick == last {
-			t.Fatalf("turn %d, after %v, did not tick", i, time.Since(start))
+	iter := 0
+	// Frames of 16: a worker that may sleep would stop after a read of one packet.
+	if w.forwardOnce(16, &iter, time.Now()); port.reads != 16*16 { // of one packet each
+		t.Errorf("%d reads in a turn, want 256", port.reads)
+	}
+}
+
+// TestBusySleepingWorkerTurn: a worker that may sleep goes on in a turn while its
+// reads bring more than an eighth of a frame, up to 16 frames, and no longer
+// than sleeperTurn: bursts with pauses between them end the turn, however
+// large they are.
+func TestBusySleepingWorkerTurn(t *testing.T) {
+	defer func(d time.Duration) { sleeperTurn = d }(sleeperTurn)
+	for _, tc := range []struct {
+		frame, each int
+		wait, turn  time.Duration
+		reads       int
+	}{
+		{1, 1, 0, time.Hour, 16}, {7, 1, 0, time.Hour, 16 * 7}, {8, 1, 0, time.Hour, 1}, {16, 1, 0, time.Hour, 1},
+		{256, 32, -1, time.Hour, 1}, {256, 33, -1, time.Hour, 125}, // 125 reads of 33 are 16 frames
+		{256, 40, 5 * time.Millisecond, time.Millisecond, 1}, {256, 256, 5 * time.Millisecond, time.Millisecond, 1},
+	} {
+		port := &steadyPort{Port: pktio.NewPort("lan0", &idleDev{caps: socketCaps}), each: tc.each, wait: tc.wait}
+		w := newWorker(0, dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 1}), port, -1)
+		sleeperTurn = tc.turn
+		iter := 0
+		w.lastTurn = time.Now()
+		if w.forwardOnce(tc.frame, &iter, time.Now()); port.reads != tc.reads {
+			t.Errorf("frames of %d, reads of %d after %v: %d reads in a turn, want %d", tc.frame, tc.each, tc.wait, port.reads, tc.reads)
 		}
+		w.closeWake() // it never runs
+	}
+	// The time is that of the whole turn, not of one read: reads of 2 ms that all
+	// bring much end a turn of 9 ms with the fifth, or the fourth if they were slow.
+	port := &steadyPort{Port: pktio.NewPort("lan0", &idleDev{caps: socketCaps}), each: 40, wait: 2 * time.Millisecond}
+	w := newWorker(0, dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 1}), port, -1)
+	defer w.closeWake()
+	sleeperTurn = 9 * time.Millisecond
+	iter := 0
+	w.lastTurn = time.Now()
+	if w.forwardOnce(256, &iter, time.Now()); port.reads < 2 || port.reads > 5 {
+		t.Errorf("reads of 2 ms in a turn of 9 ms: %d reads, want 4 or 5", port.reads)
 	}
 }
 
@@ -311,7 +430,7 @@ func (s *sweepSource) Read(dp *dataplane.Dataplane, f *dataplane.Frame, want int
 		}
 		pkt := dp.Pool.Data(id)[dataplane.Headroom:][:60]
 		clear(pkt)
-		copy(pkt, []byte{2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9, 8, 0, 0x45, 0, 0, 46, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 9, 10, 0, 0, byte(s.n + 1)})
+		copy(pkt, []byte{2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9, 8, 0, 0x45, 0, 0, 46, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 9, 10, 0, byte((s.n + 1) >> 8), byte(s.n + 1)})
 		sum := uint32(0)
 		for i := 14; i < 34; i += 2 {
 			sum += uint32(pkt[i])<<8 | uint32(pkt[i+1])
@@ -343,6 +462,7 @@ func TestWorkerReapsGleans(t *testing.T) {
 	}
 	dp.NeighborTick(now.Add(time.Minute))
 	iter := 0
+	w.lastTurn = time.Now()
 	for left = len(dp.Neighbors()); left > 0; {
 		if w.forwardOnce(64, &iter, now); len(dp.Neighbors()) >= left {
 			t.Fatalf("a turn leaves %d neighbors of %d", len(dp.Neighbors()), left)
@@ -351,6 +471,54 @@ func TestWorkerReapsGleans(t *testing.T) {
 	}
 	if iter < 5 || iter > 100 {
 		t.Errorf("they went in %d turns", iter)
+	}
+}
+
+// TestLongTurnReapsMore: a worker with few, long turns takes out the routes that
+// are due in as little time as one with many, but not too many at once: 256 after
+// the longest turn, and 272 if a tick is due in it. These are routes that nothing
+// else uses; see NeighborTick for a next hop of other routes.
+func TestLongTurnReapsMore(t *testing.T) {
+	for _, tc := range []struct {
+		turn  time.Duration
+		tick  bool // a tick is due too, and takes out 16 of its own
+		most  int  // routes that go in a turn
+		slack int  // more that may go if the turn took longer than it was set to
+	}{{0, false, 16, 16}, {10 * time.Millisecond, false, 10 * 16, 16}, {time.Minute, false, 16 * 16, 0}, {time.Minute, true, 17 * 16, 0}} {
+		dp := dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 1})
+		w := newWorker(0, dp, pktio.NewPort("lan0", &idleDev{caps: socketCaps}), -1)
+		t.Cleanup(w.closeWake) // it never runs
+		dp.SetPortMAC(0, [6]byte{2, 0, 0, 0, 0, 1})
+		dp.SetInterfaceAddr(0, 0x0a000001)
+		dp.AddConnectedV4(0x0a000000, 16, 0)
+		now := time.Now()
+		dp.RunVector(&sweepSource{n: 2000}, 64, 2000)
+		dp.NeighborTick(now)
+		dp.NeighborTick(now.Add(time.Minute))
+		before, iter := len(dp.Neighbors()), 0
+		if before < 1900 {
+			t.Fatalf("rig: %d neighbors", before)
+		}
+		w.lastTick = time.Now()
+		w.lastTurn = w.lastTick.Add(-tc.turn)
+		if tc.tick {
+			w.lastTick = w.lastTick.Add(-2 * sleeperTick)
+		}
+		w.forwardOnce(64, &iter, time.Now())
+		if gone := before - len(dp.Neighbors()); gone < tc.most || gone > tc.most+tc.slack {
+			t.Errorf("turn of %v, tick %v: %d of %d routes gone, want %d and at most %d more", tc.turn, tc.tick, gone, before, tc.most, tc.slack)
+		}
+		// The next turn is a short one, whatever the first one took out, and takes
+		// out 16 again: unless this test was kept from the CPU in between.
+		for try := 0; ; try++ {
+			before, start := len(dp.Neighbors()), time.Now()
+			w.forwardOnce(64, &iter, start)
+			if gone := before - len(dp.Neighbors()); gone == 16 {
+				break
+			} else if time.Since(w.lastTurn) < time.Millisecond/2 && time.Since(start) < time.Millisecond/2 || try == 20 {
+				t.Fatalf("after a turn of %v: %d routes gone in the next, want 16", tc.turn, gone)
+			}
+		}
 	}
 }
 

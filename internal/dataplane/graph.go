@@ -745,3 +745,37 @@ func (dp *Dataplane) RunVector(src Source, frameSize, maxPackets int) int {
 	dp.RxPackets += uint64(done)
 	return done
 }
+
+// RunReads is RunVector for a source whose reads may wait. It goes on after a
+// read that brought more than an eighth of a frame, as packets come fast then and
+// the next read need not wait for long, but only until longest has passed since
+// start: bursts with pauses between them bring much in every read too. So it
+// ends within longest and the wait of one read. The clock is read only after a
+// read that brought much.
+func (dp *Dataplane) RunReads(src Source, frameSize, maxPackets int, start time.Time, longest time.Duration) int {
+	frameSize = min(frameSize, MaxFrame)
+	done := 0
+	for done < maxPackets {
+		want := min(frameSize, maxPackets-done)
+		f := dp.GetFrame()
+		n := src.Read(dp, f, want)
+		if n == 0 {
+			dp.PutFrame(f)
+			break
+		}
+		if dp.tracing {
+			dp.traceArm(f)
+		}
+		dp.SendFrame(dp.EthernetInput, f)
+		dp.RunPending()
+		if dp.tracing {
+			dp.traceDisarm()
+		}
+		done += n
+		if n <= frameSize/8 || time.Since(start) >= longest {
+			break
+		}
+	}
+	dp.RxPackets += uint64(done)
+	return done
+}

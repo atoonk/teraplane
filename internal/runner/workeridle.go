@@ -48,6 +48,26 @@ var (
 // Their shortest timer is seconds.
 const idlePollTick = 100 * time.Millisecond
 
+// sleeperTick is the same for a worker that may sleep, if it turns that often.
+// A tick walks the whole table, and this worker is to take little CPU when it
+// has little to do.
+const sleeperTick = time.Second
+
+// sleeperTurn is how long a worker that may sleep goes on reading before it
+// does what is done between turns, the wait of one read not counted.
+var sleeperTurn = time.Millisecond
+
+// moreReaps is how often a worker that may sleep calls ReapGleans beyond the once
+// in every turn. Its turns may be long with little to do, and too few then to
+// take out all routes that are due. Once in a millisecond is a small share of the
+// time. At most 15 more: with the one of every turn and the one in a tick that
+// is up to 272 routes of each family before the next read, so a full table is
+// empty after some seconds, and the worker is kept from its queues for about a
+// millisecond.
+func moreReaps(turn time.Duration) int {
+	return int(min(turn/time.Millisecond, 16)) - 1
+}
+
 // underTunnel is the port set below the tunnel wrapper, which hides what the
 // set can do beyond ioPort.
 func underTunnel(io ioPort) ioPort {

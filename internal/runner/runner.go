@@ -63,8 +63,10 @@ type Worker struct {
 	// idle is io's say in whether the worker sleeps when it has no packets
 	// (workeridle.go); nil when io has none.
 	idle idlePoller
-	// lastTick is when forwardOnce last expired neighbors.
-	lastTick time.Time
+	// lastTick is when forwardOnce last expired neighbors, lastTurn when it last
+	// looked at the clock. polls is what idlePolls said when it was last asked.
+	lastTick, lastTurn time.Time
+	polls              bool
 	// panicLogs bounds how many recovered panics this worker writes a stack
 	// for; touched only from the worker goroutine (recoverPanic).
 	panicLogs int
@@ -4871,19 +4873,41 @@ func (w *Worker) safeCommand(fn Command) {
 // surface as test failures) — this is defense in depth for production.
 //
 // RunPending flushes frames commands injected (ARP requests, pings, GARP):
-// RunVector only dispatches when packets arrive, and an idle port would
+// RunVector and RunReads only dispatch when packets arrive, and an idle port would
 // otherwise park locally-generated traffic indefinitely.
 func (w *Worker) forwardOnce(frameSize int, iter *int, lastSweep time.Time) time.Time {
 	defer w.recoverPanic()
 	w.dp.RunPending()
-	w.dp.RunVector(w.io, frameSize, 16*frameSize)
+	// A read that may wait finds something as long as packets come steadily, be
+	// they few. A turn that went on until one finds nothing could take seconds,
+	// and all that is done between turns would wait for it.
+	// A worker that polls has up to millions of turns a second. It looks at the
+	// clock, and whether it still polls, in some of them only.
+	*iter++
+	if !w.polls || *iter&0x3ff == 0 {
+		w.polls = w.idlePolls()
+	}
+	polls := w.polls
+	if polls {
+		w.dp.RunVector(w.io, frameSize, 16*frameSize)
+	} else {
+		w.dp.RunReads(w.io, frameSize, 16*frameSize, w.lastTurn, sleeperTurn)
+	}
 	w.dp.ReapGleans()
-	if *iter++; *iter&0x3ff == 0 {
+	if !polls || *iter&0x3ff == 0 {
 		now := time.Now()
-		// A worker that polls when idle comes here thousands of times a
-		// second with nothing to forward. Walking a large neighbor table that
-		// often would keep it from its queues for most of the time.
-		if !w.idlePolls() || now.Sub(w.lastTick) >= idlePollTick {
+		every := idlePollTick
+		if !polls {
+			// The time these take is not the next turn's: it would ask for more again.
+			if more := moreReaps(now.Sub(w.lastTurn)); more > 0 {
+				for range more {
+					w.dp.ReapGleans()
+				}
+				now = time.Now()
+			}
+			w.lastTurn, every = now, sleeperTick
+		}
+		if now.Sub(w.lastTick) >= every {
 			w.lastTick = now
 			w.dp.NeighborTick(now)
 			w.dp.NeighborTick6(now)
