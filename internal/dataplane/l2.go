@@ -56,6 +56,7 @@ func l2InputFn(dp *Dataplane, n *Node, in *Frame) {
 
 		if data[0]&1 == 1 { // broadcast/multicast destination
 			dp.L2.Flooded++
+			m.NextHop = 0 // to all: see l2FloodFn
 			nexts[i] = L2NextFlood
 			continue
 		}
@@ -63,7 +64,7 @@ func l2InputFn(dp *Dataplane, n *Node, in *Frame) {
 		switch {
 		case !ok: // unknown unicast
 			dp.L2.Flooded++
-			nexts[i] = L2NextFlood
+			nexts[i] = dp.l2Miss(m)
 		case bd.bvi != 0 && out == bd.bvi-1: // addressed to the BVI: route it
 			dp.L2.BviPunt++
 			m.InputIf = out   // the BVI is the L3 input interface
@@ -83,11 +84,32 @@ func l2InputFn(dp *Dataplane, n *Node, in *Frame) {
 			nexts[i] = L2NextDrop
 		default:
 			dp.L2.KnownUnicast++
-			m.NextHop = uint32(out) // carries the output logical interface
-			nexts[i] = NextForward  // == L2NextOutput
+			nexts[i] = dp.l2Hit(m, out)
 		}
 	}
 	dp.EnqueueByNext(n, in, &nexts)
+}
+
+// l2Miss sends a packet to an unknown destination to all members of its domain.
+func (dp *Dataplane) l2Miss(m *PacketBuffer) uint8 {
+	if dp.l2Missed == 0 {
+		dp.l2Missed = 1 + dp.l2fib.count
+	}
+	m.NextHop = 0
+	return L2NextFlood
+}
+
+// l2Hit sends a packet to the interface of its destination. A flood takes one
+// node more. So if a destination was missed and one learned since, in this run
+// of the graph, this packet might overtake one of its flow that is flooded. Then
+// it goes by way of l2-flood as well, which sends it to this interface only.
+func (dp *Dataplane) l2Hit(m *PacketBuffer, out uint16) uint8 {
+	m.NextHop = uint32(out)
+	if dp.l2Missed != 0 && dp.l2fib.count >= dp.l2Missed {
+		m.NextHop++
+		return L2NextFlood
+	}
+	return L2NextOutput
 }
 
 // cloneBuffer allocates a copy of a packet (metadata + payload bytes). It refuses
@@ -116,7 +138,9 @@ func (dp *Dataplane) cloneBuffer(id BufferID, m *PacketBuffer) (BufferID, bool) 
 
 // l2FloodFn replicates to every domain member except the ingress
 // interface: the original buffer takes the first member, clones take the
-// rest (sent to l2-output in their own frames).
+// rest (sent to l2-output in their own frames). A packet with a NextHop is not
+// flooded: it is for the interface with that number less one, and came this way
+// so that it does not overtake any that are (l2Hit).
 func l2FloodFn(dp *Dataplane, n *Node, in *Frame) {
 	var nexts [MaxFrame]uint8
 	p := dp.Pool
@@ -124,6 +148,11 @@ func l2FloodFn(dp *Dataplane, n *Node, in *Frame) {
 	for i := 0; i < in.N; i++ {
 		id := in.Buffers[i]
 		m := &p.meta[id]
+		if m.NextHop != 0 {
+			m.NextHop--
+			nexts[i] = NextForward
+			continue
+		}
 		bd := dp.bds[dp.ifL2Bd[m.InputIf]-1]
 		// VXLAN split-horizon: a BUM frame that arrived FROM the overlay (its ingress
 		// is a VXLAN tunnel) must never be re-flooded to ANOTHER VXLAN tunnel — only

@@ -57,7 +57,9 @@ func (dp *Dataplane) neighbor6Update(ifID uint16, ip IP6, mac [6]byte, state uin
 	dp.setNeighborState(ifID, nb, state)
 	nb.Expires = expires
 	for _, ai := range nb.adjs {
-		dp.resolveAdjacency6(ai, mac)
+		if !dp.answerLater(ai) {
+			dp.resolveAdjacency6(ai, mac)
+		}
 	}
 	if dp.greDecap6 != nil { // a resolved underlay neighbor may complete a tunnel's stack
 		dp.RestackGRE6Tunnels()

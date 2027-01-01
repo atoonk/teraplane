@@ -219,23 +219,35 @@ func TestGRE6RestackOnUnderlayChange(t *testing.T) {
 }
 
 // TestGRE6RestackOnNeighborResolve: a tunnel created while its underlay neighbor is
-// unresolved starts un-stacked (re-lookup path); resolving the neighbor re-stacks it.
+// unresolved starts un-stacked (re-lookup path); resolving the neighbor re-stacks it,
+// also when the neighbor answers a packet that waits.
 func TestGRE6RestackOnNeighborResolve(t *testing.T) {
-	dp := NewForwarder(Config{Routes: -1, Outputs: 4})
-	dp.SetPortMAC(1, greUnderlayMAC)
-	dp.SetInterfaceAddr6(1, greLocal6())
-	dp.AddRoute6(greRemote6(), 128, greRemote6(), 1) // route present, neighbor UNRESOLVED
-	dp.SetPortMAC(0, greIf0MAC)
-	dp.SetInterfaceAddr(0, ingressIP)
-	tunIf := dp.AddGRETunnel6(greLocal6(), greRemote6(), GREOptions{})
-	dp.AddRouteViaGRE4(0, 0xc0a80200, 24, tunIf)
-	tun := dp.ifs.entries[tunIf].greTun
-	if dp.Adj[tun.adjV4].stackedAdj != 0 {
-		t.Fatal("stacked despite an unresolved underlay neighbor")
-	}
-	// resolve the underlay neighbor -> neighbor6Update hook re-stacks.
-	dp.AddNeighbor6Static(1, greRemote6(), greNbrMAC)
-	if dp.Adj[tun.adjV4].stackedAdj == 0 {
-		t.Fatal("tunnel not re-stacked after the underlay neighbor resolved")
+	for _, answer := range []bool{false, true} {
+		dp := NewForwarder(Config{Routes: -1, Outputs: 4})
+		dp.SetPortMAC(1, greUnderlayMAC)
+		dp.SetInterfaceAddr6(1, greLocal6())
+		dp.AddRoute6(greRemote6(), 128, greRemote6(), 1) // route present, neighbor UNRESOLVED
+		dp.SetPortMAC(0, greIf0MAC)
+		dp.SetInterfaceAddr(0, ingressIP)
+		tunIf := dp.AddGRETunnel6(greLocal6(), greRemote6(), GREOptions{})
+		dp.AddRouteViaGRE4(0, 0xc0a80200, 24, tunIf)
+		tun := dp.ifs.entries[tunIf].greTun
+		if dp.Adj[tun.adjV4].stackedAdj != 0 {
+			t.Fatal("stacked despite an unresolved underlay neighbor")
+		}
+		if answer {
+			inject(t, dp, 0, innerV4(0xc0a80205, 64, 20)) // asks for it, and waits
+			na := mkNA(0, greRemote6(), greNbrMAC, greLocal6())
+			copy(na, greUnderlayMAC[:])
+			copy(na[6:], greNbrMAC[:])
+			if out, _ := inject(t, dp, 1, na); out == nil {
+				t.Fatalf("the packet that waited did not leave: %v", dp.Drops)
+			}
+		} else {
+			dp.AddNeighbor6Static(1, greRemote6(), greNbrMAC)
+		}
+		if dp.Adj[tun.adjV4].stackedAdj == 0 {
+			t.Errorf("answer=%v: tunnel not re-stacked after the underlay neighbor resolved", answer)
+		}
 	}
 }

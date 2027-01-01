@@ -248,14 +248,16 @@ func (dp *Dataplane) bviBridge(m *PacketBuffer, bviID, bdIdx uint16, dst, frame 
 				m.Error = ErrL2ToSelf
 				return L2NextDrop
 			}
-			m.NextHop = uint32(out)
-			return L2NextOutput
+			return dp.l2Hit(m, out)
 		}
+		m.InputIf = bviID
+		return dp.l2Miss(m)
 	}
-	// broadcast/multicast or unknown host: flood into the domain.
+	// broadcast/multicast: flood into the domain.
 	// InputIf = the BVI so l2-flood resolves the domain from ifL2Bd, and
 	// so its punt-up guard suppresses re-punting to the BVI.
 	m.InputIf = bviID
+	m.NextHop = 0 // to all: see l2FloodFn
 	return L2NextFlood
 }
 
