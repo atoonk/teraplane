@@ -17,7 +17,7 @@ package dataplane
 //	    adjacency L2 filled in -> subsequent packets forward normally.
 //
 // Expiry: dynamic entries age out (NeighborTick, which the runner
-// calls every 1,024 turns); expiry flips the adjacencies back to incomplete so the
+// calls about once a second); expiry flips the adjacencies back to incomplete so the
 // next packet re-triggers resolution. Static entries never expire.
 
 import (
@@ -474,7 +474,7 @@ func (dp *Dataplane) Neighbors() []NeighborInfo {
 
 // NeighborTick looks at every neighbor: it drops packets parked for too long,
 // expires dynamic neighbors and lists the glean routes that are due. Call it
-// from the runner loop every 1,024 turns or so, and ReapGleans in every turn.
+// from the runner loop about once a second, and ReapGleans in every turn.
 func (dp *Dataplane) NeighborTick(now time.Time) {
 	look := len(dp.gleansDue) == 0
 	for k, nb := range dp.neighbors {
@@ -603,8 +603,7 @@ const reapsPerTurn = 16
 // The lists say only where to look, and a route goes only if its neighbor is
 // still let go. They are taken from the end, so a tick adds nothing to a list
 // that is not done yet: the first ones would wait for ever, and some would be in
-// it twice. The 1,024 turns between two ticks are enough for the routes that one
-// table may have to unknown neighbors (maxHostRoutes).
+// it twice. A full table (maxHostRoutes) takes 1,024 turns.
 func (dp *Dataplane) ReapGleans() {
 	dp.reapGleans4()
 	dp.reapGleans6()
