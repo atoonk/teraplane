@@ -17,7 +17,7 @@ package dataplane
 //	    adjacency L2 filled in -> subsequent packets forward normally.
 //
 // Expiry: dynamic entries age out (NeighborTick, which the runner
-// calls about once a second); expiry flips the adjacencies back to incomplete so the
+// calls once a second, and up to ten times for a worker that polls); expiry flips the adjacencies back to incomplete so the
 // next packet re-triggers resolution. Static entries never expire.
 
 import (
@@ -349,8 +349,12 @@ func (dp *Dataplane) dropPending(adj *Adjacency) {
 }
 
 // releasePending re-injects an adjacency's parked packets into `to` (the
-// family's rewrite node), called by resolveAdjacency/resolveAdjacency6 the
-// moment the L2 is known.
+// family's rewrite node), called by resolveAdjacency/resolveAdjacency6 when
+// the L2 is known. Within a run of the graph that is not at once: packets of
+// the same flow may still be on their way to the adjacency, and would come out
+// after the parked ones' successors. A neighbor's answer in a run goes through
+// answerLater, and whoever else completes an adjacency while the graph runs
+// has to do the same.
 func (dp *Dataplane) releasePending(pending []BufferID, to NodeID) {
 	if len(pending) == 0 {
 		return
@@ -392,7 +396,12 @@ func (dp *Dataplane) completeAnswered() bool {
 		return false
 	}
 	before, v6 := len(dp.pending), false
-	for _, ai := range dp.answered {
+	// Each leaves the list before it is completed: if that panics, the next run
+	// must not come to the same one again, and again. The others stay for it.
+	all := dp.answered
+	for len(dp.answered) > 0 {
+		ai := dp.answered[0]
+		dp.answered = dp.answered[1:]
 		adj := &dp.Adj[ai]
 		nb := dp.neighbors[neighborKey{adj.IfID, adj.NextHopIP}]
 		resolve := dp.resolveAdjacency
@@ -405,7 +414,7 @@ func (dp *Dataplane) completeAnswered() bool {
 			resolve(ai, nb.MAC)
 		}
 	}
-	dp.answered, dp.parkedLate = dp.answered[:0], 0
+	dp.answered, dp.parkedLate = all[:0], 0
 	if v6 && dp.greDecap6 != nil {
 		dp.RestackGRE6Tunnels()
 	}
@@ -474,7 +483,7 @@ func (dp *Dataplane) Neighbors() []NeighborInfo {
 
 // NeighborTick looks at every neighbor: it drops packets parked for too long,
 // expires dynamic neighbors and lists the glean routes that are due. Call it
-// from the runner loop about once a second, and ReapGleans in every turn.
+// from the runner loop once a second or more often, and ReapGleans in every turn.
 func (dp *Dataplane) NeighborTick(now time.Time) {
 	look := len(dp.gleansDue) == 0
 	for k, nb := range dp.neighbors {
