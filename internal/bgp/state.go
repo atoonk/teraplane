@@ -511,6 +511,11 @@ func (m *Manager) ClearPeer(peer netip.Addr, soft bool) (note string, err error)
 	if m.neighbors[peer] == nil {
 		return "", fmt.Errorf("no bgp neighbor %s", peer)
 	}
+	if m.neighbors[peer].Shutdown {
+		// Enabling it here would run a session the configuration forbids.
+		return "", fmt.Errorf("neighbor %s is shut down in the configuration; "+
+			"`delete routing bgp neighbor %s shutdown` and commit starts it", peer, peer)
+	}
 	st, err := m.speakerState(peer)
 	if err != nil {
 		return "", err
@@ -609,6 +614,11 @@ func (m *Manager) ShutdownReason(peer netip.Addr) string {
 				reason = shutdownPrefixLimit
 			case api.PeerState_DOWN:
 				reason = "administratively down"
+				m.mu.RLock()
+				if n := m.neighbors[peer]; n != nil && n.Shutdown {
+					reason = "shut down in the configuration"
+				}
+				m.mu.RUnlock()
 			}
 		})
 	return reason

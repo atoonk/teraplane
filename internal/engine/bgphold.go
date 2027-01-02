@@ -560,8 +560,9 @@ func (e *Engine) bgpTurnsOverLocked() (more bool) {
 		}
 	}
 	if len(over) > 0 {
-		plan := bgpPlan(a.Effective)
-		e.bgpDecideLocked(a.Effective, plan, plan, over)
+		eff := e.bgpEffLocked(a.Effective)
+		plan := bgpPlan(eff)
+		e.bgpDecideLocked(eff, plan, plan, over)
 		e.bgpHoldEnforceLocked()
 	}
 	return more
@@ -703,7 +704,7 @@ func (e *Engine) bgpHoldDecideLocked(eff *config.Config, owners addrOwners, sour
 	next, srcs := map[peerKey]*bgpHold{}, map[peerKey]netip.Addr{}
 	var bg *config.BGPConfig
 	if eff != nil {
-		bg = eff.Routing.BGP
+		bg = eff.Routing.BGP.Expanded()
 	}
 	if bg != nil {
 		for peer, n := range bg.Neighbors {
@@ -836,6 +837,7 @@ func (e *Engine) bgpHoldSyncLocked(eff *config.Config) {
 	if e.bgpHoldWait || e.vrrpClosed {
 		return
 	}
+	eff = e.bgpEffLocked(eff)
 	plan := bgpPlan(eff)
 	e.bgpDecideLocked(eff, plan, plan, nil)
 	e.bgpHoldEnforceLocked()
@@ -852,6 +854,7 @@ func (e *Engine) bgpHoldFeedLocked(eff *config.Config) {
 	if e.bgpHoldWait || e.vrrpClosed {
 		return
 	}
+	eff = e.bgpEffLocked(eff)
 	plan := bgpPlan(eff)
 	e.bgpDecideLocked(eff, plan, plan, nil)
 	// Rung when a speaker has something to do, and when a retry is set,
@@ -981,7 +984,7 @@ func (e *Engine) bgpHoldSay(bg *config.BGPConfig, k peerKey, what string, ifs []
 	if len(ifs) > 0 {
 		ev.Interfaces = strings.Split(lifNames(ifs), ", ")
 	}
-	if bg != nil && bg.Neighbors[k.Peer] != nil {
+	if bg = bg.Expanded(); bg != nil && bg.Neighbors[k.Peer] != nil {
 		ev.PeerAS = bg.Neighbors[k.Peer].PeerAS
 	}
 	e.events.publish(api.EventBGPNeighbor, ev)

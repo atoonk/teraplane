@@ -63,9 +63,13 @@ func installHostStackHooks() {
 		delete(opened.at, listenKey{address, port})
 		opened.Unlock()
 		if l != nil {
-			return l, nil // Start opened it for this server
+			return gated(l), nil // Start opened it for this server
 		}
-		return openListener(address, port)
+		l, err := openListener(address, port)
+		if err != nil {
+			return nil, err
+		}
+		return gated(l), nil
 	}
 	gobgpsrv.HostDial = func(ctx context.Context, laddr, raddr string) (net.Conn, error) {
 		host, portStr, err := net.SplitHostPort(raddr)

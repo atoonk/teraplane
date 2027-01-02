@@ -161,8 +161,8 @@ func (p *parser) token() (tok string, quoted bool, err error) {
 // the running config would hold a name its own config file cannot express, and
 // the daemon would not boot from the file a commit wrote.
 var quotedAfter = map[string]bool{
-	"as-path": true, "devargs": true, "device": true, "endpoint": true,
-	"listen": true, "log-level": true,
+	"as-path": true, "description": true, "devargs": true, "device": true, "endpoint": true,
+	"listen": true, "log-level": true, "shutdown": true,
 }
 
 const quotedList = "eal-args" // the one value list the printer quotes
@@ -1471,11 +1471,14 @@ func (b *binder) bgp(cfg *Config, sec *stmt) error {
 			}
 			bc.LocalAS = uint32(n)
 		case "multipath":
-			// `multipath;` — install every equal-best path, not just one.
-			if s.block || len(s.words) != 1 {
-				return b.errf(s, "multipath takes no value")
+			// `multipath [<n>];` — install every equal-best path, or n of them,
+			// not just one.
+			if s.block {
+				return b.errf(s, "expected: multipath [<paths>]")
 			}
-			bc.Multipath = true
+			if err := setBGPMultipath(bc, s.words[1:]); err != nil {
+				return b.errf(s, "%v", err)
+			}
 		case "router-id":
 			v, err := b.leafValue(s)
 			if err != nil {
@@ -1497,110 +1500,26 @@ func (b *binder) bgp(cfg *Config, sec *stmt) error {
 			if _, dup := bc.Neighbors[ip]; dup {
 				return b.errf(s, "duplicate bgp neighbor %s", ip)
 			}
-			nb := &BGPNeighbor{}
-			for _, c := range s.children {
-				switch c.words[0] {
-				case "name":
-					v, err := b.leafValue(c)
-					if err != nil {
-						return err
-					}
-					if _, err := netip.ParseAddr(v); err == nil {
-						// A reference is read as an address first, so a name
-						// shaped like one could never be resolved.
-						return b.errf(c, "neighbor name %q is an IP address; names must not "+
-							"look like addresses", v)
-					}
-					nb.Name = v
-				case "peer-as":
-					v, err := b.leafValue(c)
-					if err != nil {
-						return err
-					}
-					n, err := strconv.ParseUint(v, 10, 32)
-					if err != nil || n == 0 {
-						return b.errf(c, "bad peer-as %q", v)
-					}
-					nb.PeerAS = uint32(n)
-				case "table":
-					// The VRF this peer's learned routes land in (and whose FIB
-					// resolves the session's egress). "" = main.
-					v, err := b.leafValue(c)
-					if err != nil {
-						return err
-					}
-					nb.Table = v
-				case "local-address":
-					// The source address for this session (optional; auto-derived from
-					// the connected interface for a directly-connected peer).
-					v, err := b.leafValue(c)
-					if err != nil {
-						return err
-					}
-					la, err := netip.ParseAddr(v)
-					if err != nil {
-						return b.errf(c, "bad local-address %q", v)
-					}
-					nb.LocalAddress = la
-				case "remove-private-as":
-					// Strip private ASNs from the AS-path on export to this peer.
-					// `remove-private-as;` / `remove-private-as all;` removes them;
-					// `remove-private-as replace;` substitutes our own AS.
-					mode := "all"
-					if len(c.words) > 1 {
-						mode = c.words[1]
-					}
-					if mode != "all" && mode != "replace" {
-						return b.errf(c, "remove-private-as: want `all` or `replace`, got %q", mode)
-					}
-					nb.RemovePrivateAS = mode
-				case "max-prefix":
-					// max-prefix <N> [threshold <pct>] [warn-only]
-					if len(c.words) < 2 {
-						return b.errf(c, "expected: max-prefix <count> [threshold <pct>] [warn-only]")
-					}
-					n, err := strconv.ParseUint(c.words[1], 10, 32)
-					if err != nil || n == 0 {
-						return b.errf(c, "bad max-prefix %q (want a count of 1 or more)", c.words[1])
-					}
-					nb.MaxPrefix = uint32(n)
-					for rest := c.words[2:]; len(rest) > 0; {
-						switch rest[0] {
-						case "threshold":
-							if len(rest) < 2 {
-								return b.errf(c, "expected: threshold <percent>")
-							}
-							pct, err := strconv.ParseUint(rest[1], 10, 8)
-							if err != nil {
-								return b.errf(c, "bad threshold %q", rest[1])
-							}
-							nb.MaxPrefixThreshold, rest = uint8(pct), rest[2:]
-						case "warn-only":
-							nb.MaxPrefixWarnOnly, rest = true, rest[1:]
-						default:
-							return b.errf(c, "unknown max-prefix option %q (want threshold or warn-only)", rest[0])
-						}
-					}
-				case "import", "export":
-					// A list of named filters: `import f;` or `import [ f1 f2 ];`.
-					if c.block || len(c.words) < 2 {
-						return b.errf(c, "expected: %s <filter> [<filter> ...];", c.words[0])
-					}
-					names := append([]string(nil), c.words[1:]...)
-					if c.words[0] == "import" {
-						nb.Import = names
-					} else {
-						nb.Export = names
-					}
-				case "bfd":
-					if err := b.bfd(c, &nb.BFD); err != nil {
-						return err
-					}
-				default:
-					return b.errf(c, "unknown bgp neighbor statement %q", c.words[0])
-				}
+			nb, err := b.bgpNeighbor(s)
+			if err != nil {
+				return err
 			}
 			bc.Neighbors[ip] = nb
+		case "group":
+			if !s.block || len(s.words) != 2 {
+				return b.errf(s, "expected: group <name> { <neighbor settings> }")
+			}
+			if bc.Groups[s.words[1]] != nil {
+				return b.errf(s, "duplicate bgp group %s", s.words[1])
+			}
+			g, err := b.bgpNeighbor(s)
+			if err != nil {
+				return err
+			}
+			if bc.Groups == nil {
+				bc.Groups = map[string]*BGPNeighbor{}
+			}
+			bc.Groups[s.words[1]] = g
 		case "filter":
 			if !s.block || len(s.words) != 2 {
 				return b.errf(s, "expected: filter <name> { permit|deny <prefix>; ... }")
@@ -1624,7 +1543,16 @@ func (b *binder) bgp(cfg *Config, sec *stmt) error {
 			}
 			bc.Redistribute = append(bc.Redistribute, v)
 		default:
-			return b.errf(s, "unknown bgp statement %q", s.words[0])
+			known, err := false, error(nil)
+			if !s.block {
+				known, err = setBGPGlobal(bc, s.words, false)
+			}
+			if err != nil {
+				return b.errf(s, "%v", err)
+			}
+			if !known {
+				return b.errf(s, "unknown bgp statement %q", s.words[0])
+			}
 		}
 	}
 	sort.Strings(bc.Redistribute)
@@ -1632,12 +1560,134 @@ func (b *binder) bgp(cfg *Config, sec *stmt) error {
 	return nil
 }
 
+// bgpNeighbor parses the statements of a `neighbor <ip> { ... }` or a
+// `group <name> { ... }` block.
+func (b *binder) bgpNeighbor(s *stmt) (*BGPNeighbor, error) {
+	nb := &BGPNeighbor{}
+	for _, c := range s.children {
+		switch c.words[0] {
+		case "name":
+			v, err := b.leafValue(c)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := netip.ParseAddr(v); err == nil {
+				// A reference is read as an address first, so a name
+				// shaped like one could never be resolved.
+				return nil, b.errf(c, "neighbor name %q is an IP address; names must not "+
+					"look like addresses", v)
+			}
+			nb.Name = v
+		case "peer-as":
+			v, err := b.leafValue(c)
+			if err != nil {
+				return nil, err
+			}
+			n, err := strconv.ParseUint(v, 10, 32)
+			if err != nil || n == 0 {
+				return nil, b.errf(c, "bad peer-as %q", v)
+			}
+			nb.PeerAS = uint32(n)
+		case "table":
+			// The VRF this peer's learned routes land in (and whose FIB
+			// resolves the session's egress). "" = main.
+			v, err := b.leafValue(c)
+			if err != nil {
+				return nil, err
+			}
+			nb.Table = v
+		case "local-address":
+			// The source address for this session (optional; auto-derived from
+			// the connected interface for a directly-connected peer).
+			v, err := b.leafValue(c)
+			if err != nil {
+				return nil, err
+			}
+			la, err := netip.ParseAddr(v)
+			if err != nil {
+				return nil, b.errf(c, "bad local-address %q", v)
+			}
+			nb.LocalAddress = la
+		case "remove-private-as":
+			// Strip private ASNs from the AS-path on export to this peer.
+			// `remove-private-as;` / `remove-private-as all;` removes them;
+			// `remove-private-as replace;` substitutes our own AS.
+			mode := "all"
+			if len(c.words) > 1 {
+				mode = c.words[1]
+			}
+			if mode != "all" && mode != "replace" {
+				return nil, b.errf(c, "remove-private-as: want `all` or `replace`, got %q", mode)
+			}
+			nb.RemovePrivateAS = mode
+		case "max-prefix":
+			// max-prefix <N> [threshold <pct>] [warn-only]
+			if len(c.words) < 2 {
+				return nil, b.errf(c, "expected: max-prefix <count> [threshold <pct>] [warn-only]")
+			}
+			n, err := strconv.ParseUint(c.words[1], 10, 32)
+			if err != nil || n == 0 {
+				return nil, b.errf(c, "bad max-prefix %q (want a count of 1 or more)", c.words[1])
+			}
+			nb.MaxPrefix = uint32(n)
+			for rest := c.words[2:]; len(rest) > 0; {
+				switch rest[0] {
+				case "threshold":
+					if len(rest) < 2 {
+						return nil, b.errf(c, "expected: threshold <percent>")
+					}
+					pct, err := strconv.ParseUint(rest[1], 10, 8)
+					if err != nil {
+						return nil, b.errf(c, "bad threshold %q", rest[1])
+					}
+					nb.MaxPrefixThreshold, rest = uint8(pct), rest[2:]
+				case "warn-only":
+					nb.MaxPrefixWarnOnly, rest = true, rest[1:]
+				default:
+					return nil, b.errf(c, "unknown max-prefix option %q (want threshold or warn-only)", rest[0])
+				}
+			}
+		case "import", "export":
+			// A list of named filters: `import f;` or `import [ f1 f2 ];`.
+			if c.block || len(c.words) < 2 {
+				return nil, b.errf(c, "expected: %s <filter> [<filter> ...];", c.words[0])
+			}
+			names := append([]string(nil), c.words[1:]...)
+			if c.words[0] == "import" {
+				nb.Import = names
+			} else {
+				nb.Export = names
+			}
+		case "bfd":
+			if err := b.bfd(c, &nb.BFD); err != nil {
+				return nil, err
+			}
+		default:
+			known, err := false, error(nil)
+			if !c.block {
+				known, err = setBGPNeighbor(nb, c.words)
+			}
+			if err != nil {
+				return nil, b.errf(c, "%v", err)
+			}
+			if !known {
+				return nil, b.errf(c, "unknown bgp neighbor statement %q", c.words[0])
+			}
+		}
+	}
+	return nb, nil
+}
+
 // bgpFilter parses a filter's rules: an ordered list of
 //
 //	permit|deny <prefix> [exact|orlonger|upto <N>|length <min>-<max>] [then { <set> }];
-//	permit|deny as-path "<regex>" [then { <set> }];
+//	permit|deny <condition> [then { <set> }];
 //
-// where <set> (permit only) is `local-pref <N>;` and/or `as-prepend <asn> [<asn>...];`.
+// where <condition>, also allowed behind a prefix and more than one at a time,
+// is `as-path "<regex>"`, `community <c>` or `large-community <c>`, and <set>
+// (permit only) is `local-pref <N>;`, `med <N>;`, `as-prepend <asn> [<asn>...];`,
+// `next-hop <ip>|self|unchanged|peer-address;`, `add-community <c> [<c>...];`
+// (or set-, delete-) and the same for large-community.
 func (b *binder) bgpFilter(sec *stmt) ([]BGPFilterRule, error) {
 	if !sec.block {
 		return nil, b.errf(sec, "expected: %s { permit|deny <prefix|as-path \"<re>\"> [...] [then { ... }]; ... }", sec.words[0])
@@ -1659,23 +1709,28 @@ func (b *binder) bgpFilter(sec *stmt) ([]BGPFilterRule, error) {
 			return nil, b.errf(s, "`then` requires a { ... } set-action block")
 		}
 		if len(match) == 0 {
-			return nil, b.errf(s, "expected a prefix or `as-path \"<re>\"` to match")
+			return nil, b.errf(s, "expected a prefix, as-path, community or large-community to match")
 		}
 		r := BGPFilterRule{Action: s.words[0]}
-		if match[0] == "as-path" {
-			if len(match) != 2 {
-				return nil, b.errf(s, `expected: %s as-path "<regex>"`, s.words[0])
-			}
-			r.AsPath = match[1]
-		} else {
+		rest, err := r.parseMatch(match)
+		if err != nil {
+			return nil, b.errf(s, "%v", err)
+		}
+		if len(rest) == len(match) { // no other condition first: a prefix
 			pfx, err := netip.ParsePrefix(match[0])
 			if err != nil {
 				return nil, b.errf(s, "bad prefix %q", match[0])
 			}
 			r.Prefix = pfx.Masked()
-			if err := b.bgpLenMatch(s, &r, match[1:]); err != nil {
-				return nil, err
+			if rest, err = r.parseLen(match[1:]); err != nil {
+				return nil, b.errf(s, "%v", err)
 			}
+			if rest, err = r.parseMatch(rest); err != nil {
+				return nil, b.errf(s, "%v", err)
+			}
+		}
+		if len(rest) > 0 {
+			return nil, b.errf(s, "unknown match %q (want exact|orlonger|upto|length, as-path, community or large-community)", rest[0])
 		}
 		if s.block {
 			if r.Action != "permit" {
@@ -1696,84 +1751,13 @@ func (b *binder) bgpSetActions(s *stmt, r *BGPFilterRule) error {
 		if a.block {
 			return b.errf(a, "set action takes no block")
 		}
-		switch a.words[0] {
-		case "local-pref":
-			if len(a.words) != 2 {
-				return b.errf(a, "expected: local-pref <value>")
-			}
-			n, err := strconv.ParseUint(a.words[1], 10, 32)
-			if err != nil {
-				return b.errf(a, "bad local-pref %q", a.words[1])
-			}
-			r.LocalPref, r.HasLocalPref = uint32(n), true
-		case "as-prepend":
-			if len(a.words) < 2 {
-				return b.errf(a, "expected: as-prepend <asn> [<asn> ...] (one AS repeated)")
-			}
-			var asn uint64
-			for i, w := range a.words[1:] {
-				n, err := strconv.ParseUint(w, 10, 32)
-				if err != nil {
-					return b.errf(a, "bad asn %q", w)
-				}
-				if i == 0 {
-					asn = n
-				} else if n != asn {
-					return b.errf(a, "as-prepend: all ASNs must be the same (prepend one AS N times)")
-				}
-			}
-			if len(a.words)-1 > 255 {
-				// PrependN is a uint8 (as is gobgp's repeat count); a longer
-				// list would silently wrap — 300 ASNs becoming 44 prepends is
-				// a traffic-engineering knob doing something other than what
-				// the operator wrote.
-				return b.errf(a, "as-prepend: at most 255 prepends (got %d)", len(a.words)-1)
-			}
-			r.PrependAS, r.PrependN = uint32(asn), uint8(len(a.words)-1)
-		default:
-			return b.errf(a, "unknown set action %q (use local-pref, as-prepend)", a.words[0])
-		}
-	}
-	return nil
-}
-
-// bgpLenMatch parses the optional length-match keyword after a rule's prefix; w is
-// the match words after the prefix (with any trailing `then` already stripped).
-func (b *binder) bgpLenMatch(s *stmt, r *BGPFilterRule, w []string) error {
-	if len(w) == 0 || w[0] == "exact" {
-		return nil // "" = exact (default)
-	}
-	switch w[0] {
-	case "orlonger":
-		if len(w) != 1 {
-			return b.errf(s, "orlonger takes no argument")
-		}
-		r.Match = "orlonger"
-	case "upto":
-		if len(w) != 2 {
-			return b.errf(s, "expected: upto <length>")
-		}
-		n, err := strconv.ParseUint(w[1], 10, 8)
+		rest, err := r.parseSet(a.words)
 		if err != nil {
-			return b.errf(s, "bad upto length %q", w[1])
+			return b.errf(a, "%v", err)
 		}
-		r.Match, r.UpTo = "upto", uint8(n)
-	case "length":
-		if len(w) != 2 {
-			return b.errf(s, "expected: length <min>-<max>")
+		if len(rest) > 0 {
+			return b.errf(a, "%s: unexpected %q", a.words[0], rest[0])
 		}
-		lo, hi, ok := strings.Cut(w[1], "-")
-		if !ok {
-			return b.errf(s, "expected: length <min>-<max>")
-		}
-		mn, err1 := strconv.ParseUint(lo, 10, 8)
-		mx, err2 := strconv.ParseUint(hi, 10, 8)
-		if err1 != nil || err2 != nil {
-			return b.errf(s, "bad length range %q", w[1])
-		}
-		r.Match, r.Min, r.Max = "range", uint8(mn), uint8(mx)
-	default:
-		return b.errf(s, "unknown length match %q (want exact|orlonger|upto|length)", w[0])
 	}
 	return nil
 }

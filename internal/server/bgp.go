@@ -10,6 +10,7 @@ import (
 
 	"github.com/atoonk/teraplane/api"
 	"github.com/atoonk/teraplane/internal/bgp"
+	"github.com/atoonk/teraplane/internal/config"
 )
 
 // gatherBGP returns the embedded speaker's state, or Enabled=false if BGP is off.
@@ -39,6 +40,24 @@ func (s *Server) gatherBGP() api.BGPState {
 		}
 		out.Filters = append(out.Filters, fh)
 	}
+	servers := s.engine.BGPServers()
+	for _, t := range slices.Sorted(maps.Keys(servers)) {
+		for _, c := range servers[t].Caches {
+			out.RPKICaches = append(out.RPKICaches, api.BGPCache{Table: t, Address: c.Address, Up: c.Up,
+				Serial: c.Serial, RecordsV4: c.RecordsV4, RecordsV6: c.RecordsV6})
+		}
+		for _, st := range servers[t].Stations {
+			out.Stations = append(out.Stations, api.BGPStation{Table: t, Address: st.Address, Up: st.Up})
+		}
+	}
+	for _, r := range s.engine.BGPRanges() {
+		ar := api.BGPRange{Group: r.Group, Limit: r.Limit, Neighbors: r.Neighbors, Refused: r.Refused}
+		for _, p := range r.Ranges {
+			ar.Prefixes = append(ar.Prefixes, p.String())
+		}
+		out.Ranges = append(out.Ranges, ar)
+	}
+	bg := s.engine.BGPConfig()
 	for _, n := range s.engine.BGPNeighbors() {
 		var heldSince string
 		var heldSecs int64
@@ -46,7 +65,12 @@ func (s *Server) gatherBGP() api.BGPState {
 			heldSince = n.HeldSince.UTC().Format(time.RFC3339)
 			heldSecs = int64(time.Since(n.HeldSince) / time.Second)
 		}
-		out.Neighbors = append(out.Neighbors, api.BGPNeighborInfo{
+		var conf config.BGPNeighbor
+		if a, err := netip.ParseAddr(n.Address); err == nil && bg != nil && bg.Neighbors[a] != nil {
+			conf = *bg.Neighbors[a]
+		}
+		info := api.BGPNeighborInfo{
+			Description:        conf.Description,
 			Held:               n.Held,
 			HeldInterfaces:     n.HeldIfs,
 			HeldSince:          heldSince,
@@ -74,7 +98,24 @@ func (s *Server) gatherBGP() api.BGPState {
 			HoldTime:       n.HoldTime,
 			Keepalive:      n.Keepalive,
 			NegotiatedHold: n.NegotiatedHold,
-		})
+		}
+		if bg != nil && conf.PeerAS != 0 {
+			info.LocalAS, info.IBGP = bg.EffectiveLocalAS(&conf), bg.IsIBGP(&conf)
+			info.Group, info.Dynamic = conf.Group, conf.Dynamic
+			info.TTLSecurity, info.MD5 = conf.TTLSecurity, conf.MD5Key != ""
+			if a, err := netip.ParseAddr(n.Address); err == nil {
+				d := s.engine.BGPPeerDrops(a)
+				info.TTLDrops, info.MD5Drops = d.TTL, d.MD5
+				v4, v6 := conf.Families(a)
+				if v4 {
+					info.Families = append(info.Families, "ipv4")
+				}
+				if v6 {
+					info.Families = append(info.Families, "ipv6")
+				}
+			}
+		}
+		out.Neighbors = append(out.Neighbors, info)
 	}
 	return out
 }
@@ -155,7 +196,7 @@ func (s *Server) stateBGPNeighborFilters(w http.ResponseWriter, r *http.Request)
 	}
 	out := api.BGPNeighborFilters{Neighbor: ip}
 	if addr, perr := netip.ParseAddr(ip); perr == nil {
-		if cfg := s.engine.ActiveConfig().Effective.Routing.BGP; cfg != nil {
+		if cfg := s.engine.BGPConfig(); cfg != nil {
 			if n := cfg.Neighbors[addr]; n != nil {
 				out.Configured = api.BGPConfiguredFilters{Import: n.Import, Export: n.Export}
 			}

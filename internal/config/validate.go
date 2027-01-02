@@ -1842,6 +1842,22 @@ func validateBGP(c *Config, addf, addBoot func(string, ...any)) {
 			addf("bgp: redistribute %q is not supported (use static or connected)", k)
 		}
 	}
+	validateBGPGroups(bg, addf)
+	for _, name := range sortedKeys(bg.Groups) {
+		g := bg.Groups[name]
+		if a := g.LocalAddress; a.IsValid() && !addrIsRouterOwned(c, a) {
+			addf("bgp group %s: local-address %s is not a configured interface address", name, a)
+		} else if !a.IsValid() {
+			for _, p := range g.ListenRanges {
+				if !c.mainOverlaps(p) {
+					addf("bgp group %s: the router has no address in table main on listen-range %s; add `local-address <router IP>`", name, p)
+				}
+			}
+		}
+	}
+	bg = bg.Expanded() // from here on a neighbor has what its group gives it
+	validateBGPServers(bg, addf)
+	validateBGPSession(bg, addf)
 	// aspathRegexpMagic is what gobgp substitutes for `_` before compiling an
 	// as-path regex (internal/pkg/table/policy.go, ASPATH_REGEXP_MAGIC): the
 	// separator class that makes "_174_" mean "AS 174 anywhere in the path". The
@@ -1858,8 +1874,39 @@ func validateBGP(c *Config, addf, addBoot func(string, ...any)) {
 			// Set actions are permit-only. BOTH parsers enforce this, which is
 			// exactly the problem: the rule lived in two places and in neither
 			// of the ones every path funnels through. Validation is that place.
-			if (r.HasLocalPref || r.PrependN > 0) && r.Action != "permit" {
-				addf("bgp filter %s: set actions (local-pref / as-prepend) are only valid on permit rules", name)
+			if r.HasSet() && r.Action != "permit" {
+				addf("bgp filter %s: set actions are only valid on permit rules", name)
+			}
+			for _, e := range []struct {
+				kw, set string
+				valid   func(string) bool
+			}{{"community", r.SetCommunity, validBGPCommunity}, {"large-community", r.SetLargeCommunity, validBGPLargeCommunity}} {
+				if e.set == "" {
+					continue
+				}
+				edit, ok := ParseBGPCommunityEdit(e.set)
+				if !ok || (edit.Op != "add" && edit.Op != "set" && edit.Op != "delete") || slices.ContainsFunc(edit.List, func(c string) bool { return !e.valid(c) }) {
+					addf("bgp filter %s: bad %s action %q", name, e.kw, e.set)
+				}
+			}
+			if r.Community != "" && !validBGPCommunity(r.Community) {
+				addf("bgp filter %s: bad community %q", name, r.Community)
+			}
+			if r.LargeCommunity != "" && !validBGPLargeCommunity(r.LargeCommunity) {
+				addf("bgp filter %s: bad large-community %q", name, r.LargeCommunity)
+			}
+			if r.RPKI != "" && !validBGPValidity(r.RPKI) {
+				addf("bgp filter %s: bad rpki %q", name, r.RPKI)
+			}
+			switch r.NextHop {
+			case "", BGPNextHopSelf, BGPNextHopUnchanged, BGPNextHopPeer:
+			default:
+				a, err := netip.ParseAddr(r.NextHop)
+				if err != nil || a.Zone() != "" || a.IsUnspecified() {
+					addf("bgp filter %s: bad next-hop %q", name, r.NextHop)
+				} else if r.Prefix.IsValid() && a.Is4() != r.Prefix.Addr().Is4() {
+					addf("bgp filter %s: next-hop %s is a different family than %s", name, r.NextHop, r.Prefix)
+				}
 			}
 			// as-prepend needs a real AS.
 			if r.PrependN > 0 && r.PrependAS == 0 {
@@ -1882,7 +1929,9 @@ func validateBGP(c *Config, addf, addBoot func(string, ...any)) {
 					addf("bgp filter %s: as-path %q is not a valid regular expression: %v",
 						name, r.AsPath, err)
 				}
-				continue
+			}
+			if !r.Prefix.IsValid() && (r.AsPath != "" || r.Community != "" || r.LargeCommunity != "" || r.RPKI != "") {
+				continue // the other conditions stand without a prefix
 			}
 			if !r.Prefix.IsValid() {
 				addf("bgp filter %s: invalid prefix", name)
@@ -1974,6 +2023,23 @@ func validateBGP(c *Config, addf, addBoot func(string, ...any)) {
 		for _, ref := range append(append([]string{}, n.Import...), n.Export...) {
 			if bg.Filters[ref] == nil {
 				addf("bgp neighbor %s: filter %q is not defined", ip, ref)
+			}
+		}
+		validateBGPFamilies(ip, n, bg, addf)
+		if slices.ContainsFunc(chainRules(bg, n.Export), func(r BGPFilterRule) bool { return r.RPKI != "" }) {
+			addf("bgp neighbor %s: rpki is a condition for import filters", ip)
+		}
+		// The next hops that mean something in one direction only.
+		for _, r := range chainRules(bg, n.Import) {
+			if r.NextHop == BGPNextHopSelf || r.NextHop == BGPNextHopUnchanged {
+				addf("bgp neighbor %s: next-hop %s is for export filters", ip, r.NextHop)
+				break
+			}
+		}
+		for _, r := range chainRules(bg, n.Export) {
+			if r.NextHop == BGPNextHopPeer {
+				addf("bgp neighbor %s: next-hop %s is for import filters", ip, r.NextHop)
+				break
 			}
 		}
 		if n.RemovePrivateAS != "" && n.RemovePrivateAS != "all" && n.RemovePrivateAS != "replace" {
@@ -3053,8 +3119,8 @@ func chainRules(bg *BGPConfig, names []string) []BGPFilterRule {
 //
 // Deliberately conservative -- it reports only when the earlier rule provably
 // subsumes the later one, so a warning is never wrong:
-//   - both must be prefix rules (an as-path condition is a second, independent
-//     condition; a prefix rule cannot subsume it and vice versa)
+//   - the earlier rule matches on its prefix alone (any further condition, such
+//     as an as-path, lets some of the later rule's routes past it)
 //   - the earlier prefix must contain the later one, in the same family
 //   - the earlier length window must cover the later one entirely
 //
@@ -3074,12 +3140,12 @@ func warnShadowedRules(name string, rules []BGPFilterRule, addf func(string, ...
 		return
 	}
 	for i, later := range rules {
-		if later.AsPath != "" || !later.Prefix.IsValid() {
+		if !later.Prefix.IsValid() {
 			continue
 		}
 		lmin, lmax := later.LenBounds()
 		for j, earlier := range rules[:i] {
-			if earlier.AsPath != "" || !earlier.Prefix.IsValid() {
+			if !earlier.PrefixOnly() {
 				continue
 			}
 			if earlier.Prefix.Addr().Is4() != later.Prefix.Addr().Is4() {
@@ -3099,7 +3165,7 @@ func warnShadowedRules(name string, rules []BGPFilterRule, addf func(string, ...
 			addf("bgp filter %s: rule %d (%s %s) can never match: rule %d (%s %s) "+
 				"already matches everything it does, and the first match wins -- "+
 				"every route this rule was written for is %s by the earlier rule",
-				name, i+1, later.Action, later.Prefix.String()+bgpLenMatchStr(later),
+				name, i+1, later.Action, later.matchStr(),
 				j+1, earlier.Action,
 				earlier.Prefix.String()+bgpLenMatchStr(earlier), verb)
 			break
@@ -3117,7 +3183,7 @@ func warnShadowedRules(name string, rules []BGPFilterRule, addf func(string, ...
 // errors (each is a legitimate thing to configure deliberately), so each is a
 // warning that names the consequence rather than a refusal.
 func warnBGPFilters(c *Config, addf func(string, ...any)) {
-	bg := c.Routing.BGP
+	bg := c.Routing.BGP.Expanded()
 	if bg == nil {
 		return
 	}
@@ -3139,7 +3205,7 @@ func warnBGPFilters(c *Config, addf func(string, ...any)) {
 			// filter is usually even named accept-all -- and it does not look
 			// like a mistake afterwards, because one route does arrive and every
 			// "is the session working" check passes.
-			if r.AsPath == "" && r.Prefix.IsValid() && r.Prefix.Bits() == 0 && r.Match == "" {
+			if r.PrefixOnly() && r.Prefix.Bits() == 0 && r.Match == "" {
 				addf("bgp filter %s: rule %d (%s %s) matches the DEFAULT ROUTE ONLY, "+
 					"not every prefix, because the match keyword defaults to `exact`. "+
 					"Write `%s %s orlonger` to mean every prefix, or keep this if the "+
@@ -3148,6 +3214,10 @@ func warnBGPFilters(c *Config, addf func(string, ...any)) {
 			}
 		}
 		warnShadowedRules(name, f.Rules, addf)
+		if len(bg.RPKICaches) == 0 && slices.ContainsFunc(f.Rules, func(r BGPFilterRule) bool { return r.RPKI != "" }) {
+			addf("bgp filter %s matches the rpki state, and there is no rpki-cache: "+
+				"every route is not-found", name)
+		}
 	}
 	neighbors := make([]netip.Addr, 0, len(bg.Neighbors))
 	for ip := range bg.Neighbors {
@@ -3187,7 +3257,7 @@ func warnBGPFilters(c *Config, addf func(string, ...any)) {
 		// LOCAL_PREF is not an inter-AS attribute: gobgp strips it from every
 		// eBGP advertisement AFTER export policy runs, so the set action is
 		// computed and thrown away. Only worth saying for an eBGP session.
-		if n.PeerAS != 0 && n.PeerAS != bg.LocalAS {
+		if n.PeerAS != 0 && !bg.IsIBGP(n) {
 			for _, fname := range n.Export {
 				f := bg.Filters[fname]
 				if f == nil {

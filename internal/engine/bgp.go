@@ -104,8 +104,8 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 	if full == nil {
 		return nil
 	}
-	bg := full.Routing.BGP
-	if bg == nil || len(bg.Neighbors) == 0 {
+	bg := full.Routing.BGP.Expanded()
+	if bg == nil {
 		return nil
 	}
 
@@ -171,6 +171,18 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 		}
 	}
 
+	for _, name := range slices.Sorted(maps.Keys(bg.Groups)) {
+		for _, src := range rangeListens(units, bg.Groups[name]) {
+			if a := get(tableKey("")); !a.srcSeen[src] {
+				a.srcSeen[src] = true
+				a.listens = append(a.listens, src)
+			}
+		}
+	}
+	if len(byTable) == 0 {
+		return nil
+	}
+
 	out := map[string]bgpInstance{}
 	for t, a := range byTable {
 		sort.Slice(a.listens, func(i, j int) bool { return a.listens[i].Less(a.listens[j]) })
@@ -178,23 +190,40 @@ func bgpPlan(full *config.Config) map[string]bgpInstance {
 		for i, l := range a.listens {
 			nets[i] = listenPfx(t, l)
 		}
-		out[t] = bgpInstance{
-			cfg: &config.BGPConfig{
-				LocalAS:      bg.LocalAS,
-				RouterID:     bg.RouterID,
-				Redistribute: bg.Redistribute,
-				Filters:      bg.Filters,
-				// A per-table speaker is built field by field here, so
-				// anything global that is NOT copied is silently lost: that is
-				// how multipath first shipped configured-but-inert.
-				Multipath: bg.Multipath,
-				Neighbors: a.neighbors,
-			},
-			listenNets: nets,
-			sources:    plannedSources(a.neighbors, a.own, nets),
+		// The whole block with this table's neighbors. It was copied field by
+		// field, and a global setting left out was silently lost: that is how
+		// multipath first shipped configured-but-inert.
+		cfg := *bg
+		cfg.Neighbors = a.neighbors
+		sources := plannedSources(a.neighbors, a.own, nets)
+		for ip, n := range a.neighbors {
+			if n.OtherFamily(ip) {
+				nn := *n // the configuration's own is not written
+				nn.OtherNextHop = otherFamilyAddr(units, t, sources[ip])
+				a.neighbors[ip] = &nn
+			}
 		}
+		out[t] = bgpInstance{cfg: &cfg, listenNets: nets, sources: sources}
 	}
 	return out
+}
+
+// otherFamilyAddr is the address of the other family on the interface of table
+// that has src: what a peer of a session from src can be told as the next hop of
+// that family's routes. None when the interface has none, link-local ones not
+// counted.
+func otherFamilyAddr(units []unitAddrs, table string, src netip.Addr) netip.Addr {
+	for _, u := range units {
+		if u.table != table || !slices.ContainsFunc(u.addrs, func(p netip.Prefix) bool { return p.Addr() == src }) {
+			continue
+		}
+		for _, p := range u.addrs {
+			if a := p.Addr(); a.Is4() != src.Is4() && !a.IsLinkLocalUnicast() {
+				return a
+			}
+		}
+	}
+	return netip.Addr{}
 }
 
 // plannedSources is the address each neighbor's session is sourced from when
@@ -301,6 +330,10 @@ func sortedUnits(full *config.Config) []unitAddrs {
 func (e *Engine) applyBGPLocked(old, new *config.Config) []string {
 	var problems []string
 	reported := map[string]bool{} // tables that already contributed a problem
+	old = bgpWithDynamic(old, e.bgpDynWas)
+	e.bgpDynamicKeepLocked(new)
+	new = e.bgpEffLocked(new)
+	e.bgpDynWas = maps.Clone(e.bgpDyn)
 	newPlan := bgpPlan(new)
 	var oldPlan map[string]bgpInstance
 	if old != nil {
@@ -548,7 +581,7 @@ func (e *Engine) bgpTakenListensLocked(table string, inst bgpInstance) (why []st
 // bgpListeningLocked says whether every table with neighbors under eff has a
 // speaker, and each listens where it should. Caller holds e.mu.
 func (e *Engine) bgpListeningLocked(eff *config.Config) bool {
-	for t, inst := range bgpPlan(eff) {
+	for t, inst := range bgpPlan(e.bgpEffLocked(eff)) {
 		if m := e.bgpMgrs[t]; m == nil || !m.ListensInSync(e.bgpListensLocked(t, inst)) {
 			return false
 		}
@@ -590,6 +623,7 @@ func (e *Engine) startInstanceLocked(table string, inst bgpInstance, full *confi
 		}
 		return fmt.Errorf("bgp table %s: the speaker did not start: %s", table, why)
 	}
+	bgp.SetUnknownPeer(e.bgpUnknownPeer)
 	m, err := bgp.Start(inst.cfg, listens, e.host, e.bgpLog, e.bgpOnBest(table, e.bgpEpoch[table]),
 		append([]bgp.StartOption{bgp.WithHeld(e.bgpHeldLocked(table)), bgp.WithSources(e.bgpSourcesLocked(table)),
 			bgp.WithEstablished(e.bgpNoteWorked(table)), bgp.WithLost(e.bgpLost)}, e.bgpStartOpts...)...)
@@ -721,6 +755,18 @@ func redistributeRoutes(full *config.Config, table string, listenNets, held []ne
 			}
 		} else if !v6.IsValid() {
 			v6 = l.Addr()
+		}
+	}
+	// A neighbor can exchange the family its session is not of.
+	for ip, n := range bg.Expanded().Neighbors {
+		if tableKey(n.Table) == table {
+			f4, f6 := n.Families(ip)
+			if f4 && !v4.IsValid() {
+				v4 = netip.IPv4Unspecified()
+			}
+			if f6 && !v6.IsValid() {
+				v6 = netip.IPv6Unspecified()
+			}
 		}
 	}
 	kinds := map[string]bool{}
@@ -1054,6 +1100,7 @@ func (e *Engine) buildPeerTableLocked(cfg *config.BGPConfig) {
 		}
 	}
 	e.peerTable.Store(&m)
+	e.bgpSecureLocked(cfg)
 }
 
 // BGPListens returns the addresses the speakers listen on, which are the ones
@@ -1071,6 +1118,23 @@ func (e *Engine) BGPListens() []netip.Addr {
 	return slices.Compact(out)
 }
 
+// BGPServers is what a table's speaker talks to besides its peers.
+type BGPServers struct {
+	Caches   []bgp.CacheState
+	Stations []bgp.StationState
+}
+
+// BGPServers lists each speaker's RPKI caches and BMP stations, for `show bgp`.
+func (e *Engine) BGPServers() map[string]BGPServers {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := map[string]BGPServers{}
+	for t, m := range e.bgpMgrs {
+		out[t] = BGPServers{Caches: m.Caches(), Stations: m.Stations()}
+	}
+	return out
+}
+
 // BGPEnabled reports whether any BGP speaker is running, or should be: a
 // neighbor is configured (for show bgp / metrics).
 func (e *Engine) BGPEnabled() bool {
@@ -1083,7 +1147,7 @@ func (e *Engine) BGPEnabled() bool {
 // the views list them: IDLE, and held for want of their source, or not started
 // for what kept the speaker from starting. Caller holds e.mu.
 func (e *Engine) bgpWaitingLocked() (out []bgp.NeighborState) {
-	bg := e.active.Load().Effective.Routing.BGP
+	bg := e.bgpEffLocked(e.active.Load().Effective).Routing.BGP.Expanded()
 	if bg == nil {
 		return nil
 	}

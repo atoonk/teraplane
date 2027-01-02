@@ -257,7 +257,7 @@ func (m *Manager) collectPaths(pfx netip.Prefix, paths []pathIn, multipath bool,
 						break
 					}
 				}
-				if !dup {
+				if !dup && (look.maxPaths == 0 || len(r.NextHops) < look.maxPaths) {
 					r.NextHops = append(r.NextHops, nh)
 				}
 			}
@@ -371,6 +371,8 @@ func pathTies(a, b pathCompare) bool {
 type neighborSnap struct {
 	table map[netip.Addr]string
 	ibgp  map[netip.Addr]bool
+	// maxPaths is the most next hops a route gets; 0 = no limit.
+	maxPaths int
 }
 
 func (n neighborSnap) tableForNeighbor(ip netip.Addr) string { return n.table[ip] }
@@ -379,7 +381,7 @@ func (n neighborSnap) isIBGP(ip netip.Addr) bool             { return n.ibgp[ip]
 func (m *Manager) neighborSnapshot() neighborSnap {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return neighborSnap{table: maps.Clone(m.neighborTable), ibgp: maps.Clone(m.neighborIBGP)}
+	return neighborSnap{table: maps.Clone(m.neighborTable), ibgp: maps.Clone(m.neighborIBGP), maxPaths: m.maxPaths}
 }
 
 // nlriPrefix is the prefix of a unicast NLRI, equal to parsing its String().

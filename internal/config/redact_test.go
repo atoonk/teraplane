@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -23,7 +24,10 @@ func TestRedactCoversEveryInlineSecret(t *testing.T) {
 	cfg := &Config{Interfaces: map[string]*Interface{
 		"wg0":    {Wireguard: &WireguardConfig{PrivateKey: marker}},
 		"memif0": {Memif: &MemifConfig{Secret: marker}},
-	}}
+	}, Routing: Routing{BGP: &BGPConfig{
+		Neighbors: map[netip.Addr]*BGPNeighbor{netip.MustParseAddr("10.0.0.2"): {MD5Key: marker}},
+		Groups:    map[string]*BGPNeighbor{"g": {MD5Key: marker}},
+	}}}
 	// Every secret-looking field must be reachable from this fixture, or the
 	// test cannot prove Redact covers it.
 	var set, leaked []string
@@ -86,7 +90,7 @@ func TestRedactCoversEveryInlineSecret(t *testing.T) {
 	// AND in Redact, or the walk above fails first.
 	for _, name := range set {
 		switch name {
-		case "Config.Interfaces.Wireguard.PrivateKey", "Config.Interfaces.Memif.Secret":
+		case "Config.Interfaces.Wireguard.PrivateKey", "Config.Interfaces.Memif.Secret", "Config.Routing.BGP.Neighbors.MD5Key", "Config.Routing.BGP.Groups.MD5Key":
 		default:
 			t.Errorf("%s is a secret this test did not expect; teach Redact about it", name)
 		}

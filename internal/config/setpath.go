@@ -26,9 +26,13 @@ import (
 
 // ApplySet applies one set/delete/activate/deactivate line to cfg.
 func ApplySet(cfg *Config, line string) error {
-	f := strings.Fields(strings.TrimSpace(line))
-	if len(f) == 0 || strings.HasPrefix(f[0], "#") {
+	line = strings.TrimSpace(line)
+	if line == "" || line[0] == '#' {
 		return nil // blank/comment lines are fine in a pasted batch
+	}
+	f, err := setWords(line)
+	if err != nil {
+		return err
 	}
 	verb, path := f[0], f[1:]
 	switch verb {
@@ -38,7 +42,7 @@ func ApplySet(cfg *Config, line string) error {
 		list := false
 		for i, w := range path {
 			list = list || w == quotedList
-			if strings.Contains(w, `"`) || (!bareWord(w) && !list && (i == 0 || !quotedAfter[path[i-1]])) {
+			if strings.Contains(w, `"`) || w == "" || (!bareWord(w) && !list && (i == 0 || !quotedAfter[path[i-1]])) {
 				return fmt.Errorf("%q: a name or value here cannot contain a quote or any of ; { } [ ] #", w)
 			}
 		}
@@ -51,6 +55,35 @@ func ApplySet(cfg *Config, line string) error {
 		return applyPath(cfg, path, opDeactivate)
 	default:
 		return fmt.Errorf("unknown verb %q (set | delete | activate | deactivate)", verb)
+	}
+}
+
+// textAfter are the statements whose value is free text. In a set line, as in
+// the config file, it is written in double quotes and may hold spaces.
+var textAfter = map[string]bool{"description": true, "shutdown": true}
+
+// setWords splits a set line at its spaces, except in the quoted text of a
+// textAfter statement. That text has no escapes, as in the config file.
+func setWords(line string) ([]string, error) {
+	var f []string
+	for {
+		line = strings.TrimLeft(line, " \t\r\n")
+		if line == "" {
+			return f, nil
+		}
+		if line[0] == '"' && len(f) > 0 && textAfter[f[len(f)-1]] {
+			text, rest, ok := strings.Cut(line[1:], `"`)
+			if !ok || rest != "" && !strings.ContainsAny(rest[:1], " \t\r\n") {
+				return nil, fmt.Errorf("%s: the text ends with a double quote, and cannot contain one", f[len(f)-1])
+			}
+			f, line = append(f, text), rest
+			continue
+		}
+		i := strings.IndexAny(line, " \t\r\n")
+		if i < 0 {
+			i = len(line)
+		}
+		f, line = append(f, line[:i]), line[i:]
 	}
 }
 
@@ -1274,11 +1307,12 @@ func pathBGP(cfg *Config, p []string, o op) error {
 	case "multipath":
 		// Installing every equal-best path rather than one; `delete` turns it
 		// back off, which is the default.
-		if len(p) != 1 {
-			return fmt.Errorf("usage: set routing bgp multipath")
+		if o == opDelete {
+			b := ensure()
+			b.Multipath, b.MaxPaths = false, 0
+			return nil
 		}
-		ensure().Multipath = o == opSet
-		return nil
+		return setBGPMultipath(ensure(), p[1:])
 	case "router-id":
 		if o == opDelete {
 			return fmt.Errorf("cannot delete router-id; `delete routing bgp` removes the whole block")
@@ -1322,131 +1356,39 @@ func pathBGP(cfg *Config, p []string, o op) error {
 			}
 			return fmt.Errorf("usage: set routing bgp neighbor %s {peer-as <n>|table <name>}", ip)
 		}
-		switch p[2] {
-		case "name":
-			if o == opDelete {
-				n.Name = ""
-				return nil
-			}
-			if len(p) != 4 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s name <name>", ip)
-			}
-			if _, err := netip.ParseAddr(p[3]); err == nil {
-				return fmt.Errorf("neighbor name %q is an IP address; names must not look "+
-					"like addresses", p[3])
-			}
-			n.Name = p[3]
-			return nil
-		case "peer-as":
-			if o == opDelete {
-				return fmt.Errorf("cannot delete peer-as; `delete routing bgp neighbor %s` removes the neighbor", ip)
-			}
-			if len(p) != 4 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s peer-as <n>", ip)
-			}
-			as, err := strconv.ParseUint(p[3], 10, 32)
-			if err != nil || as == 0 {
-				return fmt.Errorf("bad peer-as %q", p[3])
-			}
-			n.PeerAS = uint32(as)
-			return nil
-		case "table":
-			if o == opDelete {
-				n.Table = "" // back to main
-				return nil
-			}
-			if len(p) != 4 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s table <name>", ip)
-			}
-			n.Table = p[3]
-			return nil
-		case "local-address":
-			if o == opDelete {
-				n.LocalAddress = netip.Addr{} // back to auto-source
-				return nil
-			}
-			if len(p) != 4 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s local-address <ip>", ip)
-			}
-			la, err := netip.ParseAddr(p[3])
-			if err != nil {
-				return fmt.Errorf("bad local-address %q", p[3])
-			}
-			n.LocalAddress = la
-			return nil
-		case "max-prefix":
-			// set routing bgp neighbor <ip> max-prefix <count> [threshold <pct>] [warn-only]
-			if o == opDelete {
-				n.MaxPrefix, n.MaxPrefixThreshold, n.MaxPrefixWarnOnly = 0, 0, false
-				return nil
-			}
-			if len(p) < 4 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s max-prefix <count> "+
-					"[threshold <pct>] [warn-only]", ip)
-			}
-			cnt, err := strconv.ParseUint(p[3], 10, 32)
-			if err != nil || cnt == 0 {
-				return fmt.Errorf("bad max-prefix %q (want a count of 1 or more)", p[3])
-			}
-			n.MaxPrefix, n.MaxPrefixThreshold, n.MaxPrefixWarnOnly = uint32(cnt), 0, false
-			for rest := p[4:]; len(rest) > 0; {
-				switch rest[0] {
-				case "threshold":
-					if len(rest) < 2 {
-						return fmt.Errorf("usage: ... max-prefix <count> threshold <pct>")
-					}
-					pct, err := strconv.ParseUint(rest[1], 10, 8)
-					if err != nil {
-						return fmt.Errorf("bad threshold %q", rest[1])
-					}
-					n.MaxPrefixThreshold, rest = uint8(pct), rest[2:]
-				case "warn-only":
-					n.MaxPrefixWarnOnly, rest = true, rest[1:]
-				default:
-					return fmt.Errorf("unknown max-prefix option %q (want threshold or warn-only)", rest[0])
-				}
-			}
-			return nil
-		case "remove-private-as":
-			if o == opDelete {
-				n.RemovePrivateAS = ""
-				return nil
-			}
-			mode := "all"
-			if len(p) == 4 {
-				mode = p[3]
-			} else if len(p) != 3 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s remove-private-as [all|replace]", ip)
-			}
-			if mode != "all" && mode != "replace" {
-				return fmt.Errorf("remove-private-as: want `all` or `replace`, got %q", mode)
-			}
-			n.RemovePrivateAS = mode
-			return nil
-		case "bfd":
-			return pathBFD(&n.BFD, p[2:], o)
-		case "import", "export":
-			if o == opDelete {
-				if p[2] == "import" {
-					n.Import = nil
-				} else {
-					n.Export = nil
-				}
-				return nil
-			}
-			if len(p) < 4 {
-				return fmt.Errorf("usage: set routing bgp neighbor %s %s <filter> [<filter> ...]", ip, p[2])
-			}
-			names := append([]string(nil), p[3:]...)
-			if p[2] == "import" {
-				n.Import = names
-			} else {
-				n.Export = names
-			}
-			return nil
-		default:
-			return fmt.Errorf("unknown bgp neighbor statement %q", p[2])
+		return pathBGPNeighbor(n, "neighbor "+ip.String(), p, o)
+	case "group":
+		if len(p) < 2 {
+			return fmt.Errorf("usage: set routing bgp group <name> <neighbor setting>")
 		}
+		b := ensure()
+		g := b.Groups[p[1]]
+		if o == opDelete {
+			if g == nil {
+				return fmt.Errorf("no bgp group %s", p[1])
+			}
+			if len(p) == 2 {
+				delete(b.Groups, p[1])
+				if len(b.Groups) == 0 {
+					b.Groups = nil
+				}
+				return nil
+			}
+			if p[2] == "peer-as" { // a neighbor needs one, a group does not
+				g.PeerAS = 0
+				return nil
+			}
+		} else if g == nil {
+			if b.Groups == nil {
+				b.Groups = map[string]*BGPNeighbor{}
+			}
+			g = &BGPNeighbor{}
+			b.Groups[p[1]] = g
+		}
+		if len(p) == 2 {
+			return nil
+		}
+		return pathBGPNeighbor(g, "group "+p[1], p, o)
 	case "redistribute":
 		if len(p) != 2 {
 			return fmt.Errorf("usage: set routing bgp redistribute static|connected")
@@ -1497,14 +1439,12 @@ func pathBGP(cfg *Config, p []string, o op) error {
 			}
 			// Without set actions the delete names the match, and removes
 			// every rule with it whatever it sets; with them, only the exact rule.
-			withActions := rule.HasLocalPref || rule.PrependN > 0
+			withActions := rule.HasSet()
 			kept := f.Rules[:0:0]
 			for _, r := range f.Rules {
 				same := r == rule
 				if !withActions {
-					m := r
-					m.LocalPref, m.HasLocalPref, m.PrependAS, m.PrependN = 0, false, 0, 0
-					same = m == rule
+					same = r.MatchOnly() == rule
 				}
 				if !same {
 					kept = append(kept, r)
@@ -1533,7 +1473,160 @@ func pathBGP(cfg *Config, p []string, o op) error {
 		f.Rules = append(f.Rules, rule) // append (ordered)
 		return nil
 	default:
-		return fmt.Errorf("unknown bgp statement %q", p[0])
+		if o == opDelete && cfg.Routing.BGP == nil {
+			return fmt.Errorf("no bgp block")
+		}
+		known, err := setBGPGlobal(ensure(), p, o == opDelete)
+		if err != nil {
+			return err
+		}
+		if !known {
+			return fmt.Errorf("unknown bgp statement %q", p[0])
+		}
+		return nil
+	}
+}
+
+// pathBGPNeighbor handles one setting (p[2] on) of a neighbor or a group; what
+// names it in errors.
+func pathBGPNeighbor(n *BGPNeighbor, what string, p []string, o op) error {
+	switch p[2] {
+	case "name":
+		if o == opDelete {
+			n.Name = ""
+			return nil
+		}
+		if len(p) != 4 {
+			return fmt.Errorf("usage: set routing bgp %s name <name>", what)
+		}
+		if _, err := netip.ParseAddr(p[3]); err == nil {
+			return fmt.Errorf("neighbor name %q is an IP address; names must not look "+
+				"like addresses", p[3])
+		}
+		n.Name = p[3]
+		return nil
+	case "peer-as":
+		if o == opDelete {
+			return fmt.Errorf("cannot delete peer-as; `delete routing bgp %s` removes it", what)
+		}
+		if len(p) != 4 {
+			return fmt.Errorf("usage: set routing bgp %s peer-as <n>", what)
+		}
+		as, err := strconv.ParseUint(p[3], 10, 32)
+		if err != nil || as == 0 {
+			return fmt.Errorf("bad peer-as %q", p[3])
+		}
+		n.PeerAS = uint32(as)
+		return nil
+	case "table":
+		if o == opDelete {
+			n.Table = "" // back to main
+			return nil
+		}
+		if len(p) != 4 {
+			return fmt.Errorf("usage: set routing bgp %s table <name>", what)
+		}
+		n.Table = p[3]
+		return nil
+	case "local-address":
+		if o == opDelete {
+			n.LocalAddress = netip.Addr{} // back to auto-source
+			return nil
+		}
+		if len(p) != 4 {
+			return fmt.Errorf("usage: set routing bgp %s local-address <ip>", what)
+		}
+		la, err := netip.ParseAddr(p[3])
+		if err != nil {
+			return fmt.Errorf("bad local-address %q", p[3])
+		}
+		n.LocalAddress = la
+		return nil
+	case "max-prefix":
+		// set routing bgp neighbor <ip> max-prefix <count> [threshold <pct>] [warn-only]
+		if o == opDelete {
+			n.MaxPrefix, n.MaxPrefixThreshold, n.MaxPrefixWarnOnly = 0, 0, false
+			return nil
+		}
+		if len(p) < 4 {
+			return fmt.Errorf("usage: set routing bgp %s max-prefix <count> "+
+				"[threshold <pct>] [warn-only]", what)
+		}
+		cnt, err := strconv.ParseUint(p[3], 10, 32)
+		if err != nil || cnt == 0 {
+			return fmt.Errorf("bad max-prefix %q (want a count of 1 or more)", p[3])
+		}
+		n.MaxPrefix, n.MaxPrefixThreshold, n.MaxPrefixWarnOnly = uint32(cnt), 0, false
+		for rest := p[4:]; len(rest) > 0; {
+			switch rest[0] {
+			case "threshold":
+				if len(rest) < 2 {
+					return fmt.Errorf("usage: ... max-prefix <count> threshold <pct>")
+				}
+				pct, err := strconv.ParseUint(rest[1], 10, 8)
+				if err != nil {
+					return fmt.Errorf("bad threshold %q", rest[1])
+				}
+				n.MaxPrefixThreshold, rest = uint8(pct), rest[2:]
+			case "warn-only":
+				n.MaxPrefixWarnOnly, rest = true, rest[1:]
+			default:
+				return fmt.Errorf("unknown max-prefix option %q (want threshold or warn-only)", rest[0])
+			}
+		}
+		return nil
+	case "remove-private-as":
+		if o == opDelete {
+			n.RemovePrivateAS = ""
+			return nil
+		}
+		mode := "all"
+		if len(p) == 4 {
+			mode = p[3]
+		} else if len(p) != 3 {
+			return fmt.Errorf("usage: set routing bgp %s remove-private-as [all|replace]", what)
+		}
+		if mode != "all" && mode != "replace" {
+			return fmt.Errorf("remove-private-as: want `all` or `replace`, got %q", mode)
+		}
+		n.RemovePrivateAS = mode
+		return nil
+	case "bfd":
+		return pathBFD(&n.BFD, p[2:], o)
+	case "import", "export":
+		if o == opDelete {
+			if p[2] == "import" {
+				n.Import = nil
+			} else {
+				n.Export = nil
+			}
+			return nil
+		}
+		if len(p) < 4 {
+			return fmt.Errorf("usage: set routing bgp %s %s <filter> [<filter> ...]", what, p[2])
+		}
+		names := append([]string(nil), p[3:]...)
+		if p[2] == "import" {
+			n.Import = names
+		} else {
+			n.Export = names
+		}
+		return nil
+	default:
+		if o == opDelete {
+			if !clearBGPNeighbor(n, p[2]) {
+				return fmt.Errorf("unknown bgp neighbor statement %q", p[2])
+			}
+			return nil
+		}
+		known, err := setBGPNeighbor(n, p[2:])
+		if err != nil {
+			return fmt.Errorf("bgp %s: %w", what, err)
+		}
+		if !known {
+			return fmt.Errorf("unknown bgp neighbor statement %q", p[2])
+		}
+		return nil
 	}
 }
 
@@ -1541,96 +1634,41 @@ func pathBGP(cfg *Config, p []string, o op) error {
 // same rule the braces config expresses, but inline instead of with a `then { }`
 // block):
 //
-//	permit|deny <prefix> [exact|orlonger|upto <N>|length <min>-<max>] [local-pref <N>] [as-prepend <asn> ...]
-//	permit|deny as-path <regex>                                       [local-pref <N>] [as-prepend <asn> ...]
+//	permit|deny <prefix> [exact|orlonger|upto <N>|length <min>-<max>] [<condition> ...] [<set> ...]
+//	permit|deny <condition> [<condition> ...] [<set> ...]
+//
+// with the conditions and set actions of the config file (bgprule.go).
 func bgpFlatRule(w []string) (BGPFilterRule, error) {
 	if len(w) < 2 || (w[0] != "permit" && w[0] != "deny") {
-		return BGPFilterRule{}, fmt.Errorf("usage: permit|deny <prefix|as-path <re>> [length] [local-pref <N>] [as-prepend <asn> ...]")
+		return BGPFilterRule{}, fmt.Errorf("usage: permit|deny <prefix> [exact|orlonger|upto <N>|length <min>-<max>] " +
+			"[as-path <re>] [community <c>] [large-community <c>] [local-pref <N>] [med <N>] [as-prepend <asn> ...] " +
+			"[next-hop <ip>|self|unchanged|peer-address] [add-community|set-community|delete-community <c> ...]")
 	}
 	r := BGPFilterRule{Action: w[0]}
-	rest := w[1:]
-	if rest[0] == "as-path" {
-		if len(rest) < 2 {
-			return r, fmt.Errorf(`expected: as-path <regex>`)
-		}
-		r.AsPath, rest = rest[1], rest[2:]
-	} else {
+	rest, err := r.parseMatch(w[1:])
+	if err != nil {
+		return r, err
+	}
+	if len(rest) == len(w)-1 { // no other condition first: a prefix
 		pfx, err := netip.ParsePrefix(rest[0])
 		if err != nil {
 			return r, fmt.Errorf("bad prefix %q", rest[0])
 		}
-		r.Prefix, rest = pfx.Masked(), rest[1:]
-		if len(rest) > 0 { // optional length keyword
-			switch rest[0] {
-			case "exact":
-				rest = rest[1:]
-			case "orlonger":
-				r.Match, rest = "orlonger", rest[1:]
-			case "upto":
-				if len(rest) < 2 {
-					return r, fmt.Errorf("expected: upto <length>")
-				}
-				n, err := strconv.ParseUint(rest[1], 10, 8)
-				if err != nil {
-					return r, fmt.Errorf("bad upto length %q", rest[1])
-				}
-				r.Match, r.UpTo, rest = "upto", uint8(n), rest[2:]
-			case "length":
-				if len(rest) < 2 {
-					return r, fmt.Errorf("expected: length <min>-<max>")
-				}
-				lo, hi, ok := strings.Cut(rest[1], "-")
-				mn, e1 := strconv.ParseUint(lo, 10, 8)
-				mx, e2 := strconv.ParseUint(hi, 10, 8)
-				if !ok || e1 != nil || e2 != nil {
-					return r, fmt.Errorf("expected: length <min>-<max>")
-				}
-				r.Match, r.Min, r.Max, rest = "range", uint8(mn), uint8(mx), rest[2:]
-			}
+		r.Prefix = pfx.Masked()
+		if rest, err = r.parseLen(rest[1:]); err != nil {
+			return r, err
+		}
+		if rest, err = r.parseMatch(rest); err != nil {
+			return r, err
 		}
 	}
-	for len(rest) > 0 { // optional set actions
-		switch rest[0] {
-		case "local-pref":
-			if len(rest) < 2 {
-				return r, fmt.Errorf("expected: local-pref <value>")
-			}
-			n, err := strconv.ParseUint(rest[1], 10, 32)
-			if err != nil {
-				return r, fmt.Errorf("bad local-pref %q", rest[1])
-			}
-			r.LocalPref, r.HasLocalPref, rest = uint32(n), true, rest[2:]
-		case "as-prepend":
-			rest = rest[1:]
-			var asn uint64
-			count := 0
-			for len(rest) > 0 {
-				n, err := strconv.ParseUint(rest[0], 10, 32)
-				if err != nil {
-					break // stop at the first non-ASN token
-				}
-				if count == 0 {
-					asn = n
-				} else if n != asn {
-					return r, fmt.Errorf("as-prepend: all ASNs must be the same (prepend one AS N times)")
-				}
-				count, rest = count+1, rest[1:]
-			}
-			if count == 0 {
-				return r, fmt.Errorf("expected: as-prepend <asn> [<asn> ...]")
-			}
-			if count > 255 {
-				// PrependN is a uint8; see the braces parser for why wrapping
-				// silently is unacceptable.
-				return r, fmt.Errorf("as-prepend: at most 255 prepends (got %d)", count)
-			}
-			r.PrependAS, r.PrependN = uint32(asn), uint8(count)
-		default:
-			return r, fmt.Errorf("unexpected token %q (want a length keyword, local-pref, or as-prepend)", rest[0])
+	for len(rest) > 0 {
+		if rest, err = r.parseSet(rest); err != nil {
+			return r, err
 		}
 	}
-	if (r.HasLocalPref || r.PrependN > 0) && r.Action != "permit" {
-		return r, fmt.Errorf("set actions (local-pref / as-prepend) are only valid on permit rules")
+	if r.HasSet() && r.Action != "permit" {
+		return r, fmt.Errorf("set actions are only valid on permit rules")
 	}
 	return r, nil
 }
