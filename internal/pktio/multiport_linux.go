@@ -34,8 +34,9 @@ type MultiPort struct {
 	// RX is the set this worker sweeps -- the queues it alone consumes.
 	RX []*Port
 
-	rr    int
-	Drops uint64 // packets whose OutputIf named no port
+	rr     int
+	vector int    // what the ports were last told their worker's vectors are; 0: not yet
+	Drops  uint64 // packets whose OutputIf named no port
 
 	// PollTimeout caps the idle wait; zero means DefaultPollTimeout.
 	PollTimeout time.Duration
@@ -139,11 +140,21 @@ func (mp *MultiPort) refresh() {
 			mp.idlePoll = true
 		}
 	}
+	copying := false
 	for _, p := range mp.RX {
-		if p != nil {
-			p.SharesWorker(n)
+		if p != nil && p.Receives() && !p.SharesMemory() {
+			copying = true
 		}
 	}
+	for _, ports := range [2][]*Port{mp.Ports, mp.RX} { // those that only send have a use for it too: sendUnit
+		for _, p := range ports {
+			if p != nil {
+				p.SharesWorker(n)
+				p.BesideCopying(copying)
+			}
+		}
+	}
+	mp.vector = 0 // the next sweep tells them all
 }
 
 // FreeSlot returns the lowest tombstoned slot, or len(Ports) (append) if none.
@@ -178,6 +189,16 @@ func (mp *MultiPort) Sweep(dp *dataplane.Dataplane, f *dataplane.Frame, max int)
 }
 
 func (mp *MultiPort) sweep(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
+	if v := f.N + max; v != mp.vector { // once, and after the set has changed
+		mp.vector = v
+		for _, ports := range [2][]*Port{mp.Ports, mp.RX} {
+			for _, p := range ports {
+				if p != nil {
+					p.WorkerVector(v)
+				}
+			}
+		}
+	}
 	total := 0
 	np := len(mp.RX)
 	if np == 0 {

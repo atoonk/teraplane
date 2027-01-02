@@ -49,7 +49,8 @@ type sharedQueues struct {
 // the device.
 func NewSharedPort(ifName string, q int, caps packetio.Capabilities, rx SharedRx, tx SharedTx, pool *dataplane.BufferPool) *Port {
 	return &Port{ifName: ifName, queue: q, caps: caps, fd: -1, maxFrame: caps.MaxFrameSize,
-		shared: &sharedQueues{rx: rx, tx: tx, pool: pool, frames: pool.Cap()}}
+		workerPorts: 1,
+		shared:      &sharedQueues{rx: rx, tx: tx, pool: pool, frames: pool.Cap()}}
 }
 
 func (s *sharedQueues) queueErr() (int, error) {
@@ -74,11 +75,11 @@ func (p *Port) readShared(f *dataplane.Frame, max int) int {
 		s.rx.SetTag(p.Port)
 		s.tagged = true
 	}
-	// As many as other drivers are asked for in a turn, or a driver that has more would make the next port wait.
-	most := min(max, rxVector)
-	if p.oneCall { // one of many ports: see moreCallPorts
-		most = min(max, driverBurst)
-	}
+	// Its share of the vector, or a driver that has more would make the next port wait. f.N is what the ports
+	// before it took in this sweep, and max what is left, so together they are the vector, or what is left of
+	// the worker's turn if that is less.
+	p.workerVector = f.N + max
+	most := min(max, sharedTurn(p.workerVector, p.workerPorts, p.besideCopying))
 	// The driver may give driverBurst whatever it is asked for. When a worker's turn ends with fewer, an empty vector takes that
 	// many all the same, for no vector is smaller (SmallestSharedVector). One that has packets does not grow beyond its size.
 	if f.N == 0 && max > 0 && most < driverBurst {
@@ -119,41 +120,70 @@ func (p *Port) writeShared(ids []dataplane.BufferID, plain bool) {
 	if looked {
 		ids = p.fitting(ids)
 	}
-	sent := 0
-	for b := txretry.Begin(&p.TxRetry); b.Next(s, len(ids)-sent); {
-		n, bytes, err := s.tx.Send(dataplane.StoreIDs(ids[sent:]))
-		if errors.Is(err, packetio.ErrBadLength) {
-			if !looked { // then most likely one is too long, and maybe not the only one
-				looked = true
-				ids = ids[:sent+len(p.fitting(ids[sent:]))]
-				continue // the ring was not asked, so this was no attempt
+	// A vector is offered whole once, and a ring with room takes it in that call. If it takes a part, what is
+	// left goes on in units, each offered alone, with its own attempts, and given up alone: see sendUnit.
+	at, sent, unit, whole := 0, 0, p.sendUnit(), true
+	for at < len(ids) && !p.txFailed {
+		end := at + unit
+		for b := txretry.Begin(&p.TxRetry); b.Next(s, min(end, len(ids))-at); {
+			offer := ids[at:min(end, len(ids))]
+			if whole {
+				offer = ids[at:]
 			}
-			// The graph makes no such packet. Without the check the card would send what is not a packet's.
-			p.TxErrors++
-			p.TxDropped++
-			ids = p.withoutBad(ids, sent, err)
-			continue
+			n, bytes, err := s.tx.Send(dataplane.StoreIDs(offer))
+			if errors.Is(err, packetio.ErrBadLength) {
+				if !looked { // then most likely one is too long, and maybe not the only one
+					looked = true
+					ids = ids[:at+len(p.fitting(ids[at:]))]
+					continue // the ring was not asked, so this was no attempt
+				}
+				// The graph makes no such packet. Without the check the card would send what is not a packet's.
+				p.TxErrors++
+				p.TxDropped++
+				ids = p.withoutBad(ids, at, err)
+				continue
+			}
+			if err != nil {
+				p.TxErrors++
+				p.txFailed = true
+				s.fail(err)
+				break
+			}
+			whole = false
+			if n < len(offer) {
+				p.TxRingFull += uint64(len(offer) - n)
+			}
+			pool.Left(ids[at : at+n])
+			at += n
+			sent += n
+			p.TxBytes += bytes
+			b.Took(n, err)
 		}
-		if err != nil {
-			p.TxErrors++
-			p.txFailed = true
-			s.fail(err)
-			break
+		if e := min(end, len(ids)); at < e && !p.txFailed { // the ring did not take the rest of this unit
+			p.TxDropped += uint64(e - at)
+			pool.FreeN(ids[at:e])
+			at = e
 		}
-		if n < len(ids)-sent {
-			p.TxRingFull += uint64(len(ids) - sent - n)
-		}
-		pool.Left(ids[sent : sent+n])
-		sent += n
-		p.TxBytes += bytes
-		b.Took(n, err)
 	}
 	p.TxPackets += uint64(sent)
-	p.TxDropped += uint64(len(ids) - sent)
-	if p.txFailed {
+	if at < len(ids) { // the queue has failed
+		p.TxDropped += uint64(len(ids) - at)
 		pool.StoreFailed()
+		pool.FreeN(ids[at:])
 	}
-	pool.FreeN(ids[sent:])
+}
+
+// sendUnit is how many packets of a vector share one set of attempts at the send ring (txretry), and are given
+// up together when it does not take them. On a worker whose ports take larger turns than they did, it is what
+// a turn was before, rxVector: its vectors are then up to four times what they were, and a ring that is full
+// for a while is not to cost a whole one. That holds for every port the worker sends by, also one it does not
+// read. On every other worker it is the whole vector, as before. A vector that the ring takes at once is one
+// unit to the retry statistics, whatever its size.
+func (p *Port) sendUnit() int {
+	if sharedTurn(p.workerVector, p.workerPorts, p.besideCopying) > rxVector {
+		return rxVector
+	}
+	return dataplane.MaxFrame
 }
 
 // fitting drops the packets that are longer than the port may send or not a single buffer, and returns the others.
