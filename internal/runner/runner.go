@@ -63,8 +63,11 @@ type Worker struct {
 	// idle is io's say in whether the worker sleeps when it has no packets
 	// (workeridle.go); nil when io has none.
 	idle idlePoller
-	// lastTick is when forwardOnce last expired neighbors, lastTurn when it last
-	// looked at the clock. polls is what idlePolls said when it was last asked.
+	// lastTick is when forwardOnce last expired neighbors. lastTurn is when the
+	// last turn of a worker that may sleep ended; its next turn is timed from
+	// there, so what it did in between (commands, a sleep) counts as that turn's
+	// time. A worker that polls does not set it. polls is what idlePolls said
+	// when it was last asked.
 	lastTick, lastTurn time.Time
 	polls              bool
 	// panicLogs bounds how many recovered panics this worker writes a stack

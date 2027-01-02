@@ -379,6 +379,40 @@ func TestPollingWorkerTurn(t *testing.T) {
 	}
 }
 
+// countingIdle says that the worker polls, and counts how often it is asked.
+type countingIdle struct{ asked int }
+
+func (c *countingIdle) IdlePolls() bool { c.asked++; return true }
+
+// TestPollingWorkerAsksRarely: a worker that polls has millions of turns a second
+// with nothing to forward. forwardOnce asks whether it still polls in the first
+// and then once in 1,024 of them, not in each, does not time them, and ticks no
+// more often than every idlePollTick. (The loop around it asks too, in a turn
+// that brought nothing, if the worker has something to wake it.)
+func TestPollingWorkerAsksRarely(t *testing.T) {
+	dp := dataplane.NewForwarder(dataplane.Config{Routes: -1, Outputs: 1})
+	w := newWorker(0, dp, pktio.NewPort("nic0", &idleDev{caps: nicCaps}), -1)
+	t.Cleanup(w.closeWake) // it never runs
+	idle := &countingIdle{}
+	w.idle = idle
+	iter := 0
+	start := time.Now()
+	w.lastTick = start
+	const turns = 8 * 1024
+	for range turns {
+		w.forwardOnce(64, &iter, start)
+	}
+	if want := 1 + turns/1024; idle.asked != want {
+		t.Errorf("asked %d times in %d turns, want %d", idle.asked, turns, want)
+	}
+	if !w.lastTurn.IsZero() {
+		t.Error("a worker that polls timed its turns")
+	}
+	if ticked := !w.lastTick.Equal(start); ticked && time.Since(start) < idlePollTick {
+		t.Errorf("it ticked after %v", time.Since(start))
+	}
+}
+
 // TestBusySleepingWorkerTurn: a worker that may sleep goes on in a turn while its
 // reads bring more than an eighth of a frame, up to 16 frames, and no longer
 // than sleeperTurn: bursts with pauses between them end the turn, however

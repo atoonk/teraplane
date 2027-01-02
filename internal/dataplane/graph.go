@@ -597,7 +597,8 @@ func (dp *Dataplane) ResetAfterPanic() {
 	}
 	dp.parked, dp.parkedLate = 0, 0
 	dp.l2Missed = 0
-	// dp.answered stays: those neighbors are known, and the next run completes their adjacencies.
+	// dp.answered stays: those neighbors are known, and the next run completes their
+	// adjacencies. If the panic was in completing one, completeAnswered has taken that one out.
 	dp.Pool.ResetToFull()
 }
 

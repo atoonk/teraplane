@@ -251,3 +251,57 @@ func TestAnswerLeavesRoomToWait(t *testing.T) {
 		t.Errorf("%d packets wait for the second host, want %d; %d counted as late", got, want, dp.parkedLate)
 	}
 }
+
+// TestAnswersThatPanicDoNotComeBack: a panic while a noted adjacency is completed
+// happens once, and the ones noted after it are completed by the next run. The
+// list outlives ResetAfterPanic, and a run that found the same entry again
+// would panic in every turn from then on.
+func TestAnswersThatPanicDoNotComeBack(t *testing.T) {
+	dp, gwMAC := answerRig(t, false)
+	run := func(p []byte, port uint16) {
+		f := dp.GetFrame()
+		id, ok := dp.Pool.Alloc()
+		if !ok {
+			t.Fatal("no buffer")
+		}
+		copy(dp.Pool.Data(id)[Headroom:], p)
+		dp.Pool.Meta(id).Reset(Headroom, uint16(len(p)), port)
+		f.Buffers[0], f.N = id, 1
+		dp.SendFrame(dp.EthernetInput, f)
+		dp.RunPending()
+	}
+	// A packet asks for the host, and the host answers: its adjacency is complete.
+	p := mkL4(wanDst, uint32(hostIP), 17, 1, 2)
+	copy(p, wanMAC[:])
+	run(p, 2)
+	run(mkArp(0, arpOpReply, hostA, uint32(hostIP), gwIP, gwMAC), 0)
+	host := -1
+	for i := range dp.Adj {
+		if a := &dp.Adj[i]; !a.V6 && a.NextHopIP == uint32(hostIP) && a.L2Len != 0 {
+			host = i
+		}
+	}
+	if host < 0 || dp.parked != 0 || len(dp.answered) != 0 {
+		t.Fatalf("rig: adjacency %d, %d wait, %d noted", host, dp.parked, len(dp.answered))
+	}
+	// As it was when the answer had come and the run had not yet ended, behind one
+	// that is no adjacency at all: completing that one panics.
+	dp.Adj[host].L2Len = 0
+	dp.answered = append(dp.answered, uint32(len(dp.Adj))+7, uint32(host))
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("rig: completing an adjacency that is not there did not panic")
+			}
+		}()
+		dp.completeAnswered()
+	}()
+	dp.ResetAfterPanic()
+	if len(dp.answered) != 1 || dp.answered[0] != uint32(host) {
+		t.Fatalf("noted after the panic: %v, want the host's adjacency %d alone", dp.answered, host)
+	}
+	dp.completeAnswered()
+	if len(dp.answered) != 0 || dp.Adj[host].L2Len == 0 {
+		t.Errorf("after the next run %d are noted and the host's header has %d bytes", len(dp.answered), dp.Adj[host].L2Len)
+	}
+}
