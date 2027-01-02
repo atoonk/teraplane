@@ -8,6 +8,7 @@ import (
 	"github.com/atoonk/packetio"
 
 	"github.com/atoonk/teraplane/internal/dataplane"
+	"github.com/atoonk/teraplane/internal/txretry"
 )
 
 // sharedCard is a card, its driver and the store of frames in one. It gives packets of these lengths.
@@ -147,9 +148,10 @@ func (c *sharedCard) whole(pool *dataplane.BufferPool) {
 // Packets are sent out of the buffers they arrived in.
 func TestSharedPort(t *testing.T) {
 	c, p, dp := newSharedCard(t)
-	c.lengths = lengths(100, 60)
+	c.lengths = lengths(300, 60)
 	f := &dataplane.Frame{}
-	if n := p.Sweep(dp, f, dataplane.MaxFrame); n != rxVector || f.N != n {
+	const turn = dataplane.MaxFrame // a port on its own takes the whole vector
+	if n := p.Sweep(dp, f, dataplane.MaxFrame); n != turn || f.N != n {
 		t.Fatalf("%d packets, %d in the vector", n, f.N)
 	}
 	for _, id := range f.Buffers[:f.N] {
@@ -159,13 +161,13 @@ func TestSharedPort(t *testing.T) {
 	}
 	first := f.Buffers[0]
 	p.Write(dp, f)
-	if len(c.sent) != rxVector || c.sent[0] != uint32(first) {
+	if len(c.sent) != turn || c.sent[0] != uint32(first) {
 		t.Errorf("sent %d, the first out of %d and not %d", len(c.sent), c.sent[0], first)
 	}
 	f.N = 0
 	p.Sweep(dp, f, dataplane.MaxFrame)
 	p.Write(dp, f)
-	if p.RxPackets != 100 || p.TxPackets != 100 || p.RxBytes != 6000 || p.TxBytes != 6000 || p.TxDropped != 0 || c.tagged != 1 {
+	if p.RxPackets != 300 || p.TxPackets != 300 || p.RxBytes != 18000 || p.TxBytes != 18000 || p.TxDropped != 0 || c.tagged != 1 {
 		t.Errorf("%d and %d packets, %d and %d bytes, %d dropped, tagged %d times", p.RxPackets, p.TxPackets, p.RxBytes, p.TxBytes, p.TxDropped, c.tagged)
 	}
 	c.whole(dp.Pool)
@@ -286,15 +288,204 @@ func TestSharedPortKeepsTheOrder(t *testing.T) {
 	c.whole(dp.Pool)
 }
 
-// One of many ports takes no more in its turn than those that copy.
+// A port takes its share of the vector in its turn, in whole calls to the driver, and never less than the 64 it
+// took before. One of many takes no more than those that copy.
 func TestSharedPortOfMany(t *testing.T) {
-	c, p, dp := newSharedCard(t)
-	c.lengths = lengths(200, 60)
-	for ports, want := range map[int]int{moreCallPorts: rxVector, moreCallPorts + 1: driverBurst} {
-		p.SharesWorker(ports)
-		if n := p.Sweep(dp, &dataplane.Frame{}, dataplane.MaxFrame); n != want {
-			t.Errorf("%d ports: %d packets, want %d", ports, n, want)
+	for _, tc := range []struct{ vector, ports, want int }{
+		{256, 1, 256}, {256, 2, 128}, {256, 3, 64}, {256, 4, 64}, {256, 5, 32}, {256, 16, 32},
+		{128, 1, 128}, {128, 2, 64}, {128, 3, 64}, {128, 4, 64}, {128, 5, 32}, // 64 is what they took before
+		{64, 1, 64}, {64, 2, 64}, {64, 4, 64}, {32, 1, 32}, {32, 2, 32},
+	} {
+		if got := sharedTurn(tc.vector, tc.ports, false); got != tc.want {
+			t.Errorf("vector of %d, %d ports: a turn of %d, want %d", tc.vector, tc.ports, got, tc.want)
 		}
+		if tc.want > rxVector && tc.ports*tc.want > tc.vector { // a larger turn is never at another port's cost
+			t.Errorf("vector of %d: %d ports with %d each do not fit", tc.vector, tc.ports, tc.want)
+		}
+		c, p, dp := newSharedCard(t)
+		c.lengths = lengths(600, 60)
+		p.SharesWorker(tc.ports)
+		if n := p.Sweep(dp, &dataplane.Frame{}, tc.vector); n != tc.want {
+			t.Errorf("vector of %d, %d ports: %d packets, want %d", tc.vector, tc.ports, n, tc.want)
+		}
+	}
+}
+
+// Beside a port that copies, a port takes what that one does.
+func TestSharedPortBesideCopying(t *testing.T) {
+	for _, tc := range []struct{ vector, ports, want int }{
+		{256, 2, rxVector}, {256, 4, rxVector}, {256, 5, driverBurst}, {128, 2, rxVector}, {32, 2, driverBurst},
+	} {
+		c, p, dp := newSharedCard(t)
+		c.lengths = lengths(600, 60)
+		p.SharesWorker(tc.ports)
+		p.BesideCopying(true)
+		if n := p.Sweep(dp, &dataplane.Frame{}, tc.vector); n != tc.want {
+			t.Errorf("vector of %d, %d ports: %d packets, want %d", tc.vector, tc.ports, n, tc.want)
+		}
+		p.BesideCopying(false)
+		if n, want := p.Sweep(dp, &dataplane.Frame{}, tc.vector), sharedTurn(tc.vector, tc.ports, false); n != want {
+			t.Errorf("vector of %d, %d ports, alone again: %d packets, want %d", tc.vector, tc.ports, n, want)
+		}
+	}
+	// A set tells its ports: one that receives and does not share memory is one that copies.
+	c, p, dp := newSharedCard(t)
+	q := NewSharedPort("card1", 0, packetio.Capabilities{Backend: "dpdk", MaxFrameSize: 1900}, c, c, dp.Pool)
+	if NewMultiPort(p, q); p.besideCopying || q.besideCopying {
+		t.Error("two ports that share memory are told that one copies")
+	}
+	g, _ := newIntoRig(1, 1200, 2048) // a port that copies
+	mp := &MultiPort{Ports: []*Port{p, g.ports[0]}, RX: []*Port{p, g.ports[0]}}
+	if mp.refresh(); !p.besideCopying || p.workerPorts != 2 {
+		t.Errorf("beside a port that copies: told %v, and that the worker reads %d ports", p.besideCopying, p.workerPorts)
+	}
+	if mp.RX = mp.RX[:1]; true {
+		mp.Ports = mp.Ports[:1]
+		if mp.refresh(); p.besideCopying || p.workerPorts != 1 {
+			t.Errorf("alone again: told %v, and that the worker reads %d ports", p.besideCopying, p.workerPorts)
+		}
+	}
+}
+
+// Two busy ports of one worker each get their half of every vector, in the set as the worker reads it.
+func TestSharedPortsShareTheVector(t *testing.T) {
+	for _, vector := range []int{256, 128} {
+		c, p, dp := newSharedCard(t)
+		c.lengths = lengths(2000, 60)
+		q := NewSharedPort("card1", 0, packetio.Capabilities{Backend: "dpdk", MaxFrameSize: 1900}, c, c, dp.Pool)
+		mp := NewMultiPort(p, q)
+		for sweep := range 3 {
+			f := &dataplane.Frame{}
+			before := [2]uint64{p.RxPackets, q.RxPackets}
+			if n := mp.Sweep(dp, f, vector); n != vector || f.N != vector {
+				t.Fatalf("vector of %d, sweep %d: %d packets, %d in the vector", vector, sweep, n, f.N)
+			}
+			if a, b := p.RxPackets-before[0], q.RxPackets-before[1]; a != uint64(vector/2) || b != a {
+				t.Errorf("vector of %d, sweep %d: the ports took %d and %d, want %d each", vector, sweep, a, b, vector/2)
+			}
+			dp.Pool.FreeN(f.Buffers[:f.N])
+		}
+	}
+}
+
+// A ring that takes nothing for a while costs a port whose turns may be larger the 64 packets it would have cost
+// before, not the vector: the rest has attempts of its own. Where turns are as they were, it costs the vector.
+func TestSharedPortLargeBurstRingStalls(t *testing.T) {
+	for ports, lost := range map[int]int{1: 64, 2: 64, 3: 256, -2: 128} { // -2: two ports and a vector of 128
+		card, p, dp := newSharedCard(t)
+		vector := dataplane.MaxFrame
+		if ports < 0 {
+			ports, vector = -ports, 128
+		}
+		p.SharesWorker(ports)
+		for range txretry.Attempts {
+			card.accept = append(card.accept, 0)
+		}
+		card.inFlight = 1
+		card.lengths = lengths(vector, 60)
+		f := &dataplane.Frame{}
+		for f.N < vector { // a vector of this port's turns
+			if p.Sweep(dp, f, vector-f.N) == 0 {
+				t.Fatalf("rig: %d packets", f.N)
+			}
+		}
+		want := append([]dataplane.BufferID(nil), f.Buffers[lost:f.N]...)
+		p.Write(dp, f)
+		if p.TxPackets != uint64(vector-lost) || p.TxDropped != uint64(lost) {
+			t.Errorf("%d ports: %d sent and %d dropped, want %d dropped", ports, p.TxPackets, p.TxDropped, lost)
+		}
+		for i, id := range want {
+			if i >= len(card.sent) || card.sent[i] != uint32(id) {
+				t.Fatalf("%d ports: packet %d of those sent is not the one that came in its place", ports, i)
+			}
+		}
+		card.whole(dp.Pool)
+	}
+}
+
+// An exit that the worker does not read is sent by as the others are: a ring that takes nothing for a while costs
+// it 64 packets of a vector that came in one turn, not all of it.
+func TestSharedPortSendOnlyExit(t *testing.T) {
+	c, p, dp := newSharedCard(t)
+	c.lengths = lengths(dataplane.MaxFrame, 60)
+	exit := &sharedCard{t: t, metas: c.metas, inFlight: 1, keeps: true}
+	for range txretry.Attempts {
+		exit.accept = append(exit.accept, 0)
+	}
+	q := NewSharedPort("card1", 0, packetio.Capabilities{Backend: "dpdk", MaxFrameSize: 1900}, nil, exit, dp.Pool)
+	mp := &MultiPort{Ports: []*Port{p, q}, RX: []*Port{p}}
+	mp.refresh()
+	f := &dataplane.Frame{}
+	if n := mp.Sweep(dp, f, dataplane.MaxFrame); n != dataplane.MaxFrame {
+		t.Fatalf("rig: %d packets in one turn", n)
+	}
+	q.writeShared(f.Buffers[:f.N], true)
+	if q.TxPackets != dataplane.MaxFrame-rxVector || q.TxDropped != rxVector {
+		t.Errorf("%d sent and %d dropped, want %d dropped", q.TxPackets, q.TxDropped, rxVector)
+	}
+	// With three ports to read, turns are as they were, and so is what a stall costs.
+	c, p, dp = newSharedCard(t)
+	c.lengths = lengths(dataplane.MaxFrame, 60)
+	exit = &sharedCard{t: t, metas: c.metas, inFlight: 1, keeps: true}
+	for range txretry.Attempts {
+		exit.accept = append(exit.accept, 0)
+	}
+	q = NewSharedPort("card1", 0, packetio.Capabilities{Backend: "dpdk", MaxFrameSize: 1900}, nil, exit, dp.Pool)
+	mp = &MultiPort{Ports: []*Port{p, q}, RX: []*Port{p, p, p}}
+	mp.refresh()
+	f = &dataplane.Frame{}
+	for f.N < dataplane.MaxFrame {
+		if mp.Sweep(dp, f, dataplane.MaxFrame-f.N) == 0 {
+			t.Fatalf("rig: %d packets", f.N)
+		}
+	}
+	q.writeShared(f.Buffers[:f.N], true)
+	if q.TxPackets != 0 || q.TxDropped != dataplane.MaxFrame {
+		t.Errorf("three ports: %d sent and %d dropped, want all dropped", q.TxPackets, q.TxDropped)
+	}
+}
+
+// A whole vector from one port, and a ring that takes eight at a time: all of it is sent, as it was in turns of 64.
+func TestSharedPortLargeBurstRingFull(t *testing.T) {
+	card, p, dp := newSharedCard(t)
+	for range dataplane.MaxFrame / 8 {
+		card.accept = append(card.accept, 8)
+	}
+	card.inFlight = 1
+	card.lengths = lengths(dataplane.MaxFrame, 60)
+	f := &dataplane.Frame{}
+	if n := p.Sweep(dp, f, dataplane.MaxFrame); n != dataplane.MaxFrame {
+		t.Fatalf("rig: %d packets", n)
+	}
+	want := append([]dataplane.BufferID(nil), f.Buffers[:f.N]...)
+	p.Write(dp, f)
+	if p.TxPackets != dataplane.MaxFrame || p.TxDropped != 0 || p.TxRetry.CapDrops != 0 {
+		t.Errorf("%d sent, %d dropped, %d of them for want of attempts", p.TxPackets, p.TxDropped, p.TxRetry.CapDrops)
+	}
+	for i, id := range want {
+		if i >= len(card.sent) || card.sent[i] != uint32(id) {
+			t.Fatalf("packet %d is not sent in its place", i)
+		}
+	}
+	card.whole(dp.Pool)
+
+	// A ring with room takes the vector in one call. One that takes 64 at a time is offered the vector once, and
+	// then the units: what it refused of each offer is counted.
+	for _, c := range []struct {
+		accept       []int
+		asks         int
+		full, bursts uint64
+	}{{nil, 1, 0, 1}, {[]int{64, 64, 64, 64}, 4, 192, 4}, {[]int{100, 28, 64, 64}, 5, 192, 4}} {
+		card, p, dp := newSharedCard(t)
+		card.accept, card.inFlight = c.accept, 1
+		card.lengths = lengths(dataplane.MaxFrame, 60)
+		f := &dataplane.Frame{}
+		p.Sweep(dp, f, dataplane.MaxFrame)
+		p.Write(dp, f)
+		if card.asks != c.asks || p.TxRingFull != c.full || p.TxRetry.Bursts != c.bursts || p.TxPackets != dataplane.MaxFrame {
+			t.Errorf("%v: %d calls, %d refused, %d units, %d sent, want %d, %d, %d and all", c.accept, card.asks, p.TxRingFull, p.TxRetry.Bursts, p.TxPackets, c.asks, c.full, c.bursts)
+		}
+		card.whole(dp.Pool)
 	}
 }
 

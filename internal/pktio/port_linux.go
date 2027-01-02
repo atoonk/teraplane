@@ -194,8 +194,16 @@ type Port struct {
 
 	hold rxHold
 	// oneCall: the worker reads so many ports that each gets one call a turn.
+	// For a port that copies.
 	oneCall bool
-	last    bool // no other port is read after this one in this sweep; see ReadLast
+	// workerPorts is how many ports the port's worker reads, itself included, and
+	// besideCopying that one of them copies. For a port that does not: sharedTurn.
+	workerPorts   int
+	besideCopying bool
+	// workerVector is how large the vectors of the port's worker are, as its set or
+	// its own last turn saw them. See sendUnit.
+	workerVector int
+	last         bool // no other port is read after this one in this sweep; see ReadLast
 	// sockEv answers for what poll reports on fd besides readable data; nil
 	// when the backend has no such method.
 	sockEv socketEventer
@@ -460,17 +468,21 @@ func (e forOperator) Error() string {
 // many packets wait.
 const driverBurst = 32
 
-// rxVector is how many packets a port with such a driver takes in its turn. On
-// an X550 (64 bytes, one worker) at a fixed 1.78 GHz, 64 saved 22 of 413 cycles
-// a packet without NAT and 31 of 795 with it. Larger turns may gain more at full
-// clock speed; that is left for later, because two busy ports would then fill a
-// whole vector. Receive is called at most once more, so there raising this alone
-// does nothing for a driver that gives 32; ReceiveInto is asked for this many.
+// rxVector is how many packets a port that copies takes in its turn, with such a
+// driver. On an X550 (64 bytes, one worker) at a fixed 1.78 GHz, 64 saved 22 of
+// 413 cycles a packet without NAT and 31 of 795 with it. Receive is called at
+// most once more, so there raising this alone does nothing for a driver that
+// gives 32; ReceiveInto is asked for this many. A port that does not copy takes
+// its share of the vector: see sharedTurn.
 const rxVector = 64
 
-// moreCallPorts is up to how many ports a worker makes that call. With more of
-// them the vector is large already, and it would hold fewer of them: a port with
-// little traffic beside busy ones waited four times as long.
+// sharedTurn rounds down to whole calls with a mask.
+var _ = [1]struct{}{}[driverBurst&(driverBurst-1)]
+
+// moreCallPorts is up to how many ports a worker makes that second call, and up
+// to how many share a vector by sharedTurn. With more of them the vector is
+// large already, and it would hold fewer of them: a port with little traffic
+// beside busy ones waited four times as long. Then each has one call.
 const moreCallPorts = 4
 
 // askTurns is how many turns apart a port with nothing to receive asks whether its queue
@@ -479,7 +491,47 @@ const askTurns = 1024
 
 // SharesWorker tells the port how many ports its worker reads, itself included.
 // Called where such a set is built or changed; a port on its own needs no call.
-func (p *Port) SharesWorker(ports int) { p.oneCall = ports > moreCallPorts }
+func (p *Port) SharesWorker(ports int) {
+	p.oneCall = ports > moreCallPorts
+	p.workerPorts = max(ports, 1)
+}
+
+// SharesMemory reports whether the port has its packets in the graph's own memory.
+func (p *Port) SharesMemory() bool { return p.shared != nil }
+
+// BesideCopying tells the port whether its worker also reads a port that copies,
+// of any kind. Called with SharesWorker.
+func (p *Port) BesideCopying(yes bool) { p.besideCopying = yes }
+
+// WorkerVector tells the port how large its worker's vectors are. A set of ports
+// tells all that it sends by, also those it does not read: see sendUnit.
+func (p *Port) WorkerVector(size int) { p.workerVector = size }
+
+// sharedTurn is how many packets a port that shares the pool's memory takes in
+// its turn, when its worker has vectors of this size and reads so many ports:
+// its share of the vector, in whole calls to the driver, and never less than
+// the rxVector it took before. What is paid once for a turn and once for a call
+// into the driver is then paid for more packets: on an X550 (64 bytes, one
+// worker, two ports at overload) 128 for each took 158 cycles a packet where 64
+// took 166, and on a ConnectX-6 Lx (one port) 256 took 172 where 128 took 176
+// and 64 took 193. So of a vector of 256 one port takes all and two take 128
+// each, and of one of 128 a port on its own takes all. Everything else is as it
+// was: 64 with three or four ports or a smaller vector, one call with more
+// ports, and 64 beside a port that copies, which cannot take a share. A port
+// takes what waits and no turn waits for packets.
+//
+// The first of two ports does not take the whole vector: that was no faster
+// than 128 for each, and the other would wait a turn.
+func sharedTurn(vector, ports int, besideCopying bool) int {
+	if ports > moreCallPorts {
+		return driverBurst
+	}
+	share := vector / max(ports, 1) &^ (driverBurst - 1)
+	if besideCopying || share < rxVector {
+		share = rxVector
+	}
+	return min(share, max(vector, driverBurst)) // a vector smaller than that has one call
+}
 
 // ReadLast tells the port, before its turn, that the worker reads no other after it in this
 // sweep. Only one of more than moreCallPorts ports has a use for it.

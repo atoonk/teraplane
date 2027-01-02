@@ -203,6 +203,8 @@ type workerPort struct {
 	// An interface with fewer receive queues than there are workers is
 	// absent from the higher workers' rx while still in their ports.
 	rx []queueMember
+	// vector is what the ports were last told this worker's vectors are.
+	vector int
 	// spinning is true when some rx member has no descriptor to sleep on.
 	spinning bool
 	// mustPoll is true when some rx member loses packets while the worker
@@ -235,6 +237,12 @@ var (
 // subset (any order) this worker owns for receive.
 func newWorkerPort(ports, rx []queueMember) *workerPort {
 	wp := &workerPort{ports: ports, rx: rx}
+	copying := false // a member that copies: any that is not a port with the graph's own memory
+	for _, m := range rx {
+		if p, ok := m.(pktioMember); !ok || !p.SharesMemory() {
+			copying = true
+		}
+	}
 	for _, m := range rx {
 		if !m.Blocking() {
 			wp.spinning = true
@@ -244,6 +252,13 @@ func newWorkerPort(ports, rx []queueMember) *workerPort {
 		}
 		if p, ok := m.(pktioMember); ok {
 			p.SharesWorker(len(rx))
+			p.BesideCopying(copying)
+		}
+	}
+	for _, m := range ports { // those that only send have a use for it too
+		if p, ok := m.(pktioMember); ok {
+			p.SharesWorker(len(rx))
+			p.BesideCopying(copying)
 		}
 	}
 	return wp
@@ -279,6 +294,14 @@ func (wp *workerPort) Read(dp *dataplane.Dataplane, f *dataplane.Frame, max int)
 // Sweep is one non-blocking pass over the owned queues, starting one
 // further along each call so no queue is always last to the vector.
 func (wp *workerPort) Sweep(dp *dataplane.Dataplane, f *dataplane.Frame, max int) int {
+	if v := f.N + max; v != wp.vector { // once: a port that is only sent by has to know it too
+		wp.vector = v
+		for _, m := range wp.ports {
+			if p, ok := m.(pktioMember); ok {
+				p.WorkerVector(v)
+			}
+		}
+	}
 	total := 0
 	n := len(wp.rx)
 	for i := 0; i < n && total < max; i++ {
