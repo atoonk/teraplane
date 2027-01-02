@@ -197,3 +197,28 @@ func BenchmarkRewriteRun(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkRewritePlain is BenchmarkRewriteRun with the loop for the plain case.
+func BenchmarkRewritePlain(b *testing.B) {
+	dp := NewForwarder(Config{Routes: 64})
+	ids := benchSetup(b, dp, 128)
+	in := &Frame{N: copy(new(Frame).Buffers[:], ids)}
+	copy(in.Buffers[:], ids)
+	var heads [128][IPv4HeaderLen]byte
+	for i, id := range ids {
+		m := &dp.Pool.meta[id]
+		m.NextHop = 1
+		m.L3Off = EthHeaderLen
+		heads[i] = [IPv4HeaderLen]byte(dp.Pool.Bytes(id, m)[EthHeaderLen:])
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for n := 0; n < b.N; n += len(ids) {
+		for i, id := range ids {
+			copy(dp.Pool.Bytes(id, &dp.Pool.meta[id])[EthHeaderLen:], heads[i][:])
+		}
+		if done := dp.ip4RewritePlain(in, 0); done != in.N {
+			b.Fatalf("stopped at packet %d", done)
+		}
+	}
+}
